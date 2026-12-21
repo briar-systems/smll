@@ -37,7 +37,7 @@ Read the [XOR source](demo/xor/src/main.mach) or follow [one training step](doc/
 - [Data, models and saving weights](doc/models.md)
 - [Coming from PyTorch](doc/pytorch.md)
 - [Devices, benchmarks and limitations](doc/devices.md)
-- [API reference](doc/smll/README.md) · [Vulkan API](backends/vulkan/doc/smll_be_vk/README.md)
+- [API reference](doc/smll/README.md) · [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan)
 
 Run `mach test .` to test the library. Edit API comments in `src/` and regenerate the reference with `mach doc .`.
 
