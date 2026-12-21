@@ -12,6 +12,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Operation`](#operation) | `tag` | operations understood by the device dispatcher |
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
+| [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
@@ -33,6 +34,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
+| [`tap`](#tap) | expand a window command into the copy for one tap |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
 | [`transfer`](#transfer) | copy a byte range between host memory and a device allocation in submission order |
 
@@ -105,6 +107,7 @@ pub tag Operation: u8 {
     layer;
     entropy;
     entropy_grad;
+    windows;
 }
 ```
 
@@ -145,6 +148,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `layer` |  | centered layer normalization with gain |
 | `entropy` |  | sparse negative log likelihood from logits |
 | `entropy_grad` |  | softmax minus the target indicator |
+| `windows` |  | ordered copies for each filter tap, independent across channels and images |
 
 ### Buffer
 
@@ -192,6 +196,30 @@ strided addressing of one operand over the output coordinates
 | `strides` | `[RANK]usize` | element distance per output axis, zero to broadcast |
 | `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations |
 
+### Window
+
+```mach
+pub rec Window {
+    height: usize;
+    width:  usize;
+    ay:     usize;
+    ax:     usize;
+    yy:     usize;
+    yx:     usize;
+}
+```
+
+offsets between successive copies of a sliding window, in elements
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `height` | `usize` | filter rows |
+| `width` | `usize` | filter columns |
+| `ay` | `usize` | input row advance |
+| `ax` | `usize` | input column advance |
+| `yy` | `usize` | output row advance |
+| `yx` | `usize` | output column advance |
+
 ### Command
 
 ```mach
@@ -207,6 +235,7 @@ pub rec Command {
     beta:    f64;
     unary:   fun(f64) f64;
     binary:  fun(f64, f64) f64;
+    window:  *Window;
 }
 ```
 
@@ -234,6 +263,7 @@ row for entropy. entropy emits one scalar per row, the other row operations emit
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
+| `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
 
 ### Memory
 
@@ -499,6 +529,21 @@ release an idle device, refusing to invalidate live tapes
 | :--- | :--- |
 | `d` | device opened through a driver |
 | **returns** | one when released, zero if still in use or synchronization failed |
+
+### tap
+
+```mach
+pub fun tap(c: *Command, r: usize, k: usize) Command
+```
+
+expand a window command into the copy for one tap
+
+| Parameter | |
+| :--- | :--- |
+| `c` | window command |
+| `r` | tap row |
+| `k` | tap column |
+| **returns** | copy with the tap offsets applied |
 
 ### submit
 

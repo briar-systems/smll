@@ -13,8 +13,10 @@ use smll.autograd;
 #[testing]
 use F: std.math.float;
 
-val IMAGE_RANK:   usize = 4;
-val NEG_INFINITY: f64   = (0xfff0000000000000u64):~f64;
+# target panel size in elements, with one image as the minimum
+val PANEL_ELEMENTS: usize = 1048576;
+val IMAGE_RANK:     usize = 4;
+val NEG_INFINITY:   f64   = (0xfff0000000000000u64):~f64;
 
 #[testing]
 val CHECK_TOLERANCE: f64   = 0.000001;
@@ -136,36 +138,29 @@ fun geometry(t: *Tape, x: *Tensor, height: usize, width: usize, p: Placement) *G
     ret g;
 }
 
-# copy or accumulate every tap between images and patch columns, one injective command per tap
+# taps overlap during folding, so only channels and batch items run independently
 fun patches(image: *Tensor, columns: *Tensor, g: *Geometry, fold: u1) u1 {
-    val t:     *Tape = columns.tape;
-    val depth: usize = image.dims[1];
-    val total: usize = image.dims[0] * g.rows * g.cols;
+    val total: usize  = image.dims[0] * g.rows * g.cols;
+    val patch: B.View = B.View{buffer: columns.store.buffer, offset: columns.offset,
+        strides: [4]usize{g.height * g.width * total, g.rows * g.cols, g.cols, 1}};
+    val pixels: B.View = B.View{buffer: image.store.buffer, offset: image.offset,
+        strides: [4]usize{image.strides[1], image.strides[0], g.stride_y * image.strides[2], g.stride_x * image.strides[3]}};
 
-    # the matrix is [channel, height, width] by [batch, rows, cols] in row-major order, so each tap is one
-    # row per channel and a unit horizontal stride walks the image and the row together
-    var cells:  [4]usize = [4]usize{depth, image.dims[0], g.rows, g.cols};
-    var across: [4]usize = [4]usize{g.height * g.width * total, g.rows * g.cols, g.cols, 1};
-    var within: [4]usize = [4]usize{image.strides[1], image.strides[0], g.stride_y * image.strides[2], g.stride_x * image.strides[3]};
-
-    var r: usize = 0;
-    for (r < g.height) {
-        var c: usize = 0;
-        for (c < g.width) {
-            val first:  usize   = r * g.pitch_y * image.strides[2] + c * g.pitch_x * image.strides[3];
-            val patch:  *Tensor = T.strided(t, columns, ?cells[0], ?across[0], 4, (r * g.width + c) * total);
-            val pixels: *Tensor = T.strided(image.tape, image, ?cells[0], ?within[0], 4, first);
-            if (patch == nil || pixels == nil) { ret 0; }
-
-            var ok: u1;
-            if (fold) { ok = K.pointwise(B.Operation.copy{}, pixels, patch, nil, 1.0, 1.0, nil, nil); }
-            or        { ok = K.pointwise(B.Operation.copy{}, patch, pixels, nil, 1.0, 0.0, nil, nil); }
-            if (!ok)  { ret 0; }
-            c = c + 1;
-        }
-        r = r + 1;
+    val row:    usize     = g.pitch_y * image.strides[2];
+    val col:    usize     = g.pitch_x * image.strides[3];
+    var window: B.Window  = B.Window{height: g.height, width: g.width, ay: row, ax: col, yy: g.width * total, yx: total};
+    var c:      B.Command = B.command(B.Operation.windows{});
+    c.window = ?window;
+    c.dims   = [4]usize{image.dims[1], image.dims[0], g.rows, g.cols};
+    c.a      = pixels;
+    c.y      = patch;
+    if (fold) {
+        window = B.Window{height: g.height, width: g.width, ay: g.width * total, ax: total, yy: row, yx: col};
+        c.a    = patch;
+        c.y    = pixels;
+        c.beta = 1.0;
     }
-    ret 1;
+    ret B.submit(?c);
 }
 
 fun unfold_pull(n: *T.Node) {
@@ -328,12 +323,91 @@ pub fun grouped_conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: 
         ret T.reshape(t, ops.matmul(t, weights, channels), ?output[0], IMAGE_RANK);
     }
 
-    val columns: *Tensor = unfold(t, padded, g);
-    if (columns == nil) { ret nil; }
+    val pixels: usize = g.rows * g.cols;
+    var batch:  usize = PANEL_ELEMENTS / pixels / bank[2] / groups;
+    if (batch == 0) { batch = 1; }
+    ret panels(t, padded, weights, g, batch);
+}
 
-    var split:   [3]usize = [3]usize{groups, bank[2], columns.dims[1]};
-    val patches: *Tensor  = T.reshape(t, columns, ?split[0], 3);
-    ret batch_first(t, ops.matmul(t, weights, patches), g, x.dims[0], kernel.dims[0]);
+rec Panels {
+    window: *Geometry;
+    batch:  usize;
+}
+
+# pack just the batch slice that the next product reads
+fun panel(t: *Tape, x: *Tensor, w: *Tensor, g: *Geometry) *Tensor {
+    var dims: [3]usize = [3]usize{w.dims[0], w.dims[2], x.dims[0] * g.rows * g.cols};
+    if (t.graph) { ret T.reshape(t, unfold(t, x, g), ?dims[0], 3); }
+
+    val y: *Tensor = T.blank(t, ?dims[0], 3, 0);
+    if (y == nil)             { ret nil; }
+    if (!patches(x, y, g, 0)) { ret T.fail(t, T.Error.backend{}); }
+    ret y;
+}
+
+fun panels(t: *Tape, x: *Tensor, w: *Tensor, g: *Geometry, batch: usize) *Tensor {
+    val pixels: usize    = g.rows * g.cols;
+    var dims:   [3]usize = [3]usize{w.dims[0], w.dims[1], x.dims[0] * pixels};
+    val y:      *Tensor  = T.blank(t, ?dims[0], 3, T.tracked(x) || T.tracked(w));
+    if (y == nil) { ret nil; }
+
+    var at: usize = 0;
+    for (at < x.dims[0]) {
+        var n: usize = x.dims[0] - at;
+        if (n > batch) { n = batch; }
+        val part: *Tensor = T.slice(t, x, 0, at, n);
+        val out:  *Tensor = T.slice(t, y, 2, at * pixels, n * pixels);
+        if (part == nil || out == nil) { ret nil; }
+        val columns: *Tensor = panel(t, part, w, g);
+        if (columns == nil)                         { ret nil; }
+        if (!K.contract(out, w, columns, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+        if (!t.graph)                               { T.drop(columns); }
+        at = at + n;
+    }
+
+    val plan: *Panels = T.reserve[Panels](t, 1);
+    if (plan == nil) { ret nil; }
+    @plan = Panels{window: g, batch: batch};
+    ret batch_first(t, T.record(y, x, w, plan, panels_pull), g, x.dims[0], dims[0] * dims[1]);
+}
+
+fun panels_pull(node: *T.Node) {
+    val t:        *Tape     = node.output.tape;
+    val plan:     *Panels   = node.context;
+    val g:        *Geometry = plan.window;
+    val pixels:   usize     = g.rows * g.cols;
+    val x:        *Tensor   = node.left;
+    val w:        *Tensor   = node.right;
+    val gradient: *Tensor   = T.gradient(node.output);
+    val leased:   u1        = !t.graph && !t.leasing;
+    if (leased) { T.lease(t); }
+    fin {
+        if (leased) { T.reclaim(t); }
+    }
+
+    val mark: T.Mark = T.mark(t);
+    var at:   usize  = 0;
+    for (at < x.dims[0]) {
+        var n: usize = x.dims[0] - at;
+        if (n > plan.batch) { n = plan.batch; }
+        val part: *Tensor = T.slice(t, x, 0, at, n);
+        val dy:   *Tensor = T.slice(t, gradient, 2, at * pixels, n * pixels);
+        if (part == nil || dy == nil) { ret; }
+
+        if (T.tracked(w)) {
+            val columns: *Tensor = panel(t, part, w, g);
+            ops.accumulate(w, ops.matmul(t, dy, T.transpose(t, columns, 1, 2)));
+            if (!t.graph && !T.rewind(t, mark, nil, 0)) { ret; }
+        }
+
+        if (T.tracked(x)) {
+            val dx:   *Tensor  = ops.matmul(t, T.transpose(t, w, 1, 2), dy);
+            var dims: [2]usize = [2]usize{w.dims[0] * w.dims[2], n * pixels};
+            ops.accumulate(part, fold(t, T.reshape(t, dx, ?dims[0], 2), part.dims, g));
+            if (!t.graph && !T.rewind(t, mark, nil, 0)) { ret; }
+        }
+        at = at + n;
+    }
 }
 
 # whether a transposed placement has positive strides and extras within PyTorch's bound
@@ -1056,4 +1130,39 @@ test pointwise_groups_share_filters_across_batch {
     var dx: [8]f64 = [8]f64{2.0, 2.0, -1.0, -1.0, 2.0, 2.0, -1.0, -1.0};
     var dk: [2]f64 = [2]f64{14.0, 22.0};
     if (!equals(T.gradient(x), ?dx[0], 8) || !equals(T.gradient(k), ?dk[0], 2)) { ret 4; }
+}
+
+test grouped_panels_with_a_short_final_batch {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims:    [4]usize  = [4]usize{5, 2, 4, 4};
+    var filters: [4]usize  = [4]usize{4, 1, 2, 2};
+    var bank:    [3]usize  = [3]usize{2, 2, 4};
+    val x:       *Tensor   = ramp(?t, ?dims[0], 5, 2.0);
+    val w:       *Tensor   = ramp(?t, ?filters[0], 3, 1.0);
+    val p:       Placement = Placement{stride_x: 1, stride_y: 1};
+    val g:       *Geometry = geometry(?t, x, 2, 2, p);
+    val weights: *Tensor   = T.reshape(?t, w, ?bank[0], 3);
+    if (g == nil || weights == nil) { ret 2; }
+    val reference:  *Tensor = grouped_conv2d(?t, x, w, 2, p);
+    val tiled:      *Tensor = panels(?t, x, weights, g, 2);
+    val difference: *Tensor = ops.sub(?t, reference, tiled);
+    if (difference == nil || !autograd.backward(?t, weigh(?t, difference))) { ret 3; }
+    var i: usize = 0;
+    for (i < difference.count) {
+        if (T.get(difference, i) != 0.0) { ret 4; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < x.count) {
+        if (T.get(T.gradient(x), i) != 0.0) { ret 5; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < w.count) {
+        if (T.get(T.gradient(w), i) != 0.0) { ret 6; }
+        i = i + 1;
+    }
 }
