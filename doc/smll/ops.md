@@ -51,6 +51,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`clamp`](#clamp) | limit elements to a closed interval, passing the gradient through on the interval including its ends |
 | [`max_axis`](#max_axis) | maximum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`min_axis`](#min_axis) | minimum along one dimension, keeping it at size one, with the gradient split evenly among ties |
+| [`silu`](#silu) | apply the sigmoid linear unit, x times the logistic function of x |
 | [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
@@ -605,6 +606,20 @@ minimum along one dimension, keeping it at size one, with the gradient split eve
 | `x` | input tensor on this tape |
 | `axis` | zero-based dimension to reduce |
 | **returns** | reduced tensor or nil on failure |
+
+### silu
+
+```mach
+pub fun silu(t: *Tape, x: *Tensor) *Tensor
+```
+
+apply the sigmoid linear unit, x times the logistic function of x
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure |
 
 ### gelu
 

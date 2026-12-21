@@ -765,6 +765,57 @@ pub fun standardize(t: *Tape, layer: *LayerNorm, x: *Tensor) *Tensor {
     ret O.add(t, O.mul(t, normal, T.bind(t, layer.weight.value)), T.bind(t, layer.bias.value));
 }
 
+# root mean square normalization over the last axis with a learned scale and no shift, as Llama-family models use
+# ---
+# weight:  per-feature scale, initially one
+# epsilon: positive stabilizer added to the mean square
+pub rec RmsNorm {
+    weight:  *Parameter;
+    epsilon: f64;
+}
+
+# register root mean square normalization with unit scale
+# ---
+# m:       initialized model
+# name:    prefix of the weight key
+# width:   positive extent of the last axis
+# epsilon: positive stabilizer added to the mean square
+# ret:     layer or nil on failure
+pub fun rmsnorm(m: *Model, name: *u8, width: usize, epsilon: f64) *RmsNorm {
+    if (!(epsilon > 0.0)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val layer: *RmsNorm = T.reserve[RmsNorm](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+    layer.weight  = register(m, name, "weight", ?width, 1, 1);
+    layer.epsilon = epsilon;
+    if (layer.weight == nil) { ret nil; }
+
+    if (!K.fill(layer.weight.value, 1.0)) {
+        T.fail(?m.memory, T.Error.backend{});
+        ret nil;
+    }
+    ret layer;
+}
+
+# divide the last axis by the root of its mean square, then scale each feature
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     input shaped [..., width]
+# ret:   tensor of the input shape or nil on failure
+pub fun rescale(t: *Tape, layer: *RmsNorm, x: *Tensor) *Tensor {
+    if (layer == nil)                                                  { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x))                                                { ret nil; }
+    if (x.rank == 0 || x.dims[x.rank - 1] != layer.weight.value.count) { ret T.fail(t, T.Error.shape{}); }
+
+    val square: *Tensor = O.mean_axis(t, O.mul(t, x, x), x.rank - 1);
+    val level:  *Tensor = O.sqrt(t, O.add(t, square, O.constant(t, layer.epsilon)));
+    ret O.mul(t, O.div(t, x, level), T.bind(t, layer.weight.value));
+}
+
 # state carried between steps of a recurrent cell
 # ---
 # h: hidden output shaped [..., hidden], nil for zeros before the first step
@@ -1578,6 +1629,7 @@ fun leaves_of(m: *Model, input: *Tensor, out: **Tensor) usize {
 rec Layers {
     x:      *Tensor;
     norm:   *LayerNorm;
+    level:  *RmsNorm;
     lstm:   *LSTM;
     gru:    *GRU;
     heads:  *MultiHead;
@@ -1851,6 +1903,59 @@ test recurrent_reference {
 fun single(t: *Tape, v: f64) *Tensor {
     var one: [2]usize = [2]usize{1, 1};
     ret O.full(t, ?one[0], 2, v);
+}
+
+#[testing]
+val RMS_EPSILON:   f64 = 0.000001;
+#[testing]
+val RMS_TOLERANCE: f64 = 0.000001;
+
+#[testing]
+fun rms_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Layers = context;
+    ret weigh(t, rescale(t, c.level, T.bind(t, c.x)));
+}
+
+test rms_normalization {
+    var m: Model;
+    if (!init(?m, 5)) { ret 1; }
+    fin { dnit(?m); }
+
+    var c: Layers = Layers{level: rmsnorm(?m, "norm", 2, RMS_EPSILON)};
+    if (c.level == nil || !str_equals(c.level.weight.name, "norm.weight") || m.count != 1) { ret 2; }
+    T.write(c.level.weight.value, 0, 2.0);
+    T.write(c.level.weight.value, 1, 0.5);
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 4; }
+    fin { T.dnit(?t); }
+
+    # rows of 3 and 4 have mean square 12.5, and a row of zeros stays zero
+    var dims:   [2]usize = [2]usize{2, 2};
+    var values: [4]f64   = [4]f64{3.0, 4.0, 0.0, 0.0};
+    val root:   f64      = F.sqrt_f64(12.5 + RMS_EPSILON);
+    val y:      *Tensor  = rescale(?t, c.level, T.from(?t, ?dims[0], 2, ?values[0], 4, 0));
+    if (y == nil || y.rank != 2 || y.dims[0] != 2 || y.dims[1] != 2)                                                { ret 5; }
+    if (F.abs_f64(T.get(y, 0) - 6.0 / root) > RMS_TOLERANCE || F.abs_f64(T.get(y, 1) - 2.0 / root) > RMS_TOLERANCE) { ret 6; }
+    if (T.get(y, 2) != 0.0 || T.get(y, 3) != 0.0)                                                                   { ret 7; }
+
+    var wide: usize = 3;
+    if (rescale(?t, c.level, T.zeros(?t, ?wide, 1, 0)) != nil) { ret 8; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 9; }
+    fin { T.dnit(?leaves); }
+
+    var shape: [3]usize = [3]usize{2, 3, 2};
+    c.x = autograd.leaf(?leaves, ?shape[0], 3, 1.7);
+    if (c.x == nil) { ret 10; }
+
+    var list:  [4]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 2 || autograd.gradcheck(rms_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 11; }
+
+    # a refused layer leaves its reason on the model, so it comes last
+    if (rmsnorm(?m, "bad", 2, 0.0) != nil) { ret 3; }
 }
 
 #[testing]

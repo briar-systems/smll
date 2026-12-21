@@ -17,6 +17,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
 | [`Conv2d`](#conv2d) | `rec` | cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout |
 | [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
+| [`RmsNorm`](#rmsnorm) | `rec` | root mean square normalization over the last axis with a learned scale and no shift, as Llama-family models use |
 | [`State`](#state) | `rec` | state carried between steps of a recurrent cell |
 | [`Cell`](#cell) | `rec` | a recurrent step over one time slice, so any cell runs through unroll |
 | [`LSTM`](#lstm) | `rec` | long short-term memory cell with gates in input, forget, cell, output order |
@@ -56,6 +57,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
 | [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
 | [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
+| [`rmsnorm`](#rmsnorm-1) | register root mean square normalization with unit scale |
+| [`rescale`](#rescale) | divide the last axis by the root of its mean square, then scale each feature |
 | [`lstm`](#lstm-1) | register an LSTM cell, starting the forget gate open so early gradients survive long sequences |
 | [`gru`](#gru-1) | register a GRU cell |
 | [`lstm_step`](#lstm_step) | advance an LSTM by one time slice |
@@ -208,6 +211,22 @@ learnable layer normalization over the last axis
 | `weight` | `*Parameter` | per-feature scale, initially one |
 | `bias` | `*Parameter` | per-feature shift, initially zero |
 | `epsilon` | `f64` | positive stabilizer added to variance |
+
+### RmsNorm
+
+```mach
+pub rec RmsNorm {
+    weight:  *Parameter;
+    epsilon: f64;
+}
+```
+
+root mean square normalization over the last axis with a learned scale and no shift, as Llama-family models use
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | per-feature scale, initially one |
+| `epsilon` | `f64` | positive stabilizer added to the mean square |
 
 ### State
 
@@ -788,6 +807,37 @@ pub fun standardize(t: *Tape, layer: *LayerNorm, x: *Tensor) *Tensor
 ```
 
 standardize the last axis, then scale and shift each feature
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | input shaped [..., width] |
+| **returns** | tensor of the input shape or nil on failure |
+
+### rmsnorm
+
+```mach
+pub fun rmsnorm(m: *Model, name: *u8, width: usize, epsilon: f64) *RmsNorm
+```
+
+register root mean square normalization with unit scale
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight key |
+| `width` | positive extent of the last axis |
+| `epsilon` | positive stabilizer added to the mean square |
+| **returns** | layer or nil on failure |
+
+### rescale
+
+```mach
+pub fun rescale(t: *Tape, layer: *RmsNorm, x: *Tensor) *Tensor
+```
+
+divide the last axis by the root of its mean square, then scale each feature
 
 | Parameter | |
 | :--- | :--- |
