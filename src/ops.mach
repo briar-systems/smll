@@ -11,6 +11,10 @@ use smll.tensor.Tape;
 use smll.tensor.Tensor;
 use std.types.size.usize;
 
+# sqrt(2 / pi) and the cubic coefficient of the tanh approximation to GELU
+val GELU_SCALE: f64 = 0.7978845608028654;
+val GELU_CUBIC: f64 = 0.044715;
+
 # elementwise rule for host callbacks with its derivatives
 # ---
 # value:      compute the output from one input
@@ -470,6 +474,188 @@ pub fun mean_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor {
     ret scale(t, sum_axis(t, x, axis), 1.0 / x.dims[axis]::f64);
 }
 
+# share values without a gradient edge, so later operations treat them as constants
+# ---
+# t:   tape owning the result
+# x:   input tensor on this tape
+# ret: untracked view of the same elements, x itself when untracked, or nil on failure
+pub fun detach(t: *Tape, x: *Tensor) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+    if (!T.tracked(x))  { ret x; }
+
+    val y: *Tensor    = T.strided(t, x, x.dims, x.strides, x.rank, 0);
+    val s: *T.Storage = T.reserve[T.Storage](t, 1);
+    if (y == nil || s == nil) { ret nil; }
+    @s      = T.Storage{buffer: x.store.buffer, root: x.store.root, version: x.store.version};
+    y.store = s;
+    ret y;
+}
+
+# give a value computed without recording a reverse rule over the inputs it depends on
+# ---
+# t:       tape owning the result and any saved gradients
+# value:   untracked result, for example computed from detached inputs
+# a:       first input the rule differentiates
+# b:       optional second input
+# context: state valid through backward
+# pull:    rule adding input gradients with differentiable operations
+# ret:     tracked copy of value when an input is tracked, otherwise value, or nil on failure
+pub fun attach(t: *Tape, value: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node)) *Tensor {
+    if (!T.valid(t, value))             { ret nil; }
+    if (!T.tracked(a) && !T.tracked(b)) { ret value; }
+
+    val y: *Tensor = like(t, value, 1);
+    if (y == nil)                                                            { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, y, value, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, a, b, context, pull);
+}
+
+# one where a exceeds b, otherwise zero, as a constant mask with broadcasting
+# ---
+# t:   tape owning the result
+# a:   left operand
+# b:   right operand
+# ret: untracked mask or nil on failure
+pub fun greater(t: *Tape, a: *Tensor, b: *Tensor) *Tensor {
+    ret positive(t, sub(t, detach(t, a), detach(t, b)));
+}
+
+# minus one, zero or one by the sign of each element, as a constant
+# ---
+# t:   tape owning the result
+# x:   input tensor on this tape
+# ret: untracked tensor or nil on failure
+pub fun sign(t: *Tape, x: *Tensor) *Tensor {
+    val v: *Tensor = detach(t, x);
+    ret sub(t, positive(t, v), positive(t, scale(t, v, -1.0)));
+}
+
+# take absolute values with zero derivative at the origin
+# ---
+# t:   tape owning the result and any saved gradients
+# x:   input tensor on this tape
+# ret: dense tensor or nil on failure
+pub fun abs(t: *Tape, x: *Tensor) *Tensor {
+    ret mul(t, x, sign(t, x));
+}
+
+# blend two operands by a constant mask, a where it is one and b where it is zero
+#
+# fractional masks interpolate. unselected operands must be finite, since infinity times zero is not a number
+# ---
+# t:    tape owning the result and any saved gradients
+# mask: real weights in [0, 1], broadcast against both operands and never differentiated
+# a:    operand chosen by one
+# b:    operand chosen by zero
+# ret:  dense tensor of the broadcast shape or nil on failure
+pub fun where(t: *Tape, mask: *Tensor, a: *Tensor, b: *Tensor) *Tensor {
+    val m: *Tensor = detach(t, mask);
+    ret add(t, mul(t, m, a), mul(t, sub(t, constant(t, 1.0), m), b));
+}
+
+# replace elements selected by a constant mask with a finite value
+# ---
+# t:     tape owning the result and any saved gradients
+# x:     input tensor on this tape
+# mask:  zero to keep and one to replace, broadcast against x
+# value: finite replacement
+# ret:   dense tensor or nil on failure
+pub fun masked_fill(t: *Tape, x: *Tensor, mask: *Tensor, value: f64) *Tensor {
+    ret where(t, mask, constant(t, value), x);
+}
+
+# weight of a in a two-way choice: one where a wins, zero where b wins, one half at ties
+fun preference(t: *Tape, a: *Tensor, b: *Tensor) *Tensor {
+    val s: *Tensor = sign(t, sub(t, detach(t, a), detach(t, b)));
+    ret scale(t, add(t, s, constant(t, 1.0)), 0.5);
+}
+
+# elementwise maximum with broadcasting, splitting the gradient evenly at ties
+# ---
+# t:   tape owning the result and any saved gradients
+# a:   finite left operand
+# b:   finite right operand
+# ret: dense tensor or nil on failure
+pub fun maximum(t: *Tape, a: *Tensor, b: *Tensor) *Tensor {
+    ret where(t, preference(t, a, b), a, b);
+}
+
+# elementwise minimum with broadcasting, splitting the gradient evenly at ties
+# ---
+# t:   tape owning the result and any saved gradients
+# a:   finite left operand
+# b:   finite right operand
+# ret: dense tensor or nil on failure
+pub fun minimum(t: *Tape, a: *Tensor, b: *Tensor) *Tensor {
+    ret where(t, preference(t, b, a), a, b);
+}
+
+# limit elements to a closed interval, passing the gradient through on the interval including its ends
+# ---
+# t:   tape owning the result and any saved gradients
+# x:   finite input tensor on this tape
+# lo:  lower bound
+# hi:  upper bound, at least lo
+# ret: dense tensor or nil on failure
+pub fun clamp(t: *Tape, x: *Tensor, lo: f64, hi: f64) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+    if (!(lo <= hi))    { ret T.fail(t, T.Error.configuration{}); }
+
+    val v:      *Tensor = detach(t, x);
+    val below:  *Tensor = positive(t, sub(t, constant(t, lo), v));
+    val above:  *Tensor = positive(t, sub(t, v, constant(t, hi)));
+    val inside: *Tensor = sub(t, sub(t, constant(t, 1.0), below), above);
+    ret add(t, mul(t, x, inside), add(t, scale(t, below, lo), scale(t, above, hi)));
+}
+
+fun max_pull(n: *Node) {
+    val t:    *Tape   = n.output.tape;
+    val axis: *usize  = n.context;
+    val x:    *Tensor = detach(t, n.left);
+
+    # ties share the gradient evenly, a symmetric subgradient
+    val ties:  *Tensor = sub(t, constant(t, 1.0), positive(t, sub(t, detach(t, n.output), x)));
+    val share: *Tensor = div(t, ties, sum_axis(t, ties, @axis));
+    accumulate(n.left, mul(t, T.gradient(n.output), share));
+}
+
+# maximum along one dimension, keeping it at size one, with the gradient split evenly among ties
+# ---
+# t:    tape owning the result and any saved gradients
+# x:    input tensor on this tape
+# axis: zero-based dimension to reduce
+# ret:  reduced tensor or nil on failure
+pub fun max_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor {
+    val y: *Tensor = detached_max(t, x, axis);
+    if (y == nil || !T.tracked(x)) { ret y; }
+
+    val ctx: *usize = T.reserve[usize](t, 1);
+    if (ctx == nil) { ret nil; }
+    @ctx = axis;
+    ret attach(t, y, x, nil, ctx, max_pull);
+}
+
+# minimum along one dimension, keeping it at size one, with the gradient split evenly among ties
+# ---
+# t:    tape owning the result and any saved gradients
+# x:    input tensor on this tape
+# axis: zero-based dimension to reduce
+# ret:  reduced tensor or nil on failure
+pub fun min_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor {
+    ret scale(t, max_axis(t, scale(t, x, -1.0), axis), -1.0);
+}
+
+# apply the Gaussian error linear unit in its tanh approximation
+# ---
+# t:   tape owning the result and any saved gradients
+# x:   input tensor on this tape
+# ret: dense tensor or nil on failure
+pub fun gelu(t: *Tape, x: *Tensor) *Tensor {
+    val cube:  *Tensor = mul(t, mul(t, x, x), x);
+    val inner: *Tensor = scale(t, add(t, x, scale(t, cube, GELU_CUBIC)), GELU_SCALE);
+    ret mul(t, scale(t, x, 0.5), add(t, constant(t, 1.0), tanh(t, inner)));
+}
+
 # reduce a broadcast contribution to the shape of x by summing expanded axes
 # ---
 # t:   tape owning the result
@@ -755,77 +941,85 @@ pub fun zip(t: *Tape, a: *Tensor, b: *Tensor, rule: Binary) *Tensor {
     ret T.record(y, a, b, ctx, zip_pull);
 }
 
-fun gather_pull(n: *Node) {
-    val t:    *Tape   = n.output.tape;
-    val rows: *Tensor = n.context;
-    val g:    *Tensor = T.gradient(n.output);
-    val x:    *Tensor = n.left;
-    if (t.graph) {
-        accumulate(x, scatter_rows(t, g, rows, x.dims[0]));
-        ret;
-    }
-
-    # rows may repeat, so contributions combine through a segment plan before reaching x
-    val plan: *Plan = segments(t, rows);
-    if (plan == nil) { ret; }
-
-    if (claim(t, x, 0) < 0.0) { ret; }
-    val target: *Tensor = T.gradient(x);
-    if (target == nil || !K.scatter(target, g, plan.indices, plan.count, 1.0, 1.0)) { T.fail(t, T.Error.backend{}); }
-}
-
-# row selection for gather backward
+# segmented scatter description for one index tensor
 # ---
-# indices: dense int32 plan of destinations, starts and source rows
-# count:   number of distinct destination rows
+# indices: dense int32 plan of destinations, starts and source positions
+# count:   number of distinct destinations
 rec Plan {
     indices: *Tensor;
     count:   usize;
 }
 
-fun segments(t: *Tape, rows: *Tensor) *Plan {
-    val n:      usize  = rows.count;
+# an index vector applied along one axis, with its scatter plan built on first use
+# ---
+# indices: int32 vector of coordinates
+# axis:    indexed axis
+# extent:  length of the indexed axis in the full tensor
+# plan:    segment plan, nil until a scatter needs it
+rec Selection {
+    indices: *Tensor;
+    axis:    usize;
+    extent:  usize;
+    plan:    *Plan;
+}
+
+fun selection(t: *Tape, indices: *Tensor, axis: usize, extent: usize) *Selection {
+    val s: *Selection = T.reserve[Selection](t, 1);
+    if (s == nil) { ret nil; }
+    @s = Selection{indices: indices, axis: axis, extent: extent};
+    ret s;
+}
+
+fun index_vector(t: *Tape, indices: *Tensor) u1 {
+    if (!T.valid(t, indices)) { ret 0; }
+    if (indices.rank != 1 || !sel indices.store.buffer.dtype.int32) {
+        T.fail(t, T.Error.shape{});
+        ret 0;
+    }
+    ret 1;
+}
+
+# the plan of a selection, downloading its indices once and rejecting coordinates outside the extent
+fun planned(t: *Tape, s: *Selection) *Plan {
+    if (s.plan != nil) { ret s.plan; }
+
+    val n:      usize  = s.indices.count;
     val values: *f64   = T.reserve[f64](t, n);
-    val order:  *usize = T.reserve[usize](t, n);
+    val keys:   *usize = T.reserve[usize](t, n);
+    val start:  *usize = T.reserve[usize](t, n);
+    val spare:  *usize = T.reserve[usize](t, n);
     val p:      *Plan  = T.reserve[Plan](t, 1);
-    if (p == nil || !T.download(rows, values, n)) { ret nil; }
+    if (p == nil || !T.download(s.indices, values, n)) { ret nil; }
 
     var i: usize = 0;
     for (i < n) {
-        order[i] = i;
-        i        = i + 1;
-    }
-
-    # stable insertion sort by destination keeps the plan deterministic
-    i = 1;
-    for (i < n) {
-        val key: usize = order[i];
-        var j:   usize = i;
-        for (j > 0 && values[order[j - 1]] > values[key]) {
-            order[j] = order[j - 1];
-            j        = j - 1;
+        if (!(values[i] >= 0.0 && values[i] < s.extent::f64)) {
+            T.fail(t, T.Error.bounds{});
+            ret nil;
         }
-        order[j] = key;
+        keys[i]  = values[i]::usize;
+        start[i] = i;
         i        = i + 1;
     }
+    val order: *usize = stable_sort(keys, start, spare, n);
 
     var count: usize = 0;
     i = 0;
     for (i < n) {
-        if (i == 0 || values[order[i]] != values[order[i - 1]]) { count = count + 1; }
+        if (i == 0 || keys[order[i]] != keys[order[i - 1]]) { count = count + 1; }
         i = i + 1;
     }
 
     val plan: *usize = T.reserve[usize](t, 2 * count + 1 + n);
     if (plan == nil) { ret nil; }
 
-    var s: usize = 0;
+    var segment: usize = 0;
     i = 0;
     for (i < n) {
-        if (i == 0 || values[order[i]] != values[order[i - 1]]) {
-            plan[s]         = values[order[i]]::usize;
-            plan[count + s] = i;
-            s               = s + 1;
+        if (i == 0 || keys[order[i]] != keys[order[i - 1]]) {
+            plan[segment]         = keys[order[i]];
+            plan[count + segment] = i;
+            segment               = segment + 1;
         }
         plan[2 * count + 1 + i] = order[i];
         i                       = i + 1;
@@ -835,65 +1029,378 @@ fun segments(t: *Tape, rows: *Tensor) *Plan {
     p.indices = T.indices(t, plan, 2 * count + 1 + n);
     p.count   = count;
     if (p.indices == nil) { ret nil; }
+    s.plan = p;
     ret p;
 }
 
-rec Rows {
-    rows:  *Tensor;
-    count: usize;
+# bottom-up merge sort of positions by key, stable so equal keys keep source order
+fun stable_sort(keys: *usize, order: *usize, spare: *usize, n: usize) *usize {
+    var from:  *usize = order;
+    var into:  *usize = spare;
+    var width: usize  = 1;
+    for (width < n) {
+        var lo: usize = 0;
+        for (lo < n) {
+            var mid: usize = lo + width;
+            if (mid > n) { mid = n; }
+            var hi: usize = mid + width;
+            if (hi > n) { hi = n; }
+
+            var a: usize = lo;
+            var b: usize = mid;
+            var k: usize = lo;
+            for (k < hi) {
+                if (a < mid && (b >= hi || keys[from[a]] <= keys[from[b]])) {
+                    into[k] = from[a];
+                    a       = a + 1;
+                }
+                or {
+                    into[k] = from[b];
+                    b       = b + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        val swap: *usize = from;
+        from  = into;
+        into  = swap;
+        width = width * 2;
+    }
+    ret from;
 }
 
-fun scatter_pull(n: *Node) {
-    val r: *Rows = n.context;
-    accumulate(n.left, gather(n.output.tape, T.gradient(n.output), r.rows));
+# the index vector viewed over a tensor shaped dims, varying only along the axis
+fun lanes(t: *Tape, indices: *Tensor, dims: *usize, rank: usize, axis: usize) *Tensor {
+    var strides: [T.MAX_RANK]usize;
+    strides[axis] = indices.strides[0];
+    ret T.strided(t, indices, dims, ?strides[0], rank, 0);
 }
 
-# add rows of a matrix into a zero matrix at the given row numbers, summing repeats
+fun pick_pull(n: *Node) {
+    val t: *Tape      = n.output.tape;
+    val s: *Selection = n.context;
+    val g: *Tensor    = T.gradient(n.output);
+    val x: *Tensor    = n.left;
+    if (t.graph) {
+        accumulate(x, spread(t, T.zeros(t, x.dims, x.rank, 0), g, s));
+        ret;
+    }
+
+    # indices may repeat, so contributions combine through the segment plan straight into x's gradient
+    val plan: *Plan = planned(t, s);
+    if (plan == nil || claim(t, x, 0) < 0.0) { ret; }
+    val target: *Tensor = T.gradient(x);
+    if (target == nil || !K.scatter(target, g, plan.indices, plan.count, s.axis, 1.0, 1.0)) { T.fail(t, T.Error.backend{}); }
+}
+
+# gather slices of x along the selection axis
+fun pick(t: *Tape, x: *Tensor, s: *Selection) *Tensor {
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        dims[i] = x.dims[i];
+        i       = i + 1;
+    }
+    dims[s.axis] = s.indices.count;
+
+    val y:     *Tensor = T.zeros(t, ?dims[0], x.rank, T.tracked(x));
+    val index: *Tensor = lanes(t, s.indices, ?dims[0], x.rank, s.axis);
+    if (index == nil)                             { ret nil; }
+    if (!K.gather(y, x, index, s.axis, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, nil, s, pick_pull);
+}
+
+fun spread_pull(n: *Node) {
+    val t: *Tape      = n.output.tape;
+    val s: *Selection = n.context;
+    val g: *Tensor    = T.gradient(n.output);
+    accumulate(n.left, g);
+    if (T.tracked(n.right)) { accumulate(n.right, pick(t, g, s)); }
+}
+
+# add slices of source into a copy of x along the selection axis
+fun spread(t: *Tape, x: *Tensor, source: *Tensor, s: *Selection) *Tensor {
+    if (x == nil || source == nil) { ret nil; }
+
+    val plan: *Plan   = planned(t, s);
+    val y:    *Tensor = like(t, x, T.tracked(x) || T.tracked(source));
+    if (plan == nil || y == nil) { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, y, x, nil, 1.0, 0.0, nil, nil) ||
+        !K.scatter(y, source, plan.indices, plan.count, s.axis, 1.0, 1.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, source, s, spread_pull);
+}
+
+# select slices along any axis by index, summing gradients of repeated indices in a fixed order
 # ---
-# t:     tape owning the result and any saved gradients
-# x:     source matrix shaped [n, width]
-# rows:  int32 vector of n destination rows
-# count: number of rows in the result
-# ret:   matrix shaped [count, width] or nil on failure
-pub fun scatter_rows(t: *Tape, x: *Tensor, rows: *Tensor, count: usize) *Tensor {
-    if (!T.valid(t, x) || !T.valid(t, rows))                      { ret nil; }
-    if (x.rank != 2 || rows.rank != 1 || rows.count != x.dims[0]) { ret T.fail(t, T.Error.shape{}); }
+# t:       tape owning the result and any saved gradients
+# x:       input tensor on this tape
+# axis:    axis to index
+# indices: int32 vector of coordinates below x's extent along the axis, from T.indices
+# ret:     tensor shaped like x with the axis replaced by the index count, or nil on failure
+pub fun index_select(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor) *Tensor {
+    if (!T.valid(t, x) || !index_vector(t, indices)) { ret nil; }
+    if (axis >= x.rank)                              { ret T.fail(t, T.Error.bounds{}); }
 
-    val y:    *Tensor = T.matrix(t, count, x.dims[1], T.tracked(x));
-    val plan: *Plan   = segments(t, rows);
-    if (y == nil || plan == nil)                              { ret nil; }
-    if (!K.scatter(y, x, plan.indices, plan.count, 1.0, 1.0)) { ret T.fail(t, T.Error.backend{}); }
-    if (!T.tracked(y))                                        { ret y; }
-
-    val r: *Rows = T.reserve[Rows](t, 1);
-    if (r == nil) { ret nil; }
-    @r = Rows{rows: rows, count: count};
-    ret T.record(y, x, nil, r, scatter_pull);
+    val s: *Selection = selection(t, indices, axis, x.dims[axis]);
+    if (s == nil) { ret nil; }
+    ret pick(t, x, s);
 }
 
-# select matrix rows by index, summing gradients of repeated rows
+# add slices of source into x at indexed coordinates along one axis, summing repeats
+# ---
+# t:       tape owning the result and any saved gradients
+# x:       base tensor
+# axis:    axis to scatter along
+# indices: int32 vector of destination coordinates below x's extent along the axis
+# source:  tensor shaped like x except one slice per index along the axis
+# ret:     new tensor shaped like x or nil on failure, rejecting out-of-range indices
+pub fun scatter_add(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor, source: *Tensor) *Tensor {
+    if (!T.valid(t, x) || !T.valid(t, source) || !index_vector(t, indices)) { ret nil; }
+    if (axis >= x.rank || source.rank != x.rank)                            { ret T.fail(t, T.Error.shape{}); }
+
+    var i: usize = 0;
+    for (i < x.rank) {
+        if (i != axis && source.dims[i] != x.dims[i]) { ret T.fail(t, T.Error.shape{}); }
+        i = i + 1;
+    }
+    if (source.dims[axis] != indices.count) { ret T.fail(t, T.Error.shape{}); }
+
+    val s: *Selection = selection(t, indices, axis, x.dims[axis]);
+    if (s == nil) { ret nil; }
+    ret spread(t, x, source, s);
+}
+
+# select rows of a tensor by index, summing gradients of repeated rows
 # ---
 # t:    tape owning the result and any saved gradients
-# x:    source matrix shaped [rows, width]
+# x:    source shaped [rows, ...]
 # rows: int32 vector of row numbers below x's row count, from T.indices
-# ret:  matrix shaped [n, width] or nil on failure
+# ret:  tensor shaped [n, ...] or nil on failure
 pub fun gather(t: *Tape, x: *Tensor, rows: *Tensor) *Tensor {
-    if (!T.valid(t, x) || !T.valid(t, rows))                                 { ret nil; }
-    if (x.rank != 2 || rows.rank != 1 || !sel rows.store.buffer.dtype.int32) { ret T.fail(t, T.Error.shape{}); }
-
-    val y: *Tensor = T.matrix(t, rows.count, x.dims[1], T.tracked(x));
-    if (y == nil)                        { ret nil; }
-    if (!K.gather(y, x, rows, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
-    ret T.record(y, x, nil, rows, gather_pull);
+    ret index_select(t, x, 0, rows);
 }
 
-fun concat_pull(n: *Node) {
-    val t:    *Tape   = n.output.tape;
-    val axis: *usize  = n.context;
-    val g:    *Tensor = T.gradient(n.output);
-    val a:    *Tensor = n.left;
-    accumulate(a, T.slice(t, g, @axis, 0, a.dims[@axis]));
-    accumulate(n.right, T.slice(t, g, @axis, a.dims[@axis], n.right.dims[@axis]));
+# add rows of a tensor into a zero tensor at the given row numbers, summing repeats
+# ---
+# t:     tape owning the result and any saved gradients
+# x:     source shaped [n, ...]
+# rows:  int32 vector of n destination rows below count
+# count: number of rows in the result
+# ret:   tensor shaped [count, ...] or nil on failure
+pub fun scatter_rows(t: *Tape, x: *Tensor, rows: *Tensor, count: usize) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+    if (x.rank == 0)    { ret T.fail(t, T.Error.shape{}); }
+
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        dims[i] = x.dims[i];
+        i       = i + 1;
+    }
+    dims[0] = count;
+    ret scatter_add(t, T.zeros(t, ?dims[0], x.rank, 0), 0, rows, x);
+}
+
+# per-element indices along one axis and the flat positions they address, built on first backward
+# ---
+# indices:   int32 tensor of x's rank
+# axis:      indexed axis
+# positions: selection of flat positions in x's row-major order, nil until needed
+rec Along {
+    indices:   *Tensor;
+    axis:      usize;
+    positions: *Selection;
+}
+
+fun flat_positions(t: *Tape, a: *Along, x: *Tensor) *Selection {
+    if (a.positions != nil) { ret a.positions; }
+
+    val idx:    *Tensor = a.indices;
+    val values: *f64    = T.reserve[f64](t, idx.count);
+    val flat:   *usize  = T.reserve[usize](t, idx.count);
+    if (flat == nil || !T.download(idx, values, idx.count)) { ret nil; }
+
+    var i: usize = 0;
+    for (i < idx.count) {
+        if (!(values[i] >= 0.0 && values[i] < x.dims[a.axis]::f64)) {
+            T.fail(t, T.Error.bounds{});
+            ret nil;
+        }
+
+        # replace the axis coordinate of the index position by its value, then flatten over x
+        var rest:     usize = i;
+        var position: usize = 0;
+        var stride:   usize = 1;
+        var j:        usize = idx.rank;
+        for (j > 0) {
+            j = j - 1;
+            var coordinate: usize = rest % idx.dims[j];
+            rest = rest / idx.dims[j];
+            if (j == a.axis) { coordinate = values[i]::usize; }
+            position = position + coordinate * stride;
+            stride   = stride * x.dims[j];
+        }
+        flat[i] = position;
+        i       = i + 1;
+    }
+
+    val positions: *Tensor = T.indices(t, flat, idx.count);
+    if (positions == nil) { ret nil; }
+    a.positions = selection(t, positions, 0, x.count);
+    ret a.positions;
+}
+
+fun along_pull(n: *Node) {
+    val t: *Tape      = n.output.tape;
+    val a: *Along     = n.context;
+    val x: *Tensor    = n.left;
+    val s: *Selection = flat_positions(t, a, x);
+    var g: *Tensor    = T.gradient(n.output);
+    if (s == nil || g == nil) { ret; }
+    if (!T.dense(g))          { g = copy(t, g); }
+
+    var column: [2]usize = [2]usize{g.count, 1};
+    var whole:  [2]usize = [2]usize{x.count, 1};
+    val source: *Tensor  = T.reshape(t, g, ?column[0], 2);
+    val summed: *Tensor  = spread(t, T.zeros(t, ?whole[0], 2, 0), source, s);
+    if (summed == nil) { ret; }
+    accumulate(x, T.reshape(t, summed, x.dims, x.rank));
+}
+
+# pick one element per position along an axis, as numpy take_along_axis, summing repeated gradients
+# ---
+# t:       tape owning the result and any saved gradients
+# x:       input tensor on this tape
+# axis:    axis the indices address
+# indices: int32 tensor of x's rank, equal to x except along the axis, values below x's extent there
+# ret:     tensor shaped like indices or nil on failure
+pub fun take_along(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor) *Tensor {
+    if (!T.valid(t, x) || !T.valid(t, indices))                          { ret nil; }
+    if (!sel indices.store.buffer.dtype.int32 || indices.rank != x.rank) { ret T.fail(t, T.Error.shape{}); }
+    if (axis >= x.rank)                                                  { ret T.fail(t, T.Error.bounds{}); }
+
+    var i: usize = 0;
+    for (i < x.rank) {
+        if (i != axis && indices.dims[i] != x.dims[i]) { ret T.fail(t, T.Error.shape{}); }
+        i = i + 1;
+    }
+
+    val y: *Tensor = T.zeros(t, indices.dims, indices.rank, T.tracked(x));
+    if (y == nil)                                 { ret nil; }
+    if (!K.gather(y, x, indices, axis, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    if (!T.tracked(y))                            { ret y; }
+
+    val a: *Along = T.reserve[Along](t, 1);
+    if (a == nil) { ret nil; }
+    @a = Along{indices: indices, axis: axis};
+    ret T.record(y, x, nil, a, along_pull);
+}
+
+# where one piece of an assembled tensor sits
+# ---
+# axis:   assembly axis
+# start:  first coordinate of the piece along the axis
+# length: extent of the piece along the axis
+# insert: whether the piece fills one coordinate of a new axis
+rec Piece {
+    axis:   usize;
+    start:  usize;
+    length: usize;
+    insert: u1;
+}
+
+# the region of y a piece occupies, as a view
+fun region(t: *Tape, y: *Tensor, p: Piece) *Tensor {
+    if (p.insert) { ret select(t, y, p.axis, p.start); }
+    ret T.slice(t, y, p.axis, p.start, p.length);
+}
+
+fun piece_pull(n: *Node) {
+    val p: *Piece = n.context;
+    accumulate(n.left, region(n.output.tape, T.gradient(n.output), @p));
+}
+
+# copy each input into its region of one new tensor and record one rule per tracked input
+fun assemble(t: *Tape, xs: **Tensor, count: usize, axis: usize, insert: u1) *Tensor {
+    if (xs == nil || count == 0) { ret T.fail(t, T.Error.shape{}); }
+
+    var i: usize = 0;
+    for (i < count) {
+        if (!T.valid(t, xs[i])) { ret nil; }
+        i = i + 1;
+    }
+
+    val first: *Tensor = xs[0];
+    var rank:  usize   = first.rank;
+    if (insert)                            { rank = rank + 1; }
+    if (axis >= rank || rank > T.MAX_RANK) { ret T.fail(t, T.Error.shape{}); }
+
+    var dims:    [T.MAX_RANK]usize;
+    var tracked: u1    = 0;
+    var total:   usize = 0;
+    i = 0;
+    for (i < count) {
+        val x: *Tensor = xs[i];
+        if (x.rank != first.rank) { ret T.fail(t, T.Error.shape{}); }
+
+        var j: usize = 0;
+        for (j < x.rank) {
+            if ((insert || j != axis) && x.dims[j] != first.dims[j]) { ret T.fail(t, T.Error.shape{}); }
+            j = j + 1;
+        }
+        if (!insert) { total = total + x.dims[axis]; }
+        tracked = tracked || T.tracked(x);
+        i       = i + 1;
+    }
+
+    var j: usize = 0;
+    var k: usize = 0;
+    for (j < rank) {
+        if (insert && j == axis) { dims[j] = count; }
+        or {
+            dims[j] = first.dims[k];
+            k       = k + 1;
+        }
+        j = j + 1;
+    }
+    if (!insert) { dims[axis] = total; }
+
+    val y: *Tensor = T.zeros(t, ?dims[0], rank, tracked);
+    if (y == nil) { ret nil; }
+
+    var start: usize = 0;
+    i = 0;
+    for (i < count) {
+        val x: *Tensor = xs[i];
+        var p: Piece   = Piece{axis: axis, start: start, length: 1, insert: insert};
+        if (!insert) { p.length = x.dims[axis]; }
+
+        val target: *Tensor = region(t, y, p);
+        if (target == nil)                                                        { ret nil; }
+        if (!K.pointwise(B.Operation.copy{}, target, x, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+
+        if (T.tracked(x)) {
+            val ctx: *Piece = T.reserve[Piece](t, 1);
+            if (ctx == nil) { ret nil; }
+            @ctx = p;
+            if (T.record(y, x, nil, ctx, piece_pull) == nil) { ret nil; }
+        }
+        start = start + p.length;
+        i     = i + 1;
+    }
+    ret y;
+}
+
+# join tensors along one axis, all other extents equal
+# ---
+# t:     tape owning the result and any saved gradients
+# xs:    pointer to count inputs
+# count: positive number of inputs
+# axis:  axis to join along
+# ret:   dense tensor or nil on failure
+pub fun join(t: *Tape, xs: **Tensor, count: usize, axis: usize) *Tensor {
+    ret assemble(t, xs, count, axis, 0);
 }
 
 # join two tensors along one axis, all other extents equal
@@ -904,29 +1411,81 @@ fun concat_pull(n: *Node) {
 # axis: axis to join along
 # ret:  dense tensor or nil on failure
 pub fun concat(t: *Tape, a: *Tensor, b: *Tensor, axis: usize) *Tensor {
-    if (!T.valid(t, a) || !T.valid(t, b))   { ret nil; }
-    if (a.rank != b.rank || axis >= a.rank) { ret T.fail(t, T.Error.shape{}); }
+    var parts: [2]*Tensor = [2]*Tensor{a, b};
+    ret assemble(t, ?parts[0], 2, axis, 0);
+}
 
-    var dims: [T.MAX_RANK]usize;
-    var i:    usize = 0;
-    for (i < a.rank) {
-        if (i != axis && a.dims[i] != b.dims[i]) { ret T.fail(t, T.Error.shape{}); }
-        dims[i] = a.dims[i];
-        i       = i + 1;
+# stack equally shaped tensors along a new axis
+# ---
+# t:     tape owning the result and any saved gradients
+# xs:    pointer to count inputs of one shape
+# count: positive number of inputs
+# axis:  position of the new axis, at most the input rank
+# ret:   dense tensor with the new axis of length count, or nil on failure
+pub fun stack(t: *Tape, xs: **Tensor, count: usize, axis: usize) *Tensor {
+    ret assemble(t, xs, count, axis, 1);
+}
+
+# view one coordinate of an axis with that axis removed, sharing values and gradients
+# ---
+# t:     tape owning the result
+# x:     input tensor on this tape
+# axis:  axis to remove
+# index: coordinate along the axis
+# ret:   view of rank one less or nil on failure
+pub fun select(t: *Tape, x: *Tensor, axis: usize, index: usize) *Tensor {
+    if (!T.valid(t, x))                          { ret nil; }
+    if (axis >= x.rank || index >= x.dims[axis]) { ret T.fail(t, T.Error.bounds{}); }
+
+    var dims:    [T.MAX_RANK]usize;
+    var strides: [T.MAX_RANK]usize;
+    var i:       usize = 0;
+    var k:       usize = 0;
+    for (i < x.rank) {
+        if (i != axis) {
+            dims[k]    = x.dims[i];
+            strides[k] = x.strides[i];
+            k          = k + 1;
+        }
+        i = i + 1;
     }
-    dims[axis] = a.dims[axis] + b.dims[axis];
+    ret T.strided(t, x, ?dims[0], ?strides[0], x.rank - 1, index * x.strides[axis]);
+}
 
-    val y: *Tensor = T.zeros(t, ?dims[0], a.rank, T.tracked(a) || T.tracked(b));
-    if (y == nil) { ret nil; }
-    val head: *Tensor = T.slice(t, y, axis, 0, a.dims[axis]);
-    val tail: *Tensor = T.slice(t, y, axis, a.dims[axis], b.dims[axis]);
-    if (tail == nil) { ret nil; }
-    if (!K.pointwise(B.Operation.copy{}, head, a, nil, 1.0, 0.0, nil, nil) ||
-        !K.pointwise(B.Operation.copy{}, tail, b, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
-    if (!T.tracked(y)) { ret y; }
+# split along one axis into consecutive views that share values and gradients
+# ---
+# t:     tape owning the results
+# x:     input tensor on this tape
+# axis:  axis to split
+# sizes: pointer to count positive lengths summing to x's extent along the axis
+# count: number of pieces
+# out:   pointer to count writable results
+# ret:   one on success, zero with the error on the tape
+pub fun split(t: *Tape, x: *Tensor, axis: usize, sizes: *usize, count: usize, out: **Tensor) u1 {
+    if (!T.valid(t, x)) { ret 0; }
+    if (axis >= x.rank || sizes == nil || out == nil || count == 0) {
+        T.fail(t, T.Error.shape{});
+        ret 0;
+    }
 
-    val ctx: *usize = T.reserve[usize](t, 1);
-    if (ctx == nil) { ret nil; }
-    @ctx = axis;
-    ret T.record(y, a, b, ctx, concat_pull);
+    var total: usize = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        total = total + sizes[i];
+        i     = i + 1;
+    }
+    if (total != x.dims[axis]) {
+        T.fail(t, T.Error.shape{});
+        ret 0;
+    }
+
+    var start: usize = 0;
+    i = 0;
+    for (i < count) {
+        out[i] = T.slice(t, x, axis, start, sizes[i]);
+        if (out[i] == nil) { ret 0; }
+        start = start + sizes[i];
+        i     = i + 1;
+    }
+    ret 1;
 }

@@ -309,47 +309,107 @@ pub fun contract(y: *Tensor, a: *Tensor, b: *Tensor, alpha: f64, beta: f64) u1 {
     ret emit(?s, ?c);
 }
 
-# copy rows of a matrix selected by an int32 index vector
+# select elements along one axis by an int32 index tensor laid over the output
+#
+# y at a coordinate reads table at the same coordinate with the axis replaced by indices there.
+# indices broadcast through zero strides, so one index vector serves every other axis
 # ---
-# y:     destination view shaped [n, width]
-# table: source matrix shaped [rows, width]
-# rows:  int32 vector of n row numbers below the table's row count
-# alpha: result scale
-# beta:  previous output scale, zero to overwrite
-# ret:   one on submission, zero on incompatible shapes
-pub fun gather(y: *Tensor, table: *Tensor, rows: *Tensor, alpha: f64, beta: f64) u1 {
-    if (y.rank != 2 || table.rank != 2 || rows.rank != 1)        { ret 0; }
-    if (y.dims[0] != rows.dims[0] || y.dims[1] != table.dims[1]) { ret 0; }
+# y:       destination view
+# table:   source of y's rank, equal to y except along the axis
+# indices: int32 view shaped like y holding coordinates below the table's extent along the axis
+# axis:    selected axis
+# alpha:   result scale
+# beta:    previous output scale, zero to overwrite
+# ret:     one on submission, zero on incompatible shapes
+pub fun gather(y: *Tensor, table: *Tensor, indices: *Tensor, axis: usize, alpha: f64, beta: f64) u1 {
+    if (y.rank != table.rank || y.rank != indices.rank || axis >= y.rank) { ret 0; }
 
-    var c: B.Command = prepare(B.Operation.gather{}, y, table, rows, alpha, beta);
+    var c: B.Command = prepare(B.Operation.gather{}, y, table, indices, alpha, beta);
     var s: Space     = space(y);
-    s.a[1]  = table.strides[1];
-    s.b[0]  = rows.strides[0];
+    var i: usize     = 0;
+    for (i < y.rank) {
+        if (indices.dims[i] != y.dims[i] || (i != axis && table.dims[i] != y.dims[i])) { ret 0; }
+        s.b[i] = indices.strides[i];
+        if (i != axis) { s.a[i] = table.strides[i]; }
+        i = i + 1;
+    }
     s.inner = 1;
-    s.step  = table.strides[0];
+    s.step  = table.strides[axis];
     ret emit(?s, ?c);
 }
 
-# add rows of a source matrix into distinct destination rows following a segment plan
+# add slices of a source into distinct destination slices along one axis following a segment plan
+#
+# the remaining axes merge where both layouts allow, and any that stay separate are looped as
+# one command per leading coordinate
 # ---
-# y:        destination matrix shaped [rows, width], row stride taken from its layout
-# source:   matrix shaped [n, width]
-# plan:     dense int32 plan of segments destinations, segments + 1 starts and n source rows
-# segments: number of distinct destination rows
+# y:        destination, row stride along the axis taken from its layout
+# source:   tensor of y's rank, equal to y except along the axis
+# plan:     dense int32 plan of segments destinations, segments + 1 starts and the source extent of rows
+# segments: number of distinct destination coordinates
+# axis:     scattered axis
 # alpha:    result scale
 # beta:     previous output scale
 # ret:      one on submission, zero on incompatible shapes
-pub fun scatter(y: *Tensor, source: *Tensor, plan: *Tensor, segments: usize, alpha: f64, beta: f64) u1 {
-    if (y.rank != 2 || source.rank != 2 || plan.rank != 1 || y.dims[1] != source.dims[1]) { ret 0; }
-    if (plan.count != 2 * segments + 1 + source.dims[0] || !T.dense(plan))                { ret 0; }
+pub fun scatter(y: *Tensor, source: *Tensor, plan: *Tensor, segments: usize, axis: usize, alpha: f64, beta: f64) u1 {
+    if (y.rank != source.rank || axis >= y.rank || plan.rank != 1 || !T.dense(plan)) { ret 0; }
+    if (plan.count != 2 * segments + 1 + source.dims[axis])                          { ret 0; }
 
-    var c: B.Command = prepare(B.Operation.scatter{}, y, source, plan, alpha, beta);
+    # the columns are every axis other than the scattered one
+    var s: Space = Space{};
+    var i: usize = 0;
+    for (i < y.rank) {
+        if (i != axis) {
+            if (y.dims[i] != source.dims[i]) { ret 0; }
+            s.dims[s.rank] = y.dims[i];
+            s.y[s.rank]    = y.strides[i];
+            s.a[s.rank]    = source.strides[i];
+            s.rank         = s.rank + 1;
+        }
+        i = i + 1;
+    }
+    coalesce(?s);
+    if (!injective(?s)) { ret 0; }
+    if (s.rank == 0) {
+        s.dims[0] = 1;
+        s.rank    = 1;
+    }
+
+    var c:    B.Command = prepare(B.Operation.scatter{}, y, source, plan, alpha, beta);
+    val last: usize     = s.rank - 1;
     c.dims[2]      = segments;
-    c.dims[3]      = y.dims[1];
+    c.dims[3]      = s.dims[last];
     c.inner        = plan.count;
-    c.a.step       = source.strides[0];
-    c.a.strides[3] = source.strides[1];
-    c.y.step       = y.strides[0];
-    c.y.strides[3] = y.strides[1];
-    ret B.submit(?c);
+    c.a.step       = source.strides[axis];
+    c.a.strides[3] = s.a[last];
+    c.y.step       = y.strides[axis];
+    c.y.strides[3] = s.y[last];
+
+    var total: usize = 1;
+    i = 0;
+    for (i < last) {
+        total = total * s.dims[i];
+        i     = i + 1;
+    }
+
+    val base_y: usize = c.y.offset;
+    val base_a: usize = c.a.offset;
+    var index:  usize = 0;
+    for (index < total) {
+        var rest: usize = index;
+        c.y.offset = base_y;
+        c.a.offset = base_a;
+
+        var j: usize = last;
+        for (j > 0) {
+            j = j - 1;
+            val coordinate: usize = rest % s.dims[j];
+            rest       = rest / s.dims[j];
+            c.y.offset = c.y.offset + coordinate * s.y[j];
+            c.a.offset = c.a.offset + coordinate * s.a[j];
+        }
+        if (!B.submit(?c)) { ret 0; }
+        index = index + 1;
+    }
+    ret 1;
 }

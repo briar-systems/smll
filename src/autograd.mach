@@ -8,6 +8,8 @@ use smll.tensor.Tensor;
 use std.types.size.usize;
 
 #[testing]
+use S: math.scalar;
+#[testing]
 use B: smll.backend;
 #[testing]
 use smll.backend.cpu;
@@ -16,6 +18,13 @@ use F: std.math.float;
 
 val DIFFERENCE_STEP: f64 = 0.00001;
 val GRAD_TOLERANCE:  f64 = 0.00000001;
+val CHECK_TOLERANCE: f64 = 0.000001;
+val LEAF_SPACING:    f64 = 1.37;
+
+#[testing]
+val ROOT_TWO_OVER_PI: f64 = 0.7978845608028654;
+#[testing]
+val GELU_CUBIC:       f64 = 0.044715;
 
 # seed a scalar with one and accumulate gradients into reachable parameters
 # ---
@@ -55,6 +64,11 @@ fun reverse(t: *Tape, loss: *Tensor, graph: u1) u1 {
         ret 0;
     }
 
+    ret sweep(t, loss, O.constant(t, 1.0), graph);
+}
+
+# seed root's gradient and run every older rule whose output received a gradient, consuming the tape
+fun sweep(t: *Tape, root: *Tensor, seed: *Tensor, graph: u1) u1 {
     t.consumed = 1;
     t.pass     = t.pass + 1;
 
@@ -63,7 +77,7 @@ fun reverse(t: *Tape, loss: *Tensor, graph: u1) u1 {
     val training: u1    = t.training;
     t.graph    = graph;
     t.training = graph;
-    O.accumulate(loss, O.constant(t, 1.0));
+    O.accumulate(root, seed);
 
     var node: *Node = last;
     for (node != nil && sel t.failure.ok) {
@@ -405,4 +419,410 @@ test gather_concat_and_cast {
 
     if (!backward(?t, O.sum(?t, joined)))                                        { ret 5; }
     if (grad(table, 0) != 2.0 || grad(table, 4) != 4.0 || grad(table, 3) != 1.0) { ret 6; }
+}
+
+# deterministic distinct values for test leaves, so maxima and kinks are not tied by accident
+# ---
+# t:    tape owning the leaf, other than the tapes that differentiate it
+# dims: pointer to rank positive dimensions
+# rank: number of dimensions
+# seed: phase of the value sequence
+# ret:  dense tracked tensor or nil on failure
+#[testing]
+pub fun leaf(t: *Tape, dims: *usize, rank: usize, seed: f64) *Tensor {
+    val x: *Tensor = T.zeros(t, dims, rank, 1);
+    if (x == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, S.sin_f64(seed + i::f64 * LEAF_SPACING));
+        i = i + 1;
+    }
+    ret x;
+}
+
+# compare backward against central differences for every element of every leaf
+# ---
+# f:         builds a scalar loss on the given tape, binding each leaf with T.bind
+# context:   state passed to f
+# leaves:    pointer to count dense tensors owned by a tape other than the ones f receives
+# count:     number of leaves
+# tolerance: largest error relative to one plus the gradient magnitude
+# ret:       zero on agreement, one when backward fails, two for the first disagreeing element
+#[testing]
+pub fun gradcheck(f: fun(*Tape, ptr) *Tensor, context: ptr, leaves: **Tensor, count: usize, tolerance: f64) i64 {
+    # a new pass on each owning tape clears gradients left by earlier checks
+    var k: usize = 0;
+    for (k < count) {
+        val home: *Tape = leaves[k].store.root.tape;
+        home.pass = home.pass + 1;
+        k         = k + 1;
+    }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    if (!backward(?t, f(?t, context))) { ret 1; }
+
+    var s: Tape;
+    if (!T.init(?s, 0)) { ret 1; }
+    fin { T.dnit(?s); }
+
+    k = 0;
+    for (k < count) {
+        val x: *Tensor = leaves[k];
+        var i: usize   = 0;
+        for (i < x.count) {
+            val v: f64 = T.get(x, i);
+            T.write(x, i, v + DIFFERENCE_STEP);
+            val hi: f64 = evaluate(?s, f, context);
+            T.write(x, i, v - DIFFERENCE_STEP);
+            val lo: f64 = evaluate(?s, f, context);
+            T.write(x, i, v);
+
+            val estimate: f64 = (hi - lo) / (2.0 * DIFFERENCE_STEP);
+            val exact:    f64 = grad(x, i);
+            if (!(F.abs_f64(estimate - exact) <= tolerance * (1.0 + F.abs_f64(exact)))) { ret 2; }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun evaluate(s: *Tape, f: fun(*Tape, ptr) *Tensor, context: ptr) f64 {
+    T.reset(s);
+    val y: *Tensor = f(s, context);
+    if (y == nil) { ret 0.0 / 0.0; }
+    ret T.get(y, 0);
+}
+
+# a weighted sum, so every gradient element differs
+#[testing]
+fun weighted(t: *Tape, y: *Tensor) *Tensor {
+    if (y == nil) { ret nil; }
+
+    val w: *Tensor = T.zeros(t, y.dims, y.rank, 0);
+    if (w == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < w.count) {
+        T.write(w, i, S.cos_f64(i::f64));
+        i = i + 1;
+    }
+    ret O.sum(t, O.mul(t, y, w));
+}
+
+#[testing]
+rec Fixture {
+    a:     *Tensor;
+    b:     *Tensor;
+    picks: *usize;
+    n:     usize;
+    axis:  usize;
+}
+
+#[testing]
+fun selected(t: *Tape, context: ptr) *Tensor {
+    val c: *Fixture = context;
+    ret weighted(t, O.index_select(t, T.bind(t, c.a), c.axis, T.indices(t, c.picks, c.n)));
+}
+
+test index_select_duplicates {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims:  [3]usize = [3]usize{2, 3, 4};
+    var picks: [4]usize = [4]usize{2, 0, 2, 2};
+    val x:     *Tensor  = leaf(?leaves, ?dims[0], 3, 0.3);
+    if (x == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    # the middle axis is selected, so y[a, j, c] is x[a, picks[j], c]
+    val local: *Tensor = T.bind(?t, x);
+    val y:     *Tensor = O.index_select(?t, local, 1, T.indices(?t, ?picks[0], 4));
+    if (y == nil || y.dims[1] != 4 || T.get(y, 5) != T.get(x, 1) || T.get(y, 16 + 4 + 3) != T.get(x, 12 + 3)) { ret 4; }
+    if (!backward(?t, O.sum(?t, y)))                                                                          { ret 5; }
+    if (grad(x, 8) != 3.0 || grad(x, 0) != 1.0 || grad(x, 4) != 0.0 || grad(x, 23) != 3.0)                    { ret 6; }
+
+    var c:         Fixture    = Fixture{a: x, picks: ?picks[0], n: 4, axis: 1};
+    val leaf_list: [1]*Tensor = [1]*Tensor{x};
+    if (gradcheck(selected, ?c, ?leaf_list[0], 1, CHECK_TOLERANCE) != 0) { ret 7; }
+
+    var out: Tape;
+    if (!T.init(?out, 1)) { ret 8; }
+    fin { T.dnit(?out); }
+    var wrong: usize = 3;
+    if (O.scatter_add(?out, T.bind(?out, x), 1, T.indices(?out, ?wrong, 1), T.zeros(?out, ?dims[0], 3, 0)) != nil) { ret 9; }
+}
+
+test index_select_curvature {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims:  [2]usize = [2]usize{2, 3};
+    var picks: [3]usize = [3]usize{2, 0, 2};
+    val x:     *Tensor  = T.zeros(?t, ?dims[0], 2, 1);
+    val v:     *Tensor  = T.zeros(?t, ?dims[0], 2, 0);
+    if (v == nil) { ret 2; }
+
+    var i: usize = 0;
+    for (i < 6) {
+        T.write(x, i, i::f64);
+        T.write(v, i, (i + 1)::f64);
+        i = i + 1;
+    }
+
+    # the Hessian of the summed squares is twice the number of times each column is picked
+    val y:  *Tensor = O.index_select(?t, x, 1, T.indices(?t, ?picks[0], 3));
+    val hv: *Tensor = hessian_vector(?t, O.sum(?t, O.mul(?t, y, y)), x, v);
+    if (hv == nil)                                   { ret 3; }
+    if (T.get(hv, 0) != 2.0 || T.get(hv, 2) != 12.0) { ret 4; }
+    if (T.get(hv, 1) != 0.0 || T.get(hv, 5) != 24.0) { ret 5; }
+}
+
+#[testing]
+fun scattered(t: *Tape, context: ptr) *Tensor {
+    val c: *Fixture = context;
+    val y: *Tensor  = O.scatter_add(t, T.bind(t, c.a), c.axis, T.indices(t, c.picks, c.n), T.bind(t, c.b));
+    ret weighted(t, O.tanh(t, y));
+}
+
+test scatter_add_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var base:   [3]usize = [3]usize{2, 3, 2};
+    var source: [3]usize = [3]usize{2, 4, 2};
+    var picks:  [4]usize = [4]usize{1, 1, 0, 1};
+    val x:      *Tensor  = leaf(?leaves, ?base[0], 3, 0.1);
+    val u:      *Tensor  = leaf(?leaves, ?source[0], 3, 2.0);
+    if (u == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    # y[a, 1, c] adds source slices 0, 1 and 3 to x
+    val y: *Tensor = O.scatter_add(?t, T.bind(?t, x), 1, T.indices(?t, ?picks[0], 4), T.bind(?t, u));
+    if (y == nil) { ret 4; }
+    val expected: f64 = T.get(x, 2) + T.get(u, 0) + T.get(u, 2) + T.get(u, 6);
+    if (F.abs_f64(T.get(y, 2) - expected) > GRAD_TOLERANCE || T.get(y, 4) != T.get(x, 4)) { ret 5; }
+
+    var c:    Fixture    = Fixture{a: x, b: u, picks: ?picks[0], n: 4, axis: 1};
+    val list: [2]*Tensor = [2]*Tensor{x, u};
+    if (gradcheck(scattered, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 6; }
+}
+
+#[testing]
+fun taken(t: *Tape, context: ptr) *Tensor {
+    val c:    *Fixture = context;
+    var dims: [2]usize = [2]usize{3, 2};
+    val idx:  *Tensor  = T.reshape(t, T.indices(t, c.picks, c.n), ?dims[0], 2);
+    ret weighted(t, O.take_along(t, T.bind(t, c.a), 1, idx));
+}
+
+test take_along_rows {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims:  [2]usize = [2]usize{3, 4};
+    var picks: [6]usize = [6]usize{3, 3, 0, 2, 1, 0};
+    val x:     *Tensor  = leaf(?leaves, ?dims[0], 2, 0.7);
+    if (x == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var shape: [2]usize = [2]usize{3, 2};
+    val idx:   *Tensor  = T.reshape(?t, T.indices(?t, ?picks[0], 6), ?shape[0], 2);
+    val y:     *Tensor  = O.take_along(?t, T.bind(?t, x), 1, idx);
+    if (y == nil || T.get(y, 1) != T.get(x, 3) || T.get(y, 3) != T.get(x, 6) || T.get(y, 4) != T.get(x, 9)) { ret 4; }
+    if (!backward(?t, O.sum(?t, y)))                                                                        { ret 5; }
+    if (grad(x, 3) != 2.0 || grad(x, 4) != 1.0 || grad(x, 1) != 0.0)                                        { ret 6; }
+
+    var c:    Fixture    = Fixture{a: x, picks: ?picks[0], n: 6};
+    val list: [1]*Tensor = [1]*Tensor{x};
+    if (gradcheck(taken, ?c, ?list[0], 1, CHECK_TOLERANCE) != 0) { ret 7; }
+}
+
+#[testing]
+fun mask(t: *Tape, dims: *usize, rank: usize) *Tensor {
+    val m: *Tensor = T.zeros(t, dims, rank, 0);
+    if (m == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < m.count) {
+        if (i % 3 != 1) { T.write(m, i, 1.0); }
+        i = i + 1;
+    }
+    ret m;
+}
+
+#[testing]
+fun blended(t: *Tape, context: ptr) *Tensor {
+    val c: *Fixture = context;
+    val a: *Tensor  = T.bind(t, c.a);
+    val b: *Tensor  = T.bind(t, c.b);
+    val m: *Tensor  = mask(t, a.dims, a.rank);
+    val w: *Tensor  = O.where(t, m, O.mul(t, a, a), O.exp(t, b));
+    ret weighted(t, O.add(t, w, O.masked_fill(t, a, m, 2.5)));
+}
+
+test where_and_masked_fill {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [2]usize = [2]usize{2, 3};
+    val a:    *Tensor  = leaf(?leaves, ?dims[0], 2, 0.4);
+    val b:    *Tensor  = leaf(?leaves, ?dims[0], 2, 1.9);
+    if (b == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    # positions 1 and 4 keep b and x, the rest take a and the fill value
+    val m: *Tensor = mask(?t, ?dims[0], 2);
+    val y: *Tensor = O.where(?t, m, T.bind(?t, a), T.bind(?t, b));
+    val z: *Tensor = O.masked_fill(?t, T.bind(?t, a), m, -3.0);
+    if (y == nil || z == nil || T.get(y, 0) != T.get(a, 0) || T.get(y, 4) != T.get(b, 4)) { ret 4; }
+    if (T.get(z, 3) != -3.0 || T.get(z, 1) != T.get(a, 1))                                { ret 5; }
+    if (!backward(?t, O.sum(?t, y)))                                                      { ret 6; }
+    if (grad(a, 0) != 1.0 || grad(a, 1) != 0.0 || grad(b, 1) != 1.0 || grad(b, 2) != 0.0) { ret 7; }
+
+    var c:    Fixture    = Fixture{a: a, b: b};
+    val list: [2]*Tensor = [2]*Tensor{a, b};
+    if (gradcheck(blended, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 8; }
+}
+
+#[testing]
+fun piecewise(t: *Tape, context: ptr) *Tensor {
+    val c: *Fixture = context;
+    val a: *Tensor  = T.bind(t, c.a);
+    val b: *Tensor  = T.bind(t, c.b);
+    val e: *Tensor  = O.add(t, O.maximum(t, a, b), O.minimum(t, O.scale(t, a, 2.0), b));
+    val f: *Tensor  = O.add(t, O.abs(t, a), O.clamp(t, b, -0.5, 0.5));
+    val g: *Tensor  = O.add(t, O.gelu(t, a), O.add(t, O.max_axis(t, b, 1), O.min_axis(t, a, 0)));
+    ret O.add(t, weighted(t, O.add(t, e, f)), weighted(t, g));
+}
+
+test piecewise_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [2]usize = [2]usize{3, 4};
+    val a:    *Tensor  = leaf(?leaves, ?dims[0], 2, 0.25);
+    val b:    *Tensor  = leaf(?leaves, ?dims[0], 2, 1.1);
+    if (b == nil) { ret 2; }
+
+    var c:    Fixture    = Fixture{a: a, b: b};
+    val list: [2]*Tensor = [2]*Tensor{a, b};
+    if (gradcheck(piecewise, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+test piecewise_ties {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims:   [2]usize = [2]usize{1, 4};
+    var left:   [4]f64   = [4]f64{1.0, 2.0, 0.0, -1.0};
+    var right:  [4]f64   = [4]f64{1.0, 3.0, 2.0, 2.0};
+    val a:      *Tensor  = T.from(?t, ?dims[0], 2, ?left[0], 4, 1);
+    val b:      *Tensor  = T.from(?t, ?dims[0], 2, ?right[0], 4, 1);
+    val top:    *Tensor  = O.maximum(?t, a, b);
+    val peak:   *Tensor  = O.max_axis(?t, b, 1);
+    val limits: *Tensor  = O.clamp(?t, b, 1.0, 2.0);
+    val size:   *Tensor  = O.abs(?t, a);
+    if (top == nil || peak == nil || limits == nil || size == nil)              { ret 2; }
+    if (T.get(top, 0) != 1.0 || T.get(peak, 0) != 3.0 || T.get(size, 3) != 1.0) { ret 3; }
+
+    val loss: *Tensor = O.add(?t, O.add(?t, O.sum(?t, top), O.sum(?t, peak)), O.add(?t, O.sum(?t, limits), O.sum(?t, size)));
+    if (!backward(?t, loss)) { ret 4; }
+
+    # a tie splits evenly, a clamp passes its closed interval and abs has zero slope at the origin
+    if (grad(a, 0) != 1.5 || grad(b, 0) != 1.5 || grad(b, 1) != 2.0 || grad(b, 2) != 2.0) { ret 5; }
+    if (grad(a, 2) != 0.0 || grad(b, 3) != 2.0 || grad(a, 3) != -1.0)                     { ret 6; }
+
+    T.reset(?t);
+    var even: [4]f64  = [4]f64{2.0, 2.0, 1.0, 2.0};
+    val x:    *Tensor = T.from(?t, ?dims[0], 2, ?even[0], 4, 1);
+    if (!backward(?t, O.sum(?t, O.max_axis(?t, x, 1))))                          { ret 7; }
+    if (grad(x, 0) != 1.0 / 3.0 || grad(x, 2) != 0.0 || grad(x, 3) != 1.0 / 3.0) { ret 8; }
+}
+
+#[testing]
+fun assembled(t: *Tape, context: ptr) *Tensor {
+    val c: *Fixture = context;
+    val a: *Tensor  = T.bind(t, c.a);
+    val b: *Tensor  = T.bind(t, c.b);
+
+    var parts: [3]*Tensor;
+    var sizes: [3]usize = [3]usize{1, 2, 1};
+    if (!O.split(t, a, 1, ?sizes[0], 3, ?parts[0])) { ret nil; }
+
+    var rows:    [3]*Tensor = [3]*Tensor{O.tanh(t, parts[2]), parts[0], O.exp(t, parts[1])};
+    val joined:  *Tensor    = O.join(t, ?rows[0], 3, 1);
+    var pair:    [2]*Tensor = [2]*Tensor{O.select(t, b, 0, 1), O.mul(t, O.select(t, b, 0, 0), O.select(t, b, 0, 1))};
+    val stacked: *Tensor    = O.stack(t, ?pair[0], 2, 1);
+    ret O.add(t, weighted(t, joined), weighted(t, stacked));
+}
+
+test split_join_stack {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [2]usize = [2]usize{2, 4};
+    val a:    *Tensor  = leaf(?leaves, ?dims[0], 2, 0.5);
+    val b:    *Tensor  = leaf(?leaves, ?dims[0], 2, 2.5);
+    if (b == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var pair:    [2]*Tensor = [2]*Tensor{T.bind(?t, a), T.bind(?t, b)};
+    val stacked: *Tensor    = O.stack(?t, ?pair[0], 2, 2);
+    if (stacked == nil || stacked.rank != 3 || stacked.dims[2] != 2)          { ret 4; }
+    if (T.get(stacked, 7) != T.get(b, 3) || T.get(stacked, 8) != T.get(a, 4)) { ret 5; }
+
+    var c:    Fixture    = Fixture{a: a, b: b};
+    val list: [2]*Tensor = [2]*Tensor{a, b};
+    if (gradcheck(assembled, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 6; }
+}
+
+#[testing]
+fun gelu_reference(x: f64) f64 {
+    val inner: f64 = ROOT_TWO_OVER_PI * (x + GELU_CUBIC * x * x * x);
+    ret 0.5 * x * (1.0 + 2.0 / (1.0 + S.exp_f64(-2.0 * inner)) - 1.0);
+}
+
+test gelu_values {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dim:    usize   = 4;
+    var values: [4]f64  = [4]f64{-3.0, -0.5, 0.0, 2.0};
+    val y:      *Tensor = O.gelu(?t, T.from(?t, ?dim, 1, ?values[0], 4, 0));
+    if (y == nil) { ret 2; }
+
+    var i: usize = 0;
+    for (i < 4) {
+        if (F.abs_f64(T.get(y, i) - gelu_reference(values[i])) > GRAD_TOLERANCE) { ret 3; }
+        i = i + 1;
+    }
 }
