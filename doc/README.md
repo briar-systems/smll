@@ -3,6 +3,7 @@
 | Task | Guide |
 | --- | --- |
 | Build and run an example | [Demos and setup](examples.md) |
+| Depend on SMLL from another project | [CPU](install.md#cpu) · [Vulkan](install.md#vulkan) |
 | Move from PyTorch | [API equivalents and parameter layouts](pytorch.md) |
 | Train a model | [One step](training.md#one-training-step) · [Losses](training.md#losses-and-layers) · [Optimizers](training.md#optimizers-and-schedules) · [Mixed precision](training.md#mixed-precision-training) |
 | Manage memory | [Tape ownership](training.md#ownership-and-failure) · [Checkpointing](training.md#gradient-checkpointing) |
