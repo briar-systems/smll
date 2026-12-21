@@ -84,6 +84,11 @@ fwd smll.backend.DType;
 # pass:        generation of the gradients that are currently valid
 # last:        newest operation in reverse order
 # bindings:    borrowed parameters and their versions
+# retain:      set to keep the gradient of every intermediate result after backward, which otherwise hands each one
+#              back as soon as the rules that read it have run
+# leasing:     whether a lease is open
+# floor:       newest allocation when the open lease began
+# held:        allocations made under the open lease that outlive it
 pub rec Tape {
     pool:        arena.Arena;
     alloc:       A.Allocator;
@@ -102,6 +107,10 @@ pub rec Tape {
     pass:        u64;
     last:        *Node;
     bindings:    *Binding;
+    retain:      u1;
+    leasing:     u1;
+    floor:       *B.Buffer;
+    held:        *B.Buffer;
 }
 
 # physical elements shared by all views of an allocation
@@ -114,6 +123,8 @@ pub rec Tape {
 # root:      local dense tensor, shared by views
 # version:   incremented on weight updates and loads
 # owner:     original dense tensor, nil for borrowed storage
+# maker:     first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage
+#            is newer, so once backward has run the maker nothing needs the storage's gradient
 pub rec Storage {
     buffer:    *B.Buffer;
     grad:      *Tensor;
@@ -123,6 +134,7 @@ pub rec Storage {
     root:      *Tensor;
     version:   u64;
     owner:     *Tensor;
+    maker:     *Node;
 }
 
 # strided view of elements. all pointers expire on tape reset or destruction
@@ -297,6 +309,8 @@ fun shelve(t: *Tape, b: *B.Buffer) {
 
 # shelve the pass's buffers
 fun recycle(t: *Tape) {
+    reclaim(t);
+
     var b: *B.Buffer = t.buffers;
     for (b != nil) {
         val next: *B.Buffer = b.next;
@@ -304,6 +318,79 @@ fun recycle(t: *Tape) {
         b = next;
     }
     t.buffers = nil;
+}
+
+# open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what
+# persist names. backward leases the tape around each rule, whose intermediates nothing reads afterwards
+# ---
+# t: tape with no lease open
+pub fun lease(t: *Tape) {
+    t.floor   = t.buffers;
+    t.leasing = 1;
+}
+
+# keep the storage of a tensor made under its tape's open lease past the reclaim. without a lease it does nothing
+# ---
+# x: dense tensor
+pub fun persist(x: *Tensor) {
+    val t: *Tape = x.tape;
+    if (!t.leasing) { ret; }
+
+    var link: **B.Buffer = ?t.buffers;
+    for (@link != t.floor) {
+        val b: *B.Buffer = @link;
+        if (b == x.store.buffer) {
+            @link  = b.next;
+            b.next = t.held;
+            t.held = b;
+            ret;
+        }
+        link = ?b.next;
+    }
+}
+
+# close a lease, handing the storage taken under it back to the tape for reuse. the tensors it stored are invalid
+# afterwards as they are after reset. without a lease it does nothing
+# ---
+# t: tape
+pub fun reclaim(t: *Tape) {
+    if (!t.leasing) { ret; }
+
+    var b: *B.Buffer = t.buffers;
+    for (b != t.floor) {
+        val next: *B.Buffer = b.next;
+        shelve(t, b);
+        b = next;
+    }
+    t.buffers = t.floor;
+
+    for (t.held != nil) {
+        b         = t.held;
+        t.held    = b.next;
+        b.next    = t.buffers;
+        t.buffers = b;
+    }
+    t.leasing = 0;
+    t.floor   = nil;
+    t.reusing = 1;
+}
+
+# hand the storage of one tensor back to its tape for reuse. the tensor and every view of it are invalid afterwards
+# ---
+# x: dense tensor that owns its storage on a tape with no lease open
+pub fun drop(x: *Tensor) {
+    val t:    *Tape      = x.tape;
+    val want: *B.Buffer  = x.store.buffer;
+    var link: **B.Buffer = ?t.buffers;
+    for (@link != nil) {
+        if (@link == want) {
+            @link = want.next;
+            shelve(t, want);
+            t.reusing = 1;
+            ret;
+        }
+        link = ?(@link).next;
+    }
 }
 
 fun take(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
@@ -967,6 +1054,7 @@ pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node
 
     @node  = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
     t.last = node;
+    if (y.store.maker == nil) { y.store.maker = node; }
     ret y;
 }
 
@@ -1574,4 +1662,55 @@ test failures_have_names {
     fail(?t, Error.shape{});
     fail(?t, Error.backend{});
     if (!str_equals(name(t.failure), "shape") || !str_equals(name(Error.configuration{}), "configuration")) { ret 3; }
+}
+
+test leases_hand_back_scratch {
+    var t: Tape;
+    if (!init(?t, 1)) { ret 1; }
+    fin { dnit(?t); }
+
+    # of two tensors made under a lease, the reclaim hands back the one that was not persisted
+    var n: usize   = 8;
+    val a: *Tensor = zeros(?t, ?n, 1, 0);
+    lease(?t);
+    val scratch: *Tensor = zeros(?t, ?n, 1, 0);
+    val kept:    *Tensor = zeros(?t, ?n, 1, 0);
+    if (a == nil || scratch == nil || kept == nil) { ret 2; }
+    write(kept, 3, 2.5);
+    persist(kept);
+    reclaim(?t);
+    if (t.allocations != 3 || t.leasing || t.held != nil) { ret 3; }
+
+    # the next tensor takes the scratch storage, cleared, and the kept one is untouched
+    val b: *Tensor = zeros(?t, ?n, 1, 0);
+    if (b == nil || t.allocations != 3 || b.store.buffer != scratch.store.buffer) { ret 4; }
+    if (get(kept, 3) != 2.5 || get(b, 3) != 0.0)                                  { ret 5; }
+
+    # a dropped tensor hands its storage to the next one too
+    val freed: *B.Buffer = kept.store.buffer;
+    drop(kept);
+    val c: *Tensor = zeros(?t, ?n, 1, 0);
+    if (c == nil || t.allocations != 3 || c.store.buffer != freed) { ret 6; }
+
+    # without a lease, persist and reclaim change nothing
+    write(a, 1, 4.0);
+    persist(a);
+    reclaim(?t);
+    val d: *Tensor = zeros(?t, ?n, 1, 0);
+    if (d == nil || t.allocations != 4 || get(a, 1) != 4.0) { ret 7; }
+
+    # a reset inside a lease closes it and recycles what it held
+    lease(?t);
+    val e: *Tensor = zeros(?t, ?n, 1, 0);
+    if (e == nil) { ret 8; }
+    persist(e);
+    reset(?t);
+    if (t.leasing || t.held != nil || t.buffers != nil) { ret 9; }
+
+    var i: usize = 0;
+    for (i < 5) {
+        if (zeros(?t, ?n, 1, 0) == nil) { ret 10; }
+        i = i + 1;
+    }
+    if (t.allocations != 5) { ret 11; }
 }
