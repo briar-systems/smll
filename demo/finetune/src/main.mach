@@ -1,5 +1,6 @@
-# fine-tune the published SmolLM2-135M weights on Tiny Shakespeare, on the host or a Vulkan device: the loss on held
-# out text must fall, and the same prompt is continued before and after
+# fine-tune published SmolLM2 weights on Tiny Shakespeare, on the host or a Vulkan device, either every parameter or
+# low-rank adapters on a frozen model: the loss on held out text must fall, and the same prompt is continued before
+# and after
 
 use posix_threads.backend;
 use smll.autograd;
@@ -15,8 +16,10 @@ use smll.tokenizer;
 use vulkan: smll_be_vk.device;
 use A:      std.allocator;
 use std.allocator.page;
+use std_args: std.args;
 use std.chrono.duration;
 use std.chrono.time;
+use std.collections.slice.Slice;
 use std.collections.vector;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
@@ -24,17 +27,21 @@ use std.print;
 use std.rand;
 use std.runtime;
 use std.text.parse;
+use std.types.bool.false;
 use std.types.error.err;
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str;
 use std.types.string.str_equals;
 use std.types.string.str_len;
 use vk.lib.vk;
 
-# the model fetched by demo/chat/fetch.sh 135M and the text fetched by demo/shakespeare/fetch.sh
-val MODEL: *u8 = "demo/chat/data/135M";
-val TEXT:  *u8 = "demo/shakespeare/data/input.txt";
-val SEED:  u64 = 1337;
+# the models demo/chat/fetch.sh downloads and the text demo/shakespeare/fetch.sh downloads
+val MODELS:  *u8 = "demo/chat/data/";
+val DEFAULT: *u8 = "135M";
+val TEXT:    *u8 = "demo/shakespeare/data/input.txt";
+val SEED:    u64 = 1337;
 
 # sequences per step and tokens per sequence
 val BATCH:   usize = 4;
@@ -46,6 +53,11 @@ val RATE:   f64   = 0.00002;
 val DECAY:  f64   = 0.01;
 val CLIP:   f64   = 1.0;
 val REPORT: usize = 10;
+
+# adapters on the query and value projections start at no change, so they take a larger rate than the weights do
+val ADAPTER_RANK:  usize = 8;
+val ADAPTER_ALPHA: f64   = 16.0;
+val ADAPTER_RATE:  f64   = 0.001;
 
 # the last part of the text is never trained on, and the loss over it must fall by at least this much
 val HELD_PARTS:   usize = 20;
@@ -75,35 +87,77 @@ $or {
 #[library(LOADER)]
 ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
 
+val SIZE: std_args.Flag = std_args.Flag{long: "model", short: 'm', value: "size", repeat: false, negatable: false,
+    help: "model size demo/chat/fetch.sh downloaded: 135M, 360M or 1.7B"};
+val COUNT: std_args.Flag = std_args.Flag{long: "steps", short: 's', value: "count", repeat: false, negatable: false,
+    help: "optimizer steps to take"};
+val ADAPT: std_args.Flag = std_args.Flag{long: "adapt", short: 'a', value: nil, repeat: false, negatable: false,
+    help: "freeze the model and train low-rank adapters on its query and value projections"};
+val COMPACT: std_args.Flag = std_args.Flag{long: "compact", short: 'k', value: nil, repeat: false, negatable: false,
+    help: "with --adapt, keep the frozen weights in the 16 bits they are published in"};
+val SAVE: std_args.Flag = std_args.Flag{long: "save", short: 'o', value: "path", repeat: false, negatable: false,
+    help: "write what was trained to a safetensors file: the adapters alone with --adapt"};
+
+val FLAG_COUNT: usize                      = 5;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?COUNT, ?ADAPT, ?COMPACT, ?SAVE};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "finetune", aliases: Slice[str]{data: nil, size: 0}, help: "fine-tune a SmolLM2 model", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: 1, passthrough: false,
+};
+
+val USAGE: *u8 = "usage: finetune [host|vulkan] [--model 135M|360M|1.7B] [--steps count] [--adapt] [--compact] [--save path]";
+
+# what one run trains
+# ---
+# size:    model size under demo/chat/data
+# steps:   optimizer steps to take
+# adapt:   train adapters on a frozen model instead of every parameter
+# compact: keep the frozen weights in 16 bits
+# save:    file to write the trained weights to, nil for none
+rec Plan {
+    size:    *u8;
+    steps:   usize;
+    adapt:   u1;
+    compact: u1;
+    save:    *u8;
+}
+
 # the model, its optimizer and the text it learns
 # ---
-# alloc:  allocator for host buffers
-# model:  parameters on the device
-# net:    the Llama-style model registered on it
-# opt:    optimizer of every parameter
-# steps:  optimizer steps to take
-# tape:   training tape of one step
-# scan:   inference tape of one held out batch
-# words:  tokenizer
-# ids:    tokens of the whole text
-# train:  tokens before the held out part
-# rng:    stream choosing the training windows and the sampled tokens
-# scores: scores of the next token when sampling
-# ranked: scratch for ranking them
+# alloc:   allocator for host buffers
+# plan:    what the run trains
+# model:   parameters on the device
+# net:     the Llama-style model registered on it
+# extra:   adapters, when they are what is trained
+# trained: the model the optimizer updates, model or extra
+# opt:     optimizer of every parameter of it
+# tape:    training tape of one step
+# scan:    inference tape of one held out batch
+# words:   tokenizer
+# ids:     tokens of the whole text
+# train:   tokens before the held out part
+# rng:     stream choosing the training windows and the sampled tokens
+# scores:  scores of the next token when sampling
+# ranked:  scratch for ranking them
 rec Tuner {
-    alloc:  *A.Allocator;
-    model:  nn.Model;
-    net:    *llama.Llama;
-    opt:    optim.Optimizer;
-    steps:  usize;
-    tape:   T.Tape;
-    scan:   T.Tape;
-    words:  tokenizer.Tokenizer;
-    ids:    Vector[usize];
-    train:  usize;
-    rng:    rand.Rng;
-    scores: *f64;
-    ranked: *usize;
+    alloc:   *A.Allocator;
+    plan:    Plan;
+    model:   nn.Model;
+    net:     *llama.Llama;
+    extra:   nn.Model;
+    trained: *nn.Model;
+    opt:     optim.Optimizer;
+    tape:    T.Tape;
+    scan:    T.Tape;
+    words:   tokenizer.Tokenizer;
+    ids:     Vector[usize];
+    train:   usize;
+    rng:     rand.Rng;
+    scores:  *f64;
+    ranked:  *usize;
 }
 
 fun fail(what: *u8) u1 {
@@ -111,22 +165,24 @@ fun fail(what: *u8) u1 {
     ret 0;
 }
 
-fun inside(out: *[PATH_BYTES]u8, name: *u8) *u8 {
-    val n: usize = str_len(MODEL);
-    val m: usize = str_len(name);
-    if (n + m + 2 > PATH_BYTES) { ret nil; }
+fun append(out: *[PATH_BYTES]u8, at: usize, text: *u8) usize {
+    val n: usize = str_len(text);
+    if (at + n + 1 > PATH_BYTES) { ret at; }
 
     var i: usize = 0;
-    for (i < n) {
-        out[0][i] = MODEL[i];
-        i         = i + 1;
+    for (i <= n) {
+        out[0][at + i] = text[i];
+        i              = i + 1;
     }
-    out[0][n] = '/';
-    i         = 0;
-    for (i <= m) {
-        out[0][n + 1 + i] = name[i];
-        i                 = i + 1;
-    }
+    ret at + n;
+}
+
+# the path of a file of the chosen model
+fun inside(out: *[PATH_BYTES]u8, size: *u8, name: *u8) *u8 {
+    var at: usize = append(out, 0, MODELS);
+    at = append(out, at, size);
+    at = append(out, at, "/");
+    append(out, at, name);
     ret ?out[0][0];
 }
 
@@ -153,7 +209,7 @@ fun loss(g: *Tuner, t: *T.Tape, starts: *usize) *T.Tensor {
 # one optimizer step on random windows of the training part, returning the loss when asked to read it
 fun step(g: *Tuner, read: u1) f64 {
     T.reset(?g.tape);
-    optim.zero_grad(?g.model);
+    optim.zero_grad(g.trained);
 
     var starts: [BATCH]usize;
     var b:      usize = 0;
@@ -164,7 +220,7 @@ fun step(g: *Tuner, read: u1) f64 {
 
     val l: *T.Tensor = loss(g, ?g.tape, ?starts[0]);
     if (l == nil || !autograd.backward(?g.tape, l) || !optim.step(?g.opt)) {
-        print.eprintlnf("finetune: the step failed on the tape with {} and on the model with {}", T.name(g.tape.failure), T.name(g.model.memory.failure));
+        print.eprintlnf("finetune: the step failed on the tape with {} and on the model with {}", T.name(g.tape.failure), T.name(g.trained.memory.failure));
         ret -1.0;
     }
     if (!read) { ret 0.0; }
@@ -245,8 +301,8 @@ fun tune(g: *Tuner) u1 {
 
     var text: [FORMAT_BYTES]u8;
     var s:    usize = 0;
-    for (s < g.steps) {
-        val read: u1  = (s + 1) % REPORT == 0 || s + 1 == g.steps;
+    for (s < g.plan.steps) {
+        val read: u1  = (s + 1) % REPORT == 0 || s + 1 == g.plan.steps;
         val l:    f64 = step(g, read);
         if (l < 0.0) { ret fail("training step"); }
         if (read)    { print.printlnf("step {}   loss {}   {}", s + 1, l, elapsed(clock.ok, ?text)); }
@@ -261,8 +317,13 @@ fun tune(g: *Tuner) u1 {
 
     # a shorter run than the default only has to improve
     var margin: f64 = 0.0;
-    if (g.steps >= STEPS)           { margin = IMPROVEMENT; }
+    if (g.plan.steps >= STEPS)      { margin = IMPROVEMENT; }
     if (!(after < before - margin)) { ret fail("improvement target"); }
+
+    if (g.plan.save != nil) {
+        if (!safetensors.save(g.trained, g.plan.save)) { ret fail("saving"); }
+        print.printlnf("saved {} tensors to {}", g.trained.count, g.plan.save);
+    }
     ret 1;
 }
 
@@ -270,23 +331,40 @@ fun run(g: *Tuner, d: *B.Device) u1 {
     var path:  [PATH_BYTES]u8;
     var other: [PATH_BYTES]u8;
     var shape: llama.Config;
-    if (!llama.read(g.alloc, inside(?path, "config.json"), ?shape)) {
-        print.eprintln("finetune: no model, run demo/chat/fetch.sh 135M first");
+    if (!llama.read(g.alloc, inside(?path, g.plan.size, "config.json"), ?shape)) {
+        print.eprintlnf("finetune: no model, run demo/chat/fetch.sh {} first", g.plan.size);
         ret 0;
     }
 
+    # weights that are trained need full single precision. frozen ones may stay in the 16 bits they are published in
+    var stored: B.DType = B.DType.single{};
+    if (g.plan.compact) { stored = B.DType.bfloat{}; }
+
     if (!nn.init(?g.model, SEED)) { ret fail("model"); }
     fin { nn.dnit(?g.model); }
-    if (!nn.place(?g.model, d, B.DType.single{})) { ret fail("placement"); }
+    if (!nn.place(?g.model, d, stored)) { ret fail("placement"); }
+
+    if (!nn.init(?g.extra, SEED + 1)) { ret fail("model"); }
+    fin { nn.dnit(?g.extra); }
+    if (!nn.place(?g.extra, d, B.DType.single{})) { ret fail("placement"); }
 
     g.net = llama.build(?g.model, shape);
     if (g.net == nil) { ret fail("layers"); }
 
-    # recomputing each block during backward keeps a step's device memory near 5 GB, where keeping all thirty needs over 8
+    # recomputing each block during backward keeps the device memory of a step a fraction of what keeping them all takes
     g.net.frugal = 1;
-    if (!safetensors.load(?g.model, inside(?path, "model.safetensors"))) { ret fail("weights"); }
+    if (!safetensors.load(?g.model, inside(?path, g.plan.size, "model.safetensors"))) { ret fail("weights"); }
 
-    if (!tokenizer.load(?g.words, inside(?path, "vocab.json"), inside(?other, "merges.txt"))) { ret fail("tokenizer files"); }
+    g.trained = ?g.model;
+    var rate: f64 = RATE;
+    if (g.plan.adapt) {
+        nn.freeze_all(?g.model);
+        if (!llama.adapt(?g.extra, g.net, llama.attention(), ADAPTER_RANK, ADAPTER_ALPHA)) { ret fail("adapters"); }
+        g.trained = ?g.extra;
+        rate      = ADAPTER_RATE;
+    }
+
+    if (!tokenizer.load(?g.words, inside(?path, g.plan.size, "vocab.json"), inside(?other, g.plan.size, "merges.txt"))) { ret fail("tokenizer files"); }
     fin { tokenizer.dnit(?g.words); }
     if (!tokenizer.special(?g.words, OPENING, str_len(OPENING)) || !tokenizer.special(?g.words, TURN, str_len(TURN))) { ret 0; }
     tokenizer.isolate_digits(?g.words);
@@ -309,11 +387,19 @@ fun run(g: *Tuner, d: *B.Device) u1 {
     var text: [FORMAT_BYTES]u8;
     print.printlnf("{} bytes of text are {} tokens, {} held out, tokenized in {}", file.ok.len, g.ids.len, g.ids.len - g.train, elapsed(clock.ok, ?text));
 
-    if (!optim.init(?g.opt, ?g.model, optim.adamw(DECAY), RATE)) { ret fail("optimizer"); }
+    var trained: usize         = 0;
+    var p:       *nn.Parameter = g.trained.first;
+    for (p != nil) {
+        trained = trained + p.value.count;
+        p       = p.next;
+    }
+    print.printlnf("training {} values in {} tensors", trained, g.trained.count);
+
+    if (!optim.init(?g.opt, g.trained, optim.adamw(DECAY), rate)) { ret fail("optimizer"); }
     fin { optim.dnit(?g.opt); }
-    if (g.steps > WARMUP::usize) {
+    if (g.plan.steps > WARMUP::usize) {
         g.opt.warmup   = WARMUP;
-        g.opt.schedule = optim.Schedule.cosine{optim.Cosine{period: g.steps::u64 - WARMUP, floor: 0.1}};
+        g.opt.schedule = optim.Schedule.cosine{optim.Cosine{period: g.plan.steps::u64 - WARMUP, floor: 0.1}};
     }
     g.opt.clip = optim.Clip.norm{CLIP};
 
@@ -347,31 +433,40 @@ fun main(argc: i64, argv: **u8) i64 {
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) { ret 1; }
 
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    var plan: Plan            = Plan{size: DEFAULT, steps: STEPS, adapt: std_args.given(?line, ?ADAPT), compact: std_args.given(?line, ?COMPACT)};
+    if (std_args.given(?line, ?SIZE)) { plan.size = std_args.value(?line, ?SIZE); }
+    if (std_args.given(?line, ?SAVE)) { plan.save = std_args.value(?line, ?SAVE); }
+    if (std_args.given(?line, ?COUNT)) {
+        val asked: res[u64, parse.ParseError] = parse.parse_u64_exact(std_args.value(?line, ?COUNT), 10);
+        if (sel asked.ok) { plan.steps = asked.ok::usize; }
+        or                { plan.steps = 0; }
+    }
+
+    # weights kept in 16 bits cannot take an optimizer's small updates, so only frozen ones may be compact
+    if (sel line.refusal.some || plan.steps == 0 || (plan.compact && !plan.adapt)) {
+        print.eprintln(USAGE);
+        ret 2;
+    }
+
+    val place: opt[str] = std_args.operand(?line, 0);
+    var gpu:   u1       = 0;
+    if (sel place.some) { gpu = str_equals(place.some, "vulkan"); }
+
     var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
     var driver: B.Driver               = cpu.driver();
-    val gpu:    u1                     = argc > 1 && str_equals(argv[1], "vulkan");
     if (gpu) { driver = vulkan.driver(?loader); }
 
     var device: B.Device;
-    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 2; }
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 3; }
     fin { B.close(?device); }
 
     if (gpu) { print.println("running on the first Vulkan device"); }
     or       { print.printlnf("running on {} host threads", cpu.threads(?device)); }
 
-    # usage: finetune [host|vulkan] [steps]
     var g: Tuner;
     g.alloc = ?a;
-    g.steps = STEPS;
-    if (argc > 2) {
-        val asked: res[u64, parse.ParseError] = parse.parse_u64_exact(argv[2], 10);
-        if (sel asked.ok) { g.steps = asked.ok::usize; }
-        or                { g.steps = 0; }
-    }
-    if (g.steps == 0) {
-        print.eprintln("usage: finetune [host|vulkan] [steps]");
-        ret 2;
-    }
-    if (!run(?g, ?device)) { ret 3; }
+    g.plan  = plan;
+    if (!run(?g, ?device)) { ret 4; }
     ret 0;
 }

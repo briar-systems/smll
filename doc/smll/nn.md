@@ -12,6 +12,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | :--- | :--- | :--- |
 | [`Model`](#model) | `rec` | persistent registry of parameters and buffers in creation order |
 | [`Parameter`](#parameter) | `rec` | one named persistent tensor shared across forward passes |
+| [`Lora`](#lora) | `rec` | low-rank correction to a projection, trained in place of its weight: scale * up * down added to the weight |
 | [`Linear`](#linear) | `rec` | affine transform applied to the last axis |
 | [`Embedding`](#embedding) | `rec` | lookup table mapping integer ids to learned vectors |
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
@@ -34,6 +35,10 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`dnit`](#dnit) | free every layer and parameter after releasing optimizers and tapes |
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
 | [`buffer`](#buffer) | register a zero-filled persistent tensor that optimizers leave alone |
+| [`freeze`](#freeze) | stop training a parameter: backward computes no gradient for it or through it alone, and an optimizer initialized afterwards keeps no state for it |
+| [`thaw`](#thaw) | train a frozen parameter again |
+| [`freeze_all`](#freeze_all) | freeze every parameter of a model, as for a base model that adapters or a new head are trained on |
+| [`thaw_all`](#thaw_all) | thaw every parameter of a model |
 | [`uniform`](#uniform) | fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built from plain parameters |
 | [`linear`](#linear-1) | register a layer with Glorot uniform weights and zero bias |
 | [`forward`](#forward) | compute x times the transposed weight plus bias |
@@ -64,6 +69,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
 | [`rmsnorm`](#rmsnorm-1) | register root mean square normalization with unit scale |
 | [`rescale`](#rescale) | divide the last axis by the root of its mean square, then scale each feature |
+| [`lora`](#lora-1) | register a low-rank adapter for a projection of inputs to outputs, under \<name>.lora_A.weight and \<name>.lora_B.weight as PEFT saves them |
+| [`adapt`](#adapt) | add an adapter's correction to the output of the projection it adapts |
 | [`lstm`](#lstm-1) | register an LSTM cell, starting the forget gate open so early gradients survive long sequences |
 | [`gru`](#gru-1) | register a GRU cell |
 | [`lstm_step`](#lstm_step) | advance an LSTM by one time slice |
@@ -112,6 +119,7 @@ pub rec Parameter {
     value:     *Tensor;
     name:      *u8;
     trainable: u1;
+    fixed:     u1;
     next:      *Parameter;
 }
 ```
@@ -123,7 +131,26 @@ one named persistent tensor shared across forward passes
 | `value` | `*Tensor` | dense tensor owned by the model |
 | `name` | `*u8` | unique key used by safetensors, owned by the model |
 | `trainable` | `u1` | whether optimizers update it and backward fills its gradient |
+| `fixed` | `u1` | registered as a buffer, which thaw leaves alone |
 | `next` | `*Parameter` | next registered tensor or nil |
+
+### Lora
+
+```mach
+pub rec Lora {
+    down:  *Parameter;
+    up:    *Parameter;
+    scale: f64;
+}
+```
+
+low-rank correction to a projection, trained in place of its weight: scale * up * down added to the weight
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `down` | `*Parameter` | matrix shaped [rank, inputs], which PEFT names lora_A |
+| `up` | `*Parameter` | matrix shaped [outputs, rank], which PEFT names lora_B, zero until trained |
+| `scale` | `f64` | factor on the correction, alpha / rank |
 
 ### Linear
 
@@ -461,6 +488,55 @@ register a zero-filled persistent tensor that optimizers leave alone
 | `dims` | pointer to rank positive dimensions, nil for a scalar |
 | `rank` | number of dimensions |
 | **returns** | buffer or nil with the error in model memory |
+
+### freeze
+
+```mach
+pub fun freeze(p: *Parameter)
+```
+
+stop training a parameter: backward computes no gradient for it or through it alone, and an optimizer initialized
+afterwards keeps no state for it. an optimizer that already holds it skips it once its gradient is cleared
+
+| Parameter | |
+| :--- | :--- |
+| `p` | parameter or buffer of a model |
+
+### thaw
+
+```mach
+pub fun thaw(p: *Parameter)
+```
+
+train a frozen parameter again. an optimizer initialized while it was frozen does not update it
+
+| Parameter | |
+| :--- | :--- |
+| `p` | parameter of a model. a buffer stays as it is |
+
+### freeze_all
+
+```mach
+pub fun freeze_all(m: *Model)
+```
+
+freeze every parameter of a model, as for a base model that adapters or a new head are trained on
+
+| Parameter | |
+| :--- | :--- |
+| `m` | model |
+
+### thaw_all
+
+```mach
+pub fun thaw_all(m: *Model)
+```
+
+thaw every parameter of a model
+
+| Parameter | |
+| :--- | :--- |
+| `m` | model |
 
 ### uniform
 
@@ -947,6 +1023,41 @@ divide the last axis by the root of its mean square, then scale each feature
 | `layer` | layer owned by a live model |
 | `x` | input shaped [..., width] |
 | **returns** | tensor of the input shape or nil on failure |
+
+### lora
+
+```mach
+pub fun lora(m: *Model, name: *u8, inputs: usize, outputs: usize, rank: usize, alpha: f64) *Lora
+```
+
+register a low-rank adapter for a projection of inputs to outputs, under \<name>.lora_A.weight and
+\<name>.lora_B.weight as PEFT saves them. it starts as no change: down is uniform within 1 / sqrt(inputs) and up zero
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model, which may be another than the one that owns the projection |
+| `name` | prefix of the two keys |
+| `inputs` | positive input feature count of the projection |
+| `outputs` | positive output feature count |
+| `rank` | positive rank of the correction |
+| `alpha` | positive strength, the correction is scaled by alpha / rank |
+| **returns** | adapter or nil on failure |
+
+### adapt
+
+```mach
+pub fun adapt(t: *Tape, layer: *Lora, x: *Tensor, y: *Tensor) *Tensor
+```
+
+add an adapter's correction to the output of the projection it adapts
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | adapter owned by a live model |
+| `x` | the projection's input shaped [..., inputs] |
+| `y` | the projection's output shaped [..., outputs] |
+| **returns** | y plus scale times x through down and up, or nil on failure |
 
 ### lstm
 

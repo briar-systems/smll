@@ -12,7 +12,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.t
 | Type | | |
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` | dimensions of a model, as a Hugging Face config.json states them |
+| [`Projection`](#projection) | `rec` | one bias-free projection of a block |
 | [`Block`](#block) | `rec` | one transformer block |
+| [`Targets`](#targets) | `rec` | the projections of every block that adapters are trained on |
 | [`Llama`](#llama) | `rec` | a model registered on an nn.Model, which owns it |
 | [`Session`](#session) | `rec` | the state of one generation: the keys and values of every position fed so far, so each new token costs one position |
 
@@ -21,6 +23,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.t
 | [`valid`](#valid) | whether dimensions describe a model this module can build |
 | [`read`](#read) | read the dimensions from a Hugging Face config.json |
 | [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and so on, with the output projection tied to the embeddings |
+| [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
+| [`every`](#every) | every projection of a block |
+| [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
 | [`logits`](#logits) | scores of the next token after every position of whole sequences, for training and evaluation |
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
@@ -59,19 +64,35 @@ dimensions of a model, as a Hugging Face config.json states them
 | `epsilon` | `f64` | positive stabilizer of every normalization, rms_norm_eps |
 | `theta` | `f64` | base of the rotary frequencies, above one, rope_theta |
 
+### Projection
+
+```mach
+pub rec Projection {
+    weight:  *smll.nn.Parameter;
+    adapter: *smll.nn.Lora;
+}
+```
+
+one bias-free projection of a block
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*smll.nn.Parameter` | matrix shaped [outputs, inputs] |
+| `adapter` | `*smll.nn.Lora` | low-rank correction trained on it, nil for none |
+
 ### Block
 
 ```mach
 pub rec Block {
     input_norm: *smll.nn.RmsNorm;
-    q:          *smll.nn.Parameter;
-    k:          *smll.nn.Parameter;
-    v:          *smll.nn.Parameter;
-    o:          *smll.nn.Parameter;
+    q:          Projection;
+    k:          Projection;
+    v:          Projection;
+    o:          Projection;
     post_norm:  *smll.nn.RmsNorm;
-    gate:       *smll.nn.Parameter;
-    up:         *smll.nn.Parameter;
-    down:       *smll.nn.Parameter;
+    gate:       Projection;
+    up:         Projection;
+    down:       Projection;
 }
 ```
 
@@ -80,14 +101,40 @@ one transformer block
 | Field | Type | |
 | :--- | :--- | :--- |
 | `input_norm` | `*smll.nn.RmsNorm` | normalization before attention |
-| `q` | `*smll.nn.Parameter` | query projection, [width, width] |
-| `k` | `*smll.nn.Parameter` | key projection, [shared * depth, width] |
-| `v` | `*smll.nn.Parameter` | value projection, [shared * depth, width] |
-| `o` | `*smll.nn.Parameter` | attention output projection, [width, width] |
+| `q` | `Projection` | query projection, [width, width] |
+| `k` | `Projection` | key projection, [shared * depth, width] |
+| `v` | `Projection` | value projection, [shared * depth, width] |
+| `o` | `Projection` | attention output projection, [width, width] |
 | `post_norm` | `*smll.nn.RmsNorm` | normalization before the perceptron |
-| `gate` | `*smll.nn.Parameter` | projection whose SiLU gates the perceptron, [hidden, width] |
-| `up` | `*smll.nn.Parameter` | projection the gate multiplies, [hidden, width] |
-| `down` | `*smll.nn.Parameter` | projection back to the width, [width, hidden] |
+| `gate` | `Projection` | projection whose SiLU gates the perceptron, [hidden, width] |
+| `up` | `Projection` | projection the gate multiplies, [hidden, width] |
+| `down` | `Projection` | projection back to the width, [width, hidden] |
+
+### Targets
+
+```mach
+pub rec Targets {
+    q:    u1;
+    k:    u1;
+    v:    u1;
+    o:    u1;
+    gate: u1;
+    up:   u1;
+    down: u1;
+}
+```
+
+the projections of every block that adapters are trained on
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `q` | `u1` | queries |
+| `k` | `u1` | keys |
+| `v` | `u1` | values |
+| `o` | `u1` | attention output |
+| `gate` | `u1` | perceptron gate |
+| `up` | `u1` | perceptron values |
+| `down` | `u1` | perceptron output |
 
 ### Llama
 
@@ -184,6 +231,52 @@ safetensors.load then fills it from a published model.safetensors
 | `m` | initialized model, placed where the parameters should live |
 | `c` | dimensions valid accepts |
 | **returns** | model owned by m, or nil with a configuration error on m's memory tape when the dimensions are refused |
+
+### attention
+
+```mach
+pub fun attention() Targets
+```
+
+the query and value projections, the pair adapters are most often trained on
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | targets naming q and v |
+
+### every
+
+```mach
+pub fun every() Targets
+```
+
+every projection of a block
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | targets naming all seven |
+
+### adapt
+
+```mach
+pub fun adapt(m: *smll.nn.Model, l: *Llama, targets: Targets, rank: usize, alpha: f64) u1
+```
+
+train low-rank adapters on a model in place of its weights. each chosen projection of every block gets an
+nn.Lora, registered on m under the names PEFT gives a LoRA adapter of a Hugging Face Llama checkpoint:
+base_model.model.model.layers.\<n>.self_attn.q_proj.lora_A.weight and so on. a fresh adapter changes nothing
+
+m is usually a model of its own: freeze the base with nn.freeze_all, give m's parameters to the optimizer, and
+safetensors.save(m) writes the adapters alone, as PEFT's adapter_model.safetensors holds them
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model on the device of the base, owning the adapters |
+| `l` | model to adapt |
+| `targets` | projections to adapt, at least one and none adapted already |
+| `rank` | positive rank of every correction |
+| `alpha` | positive strength, each correction is scaled by alpha / rank |
+| **returns** | one on success, zero with the error on m's memory tape |
 
 ### logits
 
