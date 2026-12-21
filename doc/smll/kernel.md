@@ -14,8 +14,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`pointwise`](#pointwise) | y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
-| [`gather`](#gather) | copy rows of a matrix selected by an int32 index vector |
-| [`scatter`](#scatter) | add rows of a source matrix into distinct destination rows following a segment plan |
+| [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
+| [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
 
 ---
 
@@ -93,16 +93,20 @@ batched matrix product y = alpha * a b + beta * y over broadcast leading axes
 ### gather
 
 ```mach
-pub fun gather(y: *Tensor, table: *Tensor, rows: *Tensor, alpha: f64, beta: f64) u1
+pub fun gather(y: *Tensor, table: *Tensor, indices: *Tensor, axis: usize, alpha: f64, beta: f64) u1
 ```
 
-copy rows of a matrix selected by an int32 index vector
+select elements along one axis by an int32 index tensor laid over the output
+
+y at a coordinate reads table at the same coordinate with the axis replaced by indices there.
+indices broadcast through zero strides, so one index vector serves every other axis
 
 | Parameter | |
 | :--- | :--- |
-| `y` | destination view shaped [n, width] |
-| `table` | source matrix shaped [rows, width] |
-| `rows` | int32 vector of n row numbers below the table's row count |
+| `y` | destination view |
+| `table` | source of y's rank, equal to y except along the axis |
+| `indices` | int32 view shaped like y holding coordinates below the table's extent along the axis |
+| `axis` | selected axis |
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes |
@@ -110,17 +114,21 @@ copy rows of a matrix selected by an int32 index vector
 ### scatter
 
 ```mach
-pub fun scatter(y: *Tensor, source: *Tensor, plan: *Tensor, segments: usize, alpha: f64, beta: f64) u1
+pub fun scatter(y: *Tensor, source: *Tensor, plan: *Tensor, segments: usize, axis: usize, alpha: f64, beta: f64) u1
 ```
 
-add rows of a source matrix into distinct destination rows following a segment plan
+add slices of a source into distinct destination slices along one axis following a segment plan
+
+the remaining axes merge where both layouts allow, and any that stay separate are looped as
+one command per leading coordinate
 
 | Parameter | |
 | :--- | :--- |
-| `y` | destination matrix shaped [rows, width], row stride taken from its layout |
-| `source` | matrix shaped [n, width] |
-| `plan` | dense int32 plan of segments destinations, segments + 1 starts and n source rows |
-| `segments` | number of distinct destination rows |
+| `y` | destination, row stride along the axis taken from its layout |
+| `source` | tensor of y's rank, equal to y except along the axis |
+| `plan` | dense int32 plan of segments destinations, segments + 1 starts and one source coordinate per source slice |
+| `segments` | number of distinct destination coordinates |
+| `axis` | scattered axis |
 | `alpha` | result scale |
 | `beta` | previous output scale |
 | **returns** | one on submission, zero on incompatible shapes |

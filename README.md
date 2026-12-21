@@ -72,14 +72,36 @@ A scalar has rank zero. Other dimensions are positive, and a tensor has at most 
 | Matrix product | `[..., M, K]` and `[..., K, N]` | `[..., M, N]` with broadcast batches |
 | Linear layer | `[..., rows, inputs]` | `[..., rows, outputs]` |
 | Axis reduction | Any valid axis | Same rank, reduced axis of length one |
-| Gather | `[rows, width]` and an int32 index vector of length `n` | `[n, width]` |
+| Index select | Any tensor, an axis and an int32 index vector of length `n` | The axis replaced by `n` |
+| Scatter add | A base, an axis, `n` int32 indices and `n` source slices | The base shape with slices summed in |
+| Take along | Any tensor and int32 indices of its rank, equal except along the axis | The index shape |
 | Concatenation | Equal shapes except along one axis | Joined along that axis |
+| Stack | Equal shapes | A new axis of length `count` |
+| Split and select | Lengths along one axis, or one coordinate | Views sharing values and gradients |
 | Embedding lookup | int32 ids of length `n` | `[n, width]` |
 | Batch normalization | Features along a chosen axis | Same shape |
 | Attention | Queries and keys of equal depth, one value per key | One weighted value per query |
 | Convolution | `[N, C, H, W]` and `[F, C, KH, KW]` | `[N, F, OH, OW]` using complete windows |
 
-Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Gathers with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result.
+Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Index selections with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result. Scatters reject indices outside the target. Gathers trust their indices, since checking them would need a host round trip on every forward pass.
+
+Masks are ordinary real tensors of zeros and ones that never receive gradients. `ops.greater` and `ops.sign` build them from values, and `ops.where` and `ops.masked_fill` blend with them. Unselected operands must be finite, because the blend multiplies them by zero. `ops.maximum`, `ops.minimum`, `ops.max_axis` and `ops.min_axis` split the gradient evenly between tied operands. `ops.clamp` passes it through the closed interval, and `ops.abs` has zero slope at the origin. `ops.detach` shares values without a gradient edge, and `ops.attach` gives a value computed that way a reverse rule of its own.
+
+## Losses and layers
+
+| Loss | Notes |
+| --- | --- |
+| `nn.mse`, `nn.l1` | Mean squared and mean absolute residuals |
+| `nn.smooth_l1`, `nn.huber` | Quadratic below a threshold and linear above it |
+| `nn.bce_with_logits` | Stable for any logit, with the exact slope `sigmoid(x) - z` everywhere |
+| `nn.nll` | Log probabilities and int32 targets, picked on the device |
+| `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
+
+`nn.lstm` and `nn.gru` register recurrent cells. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
+
+## Gradient checkpointing
+
+`autograd.checkpoint(?t, f, context, input)` runs `f` on a tape of its own and keeps only its result. Backward reruns `f` on another temporary tape to recover the gradients, so the intermediates never outlive a run. The function must compute the same values on every run, so leave dropout and batch normalization statistics outside it. Parameters it binds receive their gradients when backward reaches the checkpoint. A graph-recording backward pass such as `autograd.hessian_vector` rejects checkpoints with a configuration error.
 
 For custom activations, provide an `ops.Unary` value function and derivative to `ops.map`. Binary rules use `ops.zip`, which handles broadcasting and gradient accumulation. These callbacks run on the host. On a device that cannot call host code, SMLL copies the operands to the host, applies the rule and copies the result back. For a custom operation with saved state, allocate that state with `T.reserve`, attach a pull rule with `T.record` and add contributions with `ops.accumulate`.
 

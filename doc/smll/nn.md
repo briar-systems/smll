@@ -15,6 +15,14 @@ Uses types from [`smll.backend`](backend.md).
 | [`Linear`](#linear) | `rec` | affine transform applied to the last axis |
 | [`Embedding`](#embedding) | `rec` | lookup table mapping integer ids to learned vectors |
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
+| [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
+| [`State`](#state) | `rec` | state carried between steps of a recurrent cell |
+| [`Cell`](#cell) | `rec` | a recurrent step over one time slice, so any cell runs through unroll |
+| [`LSTM`](#lstm) | `rec` | long short-term memory cell with gates in input, forget, cell, output order |
+| [`GRU`](#gru) | `rec` | gated recurrent unit with gates in reset, update, candidate order |
+| [`MultiHead`](#multihead) | `rec` | multi-head attention with learned query, key, value and output projections |
+| [`Positional`](#positional) | `rec` | fixed sinusoidal position codes, computed once on the host and kept in model memory without registration |
+| [`Encoder`](#encoder) | `rec` | pre-norm transformer encoder block: attention then a GELU perceptron, each on a normalized residual branch |
 
 | Functions | |
 | :--- | :--- |
@@ -30,13 +38,33 @@ Uses types from [`smll.backend`](backend.md).
 | [`batch_norm`](#batch_norm) | register batch normalization with unit scale, zero shift, zero running mean and unit running variance |
 | [`normalize`](#normalize) | normalize each feature, updating running statistics on training tapes |
 | [`mse`](#mse) | average the squared residuals |
+| [`l1`](#l1) | average the absolute residuals, with zero slope where a residual vanishes |
+| [`smooth_l1`](#smooth_l1) | average residuals that are quadratic below beta and linear above it, continuous in value and slope |
+| [`huber`](#huber) | average the Huber penalty, smooth L1 scaled by delta so the linear part has slope one |
+| [`bce_with_logits`](#bce_with_logits) | average binary cross-entropy between sigmoid probabilities of logits and targets, stable for any logit |
 | [`log_softmax`](#log_softmax) | compute stable log probabilities by subtracting each final-axis maximum |
 | [`softmax`](#softmax) | normalize the last axis into probabilities |
-| [`cross_entropy`](#cross_entropy) | average negative log likelihood over the batch |
+| [`nll`](#nll) | average negative log likelihood of target classes, picked on the device |
+| [`cross_entropy`](#cross_entropy) | average negative log likelihood over the batch, uploading the labels once as int32 indices |
 | [`layer_norm`](#layer_norm) | standardize the last axis using population variance |
 | [`dropout`](#dropout) | randomly zero elements during training and rescale survivors |
 | [`attention`](#attention) | apply scaled dot-product attention with broadcast batch axes |
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
+| [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
+| [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
+| [`lstm`](#lstm-1) | register an LSTM cell, starting the forget gate open so early gradients survive long sequences |
+| [`gru`](#gru-1) | register a GRU cell |
+| [`lstm_step`](#lstm_step) | advance an LSTM by one time slice |
+| [`gru_step`](#gru_step) | advance a GRU by one time slice |
+| [`lstm_cell`](#lstm_cell) | an LSTM as a cell for unroll |
+| [`gru_cell`](#gru_cell) | a GRU as a cell for unroll |
+| [`unroll`](#unroll) | run a cell over the leading time axis, recording every step on the tape |
+| [`multihead`](#multihead-1) | register multi-head attention over features of one width |
+| [`attend`](#attend) | attend from queries to keys and values, each head over its own slice of the projected width |
+| [`positional`](#positional-1) | compute sine codes in even columns and cosine codes in odd columns at geometric frequencies |
+| [`encode_positions`](#encode_positions) | add position codes along the second-to-last axis |
+| [`encoder`](#encoder-1) | register a pre-norm encoder block |
+| [`encode`](#encode) | apply an encoder block to a sequence |
 
 ---
 
@@ -139,6 +167,156 @@ per-feature normalization with batch statistics in training and running statisti
 | `momentum` | `f64` | weight of each new batch in the running statistics |
 | `epsilon` | `f64` | positive stabilizer added to variance |
 | `axis` | `usize` | feature axis of the inputs |
+
+### LayerNorm
+
+```mach
+pub rec LayerNorm {
+    weight:  *Parameter;
+    bias:    *Parameter;
+    epsilon: f64;
+}
+```
+
+learnable layer normalization over the last axis
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | per-feature scale, initially one |
+| `bias` | `*Parameter` | per-feature shift, initially zero |
+| `epsilon` | `f64` | positive stabilizer added to variance |
+
+### State
+
+```mach
+pub rec State {
+    h: *Tensor;
+    c: *Tensor;
+}
+```
+
+state carried between steps of a recurrent cell
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `h` | `*Tensor` | hidden output shaped [..., hidden], nil for zeros before the first step |
+| `c` | `*Tensor` | cell memory of the same shape, nil for zeros or for cells without one |
+
+### Cell
+
+```mach
+pub rec Cell {
+    layer: ptr;
+    step:  fun(*Tape, ptr, *Tensor, State) State;
+}
+```
+
+a recurrent step over one time slice, so any cell runs through unroll
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `layer` | `ptr` | cell parameters passed to step |
+| `step` | `fun(*Tape, ptr, *Tensor, State) State` | next state from the tape, layer, input shaped [..., features] and previous state, h nil on failure |
+
+### LSTM
+
+```mach
+pub rec LSTM {
+    input:  *Parameter;
+    hidden: *Parameter;
+    bias:   *Parameter;
+    size:   usize;
+}
+```
+
+long short-term memory cell with gates in input, forget, cell, output order
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `input` | `*Parameter` | input weights shaped [inputs, 4 hidden] |
+| `hidden` | `*Parameter` | recurrent weights shaped [hidden, 4 hidden] |
+| `bias` | `*Parameter` | gate bias of length 4 hidden, forget gate initially one |
+| `size` | `usize` | hidden width |
+
+### GRU
+
+```mach
+pub rec GRU {
+    input:       *Parameter;
+    hidden:      *Parameter;
+    input_bias:  *Parameter;
+    hidden_bias: *Parameter;
+    size:        usize;
+}
+```
+
+gated recurrent unit with gates in reset, update, candidate order
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `input` | `*Parameter` | input weights shaped [inputs, 3 hidden] |
+| `hidden` | `*Parameter` | recurrent weights shaped [hidden, 3 hidden] |
+| `input_bias` | `*Parameter` | bias added to the input projection, length 3 hidden |
+| `hidden_bias` | `*Parameter` | bias added to the recurrent projection, length 3 hidden |
+| `size` | `usize` | hidden width |
+
+### MultiHead
+
+```mach
+pub rec MultiHead {
+    query:  *Linear;
+    key:    *Linear;
+    value:  *Linear;
+    output: *Linear;
+    heads:  usize;
+}
+```
+
+multi-head attention with learned query, key, value and output projections
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `query` | `*Linear` | projection of queries |
+| `key` | `*Linear` | projection of keys |
+| `value` | `*Linear` | projection of values |
+| `output` | `*Linear` | projection of the merged heads |
+| `heads` | `usize` | number of heads, dividing the width |
+
+### Positional
+
+```mach
+pub rec Positional {
+    table: *Tensor;
+}
+```
+
+fixed sinusoidal position codes, computed once on the host and kept in model memory without registration
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `table` | `*Tensor` | codes shaped [length, width] |
+
+### Encoder
+
+```mach
+pub rec Encoder {
+    attention_norm: *LayerNorm;
+    attention:      *MultiHead;
+    mlp_norm:       *LayerNorm;
+    expand:         *Linear;
+    contract:       *Linear;
+}
+```
+
+pre-norm transformer encoder block: attention then a GELU perceptron, each on a normalized residual branch
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `attention_norm` | `*LayerNorm` | normalization before attention |
+| `attention` | `*MultiHead` | self-attention over the sequence |
+| `mlp_norm` | `*LayerNorm` | normalization before the perceptron |
+| `expand` | `*Linear` | projection from the width to the hidden width |
+| `contract` | `*Linear` | projection back to the width |
 
 ## Functions
 
@@ -325,6 +503,71 @@ average the squared residuals
 | `target` | target of exactly the same shape |
 | **returns** | scalar loss or nil on failure |
 
+### l1
+
+```mach
+pub fun l1(t: *Tape, prediction: *Tensor, target: *Tensor) *Tensor
+```
+
+average the absolute residuals, with zero slope where a residual vanishes
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `prediction` | predicted values |
+| `target` | target of exactly the same shape |
+| **returns** | scalar loss or nil on failure |
+
+### smooth_l1
+
+```mach
+pub fun smooth_l1(t: *Tape, prediction: *Tensor, target: *Tensor, beta: f64) *Tensor
+```
+
+average residuals that are quadratic below beta and linear above it, continuous in value and slope
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `prediction` | predicted values |
+| `target` | target of exactly the same shape |
+| `beta` | positive width of the quadratic region |
+| **returns** | scalar loss or nil on failure |
+
+### huber
+
+```mach
+pub fun huber(t: *Tape, prediction: *Tensor, target: *Tensor, delta: f64) *Tensor
+```
+
+average the Huber penalty, smooth L1 scaled by delta so the linear part has slope one
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `prediction` | predicted values |
+| `target` | target of exactly the same shape |
+| `delta` | positive residual at which the penalty turns linear |
+| **returns** | scalar loss or nil on failure |
+
+### bce_with_logits
+
+```mach
+pub fun bce_with_logits(t: *Tape, logits: *Tensor, target: *Tensor) *Tensor
+```
+
+average binary cross-entropy between sigmoid probabilities of logits and targets, stable for any logit
+
+each term is max(x, 0) - x z + log(1 + exp(-|x|)) with exact slope sigmoid(x) - z everywhere,
+including the origin where the composed subgradients would disagree
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `logits` | unnormalized scores |
+| `target` | probabilities in [0, 1] of exactly the same shape, differentiable as well |
+| **returns** | scalar loss or nil on failure |
+
 ### log_softmax
 
 ```mach
@@ -353,13 +596,28 @@ normalize the last axis into probabilities
 | `x` | input tensor on this tape |
 | **returns** | probabilities of matching shape or nil on failure |
 
+### nll
+
+```mach
+pub fun nll(t: *Tape, logp: *Tensor, targets: *Tensor) *Tensor
+```
+
+average negative log likelihood of target classes, picked on the device
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `logp` | log probabilities shaped [..., classes] |
+| `targets` | dense int32 class indices shaped like logp without its last axis, from T.indices |
+| **returns** | scalar loss or nil on failure |
+
 ### cross_entropy
 
 ```mach
 pub fun cross_entropy(t: *Tape, logits: *Tensor, labels: *usize, count: usize) *Tensor
 ```
 
-average negative log likelihood over the batch
+average negative log likelihood over the batch, uploading the labels once as int32 indices
 
 | Parameter | |
 | :--- | :--- |
@@ -431,4 +689,240 @@ mask future keys before softmax for equal query and key lengths
 | `k` | keys shaped [..., key length, depth] |
 | `v` | values shaped [..., key length, value depth] |
 | **returns** | weighted prefix values or nil on failure |
+
+### layernorm
+
+```mach
+pub fun layernorm(m: *Model, name: *u8, width: usize, epsilon: f64) *LayerNorm
+```
+
+register layer normalization with unit scale and zero shift
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `width` | positive extent of the last axis |
+| `epsilon` | positive stabilizer added to variance |
+| **returns** | layer or nil on failure |
+
+### standardize
+
+```mach
+pub fun standardize(t: *Tape, layer: *LayerNorm, x: *Tensor) *Tensor
+```
+
+standardize the last axis, then scale and shift each feature
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | input shaped [..., width] |
+| **returns** | tensor of the input shape or nil on failure |
+
+### lstm
+
+```mach
+pub fun lstm(m: *Model, name: *u8, inputs: usize, hidden: usize) *LSTM
+```
+
+register an LSTM cell, starting the forget gate open so early gradients survive long sequences
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input feature count |
+| `hidden` | positive hidden width |
+| **returns** | layer or nil on failure |
+
+### gru
+
+```mach
+pub fun gru(m: *Model, name: *u8, inputs: usize, hidden: usize) *GRU
+```
+
+register a GRU cell
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input feature count |
+| `hidden` | positive hidden width |
+| **returns** | layer or nil on failure |
+
+### lstm_step
+
+```mach
+pub fun lstm_step(t: *Tape, layer: *LSTM, x: *Tensor, state: State) State
+```
+
+advance an LSTM by one time slice
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results and any saved gradients |
+| `layer` | cell owned by a live model |
+| `x` | input shaped [..., inputs] |
+| `state` | previous hidden output and cell memory |
+| **returns** | next state, with h nil on failure |
+
+### gru_step
+
+```mach
+pub fun gru_step(t: *Tape, layer: *GRU, x: *Tensor, state: State) State
+```
+
+advance a GRU by one time slice
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results and any saved gradients |
+| `layer` | cell owned by a live model |
+| `x` | input shaped [..., inputs] |
+| `state` | previous hidden output, c unused |
+| **returns** | next state, with h nil on failure |
+
+### lstm_cell
+
+```mach
+pub fun lstm_cell(layer: *LSTM) Cell
+```
+
+an LSTM as a cell for unroll
+
+| Parameter | |
+| :--- | :--- |
+| `layer` | cell owned by a live model |
+| **returns** | cell stepping the layer |
+
+### gru_cell
+
+```mach
+pub fun gru_cell(layer: *GRU) Cell
+```
+
+a GRU as a cell for unroll
+
+| Parameter | |
+| :--- | :--- |
+| `layer` | cell owned by a live model |
+| **returns** | cell stepping the layer |
+
+### unroll
+
+```mach
+pub fun unroll(t: *Tape, cell: Cell, x: *Tensor, start: State, last: *State) *Tensor
+```
+
+run a cell over the leading time axis, recording every step on the tape
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results and any saved gradients |
+| `cell` | recurrent step and its parameters |
+| `x` | sequence shaped [time, ..., features] |
+| `start` | state before the first step, zero fields for zeros |
+| `last` | optional destination for the state after the final step |
+| **returns** | hidden outputs stacked as [time, ..., hidden] or nil on failure |
+
+### multihead
+
+```mach
+pub fun multihead(m: *Model, name: *u8, width: usize, heads: usize) *MultiHead
+```
+
+register multi-head attention over features of one width
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the projection keys |
+| `width` | positive model width |
+| `heads` | positive number of heads dividing width |
+| **returns** | layer or nil on failure |
+
+### attend
+
+```mach
+pub fun attend(t: *Tape, layer: *MultiHead, query: *Tensor, key: *Tensor, value: *Tensor, causal: u1) *Tensor
+```
+
+attend from queries to keys and values, each head over its own slice of the projected width
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `query` | queries shaped [..., query length, width] |
+| `key` | keys shaped [..., key length, width] |
+| `value` | values shaped [..., key length, width] |
+| `causal` | hide later keys from each query, for equal lengths |
+| **returns** | tensor shaped like query or nil on failure |
+
+### positional
+
+```mach
+pub fun positional(m: *Model, length: usize, width: usize) *Positional
+```
+
+compute sine codes in even columns and cosine codes in odd columns at geometric frequencies
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model whose memory keeps the table |
+| `length` | positive number of positions |
+| `width` | positive code width |
+| **returns** | codes or nil on failure, never saved with the weights |
+
+### encode_positions
+
+```mach
+pub fun encode_positions(t: *Tape, codes: *Positional, x: *Tensor) *Tensor
+```
+
+add position codes along the second-to-last axis
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `codes` | table owned by a live model |
+| `x` | input shaped [..., length, width] with length within the table |
+| **returns** | tensor of the input shape or nil on failure |
+
+### encoder
+
+```mach
+pub fun encoder(m: *Model, name: *u8, width: usize, heads: usize, hidden: usize, epsilon: f64) *Encoder
+```
+
+register a pre-norm encoder block
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of every key in the block |
+| `width` | positive model width |
+| `heads` | positive number of heads dividing width |
+| `hidden` | positive perceptron width |
+| `epsilon` | positive stabilizer of both normalizations |
+| **returns** | block or nil on failure |
+
+### encode
+
+```mach
+pub fun encode(t: *Tape, block: *Encoder, x: *Tensor, causal: u1) *Tensor
+```
+
+apply an encoder block to a sequence
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `block` | block owned by a live model |
+| `x` | sequence shaped [..., length, width] |
+| `causal` | hide later positions from each position |
+| **returns** | tensor of the input shape or nil on failure |
 

@@ -39,13 +39,33 @@ Uses types from [`smll.backend`](backend.md).
 | [`detached_max`](#detached_max) | find a detached maximum for numerically stable normalization |
 | [`mean`](#mean) | average all elements |
 | [`mean_axis`](#mean_axis) | average along one dimension and keep that dimension at size one |
+| [`detach`](#detach) | share values without a gradient edge, so later operations treat them as constants |
+| [`attach`](#attach) | give a value computed without recording a reverse rule over the inputs it depends on |
+| [`greater`](#greater) | one where a exceeds b, otherwise zero, as a constant mask with broadcasting |
+| [`sign`](#sign) | minus one, zero or one by the sign of each element, as a constant |
+| [`abs`](#abs) | take absolute values with zero derivative at the origin |
+| [`where`](#where) | blend two operands by a constant mask, a where it is one and b where it is zero |
+| [`masked_fill`](#masked_fill) | replace elements selected by a constant mask with a finite value |
+| [`maximum`](#maximum) | elementwise maximum with broadcasting, splitting the gradient evenly at ties |
+| [`minimum`](#minimum) | elementwise minimum with broadcasting, splitting the gradient evenly at ties |
+| [`clamp`](#clamp) | limit elements to a closed interval, passing the gradient through on the interval including its ends |
+| [`max_axis`](#max_axis) | maximum along one dimension, keeping it at size one, with the gradient split evenly among ties |
+| [`min_axis`](#min_axis) | minimum along one dimension, keeping it at size one, with the gradient split evenly among ties |
+| [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
 | [`zip`](#zip) | apply a binary host rule with right-aligned broadcasting |
-| [`scatter_rows`](#scatter_rows) | add rows of a matrix into a zero matrix at the given row numbers, summing repeats |
-| [`gather`](#gather) | select matrix rows by index, summing gradients of repeated rows |
+| [`index_select`](#index_select) | select slices along any axis by index, summing gradients of repeated indices in a fixed order |
+| [`scatter_add`](#scatter_add) | add slices of source into x at indexed coordinates along one axis, summing repeats |
+| [`gather`](#gather) | select rows of a tensor by index, summing gradients of repeated rows |
+| [`scatter_rows`](#scatter_rows) | add rows of a tensor into a zero tensor at the given row numbers, summing repeats |
+| [`take_along`](#take_along) | pick one element per position along an axis, as numpy take_along_axis, summing repeated gradients |
+| [`join`](#join) | join tensors along one axis, all other extents equal |
 | [`concat`](#concat) | join two tensors along one axis, all other extents equal |
+| [`stack`](#stack) | stack equally shaped tensors along a new axis |
+| [`select`](#select) | view one coordinate of an axis with that axis removed, sharing values and gradients |
+| [`split`](#split) | split along one axis into consecutive views that share values and gradients |
 
 ---
 
@@ -401,6 +421,205 @@ average along one dimension and keep that dimension at size one
 | `axis` | zero-based dimension to reduce |
 | **returns** | reduced tensor or nil on failure |
 
+### detach
+
+```mach
+pub fun detach(t: *Tape, x: *Tensor) *Tensor
+```
+
+share values without a gradient edge, so later operations treat them as constants
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | input tensor on this tape |
+| **returns** | untracked view of the same elements, x itself when untracked, or nil on failure |
+
+### attach
+
+```mach
+pub fun attach(t: *Tape, value: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node)) *Tensor
+```
+
+give a value computed without recording a reverse rule over the inputs it depends on
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `value` | untracked result, for example computed from detached inputs |
+| `a` | first input the rule differentiates |
+| `b` | optional second input |
+| `context` | state valid through backward |
+| `pull` | rule adding input gradients with differentiable operations |
+| **returns** | tracked copy of value when an input is tracked, otherwise value, or nil on failure |
+
+### greater
+
+```mach
+pub fun greater(t: *Tape, a: *Tensor, b: *Tensor) *Tensor
+```
+
+one where a exceeds b, otherwise zero, as a constant mask with broadcasting
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `a` | left operand |
+| `b` | right operand |
+| **returns** | untracked mask or nil on failure |
+
+### sign
+
+```mach
+pub fun sign(t: *Tape, x: *Tensor) *Tensor
+```
+
+minus one, zero or one by the sign of each element, as a constant
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | input tensor on this tape |
+| **returns** | untracked tensor or nil on failure |
+
+### abs
+
+```mach
+pub fun abs(t: *Tape, x: *Tensor) *Tensor
+```
+
+take absolute values with zero derivative at the origin
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure |
+
+### where
+
+```mach
+pub fun where(t: *Tape, mask: *Tensor, a: *Tensor, b: *Tensor) *Tensor
+```
+
+blend two operands by a constant mask, a where it is one and b where it is zero
+
+fractional masks interpolate. unselected operands must be finite, since infinity times zero is not a number
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `mask` | real weights in [0, 1], broadcast against both operands and never differentiated |
+| `a` | operand chosen by one |
+| `b` | operand chosen by zero |
+| **returns** | dense tensor of the broadcast shape or nil on failure |
+
+### masked_fill
+
+```mach
+pub fun masked_fill(t: *Tape, x: *Tensor, mask: *Tensor, value: f64) *Tensor
+```
+
+replace elements selected by a constant mask with a finite value
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `mask` | zero to keep and one to replace, broadcast against x |
+| `value` | finite replacement |
+| **returns** | dense tensor or nil on failure |
+
+### maximum
+
+```mach
+pub fun maximum(t: *Tape, a: *Tensor, b: *Tensor) *Tensor
+```
+
+elementwise maximum with broadcasting, splitting the gradient evenly at ties
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `a` | finite left operand |
+| `b` | finite right operand |
+| **returns** | dense tensor or nil on failure |
+
+### minimum
+
+```mach
+pub fun minimum(t: *Tape, a: *Tensor, b: *Tensor) *Tensor
+```
+
+elementwise minimum with broadcasting, splitting the gradient evenly at ties
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `a` | finite left operand |
+| `b` | finite right operand |
+| **returns** | dense tensor or nil on failure |
+
+### clamp
+
+```mach
+pub fun clamp(t: *Tape, x: *Tensor, lo: f64, hi: f64) *Tensor
+```
+
+limit elements to a closed interval, passing the gradient through on the interval including its ends
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | finite input tensor on this tape |
+| `lo` | lower bound |
+| `hi` | upper bound, at least lo |
+| **returns** | dense tensor or nil on failure |
+
+### max_axis
+
+```mach
+pub fun max_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor
+```
+
+maximum along one dimension, keeping it at size one, with the gradient split evenly among ties
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `axis` | zero-based dimension to reduce |
+| **returns** | reduced tensor or nil on failure |
+
+### min_axis
+
+```mach
+pub fun min_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor
+```
+
+minimum along one dimension, keeping it at size one, with the gradient split evenly among ties
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `axis` | zero-based dimension to reduce |
+| **returns** | reduced tensor or nil on failure |
+
+### gelu
+
+```mach
+pub fun gelu(t: *Tape, x: *Tensor) *Tensor
+```
+
+apply the Gaussian error linear unit in its tanh approximation
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure |
+
 ### sum_to
 
 ```mach
@@ -464,21 +683,38 @@ apply a binary host rule with right-aligned broadcasting
 | `rule` | scalar rule with derivatives for tracked operands |
 | **returns** | dense result or nil on failure |
 
-### scatter_rows
+### index_select
 
 ```mach
-pub fun scatter_rows(t: *Tape, x: *Tensor, rows: *Tensor, count: usize) *Tensor
+pub fun index_select(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor) *Tensor
 ```
 
-add rows of a matrix into a zero matrix at the given row numbers, summing repeats
+select slices along any axis by index, summing gradients of repeated indices in a fixed order
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
-| `x` | source matrix shaped [n, width] |
-| `rows` | int32 vector of n destination rows |
-| `count` | number of rows in the result |
-| **returns** | matrix shaped [count, width] or nil on failure |
+| `x` | input tensor on this tape |
+| `axis` | axis to index |
+| `indices` | int32 vector of coordinates below x's extent along the axis, from T.indices |
+| **returns** | tensor shaped like x with the axis replaced by the index count, or nil on failure |
+
+### scatter_add
+
+```mach
+pub fun scatter_add(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor, source: *Tensor) *Tensor
+```
+
+add slices of source into x at indexed coordinates along one axis, summing repeats
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | base tensor |
+| `axis` | axis to scatter along |
+| `indices` | int32 vector of destination coordinates below x's extent along the axis |
+| `source` | tensor shaped like x except one slice per index along the axis |
+| **returns** | new tensor shaped like x or nil on failure, rejecting out-of-range indices |
 
 ### gather
 
@@ -486,14 +722,62 @@ add rows of a matrix into a zero matrix at the given row numbers, summing repeat
 pub fun gather(t: *Tape, x: *Tensor, rows: *Tensor) *Tensor
 ```
 
-select matrix rows by index, summing gradients of repeated rows
+select rows of a tensor by index, summing gradients of repeated rows
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
-| `x` | source matrix shaped [rows, width] |
+| `x` | source shaped [rows, ...] |
 | `rows` | int32 vector of row numbers below x's row count, from T.indices |
-| **returns** | matrix shaped [n, width] or nil on failure |
+| **returns** | tensor shaped [n, ...] or nil on failure |
+
+### scatter_rows
+
+```mach
+pub fun scatter_rows(t: *Tape, x: *Tensor, rows: *Tensor, count: usize) *Tensor
+```
+
+add rows of a tensor into a zero tensor at the given row numbers, summing repeats
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | source shaped [n, ...] |
+| `rows` | int32 vector of n destination rows below count |
+| `count` | number of rows in the result |
+| **returns** | tensor shaped [count, ...] or nil on failure |
+
+### take_along
+
+```mach
+pub fun take_along(t: *Tape, x: *Tensor, axis: usize, indices: *Tensor) *Tensor
+```
+
+pick one element per position along an axis, as numpy take_along_axis, summing repeated gradients
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `axis` | axis the indices address |
+| `indices` | int32 tensor of x's rank, equal to x except along the axis, values below x's extent there |
+| **returns** | tensor shaped like indices or nil on failure |
+
+### join
+
+```mach
+pub fun join(t: *Tape, xs: **Tensor, count: usize, axis: usize) *Tensor
+```
+
+join tensors along one axis, all other extents equal
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `xs` | pointer to count inputs |
+| `count` | positive number of inputs |
+| `axis` | axis to join along |
+| **returns** | dense tensor or nil on failure |
 
 ### concat
 
@@ -510,4 +794,54 @@ join two tensors along one axis, all other extents equal
 | `b` | trailing part |
 | `axis` | axis to join along |
 | **returns** | dense tensor or nil on failure |
+
+### stack
+
+```mach
+pub fun stack(t: *Tape, xs: **Tensor, count: usize, axis: usize) *Tensor
+```
+
+stack equally shaped tensors along a new axis
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `xs` | pointer to count inputs of one shape |
+| `count` | positive number of inputs |
+| `axis` | position of the new axis, at most the input rank |
+| **returns** | dense tensor with the new axis of length count, or nil on failure |
+
+### select
+
+```mach
+pub fun select(t: *Tape, x: *Tensor, axis: usize, index: usize) *Tensor
+```
+
+view one coordinate of an axis with that axis removed, sharing values and gradients
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | input tensor on this tape |
+| `axis` | axis to remove |
+| `index` | coordinate along the axis |
+| **returns** | view of rank one less or nil on failure |
+
+### split
+
+```mach
+pub fun split(t: *Tape, x: *Tensor, axis: usize, sizes: *usize, count: usize, out: **Tensor) u1
+```
+
+split along one axis into consecutive views that share values and gradients
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results |
+| `x` | input tensor on this tape |
+| `axis` | axis to split |
+| `sizes` | pointer to count positive lengths summing to x's extent along the axis |
+| `count` | number of pieces |
+| `out` | pointer to count writable results |
+| **returns** | one on success, zero with the error on the tape |
 
