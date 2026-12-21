@@ -1,0 +1,815 @@
+# Llama-style decoder language models: pre-normalized blocks of rotary attention with grouped key and value heads
+# and a gated perceptron, under the parameter names Hugging Face publishes, so safetensors.load fills them
+
+use json.lib.json;
+use S: math.scalar;
+use smll.autograd;
+use B: smll.backend;
+use K: smll.kernel;
+use smll.nn;
+use smll.ops;
+use T: smll.tensor;
+use A: std.allocator;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use F:  std.math.float;
+use std.types.option.opt;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str_len;
+
+#[testing]
+use smll.io.Bytes;
+#[testing]
+use smll.safetensors;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.text.string.str_free;
+#[testing]
+use std.types.error.err;
+
+val NAME_BYTES: usize = 96;
+val DECIMAL:    usize = 10;
+val DIGITS:     usize = 20;
+
+# a tiny model Hugging Face initialized and the logits PyTorch computed from it, written by fixture/torch/llama.py
+#[testing]
+#[embed("../../fixture/torch/llama.safetensors")]
+val TORCH_MODEL:  [_]u8;
+#[testing]
+#[embed("../../fixture/torch/llama_expect.safetensors")]
+val TORCH_EXPECT: [_]u8;
+
+#[testing]
+val TORCH_BATCH:     usize = 2;
+#[testing]
+val TORCH_LENGTH:    usize = 7;
+#[testing]
+val TORCH_PROMPT:    usize = 3;
+#[testing]
+val TORCH_STEP:      usize = 5;
+#[testing]
+val TORCH_SHIFT:     usize = 3;
+#[testing]
+val TORCH_TOLERANCE: f64   = 0.0001;
+#[testing]
+val CHECK_TOLERANCE: f64   = 0.000001;
+#[testing]
+val SMALL_TOKENS:    usize = 8;
+#[testing]
+val CONFIG_FILE:     *u8   =
+    \\{"architectures": ["LlamaForCausalLM"], "hidden_size": 24, "intermediate_size": 40, "num_attention_heads": 6,
+    \\ "num_hidden_layers": 2, "num_key_value_heads": 2, "rms_norm_eps": 1e-05, "rope_theta": 5000, "vocab_size": 23}
+;
+
+# dimensions of a model, as a Hugging Face config.json states them
+# ---
+# vocabulary: tokens, vocab_size
+# width:      features per position, hidden_size
+# layers:     transformer blocks, num_hidden_layers
+# heads:      query heads dividing the width into even depths, num_attention_heads
+# shared:     key and value heads, each serving heads / shared query heads, num_key_value_heads
+# hidden:     width of the gated perceptron, intermediate_size
+# epsilon:    positive stabilizer of every normalization, rms_norm_eps
+# theta:      base of the rotary frequencies, above one, rope_theta
+pub rec Config {
+    vocabulary: usize;
+    width:      usize;
+    layers:     usize;
+    heads:      usize;
+    shared:     usize;
+    hidden:     usize;
+    epsilon:    f64;
+    theta:      f64;
+}
+
+# one transformer block
+# ---
+# input_norm: normalization before attention
+# q:          query projection, [width, width]
+# k:          key projection, [shared * depth, width]
+# v:          value projection, [shared * depth, width]
+# o:          attention output projection, [width, width]
+# post_norm:  normalization before the perceptron
+# gate:       projection whose SiLU gates the perceptron, [hidden, width]
+# up:         projection the gate multiplies, [hidden, width]
+# down:       projection back to the width, [width, hidden]
+pub rec Block {
+    input_norm: *nn.RmsNorm;
+    q:          *nn.Parameter;
+    k:          *nn.Parameter;
+    v:          *nn.Parameter;
+    o:          *nn.Parameter;
+    post_norm:  *nn.RmsNorm;
+    gate:       *nn.Parameter;
+    up:         *nn.Parameter;
+    down:       *nn.Parameter;
+}
+
+# a model registered on an nn.Model, which owns it
+# ---
+# config: dimensions
+# embed:  token embeddings, reused as the output projection
+# blocks: config.layers transformer blocks
+# norm:   final normalization
+# rates:  angle each pair of features turns per position, depth / 2 values
+# frugal: set to recompute each block during backward instead of keeping its intermediates, trading time for memory
+pub rec Llama {
+    config: Config;
+    embed:  *nn.Embedding;
+    blocks: *Block;
+    norm:   *nn.RmsNorm;
+    rates:  *f64;
+    frugal: u1;
+}
+
+# the state of one generation: the keys and values of every position fed so far, so each new token costs one position
+# ---
+# model:    model the session runs
+# kept:     tape owning the keys and values, never reset
+# work:     tape of one pass, reset before each
+# keys:     rotated keys per block, one row per position
+# values:   values per block, one row per position
+# capacity: positions the session can hold
+# seen:     positions fed so far
+pub rec Session {
+    model:    *Llama;
+    kept:     T.Tape;
+    work:     T.Tape;
+    keys:     **T.Tensor;
+    values:   **T.Tensor;
+    capacity: usize;
+    seen:     usize;
+}
+
+# what the blocks of one pass share
+# ---
+# model:   model being run
+# block:   block this record is for
+# session: generation whose keys and values the block extends, nil for a whole pass
+# index:   number of the block
+# first:   position of the first token of the pass
+# cosine:  cosines of the pass's rotary angles, nil for the block to build its own on the tape it runs on
+# sine:    sines of the same angles
+rec Pass {
+    model:   *Llama;
+    block:   *Block;
+    session: *Session;
+    index:   usize;
+    first:   usize;
+    cosine:  *T.Tensor;
+    sine:    *T.Tensor;
+}
+
+# whether dimensions describe a model this module can build
+# ---
+# c:   dimensions
+# ret: one when every count is positive, the heads divide evenly into even depths and the constants are in range
+pub fun valid(c: Config) u1 {
+    if (c.vocabulary == 0 || c.width == 0 || c.layers == 0 || c.hidden == 0 || c.heads == 0 || c.shared == 0) { ret 0; }
+    if (c.heads % c.shared != 0 || c.width % c.heads != 0 || c.width / c.heads % 2 != 0)                      { ret 0; }
+    ret c.epsilon > 0.0 && c.theta > 1.0;
+}
+
+fun member(v: *json.Value, key: *u8) *json.Value {
+    val found: opt[*json.Value] = json.value_find(v, key, str_len(key));
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+fun count(root: *json.Value, key: *u8, out: *usize) u1 {
+    val v: *json.Value = member(root, key);
+    if (v == nil || !json.value_is_number(v) || json.value_is_float(v) || json.value_number(v) < 0) { ret 0; }
+    @out = json.value_number(v)::usize;
+    ret 1;
+}
+
+fun real(root: *json.Value, key: *u8, out: *f64) u1 {
+    val v: *json.Value = member(root, key);
+    if (v == nil || !json.value_is_number(v)) { ret 0; }
+    @out = json.value_float(v);
+    ret 1;
+}
+
+# read the dimensions from a Hugging Face config.json
+# ---
+# a:    allocator for the file and its parse, released before returning
+# path: config.json of a Llama-style model
+# out:  receives the dimensions
+# ret:  one on success, zero when the file is unreadable, lacks a field or states dimensions valid refuses
+pub fun read(a: *A.Allocator, path: Path, out: *Config) u1 {
+    var file: res[Vector[u8], fs.FsError] = fs.read_bytes(a, path);
+    if (sel file.err) { ret 0; }
+    fin { A.deallocate[u8](a, file.ok.data, file.ok.cap); }
+
+    var parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, a);
+    if (sel parsed.err) { ret 0; }
+    fin { json.dnit(?parsed.ok); }
+
+    val root: *json.Value = json.document_root(?parsed.ok);
+    if (!json.value_is_object(root)) { ret 0; }
+
+    var c: Config;
+    if (!count(root, "vocab_size", ?c.vocabulary) || !count(root, "hidden_size", ?c.width))             { ret 0; }
+    if (!count(root, "num_hidden_layers", ?c.layers) || !count(root, "num_attention_heads", ?c.heads))  { ret 0; }
+    if (!count(root, "num_key_value_heads", ?c.shared) || !count(root, "intermediate_size", ?c.hidden)) { ret 0; }
+    if (!real(root, "rms_norm_eps", ?c.epsilon) || !real(root, "rope_theta", ?c.theta) || !valid(c))    { ret 0; }
+    @out = c;
+    ret 1;
+}
+
+# append text to a zero-terminated name
+fun append(out: *[NAME_BYTES]u8, text: *u8) {
+    val at: usize = str_len(?out[0][0]);
+    var i:  usize = 0;
+    for (text[i] != 0 && at + i + 1 < NAME_BYTES) {
+        out[0][at + i] = text[i];
+        i              = i + 1;
+    }
+    out[0][at + i] = 0;
+}
+
+# write model.layers.<layer>.<suffix> into out
+fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
+    var digits: [DIGITS + 1]u8;
+    var at:     usize = DIGITS;
+    var left:   usize = layer;
+    digits[at] = 0;
+    for (at == DIGITS || left != 0) {
+        at         = at - 1;
+        digits[at] = '0' + (left % DECIMAL)::u8;
+        left       = left / DECIMAL;
+    }
+
+    out[0][0] = 0;
+    append(out, "model.layers.");
+    append(out, ?digits[at]);
+    append(out, ".");
+    append(out, suffix);
+    ret ?out[0][0];
+}
+
+# register one bias-free projection of a block, shaped [outputs, inputs] and initialized as nn.linear is
+fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) *nn.Parameter {
+    var name: [NAME_BYTES]u8;
+    var dims: [2]usize      = [2]usize{outputs, inputs};
+    val p:    *nn.Parameter = nn.parameter(m, named(?name, layer, suffix), ?dims[0], 2);
+    if (p == nil || !nn.uniform(m, p.value, 1.0 / F.sqrt_f64(inputs::f64))) { ret nil; }
+    ret p;
+}
+
+# register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight,
+# model.layers.<n>.self_attn.q_proj.weight and so on, with the output projection tied to the embeddings.
+# safetensors.load then fills it from a published model.safetensors
+# ---
+# m:   initialized model, placed where the parameters should live
+# c:   dimensions valid accepts
+# ret: model owned by m, or nil with a configuration error on m's memory tape when the dimensions are refused
+pub fun build(m: *nn.Model, c: Config) *Llama {
+    if (!valid(c)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val depth:  usize  = c.width / c.heads;
+    val narrow: usize  = depth * c.shared;
+    val l:      *Llama = T.reserve[Llama](?m.memory, 1);
+    if (l == nil) { ret nil; }
+
+    l.config = c;
+    l.embed  = nn.embedding(m, "model.embed_tokens", c.vocabulary, c.width);
+    l.blocks = T.reserve[Block](?m.memory, c.layers);
+    l.rates  = T.reserve[f64](?m.memory, depth / 2);
+    if (l.embed == nil || l.blocks == nil || l.rates == nil) { ret nil; }
+
+    var name: [NAME_BYTES]u8;
+    var i:    usize = 0;
+    for (i < c.layers) {
+        val b: *Block = ?l.blocks[i];
+        b.input_norm = nn.rmsnorm(m, named(?name, i, "input_layernorm"), c.width, c.epsilon);
+        b.q          = projection(m, i, "self_attn.q_proj.weight", c.width, c.width);
+        b.k          = projection(m, i, "self_attn.k_proj.weight", c.width, narrow);
+        b.v          = projection(m, i, "self_attn.v_proj.weight", c.width, narrow);
+        b.o          = projection(m, i, "self_attn.o_proj.weight", c.width, c.width);
+        b.post_norm  = nn.rmsnorm(m, named(?name, i, "post_attention_layernorm"), c.width, c.epsilon);
+        b.gate       = projection(m, i, "mlp.gate_proj.weight", c.width, c.hidden);
+        b.up         = projection(m, i, "mlp.up_proj.weight", c.width, c.hidden);
+        b.down       = projection(m, i, "mlp.down_proj.weight", c.hidden, c.width);
+        if (b.input_norm == nil || b.q == nil || b.k == nil || b.v == nil || b.o == nil) { ret nil; }
+        if (b.post_norm == nil || b.gate == nil || b.up == nil || b.down == nil)         { ret nil; }
+        i = i + 1;
+    }
+
+    # pair j of every head turns by theta^(-j / pairs) for each position
+    i = 0;
+    for (i < depth / 2) {
+        l.rates[i] = S.pow_f64(c.theta, -(i::f64) / (depth / 2)::f64);
+        i          = i + 1;
+    }
+
+    l.norm = nn.rmsnorm(m, "model.norm", c.width, c.epsilon);
+    if (l.norm == nil) { ret nil; }
+    ret l;
+}
+
+# x times the transposed weight
+fun project(t: *T.Tape, weight: *nn.Parameter, x: *T.Tensor) *T.Tensor {
+    ret ops.matmul(t, x, T.transpose(t, T.bind(t, weight.value), 0, 1));
+}
+
+# cosines and sines of the rotary angles of count positions from first, each shaped [count, 1, depth] to turn
+# every head alike. both halves of a head share the angles
+fun angles(t: *T.Tape, l: *Llama, first: usize, count: usize, cosine: **T.Tensor, sine: **T.Tensor) u1 {
+    val depth:  usize = l.config.width / l.config.heads;
+    val total:  usize = count * depth;
+    val values: *f64  = T.reserve[f64](t, 2 * total);
+    if (values == nil) { ret 0; }
+
+    var p: usize = 0;
+    for (p < count) {
+        var j: usize = 0;
+        for (j < depth) {
+            val angle: f64 = (first + p)::f64 * l.rates[j % (depth / 2)];
+            values[p * depth + j]         = S.cos_f64(angle);
+            values[total + p * depth + j] = S.sin_f64(angle);
+            j                             = j + 1;
+        }
+        p = p + 1;
+    }
+
+    var dims: [3]usize = [3]usize{count, 1, depth};
+    @cosine = T.from(t, ?dims[0], 3, values, total, 0);
+    @sine   = T.from(t, ?dims[0], 3, ?values[total], total, 0);
+    ret @cosine != nil && @sine != nil;
+}
+
+# turn each pair of features of x, shaped [batch, positions, heads, depth], by its position's angle
+fun rotate(t: *T.Tape, x: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
+    if (x == nil) { ret nil; }
+
+    val half:   usize     = x.dims[3] / 2;
+    val turned: *T.Tensor = ops.concat(t, ops.scale(t, T.slice(t, x, 3, half, half), -1.0), T.slice(t, x, 3, 0, half), 3);
+    ret ops.add(t, ops.mul(t, x, cosine), ops.mul(t, turned, sine));
+}
+
+# write the fresh rows of a pass into a session's store at their positions and return every row held afterwards,
+# shaped [1, positions, shared, depth]
+fun extend(t: *T.Tape, s: *Session, store: *T.Tensor, rows: *T.Tensor, first: usize) *T.Tensor {
+    if (rows == nil) { ret nil; }
+
+    val fresh: usize     = rows.dims[1];
+    var flat:  [2]usize  = [2]usize{fresh, rows.dims[2] * rows.dims[3]};
+    var whole: [4]usize  = [4]usize{1, first + fresh, rows.dims[2], rows.dims[3]};
+    val bound: *T.Tensor = T.bind(t, store);
+    val place: *T.Tensor = T.slice(t, bound, 0, first, fresh);
+    val moved: *T.Tensor = T.reshape(t, rows, ?flat[0], 2);
+    if (place == nil || moved == nil)                                            { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, place, moved, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.reshape(t, T.slice(t, bound, 0, 0, first + fresh), ?whole[0], 4);
+}
+
+# attention of one block over h, shaped [batch, fresh, width]: fresh queries against every key the pass or the
+# session holds, each shared head serving a group of query heads
+fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
+    if (h == nil) { ret nil; }
+
+    val c:     *Config = ?p.model.config;
+    val b:     *Block  = p.block;
+    val batch: usize   = h.dims[0];
+    val fresh: usize   = h.dims[1];
+    val depth: usize   = c.width / c.heads;
+
+    var wide:   [4]usize  = [4]usize{batch, fresh, c.heads, depth};
+    var narrow: [4]usize  = [4]usize{batch, fresh, c.shared, depth};
+    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.q, h), ?wide[0], 4), cosine, sine);
+    var keys:   *T.Tensor = rotate(t, T.reshape(t, project(t, b.k, h), ?narrow[0], 4), cosine, sine);
+    var values: *T.Tensor = T.reshape(t, project(t, b.v, h), ?narrow[0], 4);
+    var held:   usize     = fresh;
+    if (p.session != nil) {
+        keys   = extend(t, p.session, p.session.keys[p.index], keys, p.first);
+        values = extend(t, p.session, p.session.values[p.index], values, p.first);
+        held   = p.first + fresh;
+    }
+    if (q == nil || keys == nil || values == nil) { ret nil; }
+
+    # queries as [batch, shared, group, fresh, depth] against keys and values as [batch, shared, 1, held, depth]
+    var grouped: [5]usize  = [5]usize{batch, fresh, c.shared, c.heads / c.shared, depth};
+    var single:  [5]usize  = [5]usize{batch, c.shared, 1, held, depth};
+    val qs:      *T.Tensor = T.transpose(t, T.transpose(t, T.reshape(t, q, ?grouped[0], 5), 1, 2), 2, 3);
+    val ks:      *T.Tensor = T.reshape(t, T.transpose(t, keys, 1, 2), ?single[0], 5);
+    val vs:      *T.Tensor = T.reshape(t, T.transpose(t, values, 1, 2), ?single[0], 5);
+
+    # several positions at once are a whole sequence and need the causal mask. one position sees all before it
+    var mixed: *T.Tensor = nil;
+    if (fresh > 1) { mixed = nn.causal_attention(t, qs, ks, vs); }
+    or             { mixed = nn.attention(t, qs, ks, vs); }
+
+    var merged: [3]usize  = [3]usize{batch, fresh, c.width};
+    val rows:   *T.Tensor = ops.copy(t, T.transpose(t, T.transpose(t, mixed, 2, 3), 1, 2));
+    ret project(t, b.o, T.reshape(t, rows, ?merged[0], 3));
+}
+
+# one block applied to x, shaped [batch, fresh, width], in the form autograd.checkpoint runs
+fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
+    val p: *Pass  = context;
+    val b: *Block = p.block;
+    if (x == nil) { ret nil; }
+
+    var cosine: *T.Tensor = p.cosine;
+    var sine:   *T.Tensor = p.sine;
+    if (cosine == nil && !angles(t, p.model, p.first, x.dims[1], ?cosine, ?sine)) { ret nil; }
+
+    val y: *T.Tensor = ops.add(t, x, attend(t, p, nn.rescale(t, b.input_norm, x), cosine, sine));
+    val h: *T.Tensor = nn.rescale(t, b.post_norm, y);
+    ret ops.add(t, y, project(t, b.down, ops.mul(t, ops.silu(t, project(t, b.gate, h)), project(t, b.up, h))));
+}
+
+# every block applied to embeddings x, shaped [batch, fresh, width], whose first position is first
+fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, s: *Session, first: usize) *T.Tensor {
+    if (x == nil) { ret nil; }
+
+    # a checkpointed block runs on tapes of its own, so it builds its angles there
+    val frugal: u1        = l.frugal && t.training;
+    val passes: *Pass     = T.reserve[Pass](t, l.config.layers);
+    var cosine: *T.Tensor = nil;
+    var sine:   *T.Tensor = nil;
+    if (passes == nil)                                              { ret nil; }
+    if (!frugal && !angles(t, l, first, x.dims[1], ?cosine, ?sine)) { ret nil; }
+
+    val start: T.Mark    = T.mark(t);
+    var y:     *T.Tensor = x;
+    var i:     usize     = 0;
+    for (i < l.config.layers) {
+        passes[i] = Pass{model: l, block: ?l.blocks[i], session: s, index: i, first: first, cosine: cosine, sine: sine};
+        if (frugal)   { y = autograd.checkpoint(t, block, ?passes[i], y); }
+        or            { y = block(t, ?passes[i], y); }
+        if (y == nil) { ret nil; }
+
+        # a pass that records no graph hands each block's intermediates back before the next one runs
+        if (!t.training && !T.rewind(t, start, ?y, 1)) { ret nil; }
+        i = i + 1;
+    }
+    ret y;
+}
+
+# scores over the vocabulary for every position of x, through the final normalization and the token table
+fun head(t: *T.Tape, l: *Llama, x: *T.Tensor) *T.Tensor {
+    ret ops.matmul(t, nn.rescale(t, l.norm, x), T.transpose(t, T.bind(t, l.embed.table.value), 0, 1));
+}
+
+# scores of the next token after every position of whole sequences, for training and evaluation
+# ---
+# t:      tape owning the result. on a training tape the result carries gradients to every parameter
+# l:      model
+# tokens: int32 vector of batch equal-length sequences back to back, from T.indices
+# batch:  positive number of sequences
+# ret:    scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure
+pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor {
+    if (l == nil)                                                      { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, tokens))                                           { ret nil; }
+    if (tokens.rank != 1 || batch == 0 || tokens.dims[0] % batch != 0) { ret T.fail(t, T.Error.shape{}); }
+
+    var dims: [3]usize = [3]usize{batch, tokens.dims[0] / batch, l.config.width};
+    ret head(t, l, blocks(t, l, T.reshape(t, nn.lookup(t, l.embed, tokens), ?dims[0], 3), nil, 0));
+}
+
+# start a generation on the device the model's parameters live on
+# ---
+# s:        uninitialized session, whose address must stay stable until close
+# l:        model that outlives the session
+# dtype:    real precision the passes compute and the keys and values are kept in
+# capacity: positive number of positions the session can hold
+# ret:      one on success, zero with nothing held when memory or the device refuses
+pub fun open(s: *Session, l: *Llama, dtype: B.DType, capacity: usize) u1 {
+    if (l == nil || capacity == 0 || !B.real(dtype)) { ret 0; }
+    if (!T.init(?s.kept, 0))                         { ret 0; }
+    if (!T.init(?s.work, 0)) {
+        T.dnit(?s.kept);
+        ret 0;
+    }
+
+    s.model      = l;
+    s.capacity   = capacity;
+    s.seen       = 0;
+    s.kept.dtype = dtype;
+    s.work.dtype = dtype;
+
+    val device: *B.Device = l.embed.table.value.store.buffer.device;
+    if (T.place(?s.kept, device) && T.place(?s.work, device) && stores(s)) { ret 1; }
+    close(s);
+    ret 0;
+}
+
+# the keys and values of every block, on the tape that is never reset
+fun stores(s: *Session) u1 {
+    val c:    *Config  = ?s.model.config;
+    var dims: [2]usize = [2]usize{s.capacity, c.width / c.heads * c.shared};
+    s.keys   = T.reserve[*T.Tensor](?s.kept, c.layers);
+    s.values = T.reserve[*T.Tensor](?s.kept, c.layers);
+    if (s.keys == nil || s.values == nil) { ret 0; }
+
+    var i: usize = 0;
+    for (i < c.layers) {
+        s.keys[i]   = T.zeros(?s.kept, ?dims[0], 2, 0);
+        s.values[i] = T.zeros(?s.kept, ?dims[0], 2, 0);
+        if (s.keys[i] == nil || s.values[i] == nil) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# release a session's tapes
+# ---
+# s: session open succeeded on, or failed on
+pub fun close(s: *Session) {
+    T.dnit(?s.work);
+    T.dnit(?s.kept);
+}
+
+# forget every position, so the next feed starts a new sequence
+# ---
+# s: open session
+pub fun restart(s: *Session) {
+    s.seen = 0;
+}
+
+# run the tokens ids[s.seen, count) and download the scores after the last of them
+fun pass(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
+    val t: *T.Tape = ?s.work;
+    val l: *Llama  = s.model;
+    T.reset(t);
+
+    val fresh: usize     = count - s.seen;
+    var dims:  [3]usize  = [3]usize{1, fresh, l.config.width};
+    val x:     *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, T.indices(t, ?ids[s.seen], fresh)), ?dims[0], 3);
+    val y:     *T.Tensor = blocks(t, l, x, s, s.seen);
+    val last:  *T.Tensor = head(t, l, T.slice(t, y, 1, fresh - 1, 1));
+    if (last == nil || !T.download(last, scores, l.config.vocabulary)) { ret 0; }
+    s.seen = count;
+    ret 1;
+}
+
+# feed a sequence the session has seen a prefix of and report the scores of the token that follows it
+#
+# only the tokens past the prefix are computed: a new sequence in one causal pass, and tokens after it one position
+# at a time. the tokens before s.seen must be the ones fed earlier
+# ---
+# s:      open session
+# ids:    count token ids below the vocabulary
+# count:  length of the sequence, above s.seen and at most s.capacity
+# scores: receives one score per vocabulary entry for the token after the sequence
+# ret:    one on success, zero with the failure on s.work
+pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
+    if (ids == nil || scores == nil || count <= s.seen || count > s.capacity) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+
+    if (s.seen == 0 && !pass(s, ids, count, scores)) { ret 0; }
+    for (s.seen < count) {
+        if (!pass(s, ids, s.seen + 1, scores)) { ret 0; }
+    }
+    ret 1;
+}
+
+# the dimensions of the fixture model
+#[testing]
+fun tiny() Config {
+    ret Config{vocabulary: 23, width: 24, layers: 2, heads: 6, shared: 2, hidden: 40, epsilon: 0.00001, theta: 5000.0};
+}
+
+# whether n scores agree with the expected logits starting at a flat offset
+#[testing]
+fun agrees(scores: *f64, want: *T.Tensor, offset: usize, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (!(F.abs_f64(scores[i] - T.get(want, offset + i)) <= TORCH_TOLERANCE)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test pytorch_logits_reproduce {
+    var m: nn.Model;
+    var e: nn.Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.init(?e, 1)) { ret 2; }
+    fin { nn.dnit(?e); }
+
+    val c:    Config        = tiny();
+    val l:    *Llama        = build(?m, c);
+    var dims: [3]usize      = [3]usize{TORCH_BATCH, TORCH_LENGTH, c.vocabulary};
+    val want: *nn.Parameter = nn.buffer(?e, "logits", ?dims[0], 3);
+    if (l == nil || want == nil)                                                                  { ret 3; }
+    if (!safetensors.decode(?m, Bytes{data: ?TORCH_MODEL[0], length: $length_of(TORCH_MODEL)}))   { ret 4; }
+    if (!safetensors.decode(?e, Bytes{data: ?TORCH_EXPECT[0], length: $length_of(TORCH_EXPECT)})) { ret 5; }
+
+    var ids: [TORCH_BATCH * TORCH_LENGTH]usize;
+    var i:   usize = 0;
+    for (i < TORCH_BATCH * TORCH_LENGTH) {
+        ids[i] = (TORCH_STEP * i + TORCH_SHIFT) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    # both sequences in one batched pass
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 6; }
+    fin { T.dnit(?t); }
+
+    val out: *T.Tensor = logits(?t, l, T.indices(?t, ?ids[0], TORCH_BATCH * TORCH_LENGTH), TORCH_BATCH);
+    if (out == nil || out.rank != 3 || out.count != want.value.count) { ret 7; }
+    i = 0;
+    for (i < out.count) {
+        if (!(F.abs_f64(T.get(out, i) - T.get(want.value, i)) <= TORCH_TOLERANCE)) { ret 8; }
+        i = i + 1;
+    }
+
+    # each sequence through a session: a prompt in one pass, then a token at a time, against the same logits
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, TORCH_LENGTH)) { ret 9; }
+    fin { close(?s); }
+
+    var scores: [23]f64;
+    var b:      usize = 0;
+    for (b < TORCH_BATCH) {
+        val row:  *usize = ?ids[b * TORCH_LENGTH];
+        val base: usize  = b * TORCH_LENGTH * c.vocabulary;
+        restart(?s);
+
+        var n: usize = TORCH_PROMPT;
+        for (n <= TORCH_LENGTH) {
+            if (!feed(?s, row, n, ?scores[0]) || s.seen != n)                                 { ret 10; }
+            if (!agrees(?scores[0], want.value, base + (n - 1) * c.vocabulary, c.vocabulary)) { ret 11; }
+            n = n + 1;
+        }
+
+        # the whole sequence at once, and one token alone
+        restart(?s);
+        if (!feed(?s, row, TORCH_LENGTH, ?scores[0]))                                                { ret 12; }
+        if (!agrees(?scores[0], want.value, base + (TORCH_LENGTH - 1) * c.vocabulary, c.vocabulary)) { ret 13; }
+        restart(?s);
+        if (!feed(?s, row, 1, ?scores[0]) || !agrees(?scores[0], want.value, base, c.vocabulary)) { ret 14; }
+        b = b + 1;
+    }
+
+    # a sequence no longer than what was fed, or longer than the session holds, is refused
+    if (feed(?s, ?ids[0], 1, ?scores[0]) || !sel s.work.failure.bounds)                { ret 15; }
+    if (feed(?s, ?ids[0], TORCH_LENGTH + 1, ?scores[0]) || !sel s.work.failure.bounds) { ret 16; }
+}
+
+#[testing]
+rec Lesson {
+    model:   *Llama;
+    tokens:  [SMALL_TOKENS]usize;
+    targets: [SMALL_TOKENS]usize;
+}
+
+# next-token loss of two sequences of four tokens
+#[testing]
+fun lesson_loss(t: *T.Tape, context: ptr) *T.Tensor {
+    val c:    *Lesson   = context;
+    var flat: [2]usize  = [2]usize{SMALL_TOKENS, c.model.config.vocabulary};
+    val out:  *T.Tensor = logits(t, c.model, T.indices(t, ?c.tokens[0], SMALL_TOKENS), 2);
+    ret nn.nll(t, nn.log_softmax(t, T.reshape(t, out, ?flat[0], 2)), T.indices(t, ?c.targets[0], SMALL_TOKENS));
+}
+
+# every parameter of a model
+#[testing]
+fun leaves(m: *nn.Model, out: **T.Tensor) usize {
+    var n: usize         = 0;
+    var p: *nn.Parameter = m.first;
+    for (p != nil) {
+        out[n] = p.value;
+        n      = n + 1;
+        p      = p.next;
+    }
+    ret n;
+}
+
+# backward against central differences through every parameter of a one-block model, kept or recomputed
+#[testing]
+fun checked(frugal: u1) i32 {
+    var m: nn.Model;
+    if (!nn.init(?m, 3)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    var c: Lesson;
+    c.model = build(?m, Config{vocabulary: 5, width: 8, layers: 1, heads: 2, shared: 1, hidden: 6, epsilon: 0.00001, theta: 100.0});
+    if (c.model == nil || m.count != 11) { ret 2; }
+    c.model.frugal = frugal;
+
+    var i: usize = 0;
+    for (i < SMALL_TOKENS) {
+        c.tokens[i]  = (3 * i + 1) % 5;
+        c.targets[i] = (2 * i + 3) % 5;
+        i            = i + 1;
+    }
+
+    var list:  [11]*T.Tensor;
+    val count: usize = leaves(?m, ?list[0]);
+    if (autograd.gradcheck(lesson_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 3; }
+    ret 0;
+}
+
+test gradients_reach_every_parameter {
+    ret checked(0);
+}
+
+test frugal_gradients_agree {
+    val status: i32 = checked(1);
+    if (status != 0) { ret status; }
+
+    # recomputing changes how the loss is reached, not its value
+    var m: nn.Model;
+    if (!nn.init(?m, 3)) { ret 4; }
+    fin { nn.dnit(?m); }
+
+    var c: Lesson;
+    c.model = build(?m, tiny());
+    if (c.model == nil) { ret 5; }
+
+    var i: usize = 0;
+    for (i < SMALL_TOKENS) {
+        c.tokens[i]  = (3 * i + 1) % 5;
+        c.targets[i] = (2 * i + 3) % 5;
+        i            = i + 1;
+    }
+
+    var kept:    T.Tape;
+    var thrifty: T.Tape;
+    if (!T.init(?kept, 1)) { ret 6; }
+    fin { T.dnit(?kept); }
+    if (!T.init(?thrifty, 1)) { ret 7; }
+    fin { T.dnit(?thrifty); }
+
+    val plain: *T.Tensor = lesson_loss(?kept, ?c);
+    c.model.frugal = 1;
+    val again: *T.Tensor = lesson_loss(?thrifty, ?c);
+    if (plain == nil || again == nil || !(F.abs_f64(T.get(plain, 0) - T.get(again, 0)) <= CHECK_TOLERANCE)) { ret 8; }
+}
+
+test refuses_bad_dimensions {
+    var c: Config = tiny();
+    if (!valid(c)) { ret 1; }
+
+    c.shared = 4;
+    if (valid(c)) { ret 2; }
+    c        = tiny();
+    c.heads  = 4;
+    c.shared = 2;
+    c.width  = 12;
+    if (valid(c)) { ret 3; }
+    c       = tiny();
+    c.theta = 1.0;
+    if (valid(c)) { ret 4; }
+    c         = tiny();
+    c.epsilon = 0.0;
+    if (valid(c)) { ret 5; }
+
+    var m: nn.Model;
+    if (!nn.init(?m, 1)) { ret 6; }
+    fin { nn.dnit(?m); }
+    if (build(?m, c) != nil || !sel m.memory.failure.configuration) { ret 7; }
+
+    var n: nn.Model;
+    if (!nn.init(?n, 1)) { ret 8; }
+    fin { nn.dnit(?n); }
+    val l: *Llama = build(?n, tiny());
+    if (l == nil) { ret 9; }
+
+    # tokens that do not divide into the batch
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 10; }
+    fin { T.dnit(?t); }
+    var ids: [3]usize = [3]usize{1, 2, 3};
+    if (logits(?t, l, T.indices(?t, ?ids[0], 3), 2) != nil || !sel t.failure.shape) { ret 11; }
+}
+
+test reads_config {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(?a, "smll_llama");
+    if (sel file.err) { ret 2; }
+    fin {
+        fs.temp_close_and_remove(?file.ok);
+        str_free(?a, file.ok.path);
+    }
+
+    var c:    Config;
+    val want: Config          = tiny();
+    val full: err[fs.FsError] = fs.write_bytes(file.ok.path, CONFIG_FILE, str_len(CONFIG_FILE), 0o600);
+    if (sel full.err || !read(?a, file.ok.path, ?c))                                         { ret 3; }
+    if (c.vocabulary != want.vocabulary || c.width != want.width || c.layers != want.layers) { ret 4; }
+    if (c.heads != want.heads || c.shared != want.shared || c.hidden != want.hidden)         { ret 5; }
+    if (c.epsilon != want.epsilon || c.theta != want.theta)                                  { ret 6; }
+
+    # a file without one of the fields, and a missing file
+    val part: err[fs.FsError] = fs.write_bytes(file.ok.path, CONFIG_FILE, str_len(CONFIG_FILE) / 2, 0o600);
+    if (sel part.err || read(?a, file.ok.path, ?c)) { ret 7; }
+    if (read(?a, "/nonexistent/config.json", ?c))   { ret 8; }
+}
