@@ -1,25 +1,42 @@
-# compare CPU and Vulkan products, activations and reductions for strided inputs and uneven tiles
+# check every Vulkan dispatch mode against the host device, train one network on both, and time a large product
 
+use smll.autograd;
 use B: smll.backend;
 use smll.nn;
 use smll.ops;
+use smll.optim;
 use T:      smll.tensor;
 use vulkan: smll_be_vk.device;
+use std.chrono.duration;
+use std.chrono.time;
 use std.print;
 use std.runtime;
 use std.types.size.usize;
 use vk.lib.vk;
 
-val ROWS:   usize = 37;
-val INNER:  usize = 29;
-val COLS:   usize = 41;
-val CHAIN:  usize = 40;
-val PERIOD: usize = 17;
-val CENTER: f64   = 8.0;
-val SPREAD: f64   = 0.25;
+val ROWS:     usize = 37;
+val INNER:    usize = 29;
+val COLS:     usize = 41;
+val BATCH:    usize = 3;
+val CHAIN:    usize = 40;
+val PERIOD:   usize = 17;
+val CENTER:   f64   = 8.0;
+val SPREAD:   f64   = 0.25;
+val LONG:     usize = 1000003;
+val WIDE:     usize = 5000;
+val VOCAB:    usize = 11;
+val WIDTH:    usize = 6;
+val FEATURES: usize = 8;
+val HIDDEN:   usize = 32;
+val EXAMPLES: usize = 64;
+val STEPS:    usize = 25;
+val RATE:     f64   = 0.01;
+val SEED:     u64   = 7;
+val SQUARE:   usize = 1024;
+val REPEATS:  usize = 10;
 
-# device transcendentals round independently of the host library
-val TOLERANCE: f64 = 0.00001;
+# products sum in a different order and device transcendentals round independently
+val TOLERANCE: f64 = 0.0001;
 
 $if ($mach.build.sys == $mach.sys.windows) {
     val LOADER: *u8 = "vulkan-windows";
@@ -34,63 +51,40 @@ $or {
 #[library(LOADER)]
 ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
 
-fun fill(x: *T.Tensor) {
-    var i: usize = 0;
-    for (i < x.count) {
-        T.write(x, i, (i % PERIOD)::f64);
-        i = i + 1;
-    }
+# paired host and device tapes in binary32
+rec Pair {
+    host: T.Tape;
+    gpu:  T.Tape;
 }
 
-fun compare(d: *B.Device, rows: usize, cols: usize) u1 {
-    var host: T.Tape;
-    if (!T.init(?host, 1)) { ret 0; }
-    fin { T.dnit(?host); }
-    host.dtype = T.DType.single{};
+fun open(p: *Pair, d: *B.Device) u1 {
+    if (!T.init(?p.host, 1) || !T.init(?p.gpu, 1)) { ret 0; }
+    p.host.dtype = B.DType.single{};
+    p.gpu.dtype  = B.DType.single{};
+    ret T.place(?p.gpu, d);
+}
 
-    var gpu: T.Tape;
-    if (!T.init(?gpu, 1)) { ret 0; }
-    fin { T.dnit(?gpu); }
-    if (!T.place(?gpu, d)) { ret 0; }
-    gpu.dtype = T.DType.single{};
+fun close(p: *Pair) {
+    T.dnit(?p.gpu);
+    T.dnit(?p.host);
+}
 
-    val left:  *T.Tensor = T.matrix(?host, INNER, rows, 1);
-    val right: *T.Tensor = T.matrix(?host, INNER, cols + 1, 0);
-    if (right == nil) { ret 0; }
-    fill(left);
-    fill(right);
-
-    val a:         *T.Tensor = T.transpose(?host, left, 0, 1);
-    val b:         *T.Tensor = T.slice(?host, right, 1, 1, cols);
-    val reference: *T.Tensor = ops.matmul(?host, a, b);
-    if (reference == nil) { ret 0; }
-
-    val input:   *T.Tensor = T.transfer(?gpu, left, 1);
-    val weights: *T.Tensor = T.transfer(?gpu, right, 0);
-    val ga:      *T.Tensor = T.transpose(?gpu, input, 0, 1);
-    val gb:      *T.Tensor = T.slice(?gpu, weights, 1, 1, cols);
-    val product: *T.Tensor = ops.matmul(?gpu, ga, gb);
-    if (product == nil || !d.pending) { ret 0; }
-
-    val actual: *T.Tensor = T.transfer(?host, product, 0);
-    if (actual == nil || d.pending) { ret 0; }
-
+fun pattern(t: *T.Tape, dims: *usize, rank: usize, tracked: u1) *T.Tensor {
+    var n: usize = 1;
     var i: usize = 0;
-    for (i < reference.count) {
-        if (T.get(reference, i) != T.get(actual, i)) { ret 0; }
+    for (i < rank) {
+        n = n * dims[i];
         i = i + 1;
     }
 
-    if (!T.backward(?host, ops.sum(?host, reference))) { ret 0; }
-    if (!T.backward(?gpu, ops.sum(?gpu, product)))     { ret 0; }
+    val values: *f64 = T.reserve[f64](t, n);
+    if (values == nil) { ret nil; }
     i = 0;
-    for (i < left.count) {
-        if (left.store.grad[i] != input.store.grad[i]) { ret 0; }
-        i = i + 1;
+    for (i < n) {
+        values[i] = ((i % PERIOD)::f64 - CENTER) * SPREAD;
+        i         = i + 1;
     }
-
-    print.printlnf("{} x {} product matched across {} values and {} gradients", rows, cols, reference.count, left.count);
-    ret 1;
+    ret T.from(t, dims, rank, values, n, tracked);
 }
 
 fun near(expected: f64, actual: f64) u1 {
@@ -103,58 +97,277 @@ fun near(expected: f64, actual: f64) u1 {
     ret gap <= TOLERANCE * scale;
 }
 
-# every unary activation and both row reductions on a transposed input
+# compare every value of a host and a device tensor of one shape
+fun same(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor) u1 {
+    if (expected == nil || actual == nil || expected.count != actual.count) {
+        print.printlnf("{}: missing result", name);
+        ret 0;
+    }
+
+    val e: *f64 = T.reserve[f64](scratch, expected.count);
+    val a: *f64 = T.reserve[f64](scratch, actual.count);
+    if (a == nil || !T.download(expected, e, expected.count) || !T.download(actual, a, actual.count)) {
+        print.printlnf("{}: download failed", name);
+        ret 0;
+    }
+
+    var i: usize = 0;
+    for (i < expected.count) {
+        if (!near(e[i], a[i])) {
+            print.printlnf("{}: element {} expected {} found {}", name, i, e[i], a[i]);
+            ret 0;
+        }
+        i = i + 1;
+    }
+    print.printlnf("{}: {} values matched", name, expected.count);
+    ret 1;
+}
+
+# batched, transposed and sliced products, tiled and split across workgroups, with gradients
+fun products(d: *B.Device) u1 {
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
+
+    var ls:     [3]usize  = [3]usize{BATCH, INNER, ROWS};
+    var rs:     [2]usize  = [2]usize{INNER, COLS + 1};
+    val left:   *T.Tensor = pattern(?p.host, ?ls[0], 3, 1);
+    val right:  *T.Tensor = pattern(?p.host, ?rs[0], 2, 1);
+    val gleft:  *T.Tensor = T.transfer(?p.gpu, left, 1);
+    val gright: *T.Tensor = T.transfer(?p.gpu, right, 1);
+    if (gright == nil) { ret 0; }
+
+    val expected: *T.Tensor = ops.matmul(?p.host, T.transpose(?p.host, left, 1, 2), T.slice(?p.host, right, 1, 1, COLS));
+    val actual:   *T.Tensor = ops.matmul(?p.gpu, T.transpose(?p.gpu, gleft, 1, 2), T.slice(?p.gpu, gright, 1, 1, COLS));
+    if (!same("batched product", ?p.host, expected, actual)) { ret 0; }
+
+    if (!autograd.backward(?p.host, ops.sum(?p.host, ops.mul(?p.host, expected, expected)))) { ret 0; }
+    if (!autograd.backward(?p.gpu, ops.sum(?p.gpu, ops.mul(?p.gpu, actual, actual))))        { ret 0; }
+    if (!same("product left gradient", ?p.host, T.gradient(left), T.gradient(gleft)))        { ret 0; }
+    if (!same("product right gradient", ?p.host, T.gradient(right), T.gradient(gright)))     { ret 0; }
+
+    # a long contraction with a single output splits into chunks
+    T.reset(?p.host);
+    T.reset(?p.gpu);
+    var row: [2]usize  = [2]usize{1, WIDE};
+    var col: [2]usize  = [2]usize{WIDE, 1};
+    val a:   *T.Tensor = pattern(?p.host, ?row[0], 2, 0);
+    val b:   *T.Tensor = pattern(?p.host, ?col[0], 2, 0);
+    ret same("long dot product", ?p.host, ops.matmul(?p.host, a, b),
+        ops.matmul(?p.gpu, T.transfer(?p.gpu, a, 0), T.transfer(?p.gpu, b, 0)));
+}
+
+# every activation and reduction on a transposed input, then its gradient
 fun network(t: *T.Tape, x: *T.Tensor) *T.Tensor {
     val v:      *T.Tensor = T.transpose(t, x, 0, 1);
     val smooth: *T.Tensor = ops.log(t, ops.add(t, ops.sqrt(t, ops.exp(t, v)), ops.sigmoid(t, v)));
-    val mixed:  *T.Tensor = ops.add(t, smooth, ops.tanh(t, ops.copy(t, v)));
+    val mixed:  *T.Tensor = ops.add(t, smooth, ops.tanh(t, ops.relu(t, v)));
     ret ops.add(t, nn.log_softmax(t, mixed), ops.sum_axis(t, mixed, 0));
 }
 
 fun kernels(d: *B.Device) u1 {
-    var host: T.Tape;
-    if (!T.init(?host, 1)) { ret 0; }
-    fin { T.dnit(?host); }
-    host.dtype = T.DType.single{};
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
 
-    var gpu: T.Tape;
-    if (!T.init(?gpu, 1)) { ret 0; }
-    fin { T.dnit(?gpu); }
-    if (!T.place(?gpu, d)) { ret 0; }
-    gpu.dtype = T.DType.single{};
+    var dims: [2]usize  = [2]usize{COLS, ROWS};
+    val x:    *T.Tensor = pattern(?p.host, ?dims[0], 2, 1);
+    val g:    *T.Tensor = T.transfer(?p.gpu, x, 1);
+    val e:    *T.Tensor = network(?p.host, x);
+    val a:    *T.Tensor = network(?p.gpu, g);
+    if (!same("activations and reductions", ?p.host, e, a)) { ret 0; }
 
-    val x: *T.Tensor = T.matrix(?host, COLS, ROWS, 1);
-    if (x == nil) { ret 0; }
+    if (!autograd.backward(?p.host, ops.sum(?p.host, e)))                    { ret 0; }
+    if (!autograd.backward(?p.gpu, ops.sum(?p.gpu, a)))                      { ret 0; }
+    if (!same("activation gradient", ?p.host, T.gradient(x), T.gradient(g))) { ret 0; }
 
-    var i: usize = 0;
-    for (i < x.count) {
-        T.write(x, i, ((i % PERIOD)::f64 - CENTER) * SPREAD);
-        i = i + 1;
+    # a sum over a million elements and row maxima across long rows reduce in two passes
+    T.reset(?p.host);
+    T.reset(?p.gpu);
+    var flat: [1]usize  = [1]usize{LONG};
+    val long: *T.Tensor = pattern(?p.host, ?flat[0], 1, 0);
+    if (!same("long sum", ?p.host, ops.sum(?p.host, long), ops.sum(?p.gpu, T.transfer(?p.gpu, long, 0)))) { ret 0; }
+
+    var rows: [2]usize  = [2]usize{BATCH, LONG / BATCH};
+    val wide: *T.Tensor = pattern(?p.host, ?rows[0], 2, 0);
+    ret same("long row maxima", ?p.host, ops.detached_max(?p.host, wide, 1), ops.detached_max(?p.gpu, T.transfer(?p.gpu, wide, 0), 1));
+}
+
+# embedding rows by index and their segmented gradient sums, plus an int32 round trip
+fun indexing(d: *B.Device) u1 {
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
+
+    var shape: [2]usize  = [2]usize{VOCAB, WIDTH};
+    val table: *T.Tensor = pattern(?p.host, ?shape[0], 2, 1);
+    val gpu:   *T.Tensor = T.transfer(?p.gpu, table, 1);
+    var ids:   [8]usize  = [8]usize{3, 0, 3, 10, 7, 3, 0, 9};
+    val e:     *T.Tensor = ops.gather(?p.host, table, T.indices(?p.host, ?ids[0], 8));
+    val a:     *T.Tensor = ops.gather(?p.gpu, gpu, T.indices(?p.gpu, ?ids[0], 8));
+    if (!same("gather", ?p.host, e, a)) { ret 0; }
+
+    val we: *T.Tensor = pattern(?p.host, e.dims, 2, 0);
+    val wa: *T.Tensor = T.transfer(?p.gpu, we, 0);
+    if (!autograd.backward(?p.host, ops.sum(?p.host, ops.mul(?p.host, e, we)))) { ret 0; }
+    if (!autograd.backward(?p.gpu, ops.sum(?p.gpu, ops.mul(?p.gpu, a, wa))))    { ret 0; }
+    if (!same("scatter gradient", ?p.host, T.gradient(table), T.gradient(gpu))) { ret 0; }
+
+    val i:    *T.Tensor = ops.cast(?p.gpu, ops.scale(?p.gpu, gpu, 3.0), B.DType.int32{});
+    val back: *T.Tensor = ops.cast(?p.gpu, i, B.DType.single{});
+    ret same("int32 round trip", ?p.host, ops.cast(?p.host, ops.cast(?p.host, ops.scale(?p.host, table, 3.0), B.DType.int32{}),
+        B.DType.single{}), back);
+}
+
+fun cube(x: f64) f64 {
+    ret x * x * x;
+}
+
+fun cube_slope(x: f64, y: f64) f64 {
+    ret 3.0 * x * x;
+}
+
+# host callbacks run on the host and return to the device with their gradients
+fun callbacks(d: *B.Device) u1 {
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
+
+    var dims: [2]usize  = [2]usize{ROWS, BATCH};
+    val x:    *T.Tensor = pattern(?p.host, ?dims[0], 2, 1);
+    val g:    *T.Tensor = T.transfer(?p.gpu, x, 1);
+    val rule: ops.Unary = ops.Unary{value: cube, derivative: cube_slope};
+    val e:    *T.Tensor = ops.map(?p.host, T.transpose(?p.host, x, 0, 1), rule);
+    val a:    *T.Tensor = ops.map(?p.gpu, T.transpose(?p.gpu, g, 0, 1), rule);
+    if (!same("host callback", ?p.host, e, a))            { ret 0; }
+    if (!autograd.backward(?p.host, ops.sum(?p.host, e))) { ret 0; }
+    if (!autograd.backward(?p.gpu, ops.sum(?p.gpu, a)))   { ret 0; }
+    ret same("host callback gradient", ?p.host, T.gradient(x), T.gradient(g));
+}
+
+# two-layer regression network registered identically on any device
+rec Net {
+    model:  nn.Model;
+    hidden: *nn.Linear;
+    output: *nn.Linear;
+    opt:    optim.Optimizer;
+    tape:   T.Tape;
+}
+
+fun build(n: *Net, d: *B.Device) u1 {
+    if (!nn.init(?n.model, SEED))                             { ret 0; }
+    if (d != nil && !nn.place(?n.model, d, B.DType.single{})) { ret 0; }
+    if (d == nil)                                             { n.model.memory.dtype = B.DType.single{}; }
+
+    n.hidden = nn.linear(?n.model, "hidden", FEATURES, HIDDEN);
+    n.output = nn.linear(?n.model, "output", HIDDEN, 1);
+    if (n.output == nil || !optim.init(?n.opt, ?n.model, optim.adamw(0.01), RATE)) { ret 0; }
+    if (!T.init(?n.tape, 1))                                                       { ret 0; }
+    n.tape.dtype = B.DType.single{};
+    ret d == nil || T.place(?n.tape, d);
+}
+
+fun free(n: *Net) {
+    T.dnit(?n.tape);
+    optim.dnit(?n.opt);
+    nn.dnit(?n.model);
+}
+
+# one step on a fixed batch, returning the loss before the update
+fun step(n: *Net, inputs: *f64, targets: *f64) f64 {
+    val t: *T.Tape = ?n.tape;
+    T.reset(t);
+    optim.zero_grad(?n.model);
+
+    var xs: [2]usize  = [2]usize{EXAMPLES, FEATURES};
+    var ys: [2]usize  = [2]usize{EXAMPLES, 1};
+    val x:  *T.Tensor = T.from(t, ?xs[0], 2, inputs, EXAMPLES * FEATURES, 0);
+    val y:  *T.Tensor = T.from(t, ?ys[0], 2, targets, EXAMPLES, 0);
+    val h:  *T.Tensor = ops.tanh(t, nn.forward(t, n.hidden, x));
+    val l:  *T.Tensor = nn.mse(t, nn.forward(t, n.output, h), y);
+    if (l == nil || !autograd.backward(t, l) || !optim.step(?n.opt)) { ret -1.0; }
+    ret T.get(l, 0);
+}
+
+# identical networks on both devices follow the same AdamW trajectory
+fun training(d: *B.Device) u1 {
+    var cpu: Net;
+    var gpu: Net;
+    fin { free(?cpu); }
+    fin { free(?gpu); }
+    if (!build(?cpu, nil) || !build(?gpu, d)) { ret 0; }
+
+    var inputs:  [EXAMPLES * FEATURES]f64;
+    var targets: [EXAMPLES]f64;
+    var i:       usize = 0;
+    for (i < EXAMPLES) {
+        var sum: f64   = 0.0;
+        var j:   usize = 0;
+        for (j < FEATURES) {
+            val v: f64 = (((i * FEATURES + j) * 7) % PERIOD)::f64 / PERIOD::f64 - 0.5;
+            inputs[i * FEATURES + j] = v;
+            sum                      = sum + v * (j + 1)::f64;
+            j                        = j + 1;
+        }
+        targets[i] = sum * sum;
+        i          = i + 1;
     }
 
-    val g:         *T.Tensor = T.transfer(?gpu, x, 1);
-    val reference: *T.Tensor = network(?host, x);
-    val product:   *T.Tensor = network(?gpu, g);
-    if (reference == nil || product == nil || !d.pending) { ret 0; }
-
-    val actual: *T.Tensor = T.transfer(?host, product, 0);
-    if (actual == nil) { ret 0; }
-
+    var first: f64 = 0.0;
+    var last:  f64 = 0.0;
     i = 0;
-    for (i < reference.count) {
-        if (!near(T.get(reference, i), T.get(actual, i))) { ret 0; }
-        i = i + 1;
+    for (i < STEPS) {
+        val e: f64 = step(?cpu, ?inputs[0], ?targets[0]);
+        val a: f64 = step(?gpu, ?inputs[0], ?targets[0]);
+        if (e < 0.0 || a < 0.0 || !near(e, a)) {
+            print.printlnf("training step {}: host loss {} device loss {}", i, e, a);
+            ret 0;
+        }
+        if (i == 0) { first = a; }
+        last = a;
+        i    = i + 1;
     }
+    if (!(last < first)) { ret 0; }
 
-    if (!T.backward(?host, ops.sum(?host, reference))) { ret 0; }
-    if (!T.backward(?gpu, ops.sum(?gpu, product)))     { ret 0; }
-    i = 0;
-    for (i < x.count) {
-        if (!near(x.store.grad[i], g.store.grad[i])) { ret 0; }
-        i = i + 1;
+    print.printlnf("{} AdamW steps matched on both devices, loss {} to {}", STEPS, first, last);
+    ret same("trained hidden weights", ?cpu.tape, cpu.hidden.weight.value, gpu.hidden.weight.value);
+}
+
+# square binary32 products per second on each device
+fun throughput(d: *B.Device) u1 {
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
+
+    var dims: [2]usize  = [2]usize{SQUARE, SQUARE};
+    val a:    *T.Tensor = pattern(?p.host, ?dims[0], 2, 0);
+    val ga:   *T.Tensor = T.transfer(?p.gpu, a, 0);
+    if (ga == nil) { ret 0; }
+
+    var tapes: [2]*T.Tape   = [2]*T.Tape{?p.host, ?p.gpu};
+    var xs:    [2]*T.Tensor = [2]*T.Tensor{a, ga};
+    var names: [2]*u8       = [2]*u8{"host", "vulkan"};
+    var k:     usize        = 0;
+    for (k < 2) {
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) { ret 0; }
+
+        var y: *T.Tensor = nil;
+        var i: usize     = 0;
+        for (i < REPEATS) {
+            y = ops.matmul(tapes[k], xs[k], xs[k]);
+            i = i + 1;
+        }
+        if (y == nil) { ret 0; }
+        T.get(y, 0);
+
+        val stop: time.InstantClock = time.instant();
+        if (sel stop.err) { ret 0; }
+
+        val ms: i64 = duration.duration_msec(time.instant_sub(stop.ok, start.ok));
+        print.printlnf("{} x {} product on {}: {} ms each", SQUARE, SQUARE, names[k], ms / REPEATS::i64);
+        k = k + 1;
     }
-
-    print.printlnf("activations and reductions matched across {} values and {} gradients", reference.count, x.count);
     ret 1;
 }
 
@@ -163,30 +376,27 @@ fun chain(first: *B.Device, second: *B.Device) u1 {
     if (!T.init(?a, 0)) { ret 0; }
     fin { T.dnit(?a); }
     if (!T.place(?a, first)) { ret 0; }
-    a.dtype = T.DType.single{};
+    a.dtype = B.DType.single{};
 
     var b: T.Tape;
     if (!T.init(?b, 0)) { ret 0; }
     fin { T.dnit(?b); }
     if (!T.place(?b, second)) { ret 0; }
-    b.dtype = T.DType.single{};
+    b.dtype = B.DType.single{};
 
-    val step:  *T.Tensor = T.scalar(?a, 1.0);
-    var x:     *T.Tensor = T.matrix(?a, ROWS, COLS, 0);
-    val scale: *T.Tensor = T.scalar(?b, 2.0);
-    if (scale == nil || x == nil) { ret 0; }
+    var x: *T.Tensor = T.matrix(?a, ROWS, COLS, 0);
+    if (x == nil) { ret 0; }
     T.write(x, 0, -100.0);
 
     var i: usize = 0;
     for (i < CHAIN) {
-        x = ops.add(?a, x, step);
+        x = ops.add(?a, x, ops.constant(?a, 1.0));
         i = i + 1;
     }
 
     val y: *T.Tensor = ops.relu(?a, x);
     if (y == nil || !first.pending || second.pending) { ret 0; }
-    val moved: *T.Tensor = T.transfer(?b, y, 0);
-    val z:     *T.Tensor = ops.mul(?b, moved, scale);
+    val z: *T.Tensor = ops.scale(?b, T.transfer(?b, y, 0), 2.0);
     if (z == nil || first.pending || !second.pending)                    { ret 0; }
     if (T.get(z, 0) != 0.0 || T.get(z, z.count - 1) != CHAIN::f64 * 2.0) { ret 0; }
 
@@ -210,11 +420,13 @@ fun main(argc: i64, argv: **u8) i64 {
         if (!driver.open(driver.context, count - 1, ?second)) { ret 3; }
         fin { B.close(?second); }
         if (!chain(?first, ?second)) { ret 4; }
-        if (!compare(?second, 1, 1)) { ret 5; }
     }
 
-    if (!compare(?first, ROWS, COLS)) { ret 6; }
-    if (!compare(?first, COLS, ROWS)) { ret 7; }
-    if (!kernels(?first))             { ret 8; }
+    if (!products(?first))   { ret 5; }
+    if (!kernels(?first))    { ret 6; }
+    if (!indexing(?first))   { ret 7; }
+    if (!callbacks(?first))  { ret 8; }
+    if (!training(?first))   { ret 9; }
+    if (!throughput(?first)) { ret 10; }
     ret 0;
 }

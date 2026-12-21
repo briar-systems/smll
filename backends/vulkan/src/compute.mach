@@ -1,77 +1,119 @@
-# strided device kernels sharing one descriptor layout
+# strided device kernels over rank-four output spaces sharing one descriptor layout
 
 use shader.math;
 use L: smll_be_vk.layout;
 
 val WORKGROUP:              u32 = 2;
 val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
+val NEG_INFINITY:           u32 = 0xff800000;
 
-rec Buffer {
+rec Reals {
     values: []f32;
 }
 
+rec Words {
+    values: []u32;
+}
+
+# each binding is also viewed as raw words for int32 data and index plans
 #[gpu.storage(0, 0, "readonly")]
-var left:   Buffer;
+var left:         Reals;
+#[gpu.storage(0, 0, "readonly")]
+var left_words:   Words;
 #[gpu.storage(0, 1, "readonly")]
-var right:  Buffer;
-#[gpu.storage(0, 2, "writeonly")]
-var output: Buffer;
+var right:        Reals;
+#[gpu.storage(0, 1, "readonly")]
+var right_words:  Words;
+#[gpu.storage(0, 2)]
+var output:       Reals;
+#[gpu.storage(0, 2)]
+var output_words: Words;
 #[gpu.push]
-var s:      L.Shape;
-#[gpu.builtin("global_invocation")]
-var id:     u32x3;
+var s:            L.Shape;
+#[gpu.builtin("workgroup_id")]
+var group:        u32x3;
+#[gpu.builtin("num_workgroups")]
+var groups:       u32x3;
 #[gpu.builtin("local_invocation")]
-var local:  u32x3;
+var local:        u32x3;
+#[gpu.builtin("local_invocation_index")]
+var lane:         u32;
 #[gpu.shared]
-var a:      [L.TILE * L.TILE]f32;
+var tile_a:       [L.GROUP]f32;
 #[gpu.shared]
-var b:      [L.TILE * L.TILE]f32;
+var tile_b:       [L.GROUP]f32;
 
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun barrier(execution: u32, memory: u32, semantics: u32);
 
-fun product(row: u32, col: u32) f32 {
-    val x:    u32 = local[0];
-    val y:    u32 = local[1];
-    val slot: u32 = y * L.TILE + x;
-
-    var sum: f32 = 0.0;
-    var k:   u32 = 0;
-    for (k < s.inner) {
-        # every invocation participates in both barriers, including partial tiles
-        a[slot] = 0.0;
-        b[slot] = 0.0;
-        if (row < s.rows && k + x < s.inner) {
-            a[slot] = left.values[s.a + row * s.ar + (k + x) * s.ac];
-        }
-        if (col < s.cols && k + y < s.inner) {
-            b[slot] = right.values[s.b + (k + y) * s.br + col * s.bc];
-        }
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-
-        var i: u32 = 0;
-        for (i < L.TILE) {
-            sum = sum + a[y * L.TILE + i] * b[i * L.TILE + x];
-            i   = i + 1;
-        }
-        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-        k = k + L.TILE;
-    }
-    ret sum;
+# physical positions of one output coordinate in every operand
+rec Place {
+    a: u32;
+    b: u32;
+    y: u32;
 }
 
-fun reduce(row: u32) f32 {
-    val base:   u32 = s.a + row * s.ar;
-    var result: f32 = left.values[base];
-    var i:      u32 = 1;
+fun load_a(i: u32) f32 {
+    if ((s.flags & L.A_INTEGER) != 0) { ret (left_words.values[i]:~i32)::f32; }
+    ret left.values[i];
+}
 
-    for (i < s.inner) {
-        val v: f32 = left.values[base + i * s.ac];
-        if (s.op == L.SUM) { result = result + v; }
-        or (v > result)    { result = v; }
-        i = i + 1;
+fun load_b(i: u32) f32 {
+    if ((s.flags & L.B_INTEGER) != 0) { ret (right_words.values[i]:~i32)::f32; }
+    ret right.values[i];
+}
+
+fun load_y(i: u32) f32 {
+    if ((s.flags & L.Y_INTEGER) != 0) { ret (output_words.values[i]:~i32)::f32; }
+    ret output.values[i];
+}
+
+fun store(i: u32, value: f32) {
+    var out: f32 = s.alpha * value;
+    if (s.beta != 0.0) { out = out + s.beta * load_y(i); }
+
+    if ((s.flags & L.Y_INTEGER) != 0) { output_words.values[i] = out::i32:~u32; }
+    or                                { output.values[i] = out; }
+}
+
+fun place(index: u32) Place {
+    var r:  u32 = index;
+    val i3: u32 = r % s.d3;
+    r = r / s.d3;
+    val i2: u32 = r % s.d2;
+    r = r / s.d2;
+    val i1: u32 = r % s.d1;
+    val i0: u32 = r / s.d1;
+
+    ret Place{
+        a: s.a + i0 * s.a0 + i1 * s.a1 + i2 * s.a2 + i3 * s.a3,
+        b: s.b + i0 * s.b0 + i1 * s.b1 + i2 * s.b2 + i3 * s.b3,
+        y: s.y + i0 * s.y0 + i1 * s.y1 + i2 * s.y2 + i3 * s.y3
+    };
+}
+
+fun larger(value: f32, x: f32) f32 {
+    if (x > value || x != x) { ret x; }
+    ret value;
+}
+
+# fold inner elements first to last with the given stride into value
+fun fold(value: f32, p: Place, first: u32, last: u32, stride: u32) f32 {
+    var out: f32 = value;
+    var k:   u32 = first;
+    for (k < last) {
+        val x: f32 = load_a(p.a + k * s.astep);
+        if (s.op == L.PRODUCT) { out = out + x * load_b(p.b + k * s.bstep); }
+        or (s.op == L.SUM)     { out = out + x; }
+        or                     { out = larger(out, x); }
+        k = k + stride;
     }
-    ret result;
+    ret out;
+}
+
+fun empty() f32 {
+    if (s.op == L.MAXIMUM) { ret NEG_INFINITY:~f32; }
+    ret 0.0;
 }
 
 fun sigmoid(x: f32) f32 {
@@ -81,40 +123,132 @@ fun sigmoid(x: f32) f32 {
     ret z / (1.0 + z);
 }
 
-fun pointwise(row: u32, col: u32) f32 {
-    val x: f32 = left.values[s.a + row * s.ar + col * s.ac];
-    if (s.op == L.RELU) {
-        if (x < 0.0) { ret 0.0; }
-        ret x;
-    }
+fun pointwise(p: Place) f32 {
+    if (s.op == L.FILL) { ret 1.0; }
 
-    if (s.op == L.COPY)    { ret x; }
+    val x: f32 = load_a(p.a);
+    if (s.op == L.COPY) { ret x; }
+    if (s.op == L.RELU) {
+        if (x > 0.0) { ret x; }
+        ret 0.0;
+    }
+    if (s.op == L.STEP) {
+        if (x > 0.0) { ret 1.0; }
+        ret 0.0;
+    }
     if (s.op == L.EXP)     { ret math.exp(x); }
     if (s.op == L.LOG)     { ret math.log(x); }
     if (s.op == L.SQRT)    { ret math.sqrt(x); }
     if (s.op == L.SIGMOID) { ret sigmoid(x); }
     if (s.op == L.TANH)    { ret 2.0 * sigmoid(2.0 * x) - 1.0; }
 
-    val y: f32 = right.values[s.b + row * s.br + col * s.bc];
+    val y: f32 = load_b(p.b);
     if (s.op == L.ADD) { ret x + y; }
     if (s.op == L.SUB) { ret x - y; }
     if (s.op == L.MUL) { ret x * y; }
     ret x / y;
 }
 
+# plan layout: destination rows, then segment starts, then source rows
+fun scatter(segment: u32, column: u32) {
+    val starts: u32 = s.b + s.d2;
+    val order:  u32 = starts + s.d2 + 1;
+    val last:   u32 = right_words.values[starts + segment + 1];
+
+    var sum: f32 = 0.0;
+    var m:   u32 = right_words.values[starts + segment];
+    for (m < last) {
+        sum = sum + load_a(s.a + right_words.values[order + m] * s.astep + column * s.a3);
+        m   = m + 1;
+    }
+    store(s.y + right_words.values[s.b + segment] * s.ystep + column * s.y3, sum);
+}
+
+fun element() {
+    val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
+    if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
+
+    if (s.op == L.SCATTER) {
+        scatter((index / s.d3) % s.d2, index % s.d3);
+        ret;
+    }
+
+    val p: Place = place(index);
+    if (s.op == L.GATHER) {
+        store(p.y, load_a(p.a + right_words.values[p.b] * s.astep));
+    }
+    or (s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM) {
+        store(p.y, fold(empty(), p, 0, s.inner, 1));
+    }
+    or { store(p.y, pointwise(p)); }
+}
+
+# square output tile of one batch, staging both operands through workgroup memory
+fun tiled() {
+    val x:    u32 = local[0];
+    val y:    u32 = local[1];
+    val slot: u32 = y * L.TILE + x;
+    val row:  u32 = group[1] * L.TILE + y;
+    val col:  u32 = group[0] * L.TILE + x;
+    val i0:   u32 = group[2] / s.d1;
+    val i1:   u32 = group[2] % s.d1;
+    val a:    u32 = s.a + i0 * s.a0 + i1 * s.a1 + row * s.a2;
+    val b:    u32 = s.b + i0 * s.b0 + i1 * s.b1 + col * s.b3;
+
+    var sum: f32 = 0.0;
+    var k:   u32 = 0;
+    for (k < s.inner) {
+        # every invocation reaches both barriers, including those outside the output
+        tile_a[slot] = 0.0;
+        tile_b[slot] = 0.0;
+        if (row < s.d2 && k + x < s.inner) { tile_a[slot] = load_a(a + (k + x) * s.astep); }
+        if (col < s.d3 && k + y < s.inner) { tile_b[slot] = load_b(b + (k + y) * s.bstep); }
+        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+        var i: u32 = 0;
+        for (i < L.TILE) {
+            sum = sum + tile_a[y * L.TILE + i] * tile_b[i * L.TILE + x];
+            i   = i + 1;
+        }
+        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        k = k + L.TILE;
+    }
+
+    if (row < s.d2 && col < s.d3) { store(s.y + i0 * s.y0 + i1 * s.y1 + row * s.y2 + col * s.y3, sum); }
+}
+
+# one inner chunk of one output, reduced across the workgroup by a shared tree
+fun grouped() {
+    val g: u32 = group[1] * groups[0] + group[0];
+    if (g >= s.d0 * s.d1 * s.d2 * s.d3 * s.chunks) { ret; }
+
+    val chunk: u32   = g % s.chunks;
+    val p:     Place = place(g / s.chunks);
+    val first: u32   = chunk * s.chunk;
+    var last:  u32   = first + s.chunk;
+    if (last > s.inner) { last = s.inner; }
+
+    tile_a[lane] = fold(empty(), p, first + lane, last, L.GROUP);
+    barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+
+    var width: u32 = L.GROUP / 2;
+    for (width > 0) {
+        if (lane < width) {
+            val other: f32 = tile_a[lane + width];
+            if (s.op == L.MAXIMUM) { tile_a[lane] = larger(tile_a[lane], other); }
+            or                     { tile_a[lane] = tile_a[lane] + other; }
+        }
+        barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        width = width / 2;
+    }
+
+    if (lane == 0) { store(p.y + chunk * s.ystep, tile_a[0]); }
+}
+
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun main() {
-    val col:    u32 = id[0];
-    val row:    u32 = id[1];
-    val inside: u1  = row < s.rows && col < s.cols;
-
-    var value: f32;
-    if (s.op == L.PRODUCT) { value = product(row, col); }
-    or (inside) {
-        if (s.op == L.SUM || s.op == L.MAXIMUM) { value = reduce(row); }
-        or                                      { value = pointwise(row, col); }
-    }
-
-    if (inside) { output.values[s.y + row * s.cols + col] = value; }
+    if (s.mode == L.TILED)   { tiled(); }
+    or (s.mode == L.GROUPED) { grouped(); }
+    or                       { element(); }
 }

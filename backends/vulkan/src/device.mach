@@ -11,11 +11,24 @@ use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
 
-val INVALID:     u32 = 0xffffffff;
-val API_VERSION: u32 = (1u32 << 22) | (1u32 << 12);
-val BINDINGS:    u32 = 3;
-val IN_FLIGHT:   u32 = 32;
-val HOST_MEMORY: u32 = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
+val INVALID:     u32   = 0xffffffff;
+val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
+val BINDINGS:    u32   = 3;
+val FRAMES:      u32   = 3;
+val SETS:        u32   = 256;
+val STAGING:     usize = 4194304;
+val FOREVER:     u64   = 0xffffffffffffffff;
+val WORD:        usize = 4;
+val HOST_MEMORY: u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
+val LOCAL:       u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
+
+# reductions and products at least this long reduce across a workgroup
+val GROUP_INNER: usize = 64;
+# products with fewer outputs than this and long contractions reduce across workgroups
+val FEW_OUTPUTS: usize = 1024;
+# inner elements one workgroup folds before the work splits into chunks
+val CHUNK: usize = 4096;
 
 #[embed("{artifact.compute.out}")]
 val SHADER: [_]u8;
@@ -26,24 +39,47 @@ rec Allocation {
     mapped: ptr;
 }
 
-rec Device {
-    allocator:   A.Allocator;
-    instance:    vk.Instance;
-    api:         vk.InstanceDispatch;
-    physical:    vk.PhysicalDevice;
-    device:      vk.Device;
-    commands:    vk.DeviceDispatch;
-    queue:       vk.Queue;
-    limits:      vk.PhysicalDeviceLimits;
-    memory:      vk.PhysicalDeviceMemoryProperties;
-    set_layout:  vk.DescriptorSetLayout;
-    layout:      vk.PipelineLayout;
-    pipeline:    vk.Pipeline;
-    descriptors: vk.DescriptorPool;
-    sets:        [IN_FLIGHT]vk.DescriptorSet;
+# one command buffer recorded while earlier ones execute, with its own descriptors and staging range
+# ---
+# pool:        command memory reset when the frame is reused
+# cmd:         primary command buffer
+# descriptors: descriptor sets for this frame's dispatches
+# fence:       signalled when the frame's submission completes
+# sets:        descriptor sets allocated while recording
+# staged:      bytes of the frame's staging range in use
+# recording:   commands are being recorded
+# pending:     submitted and not yet waited on
+rec Frame {
     pool:        vk.CommandPool;
-    buffers:     [IN_FLIGHT]vk.CommandBuffer;
-    submitted:   u32;
+    cmd:         vk.CommandBuffer;
+    descriptors: vk.DescriptorPool;
+    fence:       vk.Fence;
+    sets:        u32;
+    staged:      usize;
+    recording:   u1;
+    pending:     u1;
+}
+
+rec Device {
+    allocator:  A.Allocator;
+    instance:   vk.Instance;
+    api:        vk.InstanceDispatch;
+    physical:   vk.PhysicalDevice;
+    device:     vk.Device;
+    commands:   vk.DeviceDispatch;
+    queue:      vk.Queue;
+    family:     u32;
+    shared:     u1;
+    limits:     vk.PhysicalDeviceLimits;
+    memory:     vk.PhysicalDeviceMemoryProperties;
+    set_layout: vk.DescriptorSetLayout;
+    layout:     vk.PipelineLayout;
+    pipeline:   vk.Pipeline;
+    frames:     [FRAMES]Frame;
+    current:    u32;
+    staging:    Allocation;
+    scratch:    Allocation;
+    capacity:   usize;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -91,6 +127,7 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     d.api.vkGetPhysicalDeviceProperties(d.physical, ?properties);
     if (properties.apiVersion < API_VERSION) { ret 0; }
     d.limits = properties.limits;
+    d.shared = properties.deviceType == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || properties.deviceType == vk.PHYSICAL_DEVICE_TYPE_CPU;
     d.api.vkGetPhysicalDeviceMemoryProperties(d.physical, ?d.memory);
 
     d.api.vkGetPhysicalDeviceQueueFamilyProperties(d.physical, ?count, nil);
@@ -119,17 +156,8 @@ fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: usize) u1 {
     if (d.api.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS)         { ret 0; }
     if (vk.load_device_into(?d.commands, gdpa, d.device) <= 0 || !complete(?d.commands)) { ret 0; }
     d.commands.vkGetDeviceQueue(d.device, family, 0, ?d.queue);
-
-    var pool: vk.CommandPoolCreateInfo = vk.CommandPoolCreateInfo{
-        sType: vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, queueFamilyIndex: family
-    };
-    if (d.commands.vkCreateCommandPool(d.device, ?pool, nil, ?d.pool) != vk.SUCCESS) { ret 0; }
-
-    var command: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo{
-        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool: d.pool,
-        level: vk.COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: IN_FLIGHT
-    };
-    ret d.commands.vkAllocateCommandBuffers(d.device, ?command, ?d.buffers[0]) == vk.SUCCESS;
+    d.family = family;
+    ret 1;
 }
 
 fun setup(d: *Device) u1 {
@@ -167,32 +195,53 @@ fun setup(d: *Device) u1 {
     };
     if (d.commands.vkCreateComputePipelines(d.device, nil, 1, ?pipeline, nil, ?d.pipeline) != vk.SUCCESS) { ret 0; }
 
-    var size: vk.DescriptorPoolSize       = vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: BINDINGS * IN_FLIGHT};
-    var pool: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
-        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: IN_FLIGHT, poolSizeCount: 1, pPoolSizes: ?size
-    };
-    if (d.commands.vkCreateDescriptorPool(d.device, ?pool, nil, ?d.descriptors) != vk.SUCCESS) { ret 0; }
-
-    var layouts: [IN_FLIGHT]vk.DescriptorSetLayout;
     i = 0;
-    for (i < IN_FLIGHT) {
-        layouts[i] = d.set_layout;
-        i          = i + 1;
+    for (i < FRAMES) {
+        if (!frame(d, ?d.frames[i])) { ret 0; }
+        i = i + 1;
     }
-    var sets: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
-        sType:              vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: d.descriptors,
-        descriptorSetCount: IN_FLIGHT, pSetLayouts: ?layouts[0]
+    ret create(d, ?d.staging, STAGING * FRAMES::usize, vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+}
+
+fun frame(d: *Device, f: *Frame) u1 {
+    var pool: vk.CommandPoolCreateInfo = vk.CommandPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, queueFamilyIndex: d.family
     };
-    ret d.commands.vkAllocateDescriptorSets(d.device, ?sets, ?d.sets[0]) == vk.SUCCESS;
+    if (d.commands.vkCreateCommandPool(d.device, ?pool, nil, ?f.pool) != vk.SUCCESS) { ret 0; }
+
+    var command: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool: f.pool,
+        level: vk.COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1
+    };
+    if (d.commands.vkAllocateCommandBuffers(d.device, ?command, ?f.cmd) != vk.SUCCESS) { ret 0; }
+
+    var size:        vk.DescriptorPoolSize       = vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: BINDINGS * SETS};
+    var descriptors: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: SETS, poolSizeCount: 1, pPoolSizes: ?size
+    };
+    if (d.commands.vkCreateDescriptorPool(d.device, ?descriptors, nil, ?f.descriptors) != vk.SUCCESS) { ret 0; }
+
+    var fence: vk.FenceCreateInfo = vk.FenceCreateInfo{sType: vk.STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    ret d.commands.vkCreateFence(d.device, ?fence, nil, ?f.fence) == vk.SUCCESS;
 }
 
 fun destroy(d: *Device) {
     if (d.device != nil && d.commands.vkDestroyDevice != nil) {
-        if (d.pool != nil)        { d.commands.vkDestroyCommandPool(d.device, d.pool, nil); }
-        if (d.descriptors != nil) { d.commands.vkDestroyDescriptorPool(d.device, d.descriptors, nil); }
-        if (d.pipeline != nil)    { d.commands.vkDestroyPipeline(d.device, d.pipeline, nil); }
-        if (d.layout != nil)      { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
-        if (d.set_layout != nil)  { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
+        d.commands.vkDeviceWaitIdle(d.device);
+        free(d, ?d.staging);
+        free(d, ?d.scratch);
+
+        var i: u32 = 0;
+        for (i < FRAMES) {
+            val f: *Frame = ?d.frames[i];
+            if (f.pool != nil)        { d.commands.vkDestroyCommandPool(d.device, f.pool, nil); }
+            if (f.descriptors != nil) { d.commands.vkDestroyDescriptorPool(d.device, f.descriptors, nil); }
+            if (f.fence != nil)       { d.commands.vkDestroyFence(d.device, f.fence, nil); }
+            i = i + 1;
+        }
+        if (d.pipeline != nil)   { d.commands.vkDestroyPipeline(d.device, d.pipeline, nil); }
+        if (d.layout != nil)     { d.commands.vkDestroyPipelineLayout(d.device, d.layout, nil); }
+        if (d.set_layout != nil) { d.commands.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil); }
         d.commands.vkDestroyDevice(d.device, nil);
     }
     if (d.instance != nil && d.api.vkDestroyInstance != nil) { d.api.vkDestroyInstance(d.instance, nil); }
@@ -222,172 +271,400 @@ fun open(context: ptr, index: usize, device: *B.Device) u1 {
     }
 
     @device = B.Device{context: d, supports: supports, allocate: allocate, release: release,
-        transfer: transfer, dispatch: submit, synchronize: sync, close: close};
+        transfer: transfer, dispatch: dispatch, synchronize: sync, close: close};
     ret 1;
 }
 
 # expose the Vulkan adapters accessible through the supplied loader
 # ---
 # loader: pointer to the platform vkGetInstanceProcAddr function value, valid through open
-# ret:    driver producing independently owned binary32 compute devices
+# ret:    driver producing independently owned binary32 and int32 compute devices
 pub fun driver(loader: *vk.GetInstanceProcAddr) B.Driver {
     ret B.Driver{context: loader, enumerate: enumerate, open: open};
 }
 
-fun release(context: ptr, buffer: *B.Buffer) {
-    val d: *Device     = context;
-    val w: *Allocation = buffer.handle;
-    if (w.mapped != nil) { d.commands.vkUnmapMemory(d.device, w.memory); }
-    if (w.buffer != nil) { d.commands.vkDestroyBuffer(d.device, w.buffer, nil); }
-    if (w.memory != nil) { d.commands.vkFreeMemory(d.device, w.memory, nil); }
-}
-
-fun allocate(context: ptr, arena: *A.Allocator, buffer: *B.Buffer) u1 {
-    val d: *Device = context;
-    if (!sel buffer.dtype.single || buffer.bytes > d.limits.maxStorageBufferRange::usize) { ret 0; }
-    val state: res[*Allocation, A.Error] = A.zallocate[Allocation](arena, 1);
-    if (sel state.err) { ret 0; }
-    buffer.handle = state.ok;
-
-    if (!create_buffer(d, state.ok, buffer.bytes)) {
-        release(d, buffer);
-        ret 0;
+# first memory type allowed by bits that has every wanted property
+fun kind(d: *Device, bits: u32, want: u32) u32 {
+    var i: u32 = 0;
+    for (i < d.memory.memoryTypeCount) {
+        if ((bits & (1u32 << i)) != 0 && (d.memory.memoryTypes[i].propertyFlags & want) == want) { ret i; }
+        i = i + 1;
     }
-    buffer.mapped = state.ok.mapped;
-    memory.zero[u8](buffer.mapped, buffer.bytes);
-    ret 1;
+    ret INVALID;
 }
 
-fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
-    val data: *u8 = buffer.mapped;
-    if (upload) { memory.raw_copy(?data[offset], host, size); }
-    or          { memory.raw_copy(host, ?data[offset], size); }
-    ret 1;
-}
+# create a buffer in host memory when host is set, otherwise in the fastest memory the device can compute on
+fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
+    var size: usize = bytes;
+    if (size < WORD) { size = WORD; }
 
-fun create_buffer(d: *Device, w: *Allocation, bytes: usize) u1 {
-    var create: vk.BufferCreateInfo = vk.BufferCreateInfo{
-        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: bytes,
-        usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, sharingMode: vk.SHARING_MODE_EXCLUSIVE
+    var info: vk.BufferCreateInfo = vk.BufferCreateInfo{
+        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: size, usage: usage, sharingMode: vk.SHARING_MODE_EXCLUSIVE
     };
-    if (d.commands.vkCreateBuffer(d.device, ?create, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
+    if (d.commands.vkCreateBuffer(d.device, ?info, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
 
     var requirements: vk.MemoryRequirements;
     d.commands.vkGetBufferMemoryRequirements(d.device, w.buffer, ?requirements);
 
-    var i: u32 = 0;
-    for (i < d.memory.memoryTypeCount) {
-        if ((requirements.memoryTypeBits & (1u32 << i)) != 0 &&
-            (d.memory.memoryTypes[i].propertyFlags & HOST_MEMORY) == HOST_MEMORY) { brk; }
-        i = i + 1;
-    }
-    if (i == d.memory.memoryTypeCount) { ret 0; }
+    # devices sharing host memory map their storage directly
+    val bits: u32 = requirements.memoryTypeBits;
+    var type: u32 = INVALID;
+    if (host)            { type = kind(d, bits, HOST_MEMORY); }
+    or (d.shared)        { type = kind(d, bits, LOCAL | HOST_MEMORY); }
+    if (type == INVALID) { type = kind(d, bits, LOCAL); }
+    if (type == INVALID) { type = kind(d, bits, HOST_MEMORY); }
+    if (type == INVALID) { ret 0; }
 
     var alloc: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
-        sType: vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize: requirements.size, memoryTypeIndex: i
+        sType: vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize: requirements.size, memoryTypeIndex: type
     };
-    if (d.commands.vkAllocateMemory(d.device, ?alloc, nil, ?w.memory) != vk.SUCCESS)      { ret 0; }
-    if (d.commands.vkBindBufferMemory(d.device, w.buffer, w.memory, 0) != vk.SUCCESS)     { ret 0; }
-    if (d.commands.vkMapMemory(d.device, w.memory, 0, bytes, 0, ?w.mapped) != vk.SUCCESS) { ret 0; }
+    if (d.commands.vkAllocateMemory(d.device, ?alloc, nil, ?w.memory) != vk.SUCCESS)  { ret 0; }
+    if (d.commands.vkBindBufferMemory(d.device, w.buffer, w.memory, 0) != vk.SUCCESS) { ret 0; }
+    if ((d.memory.memoryTypes[type].propertyFlags & HOST_MEMORY) != HOST_MEMORY)      { ret 1; }
+    ret d.commands.vkMapMemory(d.device, w.memory, 0, vk.WHOLE_SIZE, 0, ?w.mapped) == vk.SUCCESS;
+}
 
+fun free(d: *Device, w: *Allocation) {
+    if (w.mapped != nil) { d.commands.vkUnmapMemory(d.device, w.memory); }
+    if (w.buffer != nil) { d.commands.vkDestroyBuffer(d.device, w.buffer, nil); }
+    if (w.memory != nil) { d.commands.vkFreeMemory(d.device, w.memory, nil); }
+    @w = Allocation{};
+}
+
+fun release(context: ptr, buffer: *B.Buffer) {
+    val d: *Device = context;
+    settle(d);
+    free(d, buffer.handle);
+}
+
+fun allocate(context: ptr, arena: *A.Allocator, buffer: *B.Buffer) u1 {
+    val d: *Device = context;
+    if (!sel buffer.dtype.single && !sel buffer.dtype.int32)  { ret 0; }
+    if (buffer.bytes > d.limits.maxStorageBufferRange::usize) { ret 0; }
+
+    val state: res[*Allocation, A.Error] = A.zallocate[Allocation](arena, 1);
+    if (sel state.err) { ret 0; }
+    val w: *Allocation = state.ok;
+    buffer.handle = w;
+
+    if (!create(d, w, buffer.bytes, USAGE, 0)) {
+        free(d, w);
+        ret 0;
+    }
+    buffer.mapped = w.mapped;
+    if (w.mapped != nil) {
+        memory.zero[u8](w.mapped, buffer.bytes);
+        ret 1;
+    }
+
+    # zero device memory in stream, ahead of any command that can name the buffer
+    if (!begin(d)) { ret 0; }
+    val f: *Frame = ?d.frames[d.current];
+    d.commands.vkCmdFillBuffer(f.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
+    hazard(d, f.cmd);
+    ret 1;
+}
+
+# make every earlier transfer and shader write visible to every later command and host read
+fun hazard(d: *Device, cmd: vk.CommandBuffer) {
+    val stages: u32              = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
+    var b:      vk.MemoryBarrier = vk.MemoryBarrier{
+        sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER,
+        srcAccessMask: vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
+        dstAccessMask: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT |
+            vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_HOST_READ_BIT
+    };
+    d.commands.vkCmdPipelineBarrier(cmd, stages, stages | vk.PIPELINE_STAGE_HOST_BIT, 0, 1, ?b, 0, nil, 0, nil);
+}
+
+# start recording into the current frame, first waiting for its previous submission
+fun begin(d: *Device) u1 {
+    val f: *Frame = ?d.frames[d.current];
+    if (f.recording)              { ret 1; }
+    if (f.pending && !wait(d, f)) { ret 0; }
+
+    if (d.commands.vkResetCommandPool(d.device, f.pool, 0) != vk.SUCCESS)           { ret 0; }
+    if (d.commands.vkResetDescriptorPool(d.device, f.descriptors, 0) != vk.SUCCESS) { ret 0; }
+
+    var info: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    if (d.commands.vkBeginCommandBuffer(f.cmd, ?info) != vk.SUCCESS) { ret 0; }
+
+    f.recording = 1;
+    f.sets      = 0;
+    f.staged    = 0;
+    ret 1;
+}
+
+fun wait(d: *Device, f: *Frame) u1 {
+    if (d.commands.vkWaitForFences(d.device, 1, ?f.fence, 1, FOREVER) != vk.SUCCESS) { ret 0; }
+    if (d.commands.vkResetFences(d.device, 1, ?f.fence) != vk.SUCCESS)               { ret 0; }
+    f.pending = 0;
+    ret 1;
+}
+
+# submit the current frame, if any commands were recorded, and move to the next
+fun flush(d: *Device) u1 {
+    val f: *Frame = ?d.frames[d.current];
+    if (!f.recording) { ret 1; }
+
+    f.recording = 0;
+    if (d.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
+
+    var info: vk.SubmitInfo = vk.SubmitInfo{sType: vk.STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount: 1, pCommandBuffers: ?f.cmd};
+    if (d.commands.vkQueueSubmit(d.queue, 1, ?info, f.fence) != vk.SUCCESS) { ret 0; }
+    f.pending = 1;
+    d.current = (d.current + 1) % FRAMES;
+    ret 1;
+}
+
+# submit recorded work and wait until the queue has finished all of it
+fun settle(d: *Device) u1 {
+    if (!flush(d)) { ret 0; }
+
+    var i: u32 = 0;
+    for (i < FRAMES) {
+        val f: *Frame = ?d.frames[i];
+        if (f.pending && !wait(d, f)) { ret 0; }
+        i = i + 1;
+    }
     ret 1;
 }
 
 fun sync(context: ptr) u1 {
-    val d: *Device = context;
-    if (d.submitted == 0)                                                 { ret 1; }
-    if (d.commands.vkQueueWaitIdle(d.queue) != vk.SUCCESS)                { ret 0; }
-    if (d.commands.vkResetCommandPool(d.device, d.pool, 0) != vk.SUCCESS) { ret 0; }
-    d.submitted = 0;
+    ret settle(context);
+}
+
+# reserve n bytes of the current frame's staging range, moving to a fresh frame when it is full
+fun stage(d: *Device, n: usize) usize {
+    if (!begin(d)) { ret INVALID::usize; }
+    if (d.frames[d.current].staged + n > STAGING) {
+        if (!flush(d) || !begin(d)) { ret INVALID::usize; }
+    }
+
+    val f:      *Frame = ?d.frames[d.current];
+    val offset: usize  = d.current::usize * STAGING + f.staged;
+    f.staged = f.staged + n;
+    ret offset;
+}
+
+fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val d:    *Device     = context;
+    val w:    *Allocation = buffer.handle;
+    val data: *u8         = host;
+    if (w.mapped != nil) {
+        if (!settle(d)) { ret 0; }
+
+        val mapped: *u8 = w.mapped;
+        if (upload) { memory.raw_copy(?mapped[offset], host, size); }
+        or          { memory.raw_copy(host, ?mapped[offset], size); }
+        ret 1;
+    }
+
+    val staging: *u8   = d.staging.mapped;
+    var done:    usize = 0;
+    for (done < size) {
+        var n: usize = size - done;
+        if (n > STAGING) { n = STAGING; }
+
+        val at: usize = stage(d, n);
+        if (at == INVALID::usize) { ret 0; }
+
+        val cmd: vk.CommandBuffer = d.frames[d.current].cmd;
+        if (upload) {
+            memory.raw_copy(?staging[at], ?data[done], n);
+            var region: vk.BufferCopy = vk.BufferCopy{srcOffset: at, dstOffset: offset + done, size: n};
+            d.commands.vkCmdCopyBuffer(cmd, d.staging.buffer, w.buffer, 1, ?region);
+            hazard(d, cmd);
+        }
+        or {
+            var region: vk.BufferCopy = vk.BufferCopy{srcOffset: offset + done, dstOffset: at, size: n};
+            d.commands.vkCmdCopyBuffer(cmd, w.buffer, d.staging.buffer, 1, ?region);
+            hazard(d, cmd);
+            if (!settle(d)) { ret 0; }
+            memory.raw_copy(?data[done], ?staging[at], n);
+        }
+        done = done + n;
+    }
     ret 1;
 }
 
 fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
-    ret sel dtype.single && opcode(op) != INVALID;
+    ret (sel dtype.single || sel dtype.int32) && opcode(op) != INVALID;
 }
 
 fun opcode(op: B.Operation) u32 {
-    if (sel op.product) { ret L.PRODUCT; }
+    if (sel op.fill)    { ret L.FILL; }
+    if (sel op.copy)    { ret L.COPY; }
     if (sel op.add)     { ret L.ADD; }
     if (sel op.sub)     { ret L.SUB; }
     if (sel op.mul)     { ret L.MUL; }
     if (sel op.div)     { ret L.DIV; }
     if (sel op.relu)    { ret L.RELU; }
-    if (sel op.copy)    { ret L.COPY; }
+    if (sel op.step)    { ret L.STEP; }
     if (sel op.sigmoid) { ret L.SIGMOID; }
     if (sel op.tanh)    { ret L.TANH; }
     if (sel op.exp)     { ret L.EXP; }
     if (sel op.log)     { ret L.LOG; }
     if (sel op.sqrt)    { ret L.SQRT; }
+    if (sel op.product) { ret L.PRODUCT; }
     if (sel op.sum)     { ret L.SUM; }
     if (sel op.maximum) { ret L.MAXIMUM; }
+    if (sel op.gather)  { ret L.GATHER; }
+    if (sel op.scatter) { ret L.SCATTER; }
     ret INVALID;
 }
 
-fun descriptor(b: *B.Buffer) vk.DescriptorBufferInfo {
-    val allocation: *Allocation = b.handle;
-    ret vk.DescriptorBufferInfo{buffer: allocation.buffer, range: b.bytes};
+fun integer(v: *B.View, bit: u32) u32 {
+    if (v.buffer != nil && sel v.buffer.dtype.int32) { ret bit; }
+    ret 0;
 }
 
-fun bind(d: *Device, set: vk.DescriptorSet, c: *B.Command) {
-    var info: [BINDINGS]vk.DescriptorBufferInfo;
-    info[0] = descriptor(c.a.buffer);
-    info[1] = info[0];
-    if (c.b.buffer != nil) { info[1] = descriptor(c.b.buffer); }
-    info[2] = descriptor(c.y.buffer);
+fun shape(c: *B.Command) L.Shape {
+    ret L.Shape{op: opcode(c.op), flags: integer(?c.a, L.A_INTEGER) | integer(?c.b, L.B_INTEGER) | integer(?c.y, L.Y_INTEGER),
+        inner:  c.inner::u32, d0: c.dims[0]::u32, d1: c.dims[1]::u32, d2: c.dims[2]::u32, d3: c.dims[3]::u32,
+        chunks: 1, alpha: c.alpha::f32, beta: c.beta::f32,
+        a:      c.a.offset::u32, a0: c.a.strides[0]::u32, a1: c.a.strides[1]::u32, a2: c.a.strides[2]::u32, a3: c.a.strides[3]::u32, astep: c.a.step::u32,
+        b:      c.b.offset::u32, b0: c.b.strides[0]::u32, b1: c.b.strides[1]::u32, b2: c.b.strides[2]::u32, b3: c.b.strides[3]::u32, bstep: c.b.step::u32,
+        y:      c.y.offset::u32, y0: c.y.strides[0]::u32, y1: c.y.strides[1]::u32, y2: c.y.strides[2]::u32, y3: c.y.strides[3]::u32, ystep: c.y.step::u32};
+}
 
-    var writes: [BINDINGS]vk.WriteDescriptorSet;
-    var i:      u32 = 0;
+fun info(w: *Allocation) vk.DescriptorBufferInfo {
+    ret vk.DescriptorBufferInfo{buffer: w.buffer, range: vk.WHOLE_SIZE};
+}
+
+# record one dispatch over a grid of workgroups
+fun record(d: *Device, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, x: u32, rows: u32, z: u32) u1 {
+    if (x > d.limits.maxComputeWorkGroupCount[0] || rows > d.limits.maxComputeWorkGroupCount[1] ||
+        z > d.limits.maxComputeWorkGroupCount[2]) { ret 0; }
+
+    if (!begin(d))                                                    { ret 0; }
+    if (d.frames[d.current].sets == SETS && (!flush(d) || !begin(d))) { ret 0; }
+    val f: *Frame = ?d.frames[d.current];
+
+    var set:   vk.DescriptorSet             = nil;
+    var alloc: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: f.descriptors, descriptorSetCount: 1, pSetLayouts: ?d.set_layout
+    };
+    if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?set) != vk.SUCCESS) { ret 0; }
+    f.sets = f.sets + 1;
+
+    var buffers: [BINDINGS]vk.DescriptorBufferInfo = [BINDINGS]vk.DescriptorBufferInfo{info(a), info(b), info(y)};
+    var writes:  [BINDINGS]vk.WriteDescriptorSet;
+    var i:       u32                               = 0;
     for (i < BINDINGS) {
-        writes[i] = vk.WriteDescriptorSet{sType: vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: set,
-            dstBinding:  i, descriptorCount: 1, descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            pBufferInfo: ?info[i]};
+        writes[i] = vk.WriteDescriptorSet{sType: vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: set, dstBinding: i,
+            descriptorCount: 1, descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: ?buffers[i]};
         i = i + 1;
     }
     d.commands.vkUpdateDescriptorSets(d.device, BINDINGS, ?writes[0], 0, nil);
+
+    d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
+    d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
+    d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
+    d.commands.vkCmdDispatch(f.cmd, x, rows, z);
+    hazard(d, f.cmd);
+    ret 1;
 }
 
-fun submit(context: ptr, c: *B.Command) u1 {
-    val d: *Device = context;
-    val x: u32     = (c.cols::u32 + L.TILE - 1) / L.TILE;
-    val y: u32     = (c.rows::u32 + L.TILE - 1) / L.TILE;
-    if (x > d.limits.maxComputeWorkGroupCount[0] || y > d.limits.maxComputeWorkGroupCount[1]) { ret 0; }
+# record a flat run of workgroups folded into two grid dimensions
+fun spread(d: *Device, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, total: usize) u1 {
+    val limit: usize = d.limits.maxComputeWorkGroupCount[0]::usize;
+    var x:     usize = total;
+    if (x > limit) { x = limit; }
+    ret record(d, s, a, b, y, x::u32, ((total + x - 1) / x)::u32, 1);
+}
 
-    # never overwrite descriptors or command buffers still in use by the queue
-    if (d.submitted == IN_FLIGHT && !sync(d)) { ret 0; }
-    val cmd: vk.CommandBuffer = d.buffers[d.submitted];
-    var set: vk.DescriptorSet = d.sets[d.submitted];
-    bind(d, set, c);
+fun ceil(n: usize, d: usize) usize {
+    ret (n + d - 1) / d;
+}
 
-    var shape: L.Shape = L.Shape{op: opcode(c.op), rows: c.rows::u32, cols: c.cols::u32, inner: c.inner::u32,
-        a: c.a.offset::u32, ar: c.a.row::u32, ac: c.a.col::u32,
-        b: c.b.offset::u32, br: c.b.row::u32, bc: c.b.col::u32, y: c.y.offset::u32};
+# reserve the device-owned scratch buffer for split reductions
+fun reserve(d: *Device, bytes: usize) u1 {
+    if (bytes <= d.capacity) { ret 1; }
+    if (!settle(d))          { ret 0; }
 
-    var begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo{
-        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-    };
-    if (d.commands.vkBeginCommandBuffer(cmd, ?begin) != vk.SUCCESS) { ret 0; }
-
-    d.commands.vkCmdBindPipeline(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
-    d.commands.vkCmdBindDescriptorSets(cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
-    d.commands.vkCmdPushConstants(cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), ?shape);
-    d.commands.vkCmdDispatch(cmd, x, y, 1);
-
-    # publish writes to subsequent shaders and to the next synchronized host read
-    var barrier: vk.MemoryBarrier = vk.MemoryBarrier{
-        sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER, srcAccessMask: vk.ACCESS_SHADER_WRITE_BIT,
-        dstAccessMask: vk.ACCESS_HOST_READ_BIT | vk.ACCESS_SHADER_READ_BIT
-    };
-    d.commands.vkCmdPipelineBarrier(cmd, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-        vk.PIPELINE_STAGE_HOST_BIT | vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, ?barrier, 0, nil, 0, nil);
-    if (d.commands.vkEndCommandBuffer(cmd) != vk.SUCCESS) { ret 0; }
-
-    var submit_info: vk.SubmitInfo = vk.SubmitInfo{
-        sType: vk.STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount: 1, pCommandBuffers: ?d.buffers[d.submitted]
-    };
-    if (d.commands.vkQueueSubmit(d.queue, 1, ?submit_info, nil) != vk.SUCCESS) { ret 0; }
-    d.submitted = d.submitted + 1;
+    free(d, ?d.scratch);
+    d.capacity = 0;
+    if (!create(d, ?d.scratch, bytes, USAGE, 0)) { ret 0; }
+    d.capacity = bytes;
     ret 1;
+}
+
+# reduce long inner axes in two passes: partial results per chunk into scratch, then across chunks
+fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, count: usize) u1 {
+    val chunks: usize = ceil(c.inner, CHUNK);
+    if (!reserve(d, count * chunks * WORD)) { ret 0; }
+
+    var first: L.Shape = @s;
+    first.mode   = L.GROUPED;
+    first.flags  = s.flags & (L.A_INTEGER | L.B_INTEGER);
+    first.chunk  = CHUNK::u32;
+    first.chunks = chunks::u32;
+    first.alpha  = 1.0;
+    first.beta   = 0.0;
+    first.y      = 0;
+    first.y3     = chunks::u32;
+    first.y2     = first.y3 * s.d3;
+    first.y1     = first.y2 * s.d2;
+    first.y0     = first.y1 * s.d1;
+    first.ystep  = 1;
+    if (!spread(d, ?first, a, b, ?d.scratch, count * chunks)) { ret 0; }
+
+    var second: L.Shape = @s;
+    if (s.op == L.PRODUCT) { second.op = L.SUM; }
+    second.flags = s.flags & L.Y_INTEGER;
+    second.inner = chunks::u32;
+    second.a     = 0;
+    second.a0    = first.y0;
+    second.a1    = first.y1;
+    second.a2    = first.y2;
+    second.a3    = first.y3;
+    second.astep = 1;
+    if (chunks < GROUP_INNER) {
+        second.mode = L.ELEMENT;
+        ret spread(d, ?second, ?d.scratch, ?d.scratch, y, ceil(count, L.GROUP::usize));
+    }
+    second.mode  = L.GROUPED;
+    second.chunk = chunks::u32;
+    ret spread(d, ?second, ?d.scratch, ?d.scratch, y, count);
+}
+
+fun dispatch(context: ptr, c: *B.Command) u1 {
+    val d:     *Device = context;
+    val count: usize   = B.count(c);
+    if (count > INVALID::usize) { ret 0; }
+
+    # unused inputs bind the output so every binding names a live buffer
+    val y: *Allocation = c.y.buffer.handle;
+    var a: *Allocation = y;
+    var b: *Allocation = y;
+    if (c.a.buffer != nil) { a = c.a.buffer.handle; }
+    if (c.b.buffer != nil) { b = c.b.buffer.handle; }
+
+    var s:     L.Shape = shape(c);
+    val inner: usize   = c.inner;
+    val folds: u1      = s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM;
+    val tiles: u1      = s.op == L.PRODUCT && c.a.strides[3] == 0 && c.b.strides[2] == 0 &&
+        c.dims[0] * c.dims[1] <= d.limits.maxComputeWorkGroupCount[2]::usize;
+
+    # long folds with few outputs, or reductions too long for one invocation, spread across workgroups
+    if (folds && inner >= GROUP_INNER && (s.op != L.PRODUCT || !tiles || count < FEW_OUTPUTS)) {
+        if (inner > CHUNK && count < FEW_OUTPUTS) { ret split(d, c, ?s, a, b, y, count); }
+
+        s.mode  = L.GROUPED;
+        s.chunk = s.inner;
+        ret spread(d, ?s, a, b, y, count);
+    }
+    if (tiles) {
+        s.mode = L.TILED;
+        ret record(d, ?s, a, b, y, ceil(c.dims[3], L.TILE::usize)::u32, ceil(c.dims[2], L.TILE::usize)::u32,
+            (c.dims[0] * c.dims[1])::u32);
+    }
+
+    s.mode = L.ELEMENT;
+    ret spread(d, ?s, a, b, y, ceil(count, L.GROUP::usize));
 }
 
 fun complete(c: *vk.DeviceDispatch) u1 {
@@ -400,7 +677,13 @@ fun complete(c: *vk.DeviceDispatch) u1 {
         c.vkDestroyShaderModule != nil &&
         c.vkCreateComputePipelines != nil &&
         c.vkCreateDescriptorPool != nil &&
+        c.vkResetDescriptorPool != nil &&
         c.vkAllocateDescriptorSets != nil &&
+        c.vkCreateFence != nil &&
+        c.vkWaitForFences != nil &&
+        c.vkResetFences != nil &&
+        c.vkDestroyFence != nil &&
+        c.vkDeviceWaitIdle != nil &&
         c.vkDestroyDevice != nil &&
         c.vkDestroyCommandPool != nil &&
         c.vkDestroyDescriptorPool != nil &&
@@ -415,7 +698,6 @@ fun complete(c: *vk.DeviceDispatch) u1 {
         c.vkAllocateMemory != nil &&
         c.vkBindBufferMemory != nil &&
         c.vkMapMemory != nil &&
-        c.vkQueueWaitIdle != nil &&
         c.vkResetCommandPool != nil &&
         c.vkUpdateDescriptorSets != nil &&
         c.vkBeginCommandBuffer != nil &&
@@ -424,6 +706,8 @@ fun complete(c: *vk.DeviceDispatch) u1 {
         c.vkCmdPushConstants != nil &&
         c.vkCmdDispatch != nil &&
         c.vkCmdPipelineBarrier != nil &&
+        c.vkCmdFillBuffer != nil &&
+        c.vkCmdCopyBuffer != nil &&
         c.vkEndCommandBuffer != nil &&
         c.vkQueueSubmit != nil;
 }
