@@ -1,29 +1,44 @@
 # persistent worker threads that share one job at a time with the thread that submits it
+#
+# a job is published as one word holding its generation and its unclaimed parts, and any thread takes a part by
+# decrementing that word. the submitter returns once every part has finished, so a worker that is asleep,
+# late or descheduled delays nothing: the threads that are running take its share
 
 use A: std.allocator;
+#[testing]
+use std.allocator.page;
 use std.sync.atomic;
-use std.sync.condition;
-use std.sync.condition.Condition;
-use std.sync.mutex;
-use std.sync.mutex.Mutex;
 use std.sync.thread;
+use std.system.os;
+#[testing]
+use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 
 # polls of a shared word before a waiting thread sleeps, so back-to-back jobs skip the wake-up
 val SPIN: usize = 4096;
 
+# low bits of the published word that count unclaimed parts, the bits a sleeping thread's wait compares
+val PART_MASK: i64 = 0xffffffff;
+
+# one generation in the published word, above the part count
+val GENERATION: i64 = 0x100000000;
+
+# generations before the count wraps, keeping the published word positive
+val GENERATION_MASK: i64 = 0x7fffffff00000000;
+
+# published word that tells every worker to exit, which no job produces
+val STOPPED: i64 = 0 - 1;
+
 # parts of one job, claimed in any order by any thread, so each part must write disjoint memory
 # ---
 # context: borrowed state for run
 # run:     evaluates one part by zero-based index on the thread of the given index, zero for the submitter
-# parts:   number of parts
-# next:    next unclaimed part
+# parts:   number of parts, below PART_MASK
 pub rec Job {
     context: ptr;
     run:     fun(ptr, usize, usize);
     parts:   usize;
-    next:    i64;
 }
 
 # what one worker thread starts with
@@ -35,33 +50,29 @@ rec Seat {
     index: usize;
 }
 
-# workers and the state they wait on. keep its address stable from start to stop
+# workers and the state they share. keep its address stable from start to stop
 # ---
-# alloc:      allocator holding threads and seats
-# threads:    one handle per worker
-# seats:      one start record per worker
-# capacity:   length of threads and seats
-# workers:    spawned threads, excluding the submitting thread
-# lock:       guards sleeping on wake and done
-# wake:       workers sleep here between jobs
-# done:       the submitter sleeps here until the job finishes
-# generation: number of jobs published, read by workers to notice a new one
-# pending:    workers yet to finish the current job
-# stopping:   nonzero once stop asks the workers to exit
-# job:        current job, valid while pending is nonzero
+# alloc:    allocator holding threads and seats
+# threads:  one handle per worker
+# seats:    one start record per worker
+# capacity: length of threads and seats
+# workers:  spawned threads, excluding the submitting thread
+# ticket:   generation and unclaimed parts of the current job, or STOPPED. idle workers sleep on it
+# pending:  parts of the current job yet to finish. the submitter sleeps on it
+# asleep:   workers sleeping on ticket
+# waiting:  nonzero while the submitter sleeps on pending
+# job:      current job, read only by a thread holding one of its parts
 pub rec Pool {
-    alloc:      A.Allocator;
-    threads:    *thread.Thread;
-    seats:      *Seat;
-    capacity:   usize;
-    workers:    usize;
-    lock:       Mutex;
-    wake:       Condition;
-    done:       Condition;
-    generation: i64;
-    pending:    i64;
-    stopping:   i64;
-    job:        *Job;
+    alloc:    A.Allocator;
+    threads:  *thread.Thread;
+    seats:    *Seat;
+    capacity: usize;
+    workers:  usize;
+    ticket:   i64;
+    pending:  i64;
+    asleep:   i64;
+    waiting:  i64;
+    job:      Job;
 }
 
 # starts one thread running an entry with its argument, as thread.spawn_with does
@@ -88,7 +99,7 @@ pub fun start(p: *Pool, a: *A.Allocator, workers: usize) u1 {
 # spawn:   starts each worker
 # ret:     one on success, zero with nothing running when allocation fails
 pub fun start_with(p: *Pool, a: *A.Allocator, workers: usize, spawn: Spawn) u1 {
-    @p = Pool{alloc: @a, lock: mutex.make(), wake: condition.make(), done: condition.make()};
+    @p = Pool{alloc: @a};
     if (workers == 0) { ret 1; }
 
     val threads: res[*thread.Thread, A.Error] = A.zallocate[thread.Thread](?p.alloc, workers);
@@ -115,10 +126,8 @@ pub fun start_with(p: *Pool, a: *A.Allocator, workers: usize, spawn: Spawn) u1 {
 # ---
 # p: started pool with no job running
 pub fun stop(p: *Pool) {
-    mutex.lock(?p.lock);
-    atomic.store(?p.stopping, 1);
-    condition.broadcast(?p.wake);
-    mutex.unlock(?p.lock);
+    atomic.store(?p.ticket, STOPPED);
+    rouse(p, p.workers);
 
     var i: usize = 0;
     for (i < p.workers) {
@@ -146,69 +155,211 @@ pub fun size(p: *Pool) usize {
 # run every part of a job across the workers and the calling thread, returning once all finish
 # ---
 # p:   started pool, used by one submitter at a time
-# job: parts to run with next at zero
+# job: parts to run
 pub fun execute(p: *Pool, job: *Job) {
     if (p.workers == 0 || job.parts < 2) {
-        perform(job, 0);
+        var part: usize = 0;
+        for (part < job.parts) {
+            job.run(job.context, part, 0);
+            part = part + 1;
+        }
         ret;
     }
 
-    mutex.lock(?p.lock);
-    p.job = job;
-    atomic.store(?p.pending, p.workers::i64);
-    atomic.store(?p.generation, atomic.load(?p.generation) + 1);
-    condition.broadcast(?p.wake);
-    mutex.unlock(?p.lock);
+    # the job and its count are in place before the word that lets a thread claim a part
+    p.job = @job;
+    atomic.store(?p.pending, job.parts::i64);
+    atomic.store(?p.ticket, ((atomic.load(?p.ticket) + GENERATION) & GENERATION_MASK) | job.parts::i64);
+    rouse(p, job.parts - 1);
 
-    perform(job, 0);
+    var part: usize;
+    for (claim(p, ?part)) { perform(p, part, 0); }
 
     var spins: usize = 0;
-    for (spins < SPIN && atomic.load(?p.pending) != 0) {
-        atomic.spin_hint();
-        spins = spins + 1;
+    for (atomic.load(?p.pending) != 0) {
+        if (spins < SPIN) {
+            atomic.spin_hint();
+            spins = spins + 1;
+            cnt;
+        }
+
+        # a worker that finishes the last part after this flag is set sees it and wakes the sleeper
+        atomic.store(?p.waiting, 1);
+        val left: i64 = atomic.load(?p.pending);
+        if (left != 0) { os.thread_wait(?p.pending, left); }
+        atomic.store(?p.waiting, 0);
     }
-    mutex.lock(?p.lock);
-    for (atomic.load(?p.pending) != 0) { condition.wait(?p.done, ?p.lock); }
-    mutex.unlock(?p.lock);
 }
 
-fun perform(job: *Job, index: usize) {
+# wake sleeping workers, at most as many as there are parts for them
+fun rouse(p: *Pool, parts: usize) {
+    var sleepers: i64 = atomic.load(?p.asleep);
+    if (sleepers > parts::i64) { sleepers = parts::i64; }
+
+    for (sleepers > 0) {
+        os.thread_wake(?p.ticket);
+        sleepers = sleepers - 1;
+    }
+}
+
+# take one unclaimed part of the published job
+fun claim(p: *Pool, part: *usize) u1 {
+    var seen: i64 = atomic.load(?p.ticket);
+    for (seen != STOPPED && (seen & PART_MASK) != 0) {
+        if (atomic.cas(?p.ticket, ?seen, seen - 1)) {
+            @part = ((seen & PART_MASK) - 1)::usize;
+            ret 1;
+        }
+    }
+    ret 0;
+}
+
+# run a claimed part, whose job stays published until the part is counted as finished
+fun perform(p: *Pool, part: usize, index: usize) {
+    p.job.run(p.job.context, part, index);
+    if (atomic.fetch_sub(?p.pending, 1) == 1 && atomic.load(?p.waiting) != 0) { os.thread_wake(?p.pending); }
+}
+
+# wait until a job has unclaimed parts, returning zero once the pool stops
+fun await(p: *Pool) u1 {
+    var spins: usize = 0;
     for {
-        val part: i64 = atomic.fetch_add(?job.next, 1);
-        if (part >= job.parts::i64) { brk; }
-        job.run(job.context, part::usize, index);
-    }
-}
+        val seen: i64 = atomic.load(?p.ticket);
+        if (seen == STOPPED)         { ret 0; }
+        if ((seen & PART_MASK) != 0) { ret 1; }
+        if (spins < SPIN) {
+            atomic.spin_hint();
+            spins = spins + 1;
+            cnt;
+        }
 
-# wait for a generation after seen, or for stop
-fun await(p: *Pool, seen: i64) i64 {
-    var spins: usize = 0;
-    for (spins < SPIN && atomic.load(?p.generation) == seen && atomic.load(?p.stopping) == 0) {
-        atomic.spin_hint();
-        spins = spins + 1;
+        # a job published after seen was read changes the word, so the wait returns at once
+        atomic.fetch_add(?p.asleep, 1);
+        os.thread_wait(?p.ticket, seen);
+        atomic.fetch_sub(?p.asleep, 1);
+        spins = 0;
     }
-    if (spins < SPIN) { ret atomic.load(?p.generation); }
-
-    mutex.lock(?p.lock);
-    for (atomic.load(?p.generation) == seen && atomic.load(?p.stopping) == 0) { condition.wait(?p.wake, ?p.lock); }
-    val generation: i64 = atomic.load(?p.generation);
-    mutex.unlock(?p.lock);
-    ret generation;
 }
 
 fun serve(arg: *u8) {
     val seat: *Seat = arg::*Seat;
     val p:    *Pool = seat.pool;
-    var seen: i64   = 0;
-    for {
-        seen = await(p, seen);
-        if (atomic.load(?p.stopping) != 0) { ret; }
+    for (await(p)) {
+        var part: usize;
+        for (claim(p, ?part)) { perform(p, part, seat.index); }
+    }
+}
 
-        perform(p.job, seat.index);
-        if (atomic.fetch_sub(?p.pending, 1) == 1) {
-            mutex.lock(?p.lock);
-            condition.signal(?p.done);
-            mutex.unlock(?p.lock);
+#[testing]
+val TEST_WORKERS: usize = 3;
+#[testing]
+val TEST_PARTS:   usize = 37;
+#[testing]
+val TEST_JOBS:    usize = 3000;
+
+# longer than the polls of a waiting thread take, so it is asleep afterwards
+#[testing]
+val TEST_PAUSE_NS: i64 = 50000000;
+
+# what the parts of a test job record
+# ---
+# runs:    times each part ran
+# stray:   parts given a thread index outside the pool
+# started: parts that have begun
+# others:  parts that ran on a worker
+#[testing]
+rec Tally {
+    runs:    [TEST_PARTS]i64;
+    stray:   i64;
+    started: i64;
+    others:  i64;
+}
+
+#[testing]
+fun tally(context: ptr, part: usize, index: usize) {
+    val t: *Tally = context;
+    atomic.fetch_add(?t.runs[part], 1);
+    if (index > TEST_WORKERS) { atomic.fetch_add(?t.stray, 1); }
+}
+
+# a part that cannot finish until two threads are inside the job, and that is slow on a worker
+#[testing]
+fun meet(context: ptr, part: usize, index: usize) {
+    val t: *Tally = context;
+    atomic.fetch_add(?t.started, 1);
+    for (atomic.load(?t.started) < 2) { atomic.spin_hint(); }
+
+    if (index != 0) {
+        os.sleep(TEST_PAUSE_NS);
+        atomic.fetch_add(?t.others, 1);
+    }
+    atomic.fetch_add(?t.runs[part], 1);
+}
+
+test execute__runs_every_part_once {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var p: Pool;
+    if (!start(?p, ?alloc, TEST_WORKERS) || size(?p) != TEST_WORKERS + 1) { ret 2; }
+    fin { stop(?p); }
+
+    # part counts below, at and above the thread count, back to back
+    var n: usize = 0;
+    for (n < TEST_JOBS) {
+        var t:   Tally = Tally{};
+        var job: Job   = Job{context: ?t, run: tally, parts: n % (TEST_PARTS + 1)};
+        execute(?p, ?job);
+
+        var i: usize = 0;
+        for (i < TEST_PARTS) {
+            if (i < job.parts && t.runs[i] != 1)  { ret 3; }
+            if (i >= job.parts && t.runs[i] != 0) { ret 4; }
+            i = i + 1;
         }
+        if (t.stray != 0) { ret 5; }
+        n = n + 1;
+    }
+}
+
+test execute__wakes_sleepers {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var p: Pool;
+    if (!start(?p, ?alloc, TEST_WORKERS) || size(?p) != TEST_WORKERS + 1) { ret 2; }
+
+    # the workers are asleep when the job arrives, and the submitter is asleep when a worker finishes it
+    os.sleep(TEST_PAUSE_NS);
+    var t:   Tally = Tally{};
+    var job: Job   = Job{context: ?t, run: meet, parts: 2};
+    execute(?p, ?job);
+    if (t.runs[0] != 1 || t.runs[1] != 1 || t.others == 0) { ret 3; }
+
+    # stopping wakes workers that have gone back to sleep
+    os.sleep(TEST_PAUSE_NS);
+    stop(?p);
+    if (size(?p) != 1) { ret 4; }
+}
+
+test execute__runs_alone_without_workers {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var p: Pool;
+    if (!start(?p, ?alloc, 0) || size(?p) != 1) { ret 2; }
+    fin { stop(?p); }
+
+    var t:   Tally = Tally{};
+    var job: Job   = Job{context: ?t, run: tally, parts: TEST_PARTS};
+    execute(?p, ?job);
+
+    var i: usize = 0;
+    for (i < TEST_PARTS) {
+        if (t.runs[i] != 1) { ret 3; }
+        i = i + 1;
     }
 }
