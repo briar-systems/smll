@@ -108,6 +108,7 @@ pub tag Operation: u8 {
     entropy;
     entropy_grad;
     windows;
+    adaptive;
 }
 ```
 
@@ -149,6 +150,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `entropy` |  | sparse negative log likelihood from logits |
 | `entropy_grad` |  | softmax minus the target indicator |
 | `windows` |  | ordered copies for each filter tap, independent across channels and images |
+| `adaptive` |  | a / (sqrt(b) + epsilon), with the usual output blend |
 
 ### Buffer
 
@@ -258,7 +260,7 @@ row for entropy. entropy emits one scalar per row, the other row operations emit
 | `y` | `View` | output, addressing each element at most once |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
 | `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
-| `epsilon` | `f64` | stabilizer inside the square root for normalization |
+| `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |

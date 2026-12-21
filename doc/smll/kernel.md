@@ -12,6 +12,7 @@ Uses types from [`smll.backend`](backend.md).
 | :--- | :--- |
 | [`fill`](#fill) | write alpha into every element of a view |
 | [`pointwise`](#pointwise) | y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y |
+| [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
@@ -54,6 +55,24 @@ y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y
 | `beta` | previous output scale, zero to overwrite |
 | `unary` | scalar map for unary host callbacks, otherwise nil |
 | `binary` | scalar zip for binary host callbacks, otherwise nil |
+| **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### adaptive
+
+```mach
+pub fun adaptive(y: *Tensor, a: *Tensor, b: *Tensor, epsilon: f64, alpha: f64, beta: f64) u1
+```
+
+blend an adaptive optimizer direction into a weight or velocity
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination |
+| `a` | gradient or first moment |
+| `b` | running second moment |
+| `epsilon` | stabilizer added after the square root |
+| `alpha` | signed step multiplier |
+| `beta` | previous value multiplier including decay or momentum |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
 
 ### reduce

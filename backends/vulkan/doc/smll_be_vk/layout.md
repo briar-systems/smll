@@ -58,6 +58,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `LAYER` | `u32` | `28` | centered layer normalization with gain |
 | `ENTROPY` | `u32` | `29` | sparse negative log likelihood from logits |
 | `ENTROPY_GRAD` | `u32` | `30` | softmax minus the target indicator |
+| `ADAPTIVE` | `u32` | `31` | normalized optimizer direction |
 | `ROW` | `u32` | `3` | one workgroup per dense row |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |

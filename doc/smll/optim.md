@@ -214,7 +214,6 @@ pub rec Optimizer {
     first:    *State;
     flag:     *Tensor;
     zero:     *Tensor;
-    offset:   *Tensor;
     peak:     *Tensor;
     norm:     *Tensor;
     limit:    *Tensor;
@@ -238,7 +237,6 @@ optimizer state tied to a fixed parameter registry
 | `first` | `*State` | head of the state list |
 | `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
-| `offset` | `*Tensor` | scalar holding the step's stabilizer |
 | `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger |
 | `norm` | `*Tensor` | norm in units of peak |
 | `limit` | `*Tensor` | scalar holding the clip limit |
