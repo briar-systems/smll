@@ -18,6 +18,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`rowwise`](#rowwise) | whether an operation consumes complete dense rows of width inner |
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`size`](#size) | bytes per element of a representation |
@@ -98,6 +99,10 @@ pub tag Operation: u8 {
     gelu_grad;
     erf_grad;
     gelu_erf_grad;
+    rms;
+    layer;
+    entropy;
+    entropy_grad;
 }
 ```
 
@@ -134,6 +139,10 @@ operations understood by the device dispatcher. a and b address elements at each
 | `gelu_grad` |  | incoming gradient times the slope of gelu at the first operand |
 | `erf_grad` |  | incoming gradient times the slope of erf at the first operand |
 | `gelu_erf_grad` |  | incoming gradient times the slope of gelu_erf at the first operand |
+| `rms` |  | root mean square normalization with gain |
+| `layer` |  | centered layer normalization with gain |
+| `entropy` |  | sparse negative log likelihood from logits |
+| `entropy_grad` |  | softmax minus the target indicator |
 
 ### Buffer
 
@@ -185,16 +194,17 @@ strided addressing of one operand over the output coordinates
 
 ```mach
 pub rec Command {
-    op:     Operation;
-    a:      View;
-    b:      View;
-    y:      View;
-    dims:   [RANK]usize;
-    inner:  usize;
-    alpha:  f64;
-    beta:   f64;
-    unary:  fun(f64) f64;
-    binary: fun(f64, f64) f64;
+    op:      Operation;
+    a:       View;
+    b:       View;
+    y:       View;
+    dims:    [RANK]usize;
+    inner:   usize;
+    epsilon: f64;
+    alpha:   f64;
+    beta:    f64;
+    unary:   fun(f64) f64;
+    binary:  fun(f64, f64) f64;
 }
 ```
 
@@ -212,7 +222,8 @@ as row strides and the last strides for columns. rows are distinct, so no two wr
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | contraction, reduction or segment-plan length |
+| `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
+| `epsilon` | `f64` | stabilizer inside the square root for normalization |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
@@ -273,6 +284,19 @@ application-supplied factory, independent of the device lifetime
 
 ## Functions
 
+### rowwise
+
+```mach
+pub fun rowwise(op: Operation) u1
+```
+
+whether an operation consumes complete dense rows of width inner
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | one for normalization and sparse cross-entropy kernels |
+
 ### activation_gradient
 
 ```mach
@@ -297,7 +321,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations |
+| **returns** | true for the fused floating-point activations and row operations |
 
 ### size
 

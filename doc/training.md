@@ -69,6 +69,7 @@ Masks are ordinary real tensors of zeros and ones that never receive gradients. 
 | `nn.bce_with_logits` | Stable for any logit, with the exact slope `sigmoid(x) - z` everywhere |
 | `nn.nll` | Log probabilities and int32 targets, picked on the device |
 | `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
+| `nn.cross_entropy_ignore` | Skip rows with the specified label. The mean uses only retained rows. An entirely ignored batch returns a domain error. |
 
 `nn.groupnorm` registers PyTorch's `GroupNorm` scale and shift, and `nn.group_normalize` standardizes each group of channels of each sample over its channels and positions, the same in training and inference. `vision.upsample2d` repeats every pixel over a block of whole factors. `ops.leaky_relu`, `ops.elu` and `ops.softplus` take PyTorch's slopes at zero.
 

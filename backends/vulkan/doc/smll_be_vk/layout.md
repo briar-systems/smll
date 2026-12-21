@@ -54,6 +54,11 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `GELU_GRAD` | `u32` | `24` | gelu backward |
 | `ERF_GRAD` | `u32` | `25` | erf backward |
 | `GELU_ERF_GRAD` | `u32` | `26` | gelu_erf backward |
+| `RMS` | `u32` | `27` | root mean square normalization with gain |
+| `LAYER` | `u32` | `28` | centered layer normalization with gain |
+| `ENTROPY` | `u32` | `29` | sparse negative log likelihood from logits |
+| `ENTROPY_GRAD` | `u32` | `30` | softmax minus the target indicator |
+| `ROW` | `u32` | `3` | one workgroup per dense row |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
@@ -146,7 +151,7 @@ push constants in physical elements, mirroring the backend command
 | `d1` | `u32` | second extent |
 | `d2` | `u32` | third extent, product rows |
 | `d3` | `u32` | innermost extent, product columns |
-| `chunk` | `u32` | inner elements per workgroup in grouped mode |
+| `chunk` | `u32` | inner elements per workgroup in grouped mode, epsilon bits in row mode |
 | `chunks` | `u32` | workgroups per output in grouped mode |
 | `alpha` | `u32` | bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic |
 | `beta` | `u32` | bits of the previous output scale, encoded like alpha |
