@@ -78,7 +78,7 @@ index of the highest score in O(count), the lowest such index when several are e
 
 | Parameter | |
 | :--- | :--- |
-| `scores` | pointer to count readable scores, none of them a NaN |
+| `scores` | pointer to count readable scores, NaNs rank last |
 | `count` | positive number of scores |
 | **returns** | index below count |
 
@@ -93,14 +93,14 @@ choose one index under the settings, without allocating and without changing the
 finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
 O(count log top_k) and one comparison for each score that does not make the cut. a nucleus of n indices out of
 the k kept takes O(k + n log k), and the draw O(k). greedy settings stop after the first step and draw nothing,
-every other setting advances rng by one value
+every valid random draw advances rng by one value
 
 | Parameter | |
 | :--- | :--- |
 | `how` | settings |
-| `scores` | pointer to count readable scores, higher for more likely, never a NaN or positive infinity and at least one finite |
+| `scores` | pointer to count readable scores, higher for more likely, NaNs ignored and positive infinities share all mass |
 | `count` | positive number of scores |
 | `rng` | stream the draw comes from |
 | `scratch` | pointer to count writable indices, overwritten. unused by greedy settings |
-| **returns** | chosen index below count |
+| **returns** | chosen index below count, zero when all scores are NaN or negative infinity |
 
