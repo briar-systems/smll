@@ -64,7 +64,7 @@ Generating text matches PyTorch or beats it on a CPU and with the smaller models
 ## Limits
 
 - SiLU, both GELU variants and erf each use one elementwise kernel per direction. First-order backward writes directly into the input gradient. Higher derivatives use differentiable operations. General elementwise fusion is still missing.
-- Convolution builds a matrix of every patch before multiplying it, which is memory traffic the size of the input times the filter area. It is why the convolutional rows of the performance table are four to twelve times PyTorch's.
+- Unit-stride 1×1 convolutions multiply directly over image channels. Other convolutions build a matrix of every patch before multiplying it, which is memory traffic the size of the input times the filter area. It is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - A weights file is read whole into host memory before its tensors are uploaded.
