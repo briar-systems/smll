@@ -15,6 +15,7 @@ Version 0.1.0.
 
 | Module | |
 | :--- | :--- |
+| [`audio`](audio.md) | sound for models that listen: WAV files, resampling, and the log-mel features Whisper models read |
 | [`autograd`](autograd.md) | reverse-mode differentiation over a recorded tape, with Hessian-vector products by differentiating backward again |
 | [`backend`](backend.md) | typed device interface |
 | [`data`](data.md) | datasets as indexed example sources, their views, index batches and differentiable row selection |

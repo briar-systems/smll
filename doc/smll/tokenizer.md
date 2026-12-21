@@ -77,7 +77,7 @@ build a tokenizer from the text of vocab.json and merges.txt
 | Parameter | |
 | :--- | :--- |
 | `tok` | uninitialized destination |
-| `vocab` | JSON object mapping each token, spelled in GPT-2's byte alphabet, to a dense id |
+| `vocab` | JSON object mapping each token, spelled in GPT-2's byte alphabet, to a dense id. one token may be the empty string |
 | `vocab_length` | number of vocab bytes |
 | `merges` | one space-separated pair per line in rank order, after an optional #version line |
 | `merges_length` | number of merges bytes |

@@ -16,6 +16,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`Linear`](#linear) | `rec` | affine transform applied to the last axis |
 | [`Embedding`](#embedding) | `rec` | lookup table mapping integer ids to learned vectors |
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
+| [`Conv1d`](#conv1d) | `rec` | cross-correlation of sequences shaped [batch, channels, length] with learned filters, in PyTorch's Conv1d layout |
 | [`Conv2d`](#conv2d) | `rec` | cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout |
 | [`ConvTranspose2d`](#convtranspose2d) | `rec` | transposed cross-correlation spreading every pixel through learned filters, in PyTorch's ConvTranspose2d layout |
 | [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
@@ -47,6 +48,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`batch_norm`](#batch_norm) | register batch normalization with unit scale, zero shift, zero running mean and unit running variance |
 | [`normalize`](#normalize) | normalize each feature, updating running statistics on training tapes |
 | [`conv2d`](#conv2d-1) | register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default |
+| [`conv1d`](#conv1d-1) | register a convolution over sequences with filters and a bias drawn as PyTorch's Conv1d draws them |
+| [`convolve1d`](#convolve1d) | cross-correlate sequences with the filters of a layer and add its bias |
 | [`grouped_conv2d`](#grouped_conv2d) | register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is with the fan-in of one group |
 | [`convolve`](#convolve) | slide the filters over zero-padded images and add each filter's bias to its channel |
 | [`conv_transpose2d`](#conv_transpose2d) | register a transposed convolution with weights and bias uniform within one over the square root of the fan-in PyTorch gives it, the outputs of one group times the filter area |
@@ -213,6 +216,26 @@ per-feature normalization with batch statistics in training and running statisti
 | `epsilon` | `f64` | positive stabilizer added to variance |
 | `axis` | `usize` | feature axis of the inputs |
 | `frozen` | `u1` | set to normalize by the running statistics on a training tape too and leave them unchanged, as when a pretrained network is fine-tuned on batches too small or too different to re-estimate them |
+
+### Conv1d
+
+```mach
+pub rec Conv1d {
+    weight:  *Parameter;
+    bias:    *Parameter;
+    stride:  usize;
+    padding: usize;
+}
+```
+
+cross-correlation of sequences shaped [batch, channels, length] with learned filters, in PyTorch's Conv1d layout
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | filters shaped [outputs, inputs, width] |
+| `bias` | `*Parameter` | vector of length outputs |
+| `stride` | `usize` | positive step between the positions a filter is applied at |
+| `padding` | `usize` | zeros added before and after each sequence |
 
 ### Conv2d
 
@@ -673,6 +696,40 @@ register a convolution with weights and bias uniform within one over the square 
 | `width` | positive filter columns |
 | `placement` | positive strides, the zero border convolve applies and the gaps between filter taps |
 | **returns** | layer or nil on failure |
+
+### conv1d
+
+```mach
+pub fun conv1d(m: *Model, name: *u8, inputs: usize, outputs: usize, width: usize, stride: usize, padding: usize) *Conv1d
+```
+
+register a convolution over sequences with filters and a bias drawn as PyTorch's Conv1d draws them
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input channel count |
+| `outputs` | positive filter count |
+| `width` | positive filter length |
+| `stride` | positive step between the positions a filter is applied at |
+| `padding` | zeros added before and after each sequence |
+| **returns** | layer or nil on failure |
+
+### convolve1d
+
+```mach
+pub fun convolve1d(t: *Tape, layer: *Conv1d, x: *Tensor) *Tensor
+```
+
+cross-correlate sequences with the filters of a layer and add its bias
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | sequences shaped [batch, inputs, length] |
+| **returns** | tensor shaped [batch, outputs, (length + 2 padding - width) / stride + 1] or nil on failure |
 
 ### grouped_conv2d
 
