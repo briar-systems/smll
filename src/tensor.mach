@@ -14,9 +14,15 @@ val INITIAL_CAPACITY: usize = 65536;
 val WIDEST_ELEMENT:   usize = $size_of(f64);
 val INDEX_LIMIT:      usize = 0x7fffffff;
 val HALF_MAX:         f64   = 65504.0;
+val SPARE_BITS:       u64   = 7;
 val SPARE_BUCKETS:    usize = 128;
+val SPARE_MIX:        u64   = 0x9e3779b97f4a7c15;
+val HASH_BITS:        u64   = 64;
+
+# capacity classes per doubling as a power of two, so a reused buffer is at most an eighth larger than asked
+val CLASS_BITS:   usize = 3;
 #[testing]
-val REUSE_PASSES:     usize = 4;
+val REUSE_PASSES: usize = 4;
 
 # most axes a tensor may have, so iteration spaces fit fixed arrays
 pub val MAX_RANK: usize = 16;
@@ -61,7 +67,8 @@ fwd smll.backend.DType;
 # dtype:       storage precision for newly allocated tensors
 # device:      placement selected before the first allocation
 # buffers:     list of allocations recycled on reset
-# spares:      buffers from the previous pass awaiting reuse, hashed by element count
+# spares:      buffers from the previous pass awaiting reuse, hashed by capacity class
+# reusing:     whether a reset has happened, after which new buffers are sized to their capacity class
 # allocations: buffers ever requested from the device, the measure of reuse
 # training:    whether new tensors can track gradients and record operations
 # graph:       whether the running backward pass records its own operations
@@ -79,6 +86,7 @@ pub rec Tape {
     device:      *B.Device;
     buffers:     *B.Buffer;
     spares:      [SPARE_BUCKETS]*B.Buffer;
+    reusing:     u1;
     allocations: usize;
     training:    u1;
     graph:       u1;
@@ -224,8 +232,20 @@ fun discard(t: *Tape, b: *B.Buffer) {
     A.deallocate[B.Buffer](?t.keep, b, 1);
 }
 
+# smallest capacity class of at least n elements. classes step by an eighth of each power of two
+fun class(n: usize) usize {
+    var shift: usize = 0;
+    for ((n - 1) >> shift >= (2 << CLASS_BITS)) { shift = shift + 1; }
+    ret (((n - 1) >> shift) + 1) << shift;
+}
+
+# bytes of the capacity class that holds bytes of a precision
+fun capacity(dtype: B.DType, bytes: usize) usize {
+    ret class(bytes / B.size(dtype)) * B.size(dtype);
+}
+
 fun bucket(dtype: B.DType, bytes: usize) usize {
-    ret (bytes / B.size(dtype)) % SPARE_BUCKETS;
+    ret ((capacity(dtype, bytes)::u64 * SPARE_MIX) >> (HASH_BITS - SPARE_BITS))::usize;
 }
 
 fun same(a: B.DType, b: B.DType) u1 {
@@ -274,7 +294,7 @@ fun take(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
     var link: **B.Buffer = ?t.spares[i];
     for (@link != nil) {
         val b: *B.Buffer = @link;
-        if (b.bytes == bytes && same(b.dtype, dtype)) {
+        if (b.bytes >= bytes && b.bytes <= capacity(dtype, bytes) && same(b.dtype, dtype)) {
             @link = b.next;
             ret b;
         }
@@ -310,8 +330,10 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
         fail(t, Error.allocation{});
         ret nil;
     }
+    # a tape that resets asks for whole classes, so a pass whose shapes drift still finds its buffers
     b  = r.ok;
     @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes};
+    if (t.reusing) { b.bytes = capacity(dtype, bytes); }
     if (!t.device.allocate(t.device.context, ?t.keep, b)) {
         A.deallocate[B.Buffer](?t.keep, b, 1);
         fail(t, Error.allocation{});
@@ -343,6 +365,7 @@ pub fun reset(t: *Tape) {
     val ok: u1 = drain(t);
     recycle(t);
     arena.reset(?t.pool);
+    t.reusing  = 1;
     t.last     = nil;
     t.bindings = nil;
     t.failure  = Error.ok{};
@@ -508,7 +531,7 @@ pub fun indices(t: *Tape, values: *usize, n: usize) *Tensor {
         stage[i] = values[i]::i32;
         i        = i + 1;
     }
-    if (!B.transfer(x.store.buffer, 0, stage, x.store.buffer.bytes, 1)) { ret fail(t, Error.backend{}); }
+    if (!B.transfer(x.store.buffer, 0, stage, n * $size_of(i32), 1)) { ret fail(t, Error.backend{}); }
     ret x;
 }
 
@@ -632,15 +655,17 @@ pub fun upload(x: *Tensor, values: *f64, n: usize) u1 {
         fail(t, Error.allocation{});
         ret 0;
     }
-    val stage: res[*u64, A.Error] = A.allocate[u64](?a, (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT);
+    val bytes: usize              = n * B.size(b.dtype);
+    val words: usize              = (bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT;
+    val stage: res[*u64, A.Error] = A.allocate[u64](?a, words);
     if (sel stage.err) {
         fail(t, Error.allocation{});
         ret 0;
     }
-    fin { A.deallocate[u64](?a, stage.ok, (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT); }
+    fin { A.deallocate[u64](?a, stage.ok, words); }
 
     encode(b.dtype, stage.ok, values, n);
-    if (!B.transfer(b, 0, stage.ok, b.bytes, 1)) {
+    if (!B.transfer(b, 0, stage.ok, bytes, 1)) {
         fail(t, Error.backend{});
         ret 0;
     }
@@ -684,7 +709,8 @@ pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
         fail(t, Error.allocation{});
         ret 0;
     }
-    val words: usize              = (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT;
+    val bytes: usize              = x.store.root.count * B.size(b.dtype);
+    val words: usize              = (bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT;
     val stage: res[*u64, A.Error] = A.allocate[u64](?a, words);
     if (sel stage.err) {
         fail(t, Error.allocation{});
@@ -692,7 +718,7 @@ pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
     }
     fin { A.deallocate[u64](?a, stage.ok, words); }
 
-    if (!B.transfer(b, 0, stage.ok, b.bytes, 0)) {
+    if (!B.transfer(b, 0, stage.ok, bytes, 0)) {
         fail(t, Error.backend{});
         ret 0;
     }
@@ -907,7 +933,8 @@ pub fun slice(t: *Tape, x: *Tensor, axis: usize, start: usize, length: usize) *T
     ret y;
 }
 
-# reinterpret contiguous elements without copying. use ops.copy for strided inputs
+# reinterpret elements in row-major order without copying. axes may split freely, and axes that merge must lie
+# back to back in storage, as they do in a dense tensor. use ops.copy first for views where they do not
 # ---
 # t:    tape owning the result and any saved gradients
 # x:    input tensor on this tape
@@ -915,16 +942,73 @@ pub fun slice(t: *Tape, x: *Tensor, axis: usize, start: usize, length: usize) *T
 # rank: number of dimensions
 # ret:  shared view or nil on failure
 pub fun reshape(t: *Tape, x: *Tensor, dims: *usize, rank: usize) *Tensor {
-    if (!valid(t, x))          { ret nil; }
-    if (!contiguous_layout(x)) { ret fail(t, Error.shape{}); }
+    if (!valid(t, x)) { ret nil; }
 
     val y: *Tensor = layout(t, rank);
     if (y == nil)                                   { ret nil; }
     if (!contiguous(y, dims) || y.count != x.count) { ret fail(t, Error.shape{}); }
+    if (!regroup(x, y))                             { ret fail(t, Error.shape{}); }
 
     y.store  = x.store;
     y.offset = x.offset;
     ret y;
+}
+
+# give y the strides that lay its axes over x's elements. x and y hold equally many elements
+fun regroup(x: *Tensor, y: *Tensor) u1 {
+    # axes of extent one carry no layout, so they never constrain a merge
+    var extents: [MAX_RANK]usize;
+    var strides: [MAX_RANK]usize;
+    var old:     usize = 0;
+    var i:       usize = 0;
+    for (i < x.rank) {
+        if (x.dims[i] != 1) {
+            extents[old] = x.dims[i];
+            strides[old] = x.strides[i];
+            old          = old + 1;
+        }
+        i = i + 1;
+    }
+
+    # match runs of old and new axes that cover the same number of elements
+    var from: usize = 0;
+    var to:   usize = 0;
+    for (from < old && to < y.rank) {
+        var from_end: usize = from + 1;
+        var to_end:   usize = to + 1;
+        var covered:  usize = extents[from];
+        var wanted:   usize = y.dims[to];
+        for (covered != wanted) {
+            if (wanted < covered) {
+                if (to_end == y.rank) { ret 0; }
+                wanted = wanted * y.dims[to_end];
+                to_end = to_end + 1;
+            }
+            or {
+                if (from_end == old) { ret 0; }
+                covered  = covered * extents[from_end];
+                from_end = from_end + 1;
+            }
+        }
+
+        # a run of several old axes is one block only when each steps over the next entirely
+        i = from;
+        for (i + 1 < from_end) {
+            if (strides[i] != extents[i + 1] * strides[i + 1]) { ret 0; }
+            i = i + 1;
+        }
+
+        i            = to_end - 1;
+        y.strides[i] = strides[from_end - 1];
+        for (i > to) {
+            y.strides[i - 1] = y.strides[i] * y.dims[i];
+            i                = i - 1;
+        }
+
+        from = from_end;
+        to   = to_end;
+    }
+    ret 1;
 }
 
 # view equal-sized axes with repeated strides, for overlapping windows. never write through the result
@@ -959,6 +1043,53 @@ pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize
     y.offset = x.offset + offset;
     y.count  = count;
     ret y;
+}
+
+test reshape_views {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    var values: [24]f64;
+    var i:      usize = 0;
+    for (i < 24) {
+        values[i] = i::f64;
+        i         = i + 1;
+    }
+    var dims: [2]usize = [2]usize{4, 6};
+    val x:    *Tensor  = from(?t, ?dims[0], 2, ?values[0], 24, 0);
+    if (x == nil) { ret 2; }
+
+    # a column range is not dense, and its last axis still splits in place
+    val columns: *Tensor  = slice(?t, x, 1, 2, 4);
+    var split:   [3]usize = [3]usize{4, 2, 2};
+    val y:       *Tensor  = reshape(?t, columns, ?split[0], 3);
+    if (y == nil || y.store != x.store) { ret 3; }
+    i = 0;
+    for (i < 16) {
+        if (get(y, i) != ((i / 4) * 6 + 2 + i % 4)::f64) { ret 4; }
+        i = i + 1;
+    }
+
+    # its rows are not back to back, so they cannot merge
+    var flat: usize = 16;
+    if (reshape(?t, columns, ?flat, 1) != nil) { ret 5; }
+    t.failure = Error.ok{};
+
+    # a row range is dense and merges, with unit axes placed anywhere
+    val rows: *Tensor  = slice(?t, x, 0, 1, 2);
+    var unit: [3]usize = [3]usize{1, 12, 1};
+    val z:    *Tensor  = reshape(?t, rows, ?unit[0], 3);
+    if (z == nil || get(z, 0) != 6.0 || get(z, 11) != 17.0) { ret 6; }
+
+    # transposed axes merge only in their stored order
+    val turned: *Tensor = transpose(?t, x, 0, 1);
+    var whole:  usize   = 24;
+    if (reshape(?t, turned, ?whole, 1) != nil) { ret 7; }
+    t.failure = Error.ok{};
+    var halves: [3]usize = [3]usize{3, 2, 4};
+    val w:      *Tensor  = reshape(?t, turned, ?halves[0], 3);
+    if (w == nil || get(w, 0) != 0.0 || get(w, 4) != 1.0 || get(w, 23) != 23.0) { ret 8; }
 }
 
 test layout_views {
@@ -1105,4 +1236,28 @@ test reuse_zeroes_and_ages_spares {
     reset(?t);
     reset(?t);
     if (matrix(?t, 3, 5, 0) == nil || t.allocations != 4) { ret 5; }
+}
+
+test reuse_follows_drifting_shapes {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    # a sequence that grows by one each pass stays inside one capacity class after its first regrowth
+    var n: usize = 100;
+    for (n <= 104) {
+        val x: *Tensor = zeros(?t, ?n, 1, 0);
+        if (x == nil || get(x, n - 1) != 0.0) { ret 2; }
+        write(x, n - 1, 5.0);
+        reset(?t);
+        n = n + 1;
+    }
+    if (t.allocations != 2) { ret 3; }
+
+    # classes are never smaller than the request and at most an eighth larger
+    n = 1;
+    for (n < 5000) {
+        if (class(n) < n || class(n) - n > n / 8) { ret 4; }
+        n = n + 1;
+    }
 }

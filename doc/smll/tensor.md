@@ -48,7 +48,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`fresh`](#fresh) | check every borrowed parameter still holds the version it was bound at |
 | [`transpose`](#transpose) | swap two axes without copying values |
 | [`slice`](#slice) | take a contiguous range along one axis |
-| [`reshape`](#reshape) | reinterpret contiguous elements without copying |
+| [`reshape`](#reshape) | reinterpret elements in row-major order without copying |
 | [`strided`](#strided) | view equal-sized axes with repeated strides, for overlapping windows |
 
 ---
@@ -106,6 +106,7 @@ pub rec Tape {
     device:      *smll.backend.Device;
     buffers:     *smll.backend.Buffer;
     spares:      [SPARE_BUCKETS]*smll.backend.Buffer;
+    reusing:     u1;
     allocations: usize;
     training:    u1;
     graph:       u1;
@@ -131,7 +132,8 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
 | `device` | `*smll.backend.Device` | placement selected before the first allocation |
 | `buffers` | `*smll.backend.Buffer` | list of allocations recycled on reset |
-| `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by element count |
+| `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by capacity class |
+| `reusing` | `u1` | whether a reset has happened, after which new buffers are sized to their capacity class |
 | `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
 | `training` | `u1` | whether new tensors can track gradients and record operations |
 | `graph` | `u1` | whether the running backward pass records its own operations |
@@ -663,7 +665,8 @@ take a contiguous range along one axis
 pub fun reshape(t: *Tape, x: *Tensor, dims: *usize, rank: usize) *Tensor
 ```
 
-reinterpret contiguous elements without copying. use ops.copy for strided inputs
+reinterpret elements in row-major order without copying. axes may split freely, and axes that merge must lie
+back to back in storage, as they do in a dense tensor. use ops.copy first for views where they do not
 
 | Parameter | |
 | :--- | :--- |
