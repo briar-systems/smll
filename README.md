@@ -4,7 +4,8 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 
 ## What it does today
 
-- **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 52 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader.
+- **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 52 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader. The model is a library module, `smll.models.llama`, that reads a Hugging Face `config.json` and registers the published parameter names.
+- **Fine-tunes them.** [The fine-tune demo](demo/finetune) trains all 135 million parameters of SmolLM2-135M on Tiny Shakespeare. In 1 minute 50 seconds on the same card the loss on held out text falls from 3.65 to 3.11 and the model stops answering like an assistant and starts writing verse.
 - **Trains real networks on either device.** A convolutional network reaches 98.8% on MNIST in three epochs, and a character transformer learns Tiny Shakespeare in 40 seconds on the GPU. Host and GPU losses agree to six digits.
 - **Uses any GPU.** The Vulkan backend needs Vulkan 1.1 and no optional feature, so it is tied to no vendor's toolkit. It has only been run on an NVIDIA card so far.
 - **Reads and writes PyTorch's weights.** Linear, convolution, embedding, normalization and recurrent layers store their parameters in PyTorch's layouts and gate order, and `safetensors` files move between the two by parameter name. A test loads weights PyTorch initialized and requires the outputs PyTorch computed.
@@ -12,7 +13,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 16,000 lines of Mach plus 2,200 for the Vulkan backend, with 130 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 17,000 lines of Mach plus 2,200 for the Vulkan backend, with 137 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -26,6 +27,7 @@ Measured on one idle machine: a Ryzen 7 5800X3D (16 threads) and an RTX 2080 SUP
 | MNIST convolutional network, one epoch | 26 s | 4.9 s | 3.8 s | 0.54 s |
 | Character transformer, one training step | 187 ms | 52 ms | 26 ms | 7.9 ms |
 | GPT-2 generation, one token | 27 ms | 35 ms | 11 ms | 6.2 ms |
+| SmolLM2-135M fine-tuning step, 4 by 128 tokens | 24 s | 2.0 s | 0.67 s | 0.12 s |
 
 Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27:
 
@@ -35,7 +37,7 @@ Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27
 | 360M | 15 | 13 | 52 | 40 |
 | 1.7B, 16-bit weights on the GPU | 3.2 | 3.4 | 17 | 39 |
 
-Generating text matches PyTorch or beats it on a CPU and with the smaller models on a GPU, the 1.7B model and large products are within a factor of two or so, and training is two to seven times slower. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
+Generating text matches PyTorch or beats it on a CPU and with the smaller models on a GPU, the 1.7B model and large products are within a factor of two or so, and training is two to seven times slower for the small networks and five to twelve for the 135M model, which also takes 5.2 GB of device memory where PyTorch takes 2.9. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
 
 ## Coming from PyTorch
 
@@ -112,6 +114,12 @@ demo/chat/fetch.sh
 mach dep pull demo/chat
 mach build demo/chat --profile release
 mach run demo/chat --profile release -- vulkan
+
+demo/chat/fetch.sh 135M
+demo/shakespeare/fetch.sh
+mach dep pull demo/finetune
+mach build demo/finetune --profile release
+mach run demo/finetune --profile release -- vulkan
 ```
 
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
@@ -122,6 +130,7 @@ The demos use local path dependencies. Repeat their dependency pulls after editi
 - [Shakespeare](demo/shakespeare/src/main.mach) trains a three-block character-level transformer on Tiny Shakespeare with AdamW, warmup, a cosine schedule and gradients clipped to a global norm of one. It checks that the loss falls below 2.0, then samples 500 characters. It takes the same `host` or `vulkan` argument, and `fetch.sh` downloads the corpus.
 - [GPT-2](demo/gpt2/src/main.mach) runs the published GPT-2 (124M) weights. `fetch.sh` downloads `model.safetensors` and the tokenizer files, the model is declared under the tensor names of that file and filled by `safetensors.load`, and text goes through the byte-level BPE [tokenizer](src/tokenizer.mach). `mach run demo/gpt2 --profile release -- vulkan` checks three prompts against [values recorded from PyTorch](demo/gpt2/reference.json): identical token ids, next-token logits within 0.01 and an identical 30-token greedy continuation. A third argument is continued as a prompt instead, drawing 120 tokens from the 40 most likely at temperature 0.8. The program caches attention keys and values, so each new token costs one position, and rewinds its tape after every block, so a 900-token prompt needs about 1 GB of device memory.
 - [Chat](demo/chat/src/main.mach) holds a conversation with SmolLM2, a Llama-style chat model, from its published weights. `fetch.sh [135M|360M|1.7B]` downloads one size, 360M by default, and the program reads the model's dimensions from its `config.json`, so one program runs all three. With no question it reads turns from standard input and keeps the conversation, with a question it answers once and reports the rate, and `--check` compares five conversations against [values recorded from PyTorch](demo/chat/reference). `--compact` keeps the weights in 16 bits, which the 1.7B model needs on an 8 GB card. See [its README](demo/chat/README.md).
+- [Fine-tune](demo/finetune/src/main.mach) trains the published SmolLM2-135M weights on Tiny Shakespeare with AdamW and gradient checkpointing, four windows of 128 tokens a step for 150 steps. It checks that the loss over held out text falls by 0.4 and continues the same prompt before and after. The arguments are `finetune [host|vulkan] [steps]`. A step needs about 5.2 GB of device memory and takes 0.7 seconds on an RTX 2080 SUPER or 24 on the host, so `host 2` is the practical check there. See [its README](demo/finetune/README.md).
 - [Bench](demo/bench/src/main.mach) times products, elementwise chains, axis reductions and a two-layer MLP training step on one CPU thread and on many, in single and double precision. It is a local tool: build it with `mach build demo/bench --profile release` and run `out/linux-x86_64/release/bin/bench` from `demo/bench`, with `--threads n`, `--runs n` and `--large` for 2048 products.
 
 ## One training step
@@ -148,7 +157,7 @@ Pass raw scores to cross-entropy. Apply softmax separately when you need class p
 1. Initialize an `nn.Model`, then register layers and parameters. Create the optimizer after the final registration. Keep the model, optimizer and tapes at stable addresses. Release them in reverse order with `fin`.
 2. Use one training tape per forward and backward pass. Its arena owns intermediate values, gradients and operation state. `T.reset` invalidates every tensor and view on that tape but keeps its device buffers, handing them back to requests of the same precision and size class in the next pass, so a steady training loop stops allocating after its first step even when its shapes drift (`t.allocations` counts requests that reached the device). `T.zeros` clears a reused buffer and `T.blank` does not, for a result the caller overwrites completely. Buffers left unused for a whole pass are released. Keep epoch-level data on a separate tape.
 3. Fill fresh inputs before using them. Treat shared values as immutable during a pass. Parameter binding borrows storage and keeps gradients local until backward. Updates and loads advance parameter versions. Backward rejects stale bindings.
-4. Tensor operations return `nil` on failure. The first reason stays in `t.failure` until reset. Check a result before reading its fields. After a failed pass, reset the tape and rebuild its inputs.
+4. Tensor operations return `nil` on failure. The first reason stays in `t.failure` until reset, and `T.name(t.failure)` spells it for a message. Check a result before reading its fields. After a failed pass, reset the tape and rebuild its inputs.
 5. Backward seeds a tracked single-element result with one. Gradients are tensors on the tape's device, read with `T.gradient(x)`, and accumulate across passes until `optim.zero_grad`. To accumulate across mini-batches, clear once and step only after the last backward pass.
 6. An optimizer step proposes every update on the device and checks the proposals for non-finite values before changing anything. A rejected step changes no parameter or optimizer state. With `opt.clip` set the gradient norm is measured and applied in the same pass, and a non-finite norm rejects the step.
 7. For inference initialize a tape with `T.init(?t, 0)`. No backward nodes are recorded, dropout returns its input and batch normalization uses its running statistics. Reset the tape between predictions. Within a long prediction, take `T.mark(?t)` once and call `T.rewind(?t, mark, ?x, 1)` after each layer to hand every intermediate but the layer's result back for reuse, which bounds memory by the largest layer. The GPT-2 demo does this for each block.
@@ -246,6 +255,29 @@ A `transform.Transform` derives its output layout from its input and writes each
 
 `sample.pick(how, scores, count, ?rng, scratch)` chooses the next token from host scores. A `sample.Settings{temperature, top_k, top_p}` applies its fields in that order, and each reaches greedy choice at its own limit, so the zero record is greedy and a zero `top_p` is too. Start from `sample.tempered(t)` to sample the whole distribution and narrow it from there, or `sample.greedy()`. The caller provides `count` indices of scratch and nothing allocates.
 
+## Language models
+
+`smll.models.llama` is the decoder that Llama, SmolLM2, TinyLlama and their relatives share: RMS normalization, rotary positions, attention whose key and value heads may be fewer than its query heads, a gated SiLU perceptron and an output projection tied to the token embedding.
+
+```mach
+var shape: llama.Config;
+if (!llama.read(?alloc, "model/config.json", ?shape)) { ret 0; }
+
+val net: *llama.Llama = llama.build(?model, shape);
+if (net == nil || !safetensors.load(?model, "model/model.safetensors")) { ret 0; }
+```
+
+`llama.read` takes the dimensions from a Hugging Face `config.json`, and `llama.build` registers every parameter under the name the published `model.safetensors` gives it, so loading needs no mapping. A `llama.Config` written by hand builds an untrained model of any size.
+
+There are two ways to run it:
+
+- `llama.logits(?t, net, tokens, batch)` is the whole differentiable pass, `[batch, positions, vocabulary]`, for training and for scoring text. On an inference tape it rewinds after every block. With `net.frugal` set, a training tape recomputes each block during backward instead of keeping its intermediates, which is what lets the fine-tune demo fit an 8 GB card.
+- A `llama.Session` generates. `llama.open` reserves the keys and values of a number of positions on the device, `llama.feed(?s, ids, count, scores)` takes the conversation so far and computes only the tokens it has not seen, and `llama.restart` forgets it. Each new token costs one position.
+
+A test builds a small model from weights PyTorch initialized and requires `LlamaForCausalLM`'s logits, from the batched pass and from a session fed one token at a time.
+
+To write another architecture, register parameters with `nn.parameter` under the names of its weights file, fill fresh ones with `nn.uniform`, and compose `ops` in a forward function. [The module](src/models/llama.mach) is 800 lines with its tests and uses nothing private to the library.
+
 ## Saving weights
 
 `safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A tensor already in that precision moves as bytes and others convert a megabyte-scale stretch at a time through `T.unpack`, so the 3.4 GB of a 1.7B-parameter model reach the GPU in about three seconds once the file is in the page cache. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
@@ -289,7 +321,8 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 ## Limits
 
 - Elementwise passes are not fused, which is most of the training gap in the performance table.
-- A training tape keeps every intermediate value until it is reset. An inference pass releases them only where the program rewinds.
+- A training tape keeps every intermediate value until it is reset. An inference pass releases them only where the program rewinds. Training a 135M-parameter model at 512 tokens a step takes about 5 GB with checkpointing, several times what the weights, gradients and optimizer state add up to.
+- Host training of a model that size is slow, about 24 seconds a step against PyTorch's 2.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only, and convolution layers always have a bias.
 - A weights file is read whole into host memory before its tensors are uploaded.
 - CPU products on `half` and `bfloat` storage are several times slower than on `single`. Vulkan computes both at full speed.

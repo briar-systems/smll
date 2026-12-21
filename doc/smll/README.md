@@ -10,6 +10,7 @@ Version 0.1.0.
 | :--- | :--- |
 | [`backend/`](backend/README.md) | typed device interface |
 | [`lib/`](lib/README.md) |  |
+| [`models/`](models/README.md) |  |
 | [`tokenizer/`](tokenizer/README.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 
 | Module | |

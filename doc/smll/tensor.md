@@ -27,6 +27,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
 | [`rewind`](#rewind) | hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept |
 | [`fail`](#fail) | retain the first error when an operation fails |
+| [`name`](#name) | the name of a failure, for a message that reports why an operation returned nil |
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
 | [`valid`](#valid) | check ownership and earlier errors before using an input |
 | [`zeros_as`](#zeros_as) | allocate dense zero-filled storage in row-major order with an explicit representation |
@@ -357,6 +358,19 @@ retain the first error when an operation fails
 | `t` | destination tape |
 | `e` | reason for failure |
 | **returns** | nil for propagation |
+
+### name
+
+```mach
+pub fun name(e: Error) *u8
+```
+
+the name of a failure, for a message that reports why an operation returned nil
+
+| Parameter | |
+| :--- | :--- |
+| `e` | failure as a tape records it |
+| **returns** | static lowercase name of the case, "ok" when there is none |
 
 ### reserve
 

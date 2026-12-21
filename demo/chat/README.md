@@ -29,14 +29,16 @@ The published weights are `bfloat`, so `--compact` loses nothing: the logits are
 
 ## What the model needs
 
+The model is `smll.models.llama` in the library, and [the fine-tune demo](../finetune) trains the same module. It is built from:
+
 - Root mean square normalization (`nn.rmsnorm`) before attention and before the perceptron.
-- Rotary positions: each pair of query and key features is turned by an angle that grows with the position. The program computes the cosine and sine tables once on the host and applies them with `ops.mul`, `ops.concat` and `ops.add`.
+- Rotary positions: each pair of query and key features is turned by an angle that grows with the position. The module computes the cosine and sine tables on the host and applies them with `ops.mul`, `ops.concat` and `ops.add`.
 - Grouped attention: the 135M and 360M sizes have a third as many key and value heads as query heads. Queries are viewed as `[shared heads, group, positions, depth]` and broadcast against keys shaped `[shared heads, 1, positions, depth]`, so nothing is repeated.
 - A gated perceptron: `down(silu(gate(x)) * up(x))`.
 - Bias-free projections in PyTorch's `[outputs, inputs]` layout, registered as plain parameters under the published names and filled by `safetensors.load`.
 - The output projection is the token embedding table.
 
-The program caches the rotated keys and the values of every position, so each new token costs one position, and rewinds its tape after every block. The caches hold 2048 positions, which bounds a conversation. A full one starts over.
+A `llama.Session` caches the rotated keys and the values of every position, so each new token costs one position, and rewinds its tape after every block. The program opens one of 2048 positions, which bounds a conversation. A full one starts over.
 
 ## Checking against PyTorch
 

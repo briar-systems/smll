@@ -34,6 +34,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`dnit`](#dnit) | free every layer and parameter after releasing optimizers and tapes |
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
 | [`buffer`](#buffer) | register a zero-filled persistent tensor that optimizers leave alone |
+| [`uniform`](#uniform) | fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built from plain parameters |
 | [`linear`](#linear-1) | register a layer with Glorot uniform weights and zero bias |
 | [`forward`](#forward) | compute x times the transposed weight plus bias |
 | [`embedding`](#embedding-1) | register a lookup table with unit-variance uniform entries |
@@ -460,6 +461,22 @@ register a zero-filled persistent tensor that optimizers leave alone
 | `dims` | pointer to rank positive dimensions, nil for a scalar |
 | `rank` | number of dimensions |
 | **returns** | buffer or nil with the error in model memory |
+
+### uniform
+
+```mach
+pub fun uniform(m: *Model, x: *Tensor, bound: f64) u1
+```
+
+fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built
+from plain parameters
+
+| Parameter | |
+| :--- | :--- |
+| `m` | model owning the stream |
+| `x` | dense value of one of its parameters |
+| `bound` | every draw lies between minus and plus this |
+| **returns** | one on success, zero when memory or the upload fails |
 
 ### linear
 
