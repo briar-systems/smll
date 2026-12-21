@@ -1,0 +1,495 @@
+# choosing the next token from host-side scores. one settings record covers greedy, tempered, top-k and nucleus sampling
+
+use S: math.scalar;
+use std.rand;
+use std.types.size.usize;
+
+val RANDOM_SHIFT: u64 = 11;
+val UNIT_SCALE:   f64 = 9007199254740992.0;
+
+# nucleus mass that keeps every token
+val WHOLE: f64 = 1.0;
+
+#[testing]
+val VOCABULARY:   usize = 50257;
+#[testing]
+val TOP:          usize = 40;
+#[testing]
+val SMALL:        usize = 8;
+#[testing]
+val DRAWS:        usize = 20000;
+#[testing]
+val REPEATS:      usize = 200;
+#[testing]
+val TOLERANCE:    f64   = 0.02;
+#[testing]
+val COLD:         f64   = 0.000001;
+#[testing]
+val HOT:          f64   = 1.0e9;
+#[testing]
+val WARM:         f64   = 50.0;
+#[testing]
+val SCORE_MIX:    u64   = 0x9e3779b97f4a7c15;
+#[testing]
+val SCORE_SHIFT:  u64   = 40;
+#[testing]
+val SCORE_LEVELS: u64   = 1000;
+#[testing]
+val NEG_INFINITY: f64   = (0xfff0000000000000u64):~f64;
+
+# how one index is chosen. the fields apply in order: temperature, then top_k, then top_p over what top_k kept
+#
+# every field reaches greedy choice at its own limit, so the zero record is greedy
+# ---
+# temperature: finite divisor of the scores before they become probabilities. zero or less picks the highest score
+# top_k:       number of highest scores kept, zero for all. equal scores at the edge keep the lower indices
+# top_p:       probability mass of the nucleus, the fewest most likely indices that reach it. one or more keeps all
+pub rec Settings {
+    temperature: f64;
+    top_k:       usize;
+    top_p:       f64;
+}
+
+# the scores with what turns one of them into an unnormalized probability
+# ---
+# scores:      scores by index
+# peak:        highest score, which every other is measured from so no weight overflows
+# temperature: positive divisor
+rec Weights {
+    scores:      *f64;
+    peak:        f64;
+    temperature: f64;
+}
+
+# settings that always pick the highest score
+# ---
+# ret: the zero record
+pub fun greedy() Settings {
+    ret Settings{};
+}
+
+# settings that sample the whole distribution at a temperature, for the caller to narrow with top_k or top_p
+# ---
+# temperature: positive finite divisor of the scores, one for the distribution as scored
+# ret:         settings that keep every index
+pub fun tempered(temperature: f64) Settings {
+    ret Settings{temperature: temperature, top_k: 0, top_p: WHOLE};
+}
+
+# index of the highest score in O(count), the lowest such index when several are equal
+# ---
+# scores: pointer to count readable scores, none of them a NaN
+# count:  positive number of scores
+# ret:    index below count
+pub fun argmax(scores: *f64, count: usize) usize {
+    var top: usize = 0;
+    var i:   usize = 1;
+    for (i < count) {
+        if (scores[i] > scores[top]) { top = i; }
+        i = i + 1;
+    }
+    ret top;
+}
+
+# whether index a ranks before index b: the higher score, or the lower index between equal scores
+fun before(scores: *f64, a: usize, b: usize) u1 {
+    ret scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+}
+
+# whether index a belongs nearer the root than b, in a heap whose root ranks last when worst is set and first otherwise
+fun above(scores: *f64, a: usize, b: usize, worst: u1) u1 {
+    if (worst) { ret before(scores, b, a); }
+    ret before(scores, a, b);
+}
+
+fun sift(scores: *f64, heap: *usize, size: usize, at: usize, worst: u1) {
+    var parent: usize = at;
+    for {
+        var child: usize = 2 * parent + 1;
+        if (child >= size)                                                          { ret; }
+        if (child + 1 < size && above(scores, heap[child + 1], heap[child], worst)) { child = child + 1; }
+        if (!above(scores, heap[child], heap[parent], worst))                       { ret; }
+
+        val moved: usize = heap[parent];
+        heap[parent] = heap[child];
+        heap[child]  = moved;
+        parent       = child;
+    }
+}
+
+fun heapify(scores: *f64, heap: *usize, size: usize, worst: u1) {
+    var at: usize = size / 2;
+    for (at > 0) {
+        at = at - 1;
+        sift(scores, heap, size, at, worst);
+    }
+}
+
+# write the indices of the kept highest scores into ids, in no particular order
+fun select(scores: *f64, count: usize, ids: *usize, kept: usize) {
+    var i: usize = 0;
+    for (i < kept) {
+        ids[i] = i;
+        i      = i + 1;
+    }
+    if (kept == count) { ret; }
+
+    # the root is the worst index kept, so one comparison rejects most of the rest
+    heapify(scores, ids, kept, 1);
+    for (i < count) {
+        if (before(scores, i, ids[0])) {
+            ids[0] = i;
+            sift(scores, ids, kept, 0, 1);
+        }
+        i = i + 1;
+    }
+}
+
+fun weight(w: *Weights, id: usize) f64 {
+    ret S.exp_f64((w.scores[id] - w.peak) / w.temperature);
+}
+
+fun mass(w: *Weights, ids: *usize, from: usize, to: usize) f64 {
+    var total: f64   = 0.0;
+    var i:     usize = from;
+    for (i < to) {
+        total = total + weight(w, ids[i]);
+        i     = i + 1;
+    }
+    ret total;
+}
+
+# move the most likely indices to the end of ids, best last, until their mass reaches top_p of the whole
+# ---
+# w:     weights of the indices
+# ids:   kept indices in any order
+# kept:  number of indices
+# top_p: share of the whole mass the nucleus must reach
+# ret:   position where the nucleus starts, at least one index before kept
+fun nucleus(w: *Weights, ids: *usize, kept: usize, top_p: f64) usize {
+    val target: f64   = top_p * mass(w, ids, 0, kept);
+    var size:   usize = kept;
+    var held:   f64   = 0.0;
+    heapify(w.scores, ids, kept, 0);
+    for (size > 0) {
+        size = size - 1;
+        val best: usize = ids[0];
+        ids[0]    = ids[size];
+        ids[size] = best;
+        sift(w.scores, ids, size, 0, 0);
+
+        held = held + weight(w, best);
+        if (held >= target) { brk; }
+    }
+    ret size;
+}
+
+fun uniform(rng: *rand.Rng) f64 {
+    ret (rand.next(rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
+}
+
+# choose one index under the settings, without allocating and without changing the scores
+#
+# finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
+# O(count log top_k) and one comparison for each score that does not make the cut. a nucleus of n indices out of
+# the k kept takes O(k + n log k), and the draw O(k). greedy settings stop after the first step and draw nothing,
+# every other setting advances rng by one value
+# ---
+# how:     settings
+# scores:  pointer to count readable scores, higher for more likely, never a NaN or positive infinity and at least one finite
+# count:   positive number of scores
+# rng:     stream the draw comes from
+# scratch: pointer to count writable indices, overwritten. unused by greedy settings
+# ret:     chosen index below count
+pub fun pick(how: Settings, scores: *f64, count: usize, rng: *rand.Rng, scratch: *usize) usize {
+    val top: usize = argmax(scores, count);
+    if (!(how.temperature > 0.0)) { ret top; }
+
+    var kept: usize = count;
+    if (how.top_k != 0 && how.top_k < count) { kept = how.top_k; }
+    select(scores, count, scratch, kept);
+
+    var w:     Weights = Weights{scores: scores, peak: scores[top], temperature: how.temperature};
+    var first: usize   = 0;
+    if (how.top_p < WHOLE) { first = nucleus(?w, scratch, kept, how.top_p); }
+
+    # rounding can leave the point past every weight, and the highest score takes that remainder
+    var point: f64   = uniform(rng) * mass(?w, scratch, first, kept);
+    var i:     usize = kept;
+    for (i > first) {
+        i = i - 1;
+        val share: f64 = weight(?w, scratch[i]);
+        if (point < share) { ret scratch[i]; }
+        point = point - share;
+    }
+    ret top;
+}
+
+# share of DRAWS picks that chose each of at most SMALL indices, from a fixed seed
+#[testing]
+fun shares(how: Settings, scores: *f64, count: usize, out: *f64) {
+    var rng:     rand.Rng = rand.seed(1, 2, 3, 4);
+    var scratch: [SMALL]usize;
+    var hits:    [SMALL]usize;
+    var n:       usize    = 0;
+    for (n < DRAWS) {
+        val id: usize = pick(how, scores, count, ?rng, ?scratch[0]);
+        hits[id] = hits[id] + 1;
+        n        = n + 1;
+    }
+
+    var i: usize = 0;
+    for (i < count) {
+        out[i] = hits[i]::f64 / DRAWS::f64;
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun close(a: f64, b: f64) u1 {
+    ret a - b <= TOLERANCE && b - a <= TOLERANCE;
+}
+
+# probabilities 0.125, 0.5, 0.125 and 0.25 as scores
+#[testing]
+fun skewed(scores: *[4]f64) {
+    scores[0][0] = S.ln_f64(0.125);
+    scores[0][1] = S.ln_f64(0.5);
+    scores[0][2] = S.ln_f64(0.125);
+    scores[0][3] = S.ln_f64(0.25);
+}
+
+test greedy_is_argmax {
+    var scores:  [6]f64   = [6]f64{0.5, 2.0, 7.0, -1.0, 3.0, 7.0};
+    var scratch: [6]usize;
+    var rng:     rand.Rng = rand.seed(1, 2, 3, 4);
+    if (argmax(?scores[0], 6) != 2) { ret 1; }
+
+    # greedy settings need no scratch and leave the stream where it was
+    val start: rand.Rng = rng;
+    if (pick(greedy(), ?scores[0], 6, ?rng, nil) != 2)                                        { ret 2; }
+    if (rng.s0 != start.s0 || rng.s1 != start.s1 || rng.s2 != start.s2 || rng.s3 != start.s3) { ret 3; }
+
+    # keeping one score, or a nucleus of no mass, is greedy at any temperature
+    var one:  Settings = tempered(HOT);
+    var none: Settings = tempered(HOT);
+    one.top_k  = 1;
+    none.top_p = 0.0;
+
+    var n: usize = 0;
+    for (n < REPEATS) {
+        if (pick(one, ?scores[0], 6, ?rng, ?scratch[0]) != 2)  { ret 4; }
+        if (pick(none, ?scores[0], 6, ?rng, ?scratch[0]) != 2) { ret 5; }
+        n = n + 1;
+    }
+}
+
+test temperature_limits {
+    var scores:  [4]f64   = [4]f64{1.0, 3.0, 2.0, 0.0};
+    var scratch: [4]usize;
+    var rng:     rand.Rng = rand.seed(1, 2, 3, 4);
+
+    # toward zero every draw is the highest score
+    var n: usize = 0;
+    for (n < REPEATS) {
+        if (pick(tempered(COLD), ?scores[0], 4, ?rng, ?scratch[0]) != 1) { ret 1; }
+        n = n + 1;
+    }
+
+    # toward infinity every index is equally likely
+    var found: [4]f64;
+    shares(tempered(HOT), ?scores[0], 4, ?found[0]);
+    var i: usize = 0;
+    for (i < 4) {
+        if (!close(found[i], 0.25)) { ret 2; }
+        i = i + 1;
+    }
+}
+
+test frequencies_match_probabilities {
+    var scores: [4]f64;
+    var found:  [4]f64;
+    skewed(?scores);
+    shares(tempered(1.0), ?scores[0], 4, ?found[0]);
+    if (!close(found[0], 0.125) || !close(found[1], 0.5) || !close(found[2], 0.125) || !close(found[3], 0.25)) { ret 1; }
+
+    # a temperature of two takes the square root of each probability before normalizing
+    shares(tempered(2.0), ?scores[0], 4, ?found[0]);
+    if (!close(found[0], 0.18469903125906464) || !close(found[1], 0.3693980625181293)) { ret 2; }
+    if (!close(found[2], 0.18469903125906464) || !close(found[3], 0.2612038749637414)) { ret 3; }
+
+    # a score of negative infinity is never drawn
+    var masked: [3]f64 = [3]f64{0.0, NEG_INFINITY, 0.0};
+    shares(tempered(1.0), ?masked[0], 3, ?found[0]);
+    if (found[1] != 0.0 || !close(found[0], 0.5) || !close(found[2], 0.5)) { ret 4; }
+}
+
+test top_k_keeps_the_best {
+    # the three best are indices 3, 4 and 1, with weights exp((score - 3) / 2)
+    var scores: [SMALL]f64 = [SMALL]f64{0.1, 2.5, -1.0, 3.0, 2.9, 0.0, 2.4, 1.0};
+    var found:  [SMALL]f64;
+    var how:    Settings   = tempered(2.0);
+    how.top_k = 3;
+    shares(how, ?scores[0], SMALL, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || found[5] != 0.0 || found[6] != 0.0 || found[7] != 0.0)                            { ret 1; }
+    if (!close(found[3], 0.36629631321527534) || !close(found[4], 0.3484318312164997) || !close(found[1], 0.28527185556822504)) { ret 2; }
+
+    # a limit at or past the count keeps everything
+    how.top_k = SMALL;
+    shares(how, ?scores[0], SMALL, ?found[0]);
+    if (!close(found[7], 0.08300971674039465) || !close(found[6], 0.16716104183232705)) { ret 3; }
+    how.top_k = VOCABULARY;
+    shares(how, ?scores[0], SMALL, ?found[0]);
+    if (!close(found[7], 0.08300971674039465) || !close(found[6], 0.16716104183232705)) { ret 4; }
+
+    # equal scores at the edge keep the lower indices
+    var ties: [5]f64 = [5]f64{5.0, 3.0, 3.0, 3.0, 1.0};
+    how.top_k = 2;
+    shares(how, ?ties[0], 5, ?found[0]);
+    if (found[2] != 0.0 || found[3] != 0.0 || found[4] != 0.0 || !(found[0] > found[1]) || !(found[1] > 0.0)) { ret 5; }
+}
+
+test top_p_cuts_the_tail {
+    # in descending order the probabilities are 0.5, 0.25, 0.125 and 0.125 at indices 1, 3, 0 and 2
+    var scores: [4]f64;
+    var found:  [4]f64;
+    var how:    Settings = tempered(1.0);
+    skewed(?scores);
+
+    # the most likely index alone already holds 0.45
+    how.top_p = 0.45;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[1] != 1.0) { ret 1; }
+
+    # 0.7 needs the second, which crosses it, and nothing after
+    how.top_p = 0.7;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || !close(found[1], 2.0 / 3.0) || !close(found[3], 1.0 / 3.0)) { ret 2; }
+
+    # 0.8 needs one of the two equal tails, and the lower index is the one kept
+    how.top_p = 0.8;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[2] != 0.0 || !close(found[1], 0.5 / 0.875) || !close(found[3], 0.25 / 0.875) || !close(found[0], 0.125 / 0.875)) { ret 3; }
+
+    # 0.9 is past the first three, so nothing is cut
+    how.top_p = 0.9;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (!close(found[0], 0.125) || !close(found[1], 0.5) || !close(found[2], 0.125) || !close(found[3], 0.25)) { ret 4; }
+
+    # the nucleus is measured over what top_k kept: of the best three the first holds 0.571, the first two 0.857
+    how.top_k = 3;
+    how.top_p = 0.55;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[1] != 1.0) { ret 5; }
+    how.top_p = 0.6;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || !close(found[1], 2.0 / 3.0) || !close(found[3], 1.0 / 3.0)) { ret 6; }
+}
+
+test fixed_seed_reproduces {
+    var scores:  [SMALL]f64 = [SMALL]f64{0.1, 2.5, -1.0, 3.0, 2.9, 0.0, 2.4, 1.0};
+    var scratch: [SMALL]usize;
+    var how:     Settings   = tempered(2.0);
+    how.top_k = 5;
+    how.top_p = 0.95;
+
+    var first:  rand.Rng = rand.seed(11, 12, 13, 14);
+    var second: rand.Rng = rand.seed(11, 12, 13, 14);
+    var other:  rand.Rng = rand.seed(21, 22, 23, 24);
+    var varied: u1       = 0;
+    var apart:  u1       = 0;
+    var start:  usize    = 0;
+    var n:      usize    = 0;
+    for (n < REPEATS) {
+        val a: usize = pick(how, ?scores[0], SMALL, ?first, ?scratch[0]);
+        val b: usize = pick(how, ?scores[0], SMALL, ?second, ?scratch[0]);
+        val c: usize = pick(how, ?scores[0], SMALL, ?other, ?scratch[0]);
+        if (a != b)     { ret 1; }
+        if (n == 0)     { start = a; }
+        if (a != start) { varied = 1; }
+        if (a != c)     { apart = 1; }
+        n = n + 1;
+    }
+
+    # the sequence is a real draw: it changes within itself and with the seed
+    if (!varied || !apart) { ret 2; }
+}
+
+# how many indices rank before id, by a plain scan
+#[testing]
+fun rank(scores: *f64, count: usize, id: usize) usize {
+    var ahead: usize = 0;
+    var j:     usize = 0;
+    for (j < count) {
+        if (scores[j] > scores[id] || (scores[j] == scores[id] && j < id)) { ahead = ahead + 1; }
+        j = j + 1;
+    }
+    ret ahead;
+}
+
+test top_k_over_a_vocabulary {
+    var scores:  [VOCABULARY]f64;
+    var copy:    [VOCABULARY]f64;
+    var scratch: [VOCABULARY]usize;
+    var rng:     rand.Rng = rand.seed(5, 6, 7, 8);
+    var how:     Settings = tempered(WARM);
+    how.top_k = TOP;
+
+    # scattered levels with many equal scores, then rising and falling runs, the two extremes for the selection
+    var order: usize = 0;
+    for (order < 3) {
+        var i: usize = 0;
+        for (i < VOCABULARY) {
+            if (order == 0) { scores[i] = (((i::u64 * SCORE_MIX) >> SCORE_SHIFT) % SCORE_LEVELS)::f64; }
+            or (order == 1) { scores[i] = i::f64; }
+            or              { scores[i] = (VOCABULARY - i)::f64; }
+            copy[i] = scores[i];
+            i       = i + 1;
+        }
+
+        var seen: [TOP]u1;
+        var n:    usize = 0;
+        for (n < REPEATS) {
+            val id:    usize = pick(how, ?scores[0], VOCABULARY, ?rng, ?scratch[0]);
+            val place: usize = rank(?scores[0], VOCABULARY, id);
+            if (id >= VOCABULARY || place >= TOP) { ret 1 + order::i32; }
+            seen[place] = 1;
+            n           = n + 1;
+        }
+
+        # the draws reach well past the single best, and the scores are as they were
+        var reached: usize = 0;
+        i = 0;
+        for (i < TOP) {
+            if (seen[i]) { reached = reached + 1; }
+            i = i + 1;
+        }
+        if (reached < TOP / 2) { ret 4; }
+
+        i = 0;
+        for (i < VOCABULARY) {
+            if (scores[i] != copy[i]) { ret 5; }
+            i = i + 1;
+        }
+        order = order + 1;
+    }
+
+    # probabilities halve with each index, so a nucleus of 0.9 is the first four: 0.5, 0.75, 0.875, 0.9375
+    var i: usize = 0;
+    for (i < VOCABULARY) {
+        scores[i] = -(i::f64) * S.ln_f64(2.0);
+        i         = i + 1;
+    }
+    how       = tempered(1.0);
+    how.top_p = 0.9;
+
+    var hits: [4]usize;
+    var n:    usize = 0;
+    for (n < REPEATS) {
+        val id: usize = pick(how, ?scores[0], VOCABULARY, ?rng, ?scratch[0]);
+        if (id >= 4) { ret 6; }
+        hits[id] = hits[id] + 1;
+        n        = n + 1;
+    }
+    if (hits[0] == 0 || hits[1] == 0 || hits[2] == 0 || hits[3] == 0) { ret 7; }
+}
