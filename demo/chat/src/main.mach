@@ -1,0 +1,794 @@
+# chat with a SmolLM2 model from its published weights, on the host or a Vulkan device. the model is a Llama-style
+# transformer: root mean square normalization, rotary positions, grouped key and value heads and a gated perceptron
+
+use json.lib.json;
+use S: math.scalar;
+use posix_threads.backend;
+use B: smll.backend;
+use smll.backend.cpu;
+use K: smll.kernel;
+use smll.nn;
+use smll.ops;
+use smll.safetensors;
+use smll.sample;
+use T: smll.tensor;
+use smll.tokenizer;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std_args: std.args;
+use std.chrono.duration;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.input;
+use std.print;
+use std.rand;
+use std.runtime;
+use std.types.bool.false;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use vk.lib.vk;
+
+# where fetch.sh puts each model size, and the values PyTorch produced for it
+val DATA:       *u8 = "demo/chat/data";
+val REFERENCES: *u8 = "demo/chat/reference";
+val DEFAULT:    *u8 = "360M";
+val SEED:       u64 = 1;
+
+# positions the key and value caches hold, which bounds a whole conversation
+val CONTEXT: usize = 2048;
+
+# longest answer, and the sampling the model card recommends
+val NEW_TOKENS:  usize = 256;
+val TEMPERATURE: f64   = 0.2;
+val NUCLEUS:     f64   = 0.9;
+
+# largest difference a listed PyTorch score may show
+val TOLERANCE: f64 = 0.01;
+
+val SYSTEM:    *u8 = "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n";
+val USER:      *u8 = "<|im_start|>user\n";
+val ASSISTANT: *u8 = "<|im_end|>\n<|im_start|>assistant\n";
+val TURN:      *u8 = "<|im_end|>";
+val OPENING:   *u8 = "<|im_start|>";
+val NEWLINE:   *u8 = "\n";
+
+val NAME_BYTES:   usize = 96;
+val PATH_BYTES:   usize = 512;
+val TEXT_BYTES:   usize = 4096;
+val FORMAT_BYTES: usize = 32;
+val MAX_LAYERS:   usize = 100;
+val DECIMAL:      usize = 10;
+val MILLION:      usize = 1000000;
+
+# tokens over milliseconds to tenths of a token per second
+val RATE_SCALE: usize = 10000;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+val SIZE: std_args.Flag = std_args.Flag{long: "model", short: 'm', value: "size", repeat: false, negatable: false,
+    help: "model size fetch.sh downloaded: 135M, 360M or 1.7B"};
+val CHECK: std_args.Flag = std_args.Flag{long: "check", short: 'c', value: nil, repeat: false, negatable: false,
+    help: "compare against the values recorded from PyTorch instead of chatting"};
+
+val COMPACT: std_args.Flag = std_args.Flag{long: "compact", short: 'k', value: nil, repeat: false, negatable: false,
+    help: "keep the weights in the 16 bits they are published in, halving their memory"};
+
+val FLAG_COUNT: usize                      = 3;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "chat", aliases: Slice[str]{data: nil, size: 0}, help: "chat with a SmolLM2 model", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: 2, passthrough: false,
+};
+
+# dimensions of the model, read from its config.json
+# ---
+# vocabulary: tokens
+# width:      features per position
+# layers:     transformer blocks
+# heads:      query heads
+# shared:     key and value heads, each serving heads / shared query heads
+# hidden:     width of the gated perceptron
+# epsilon:    stabilizer of every normalization
+# theta:      base of the rotary frequencies
+rec Shape {
+    vocabulary: usize;
+    width:      usize;
+    layers:     usize;
+    heads:      usize;
+    shared:     usize;
+    hidden:     usize;
+    epsilon:    f64;
+    theta:      f64;
+}
+
+# one transformer block under the names the published weights use, with the keys and values it has computed
+# ---
+# input_norm: normalization before attention
+# q:          query projection, [width, width]
+# k:          key projection, [shared * depth, width]
+# v:          value projection, [shared * depth, width]
+# o:          attention output projection, [width, width]
+# post_norm:  normalization before the perceptron
+# gate:       projection whose SiLU gates the perceptron, [hidden, width]
+# up:         projection the gate multiplies, [hidden, width]
+# down:       projection back to the width, [width, hidden]
+# keys:       rotated keys of every position seen so far, one row each
+# values:     values of every position seen so far, one row each
+rec Block {
+    input_norm: *nn.RmsNorm;
+    q:          *nn.Parameter;
+    k:          *nn.Parameter;
+    v:          *nn.Parameter;
+    o:          *nn.Parameter;
+    post_norm:  *nn.RmsNorm;
+    gate:       *nn.Parameter;
+    up:         *nn.Parameter;
+    down:       *nn.Parameter;
+    keys:       *T.Tensor;
+    values:     *T.Tensor;
+}
+
+# the model, its tokenizer and the state of one conversation
+# ---
+# shape:  dimensions of the model
+# model:  parameters on the device
+# embed:  token embeddings, reused as the output projection
+# blocks: transformer blocks
+# norm:   final normalization
+# kept:   tape owning the caches and rotary tables, never reset
+# cosine: cosine of every position's rotary angles, [CONTEXT, depth]
+# sine:   sine of every position's rotary angles, [CONTEXT, depth]
+# seen:   positions held by the caches
+# tape:   values of one forward pass
+# words:  tokenizer
+# stop:   token that ends a turn
+# alloc:  allocator for host buffers
+# ids:    tokens of the conversation
+# logits: scores of the next token
+# ranked: scratch for ranking the scores when one is drawn
+rec Chat {
+    shape:  Shape;
+    model:  nn.Model;
+    embed:  *nn.Embedding;
+    blocks: *Block;
+    norm:   *nn.RmsNorm;
+    kept:   T.Tape;
+    cosine: *T.Tensor;
+    sine:   *T.Tensor;
+    seen:   usize;
+    tape:   T.Tape;
+    words:  tokenizer.Tokenizer;
+    stop:   usize;
+    alloc:  *A.Allocator;
+    ids:    Vector[usize];
+    logits: *f64;
+    ranked: *usize;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("chat: {} failed", what);
+    ret 0;
+}
+
+# append text to a zero-terminated buffer of cap bytes
+fun append(out: *u8, cap: usize, text: *u8) u1 {
+    val at: usize = str_len(out);
+    val n:  usize = str_len(text);
+    if (at + n >= cap) { ret 0; }
+
+    var i: usize = 0;
+    for (i <= n) {
+        out[at + i] = text[i];
+        i           = i + 1;
+    }
+    ret 1;
+}
+
+# write model.layers.<layer>.<suffix> into out
+fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
+    var digits: [3]u8;
+    var n:      usize = 0;
+    if (layer >= DECIMAL) {
+        digits[n] = '0' + (layer / DECIMAL)::u8;
+        n         = n + 1;
+    }
+    digits[n]     = '0' + (layer % DECIMAL)::u8;
+    digits[n + 1] = 0;
+
+    out[0][0] = 0;
+    append(?out[0][0], NAME_BYTES, "model.layers.");
+    append(?out[0][0], NAME_BYTES, ?digits[0]);
+    append(?out[0][0], NAME_BYTES, ".");
+    append(?out[0][0], NAME_BYTES, suffix);
+    ret ?out[0][0];
+}
+
+# the path of a file under a directory, with an optional suffix
+fun inside(out: *[PATH_BYTES]u8, directory: *u8, name: *u8, suffix: *u8) *u8 {
+    out[0][0] = 0;
+    if (!append(?out[0][0], PATH_BYTES, directory) || !append(?out[0][0], PATH_BYTES, "/")) { ret nil; }
+    if (!append(?out[0][0], PATH_BYTES, name) || !append(?out[0][0], PATH_BYTES, suffix))   { ret nil; }
+    ret ?out[0][0];
+}
+
+fun member(v: *json.Value, key: *u8) *json.Value {
+    val found: opt[*json.Value] = json.value_find(v, key, str_len(key));
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+fun element(v: *json.Value, index: usize) *json.Value {
+    val found: opt[*json.Value] = json.value_get(v, index);
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+# read the dimensions a Llama-style config.json states
+fun configure(g: *Chat, directory: *u8) u1 {
+    var path: [PATH_BYTES]u8;
+    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, inside(?path, directory, "config.json", ""));
+    if (sel file.err) { ret 0; }
+
+    val parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, g.alloc);
+    if (sel parsed.err) { ret 0; }
+    var doc: json.Document = parsed.ok;
+    fin { json.dnit(?doc); }
+
+    val root:    *json.Value = json.document_root(?doc);
+    val vocab:   *json.Value = member(root, "vocab_size");
+    val width:   *json.Value = member(root, "hidden_size");
+    val layers:  *json.Value = member(root, "num_hidden_layers");
+    val heads:   *json.Value = member(root, "num_attention_heads");
+    val shared:  *json.Value = member(root, "num_key_value_heads");
+    val hidden:  *json.Value = member(root, "intermediate_size");
+    val epsilon: *json.Value = member(root, "rms_norm_eps");
+    val theta:   *json.Value = member(root, "rope_theta");
+    if (vocab == nil || width == nil || layers == nil || heads == nil)    { ret 0; }
+    if (shared == nil || hidden == nil || epsilon == nil || theta == nil) { ret 0; }
+
+    val s: *Shape = ?g.shape;
+    s.vocabulary = json.value_number(vocab)::usize;
+    s.width      = json.value_number(width)::usize;
+    s.layers     = json.value_number(layers)::usize;
+    s.heads      = json.value_number(heads)::usize;
+    s.shared     = json.value_number(shared)::usize;
+    s.hidden     = json.value_number(hidden)::usize;
+    s.epsilon    = json.value_float(epsilon);
+    s.theta      = json.value_float(theta);
+
+    # heads divide the width into even depths, and shared heads divide the heads
+    if (s.vocabulary == 0 || s.layers == 0 || s.layers > MAX_LAYERS || s.hidden == 0)       { ret 0; }
+    if (s.heads == 0 || s.shared == 0 || s.heads % s.shared != 0 || s.width % s.heads != 0) { ret 0; }
+    ret s.width / s.heads % 2 == 0 && s.epsilon > 0.0 && s.theta > 1.0;
+}
+
+# register one projection of a block, shaped [outputs, inputs] as a bias-free linear layer stores it
+fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) *nn.Parameter {
+    var name: [NAME_BYTES]u8;
+    var dims: [2]usize = [2]usize{outputs, inputs};
+    ret nn.parameter(m, named(?name, layer, suffix), ?dims[0], 2);
+}
+
+# x times the transposed weight
+fun project(t: *T.Tape, weight: *nn.Parameter, x: *T.Tensor) *T.Tensor {
+    ret ops.matmul(t, x, T.transpose(t, T.bind(t, weight.value), 0, 1));
+}
+
+fun build(g: *Chat) u1 {
+    val m:      *nn.Model = ?g.model;
+    val s:      *Shape    = ?g.shape;
+    val narrow: usize     = s.width / s.heads * s.shared;
+    g.embed = nn.embedding(m, "model.embed_tokens", s.vocabulary, s.width);
+
+    var name: [NAME_BYTES]u8;
+    var i:    usize = 0;
+    for (i < s.layers) {
+        val b: *Block = ?g.blocks[i];
+        b.input_norm = nn.rmsnorm(m, named(?name, i, "input_layernorm"), s.width, s.epsilon);
+        b.q          = projection(m, i, "self_attn.q_proj.weight", s.width, s.width);
+        b.k          = projection(m, i, "self_attn.k_proj.weight", s.width, narrow);
+        b.v          = projection(m, i, "self_attn.v_proj.weight", s.width, narrow);
+        b.o          = projection(m, i, "self_attn.o_proj.weight", s.width, s.width);
+        b.post_norm  = nn.rmsnorm(m, named(?name, i, "post_attention_layernorm"), s.width, s.epsilon);
+        b.gate       = projection(m, i, "mlp.gate_proj.weight", s.width, s.hidden);
+        b.up         = projection(m, i, "mlp.up_proj.weight", s.width, s.hidden);
+        b.down       = projection(m, i, "mlp.down_proj.weight", s.hidden, s.width);
+        if (b.down == nil) { ret 0; }
+        i = i + 1;
+    }
+
+    g.norm = nn.rmsnorm(m, "model.norm", s.width, s.epsilon);
+    ret g.norm != nil;
+}
+
+# the caches of every block and the rotary tables, on the tape that is never reset
+fun prepare(g: *Chat) u1 {
+    val s:      *Shape   = ?g.shape;
+    val depth:  usize    = s.width / s.heads;
+    val half:   usize    = depth / 2;
+    var narrow: [2]usize = [2]usize{CONTEXT, depth * s.shared};
+
+    var i: usize = 0;
+    for (i < s.layers) {
+        g.blocks[i].keys   = T.zeros(?g.kept, ?narrow[0], 2, 0);
+        g.blocks[i].values = T.zeros(?g.kept, ?narrow[0], 2, 0);
+        if (g.blocks[i].values == nil) { ret 0; }
+        i = i + 1;
+    }
+
+    val count: usize              = CONTEXT * depth;
+    val table: res[*f64, A.Error] = A.allocate[f64](g.alloc, 2 * count);
+    if (sel table.err) { ret 0; }
+    fin { A.deallocate[f64](g.alloc, table.ok, 2 * count); }
+
+    # position p turns pair j of a head by p * theta^(-j / half), and both halves of a head share the angles
+    var p: usize = 0;
+    for (p < CONTEXT) {
+        var j: usize = 0;
+        for (j < depth) {
+            val angle: f64 = p::f64 * S.pow_f64(s.theta, -((j % half)::f64) / half::f64);
+            table.ok[p * depth + j]         = S.cos_f64(angle);
+            table.ok[count + p * depth + j] = S.sin_f64(angle);
+            j                               = j + 1;
+        }
+        p = p + 1;
+    }
+
+    var dims: [2]usize = [2]usize{CONTEXT, depth};
+    g.cosine = T.from(?g.kept, ?dims[0], 2, table.ok, count, 0);
+    g.sine   = T.from(?g.kept, ?dims[0], 2, ?table.ok[count], count, 0);
+    ret g.cosine != nil && g.sine != nil;
+}
+
+# append rows to a cache at the positions they belong to and return every row held afterwards
+fun extend(g: *Chat, cache: *T.Tensor, rows: *T.Tensor, count: usize) *T.Tensor {
+    val t:     *T.Tape   = ?g.tape;
+    val bound: *T.Tensor = T.bind(t, cache);
+    val place: *T.Tensor = T.slice(t, bound, 0, g.seen, count - g.seen);
+    if (place == nil || rows == nil)                                            { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, place, rows, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.slice(t, bound, 0, 0, count);
+}
+
+# rows of a rotary table for the fresh positions, shaped [fresh, 1, depth] to turn every head alike
+fun angles(g: *Chat, table: *T.Tensor, fresh: usize) *T.Tensor {
+    val t:    *T.Tape  = ?g.tape;
+    var dims: [3]usize = [3]usize{fresh, 1, g.shape.width / g.shape.heads};
+    ret T.reshape(t, T.slice(t, T.bind(t, table), 0, g.seen, fresh), ?dims[0], 3);
+}
+
+# turn each pair of features of x, shaped [fresh, heads, depth], by its position's angle
+fun rotate(t: *T.Tape, x: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
+    if (x == nil) { ret nil; }
+
+    val half:   usize     = x.dims[2] / 2;
+    val turned: *T.Tensor = ops.concat(t, ops.scale(t, T.slice(t, x, 2, half, half), -1.0), T.slice(t, x, 2, 0, half), 2);
+    ret ops.add(t, ops.mul(t, x, cosine), ops.mul(t, turned, sine));
+}
+
+# attention of one block: fresh queries over every cached key, each shared head serving a group of query heads
+fun attend(g: *Chat, b: *Block, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor, count: usize) *T.Tensor {
+    val t:     *T.Tape = ?g.tape;
+    val s:     *Shape  = ?g.shape;
+    val fresh: usize   = count - g.seen;
+    val depth: usize   = s.width / s.heads;
+    val group: usize   = s.heads / s.shared;
+
+    var wide:   [3]usize  = [3]usize{fresh, s.heads, depth};
+    var narrow: [3]usize  = [3]usize{fresh, s.shared, depth};
+    var flat:   [2]usize  = [2]usize{fresh, s.shared * depth};
+    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.q, h), ?wide[0], 3), cosine, sine);
+    val k:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.k, h), ?narrow[0], 3), cosine, sine);
+    val keys:   *T.Tensor = extend(g, b.keys, T.reshape(t, k, ?flat[0], 2), count);
+    val values: *T.Tensor = extend(g, b.values, project(t, b.v, h), count);
+
+    # queries as [shared, group, fresh, depth] against keys and values as [shared, 1, count, depth]
+    var grouped: [4]usize  = [4]usize{fresh, s.shared, group, depth};
+    var heads:   [3]usize  = [3]usize{count, s.shared, depth};
+    var single:  [4]usize  = [4]usize{s.shared, 1, count, depth};
+    val qs:      *T.Tensor = T.transpose(t, T.transpose(t, T.reshape(t, q, ?grouped[0], 4), 0, 1), 1, 2);
+    val ks:      *T.Tensor = T.reshape(t, T.transpose(t, T.reshape(t, keys, ?heads[0], 3), 0, 1), ?single[0], 4);
+    val vs:      *T.Tensor = T.reshape(t, T.transpose(t, T.reshape(t, values, ?heads[0], 3), 0, 1), ?single[0], 4);
+
+    # a whole sequence needs the causal mask, and one new position sees everything before it
+    var mixed: *T.Tensor = nil;
+    if (g.seen == 0) { mixed = nn.causal_attention(t, qs, ks, vs); }
+    or               { mixed = nn.attention(t, qs, ks, vs); }
+
+    var merged: [2]usize  = [2]usize{fresh, s.width};
+    val rows:   *T.Tensor = ops.copy(t, T.transpose(t, T.transpose(t, mixed, 1, 2), 0, 1));
+    ret project(t, b.o, T.reshape(t, rows, ?merged[0], 2));
+}
+
+# scores of the token after count ids, left in g.logits. only ids past g.seen are computed: the keys and values
+# of earlier positions come from the caches, so a continued conversation costs one position per token
+fun forward(g: *Chat, ids: *usize, count: usize) u1 {
+    val t: *T.Tape = ?g.tape;
+    T.reset(t);
+    if (count <= g.seen || count > CONTEXT) { ret 0; }
+
+    val fresh: usize = count - g.seen;
+    if (g.seen != 0 && fresh != 1) { ret 0; }
+
+    # nothing is differentiated, so each block hands its intermediates back before the next one runs
+    val tokens: *T.Tensor = T.indices(t, ?ids[g.seen], fresh);
+    val start:  T.Mark    = T.mark(t);
+    val cosine: *T.Tensor = angles(g, g.cosine, fresh);
+    val sine:   *T.Tensor = angles(g, g.sine, fresh);
+    var x:      *T.Tensor = nn.lookup(t, g.embed, tokens);
+
+    var i: usize = 0;
+    for (i < g.shape.layers) {
+        val b: *Block = ?g.blocks[i];
+        x = ops.add(t, x, attend(g, b, nn.rescale(t, b.input_norm, x), cosine, sine, count));
+
+        val h: *T.Tensor = nn.rescale(t, b.post_norm, x);
+        x = ops.add(t, x, project(t, b.down, ops.mul(t, ops.silu(t, project(t, b.gate, h)), project(t, b.up, h))));
+        if (!T.rewind(t, start, ?x, 1)) { ret 0; }
+        i = i + 1;
+    }
+
+    # only the last position predicts the next token, and the output projection is the token table
+    val last:   *T.Tensor = nn.rescale(t, g.norm, T.slice(t, x, 0, fresh - 1, 1));
+    val table:  *T.Tensor = T.bind(t, g.embed.table.value);
+    val scores: *T.Tensor = ops.matmul(t, last, T.transpose(t, table, 0, 1));
+    if (scores == nil || !T.download(scores, g.logits, g.shape.vocabulary)) { ret 0; }
+    g.seen = count;
+    ret 1;
+}
+
+# run every token the model has not seen: a new conversation in one pass, later tokens one position at a time
+fun advance(g: *Chat) u1 {
+    if (g.ids.len == 0 || g.ids.len > CONTEXT)             { ret 0; }
+    if (g.seen == 0 && !forward(g, g.ids.data, g.ids.len)) { ret 0; }
+
+    for (g.seen < g.ids.len) {
+        if (!forward(g, g.ids.data, g.seen + 1)) { ret 0; }
+    }
+    ret 1;
+}
+
+fun emit(g: *Chat, id: usize) u1 {
+    var one:  usize      = id;
+    var text: Vector[u8] = vector.init[u8](g.alloc);
+    fin { vector.dnit[u8](?text); }
+    if (!tokenizer.decode(?g.words, ?one, 1, ?text)) { ret 0; }
+
+    val ended: res[usize, A.Error] = vector.push[u8](?text, 0);
+    if (sel ended.err) { ret 0; }
+    print.print(text.data);
+    ret 1;
+}
+
+fun write(out: *Vector[u8], text: *u8) u1 {
+    val added: res[usize, A.Error] = vector.extend[u8](out, Slice[u8]{data: text, size: str_len(text)});
+    ret sel added.ok;
+}
+
+# append the turn that asks a question, in the template the model was trained on. the system turn opens a
+# conversation, and a later question follows the newline that closes the answer before it
+fun turn(out: *Vector[u8], first: u1, question: *u8) u1 {
+    if (first) {
+        if (!write(out, SYSTEM)) { ret 0; }
+    }
+    or (!write(out, NEWLINE)) { ret 0; }
+    ret write(out, USER) && write(out, question) && write(out, ASSISTANT);
+}
+
+# add a question to the conversation and print the model's answer as it is drawn, returning the tokens drawn
+fun answer(g: *Chat, question: *u8, drawn: *usize) u1 {
+    var text: Vector[u8] = vector.init[u8](g.alloc);
+    fin { vector.dnit[u8](?text); }
+    if (!turn(?text, g.ids.len == 0, question))                   { ret 0; }
+    if (!tokenizer.encode(?g.words, text.data, text.len, ?g.ids)) { ret 0; }
+    if (g.ids.len + NEW_TOKENS > CONTEXT)                         { ret fail("conversation length"); }
+
+    var how: sample.Settings = sample.tempered(TEMPERATURE);
+    how.top_p = NUCLEUS;
+
+    var rng: rand.Rng = rand.make();
+    @drawn = 0;
+    for (@drawn < NEW_TOKENS) {
+        if (!advance(g)) { ret fail("forward pass"); }
+
+        val id:    usize               = sample.pick(how, g.logits, g.shape.vocabulary, ?rng, g.ranked);
+        val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
+        if (sel added.err) { ret 0; }
+        @drawn = @drawn + 1;
+        if (id == g.stop) { brk; }
+        if (!emit(g, id)) { ret 0; }
+    }
+
+    # an answer cut short still closes its turn
+    if (g.ids.data[g.ids.len - 1] != g.stop) {
+        val closed: res[usize, A.Error] = vector.push[usize](?g.ids, g.stop);
+        if (sel closed.err) { ret 0; }
+    }
+    print.println("");
+    ret 1;
+}
+
+# answer one question and report the rate
+fun once(g: *Chat, question: *u8) u1 {
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+
+    var drawn: usize = 0;
+    if (!answer(g, question, ?drawn)) { ret 0; }
+
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+    # the rate counts the pass over the question with the tokens drawn after it
+    var text:   [FORMAT_BYTES]u8;
+    val millis: usize = duration.duration_msec(took.ok)::usize + 1;
+    val tenths: usize = drawn * RATE_SCALE / millis;
+    print.printlnf("--- {} tokens in {}, {}.{} per second", drawn, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES), tenths / DECIMAL, tenths % DECIMAL);
+    ret 1;
+}
+
+# answer questions from standard input until it ends or a line is empty, keeping the conversation
+fun converse(g: *Chat) u1 {
+    var line: [TEXT_BYTES]u8;
+    for {
+        print.print("> ");
+        val read: res[usize, input.InputError] = input.read_line(?line[0], TEXT_BYTES);
+        if (sel read.err) { ret 1; }
+        val length: usize = read.ok;
+        if (length == 0) { ret 1; }
+
+        var drawn: usize = 0;
+        if (g.ids.len + length + NEW_TOKENS > CONTEXT) {
+            print.println("(the conversation is full, starting a new one)");
+            vector.clear[usize](?g.ids);
+            g.seen = 0;
+        }
+        if (!answer(g, ?line[0], ?drawn)) { ret 0; }
+    }
+    ret 1;
+}
+
+# one reference conversation: its tokens, the next-token scores and a greedy continuation must all agree with PyTorch
+fun compare(g: *Chat, prompt: *json.Value) u1 {
+    val messages: *json.Value = member(prompt, "messages");
+    val ids:      *json.Value = member(prompt, "ids");
+    val top:      *json.Value = member(prompt, "top");
+    val greedy:   *json.Value = member(prompt, "greedy_ids");
+    if (messages == nil || ids == nil || top == nil || greedy == nil) { ret fail("reference layout"); }
+
+    # questions and the answers given to them alternate, and the template is this program's own
+    var text: Vector[u8] = vector.init[u8](g.alloc);
+    fin { vector.dnit[u8](?text); }
+
+    var i: usize = 0;
+    for (i < json.value_count(messages)) {
+        var plain:  [TEXT_BYTES]u8;
+        val length: res[usize, json.JsonError] = json.value_string_decode(element(messages, i), ?plain[0], TEXT_BYTES - 1);
+        if (sel length.err) { ret fail("reference text"); }
+        plain[length.ok] = 0;
+
+        if (i % 2 == 0) {
+            if (!turn(?text, i == 0, ?plain[0])) { ret 0; }
+        }
+        or (!write(?text, ?plain[0]) || !write(?text, TURN)) { ret 0; }
+        i = i + 1;
+    }
+
+    vector.clear[usize](?g.ids);
+    g.seen = 0;
+    if (!tokenizer.encode(?g.words, text.data, text.len, ?g.ids)) { ret fail("tokenizer"); }
+    if (g.ids.len != json.value_count(ids))                       { ret fail("token count"); }
+    i = 0;
+    for (i < g.ids.len) {
+        if (g.ids.data[i] != json.value_number(element(ids, i))::usize) { ret fail("token ids"); }
+        i = i + 1;
+    }
+
+    # every listed score within tolerance, and the same most likely token
+    if (!advance(g)) { ret fail("forward pass"); }
+    var worst: f64 = 0.0;
+    i = 0;
+    for (i < json.value_count(top)) {
+        val pair: *json.Value = element(top, i);
+        val id:   usize       = json.value_number(element(pair, 0))::usize;
+        var gap:  f64         = g.logits[id] - json.value_float(element(pair, 1));
+        if (gap < 0.0)                                                   { gap = -gap; }
+        if (gap > worst)                                                 { worst = gap; }
+        if (i == 0 && sample.argmax(g.logits, g.shape.vocabulary) != id) { ret fail("most likely token"); }
+        i = i + 1;
+    }
+    if (!(worst <= TOLERANCE)) { ret fail("logit tolerance"); }
+
+    val steps: usize = json.value_count(greedy);
+    val first: usize = g.ids.len;
+    i = 0;
+    for (i < steps) {
+        if (!advance(g)) { ret fail("forward pass"); }
+
+        val id: usize = sample.argmax(g.logits, g.shape.vocabulary);
+        if (id != json.value_number(element(greedy, i))::usize) { ret fail("greedy continuation"); }
+        val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
+        if (sel added.err) { ret 0; }
+        i = i + 1;
+    }
+
+    print.printlnf("matched: {} tokens, largest logit difference {}, {} greedy tokens", first, worst, steps);
+    i = first;
+    for (i < g.ids.len && g.ids.data[i] != g.stop) {
+        if (!emit(g, g.ids.data[i])) { ret 0; }
+        i = i + 1;
+    }
+    print.println("");
+    ret 1;
+}
+
+fun check(g: *Chat, size: *u8) u1 {
+    var path: [PATH_BYTES]u8;
+    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, inside(?path, REFERENCES, size, ".json"));
+    if (sel file.err) { ret fail("reference file"); }
+
+    val parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, g.alloc);
+    if (sel parsed.err) { ret fail("reference json"); }
+    var doc: json.Document = parsed.ok;
+    fin { json.dnit(?doc); }
+
+    val prompts: *json.Value = member(json.document_root(?doc), "prompts");
+    if (prompts == nil || json.value_count(prompts) == 0) { ret fail("reference layout"); }
+
+    var i: usize = 0;
+    for (i < json.value_count(prompts)) {
+        if (!compare(g, element(prompts, i))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# load the tokenizer of the model directory and the tokens that structure a conversation
+fun vocabulary(g: *Chat, directory: *u8) u1 {
+    var vocab:  [PATH_BYTES]u8;
+    var merges: [PATH_BYTES]u8;
+    if (!tokenizer.load(?g.words, inside(?vocab, directory, "vocab.json", ""), inside(?merges, directory, "merges.txt", ""))) { ret 0; }
+
+    if (!tokenizer.special(?g.words, OPENING, str_len(OPENING)) || !tokenizer.special(?g.words, TURN, str_len(TURN))) {
+        tokenizer.dnit(?g.words);
+        ret 0;
+    }
+    tokenizer.isolate_digits(?g.words);
+    ret tokenizer.find(?g.words, TURN, str_len(TURN), ?g.stop);
+}
+
+fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact: u1) u1 {
+    var home:      [PATH_BYTES]u8;
+    val directory: *u8 = inside(?home, DATA, size, "");
+    if (directory == nil) { ret fail("model path"); }
+    if (!configure(g, directory)) {
+        print.eprintlnf("chat: no usable config.json in {}, run demo/chat/fetch.sh {} first", directory, size);
+        ret 0;
+    }
+
+    val s:      *Shape               = ?g.shape;
+    val blocks: res[*Block, A.Error] = A.zallocate[Block](g.alloc, s.layers);
+    if (sel blocks.err) { ret 0; }
+    fin { A.deallocate[Block](g.alloc, blocks.ok, s.layers); }
+    g.blocks = blocks.ok;
+
+    if (!nn.init(?g.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?g.model); }
+    # the published weights are bfloat, so storing them that way loses nothing
+    var stored: B.DType = B.DType.single{};
+    if (compact)                        { stored = B.DType.bfloat{}; }
+    if (!nn.place(?g.model, d, stored)) { ret fail("placement"); }
+    if (!build(g))                      { ret fail("layers"); }
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+
+    var weights: [PATH_BYTES]u8;
+    if (!safetensors.load(?g.model, inside(?weights, directory, "model.safetensors", ""))) { ret fail("weights"); }
+    if (!vocabulary(g, directory))                                                         { ret fail("tokenizer files"); }
+    fin { tokenizer.dnit(?g.words); }
+
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+    var text: [FORMAT_BYTES]u8;
+    print.printlnf("loaded {}M parameters and the tokenizer in {}", parameters(g) / MILLION, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+
+    if (!T.init(?g.tape, 0)) { ret fail("tape"); }
+    fin { T.dnit(?g.tape); }
+    g.tape.dtype = B.DType.single{};
+    if (!T.place(?g.tape, d)) { ret fail("tape placement"); }
+
+    if (!T.init(?g.kept, 0)) { ret fail("cache"); }
+    fin { T.dnit(?g.kept); }
+    g.kept.dtype = B.DType.single{};
+    if (!T.place(?g.kept, d) || !prepare(g)) { ret fail("cache"); }
+
+    val logits: res[*f64, A.Error] = A.allocate[f64](g.alloc, s.vocabulary);
+    if (sel logits.err) { ret 0; }
+    fin { A.deallocate[f64](g.alloc, logits.ok, s.vocabulary); }
+    g.logits = logits.ok;
+
+    val ranked: res[*usize, A.Error] = A.allocate[usize](g.alloc, s.vocabulary);
+    if (sel ranked.err) { ret 0; }
+    fin { A.deallocate[usize](g.alloc, ranked.ok, s.vocabulary); }
+    g.ranked = ranked.ok;
+
+    g.ids = vector.init[usize](g.alloc);
+    fin { vector.dnit[usize](?g.ids); }
+
+    if (checking)        { ret check(g, size); }
+    if (question != nil) { ret once(g, question); }
+    ret converse(g);
+}
+
+# elements over every parameter of the model
+fun parameters(g: *Chat) usize {
+    var n: usize         = 0;
+    var p: *nn.Parameter = g.model.first;
+    for (p != nil) {
+        n = n + p.value.count;
+        p = p.next;
+    }
+    ret n;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    if (sel line.refusal.some) {
+        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check]");
+        ret 2;
+    }
+
+    var size: *u8 = DEFAULT;
+    if (std_args.given(?line, ?SIZE)) { size = std_args.value(?line, ?SIZE); }
+
+    val place:    opt[str] = std_args.operand(?line, 0);
+    val asked:    opt[str] = std_args.operand(?line, 1);
+    var gpu:      u1       = 0;
+    var question: *u8      = nil;
+    if (sel place.some) { gpu = str_equals(place.some, "vulkan"); }
+    if (sel asked.some) { question = asked.some; }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 3; }
+    fin { B.close(?device); }
+
+    if (gpu) { print.println("running on the first Vulkan device"); }
+    or       { print.printlnf("running on {} host threads", cpu.threads(?device)); }
+
+    var g: Chat;
+    g.alloc = ?a;
+    if (!run(?g, ?device, size, question, std_args.given(?line, ?CHECK), std_args.given(?line, ?COMPACT))) { ret 4; }
+    ret 0;
+}
