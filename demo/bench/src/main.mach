@@ -1,0 +1,327 @@
+# time host-device kernels and a training step on one thread and on many, in single and double precision
+
+use smll.autograd;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.nn;
+use smll.ops;
+use smll.optim;
+use T: smll.tensor;
+use A: std.allocator;
+use std.allocator.page;
+use std_args: std.args;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use std.print;
+use std.runtime;
+use std.text.parse;
+use std.types.bool.false;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+val DEFAULT_RUNS: usize = 3;
+val ELEMENTS:     usize = 1048576;
+val SIDE:         usize = 1024;
+val BATCH:        usize = 256;
+val FEATURES:     usize = 784;
+val HIDDEN:       usize = 512;
+val CLASSES:      usize = 10;
+val SEED:         u64   = 7;
+val RATE:         f64   = 0.001;
+val VALUE_PRIME:  usize = 7919;
+val VALUE_RANGE:  usize = 2003;
+val NS_PER_MS:    f64   = 1000000.0;
+val GIGA:         f64   = 1000000000.0;
+val HUNDRED:      f64   = 100.0;
+
+val THREADS: std_args.Flag = std_args.Flag{long: "threads", short: 't', value: "n", repeat: false, negatable: false,
+    help: "threads for the parallel column, default every hardware thread"};
+val RUNS: std_args.Flag = std_args.Flag{long: "runs", short: 'r', value: "n", repeat: false, negatable: false,
+    help: "timed repetitions per case after one warm-up, the best is reported"};
+val LARGE: std_args.Flag = std_args.Flag{long: "large", short: 'l', value: nil, repeat: false, negatable: false,
+    help: "include 2048 products"};
+
+val FLAG_COUNT: usize                      = 3;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?THREADS, ?RUNS, ?LARGE};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "bench", aliases: Slice[str]{data: nil, size: 0}, help: "time smll kernels on the CPU", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: 0, passthrough: false,
+};
+
+# tensors and model of one case on one device
+# ---
+# work:   tape reset before every repetition
+# data:   tape holding the inputs
+# side:   matrix extent of the case
+# a:      first input
+# b:      second input
+# model:  network of the training case
+# hidden: first layer
+# output: second layer
+# opt:    optimizer of the training case
+# ready:  whether model and opt need release
+rec State {
+    work:   *T.Tape;
+    data:   *T.Tape;
+    side:   usize;
+    a:      *T.Tensor;
+    b:      *T.Tensor;
+    model:  nn.Model;
+    hidden: *nn.Linear;
+    output: *nn.Linear;
+    opt:    optim.Optimizer;
+    ready:  u1;
+}
+
+# one timed workload
+# ---
+# name:     label in the table
+# side:     matrix extent passed to setup
+# flops:    floating-point operations per step, zero when not meaningful
+# training: whether the work tape records gradients
+# large:    whether only --large runs it
+# setup:    creates the inputs
+# step:     the timed work
+rec Case {
+    name:     str;
+    side:     usize;
+    flops:    f64;
+    training: u1;
+    large:    u1;
+    setup:    fun(*State) u1;
+    step:     fun(*State) u1;
+}
+
+var LABELS: [BATCH]usize;
+
+fun filled(t: *T.Tape, rows: usize, cols: usize, salt: usize) *T.Tensor {
+    val x: *T.Tensor = T.matrix(t, rows, cols, 0);
+    if (x == nil) { ret nil; }
+
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret nil; }
+    val values: res[*f64, A.Error] = A.allocate[f64](?a, x.count);
+    if (sel values.err) { ret nil; }
+    fin { A.deallocate[f64](?a, values.ok, x.count); }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        values.ok[i] = ((i * VALUE_PRIME + salt) % VALUE_RANGE)::f64 / VALUE_RANGE::f64 - 0.5;
+        i            = i + 1;
+    }
+    if (!T.upload(x, values.ok, x.count)) { ret nil; }
+    ret x;
+}
+
+fun square(s: *State) u1 {
+    s.a = filled(s.data, s.side, s.side, 1);
+    s.b = filled(s.data, s.side, s.side, 2);
+    ret s.b != nil;
+}
+
+fun vectors(s: *State) u1 {
+    s.a = filled(s.data, 1, ELEMENTS, 1);
+    s.b = filled(s.data, 1, ELEMENTS, 2);
+    ret s.b != nil;
+}
+
+fun network(s: *State) u1 {
+    if (!nn.init(?s.model, SEED)) { ret 0; }
+    s.ready = 1;
+    if (!nn.place(?s.model, s.data.device, s.data.dtype)) { ret 0; }
+
+    s.hidden = nn.linear(?s.model, "hidden", FEATURES, HIDDEN);
+    s.output = nn.linear(?s.model, "output", HIDDEN, CLASSES);
+    if (s.output == nil || !optim.init(?s.opt, ?s.model, optim.adam(), RATE)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < BATCH) {
+        LABELS[i] = i % CLASSES;
+        i         = i + 1;
+    }
+    s.a = filled(s.data, BATCH, FEATURES, 3);
+    ret s.a != nil;
+}
+
+fun product(s: *State) u1 {
+    ret ops.matmul(s.work, T.bind(s.work, s.a), T.bind(s.work, s.b)) != nil;
+}
+
+fun add(s: *State) u1 {
+    ret ops.add(s.work, T.bind(s.work, s.a), T.bind(s.work, s.b)) != nil;
+}
+
+fun tanh(s: *State) u1 {
+    ret ops.tanh(s.work, T.bind(s.work, s.a)) != nil;
+}
+
+fun chain(s: *State) u1 {
+    val a: *T.Tensor = T.bind(s.work, s.a);
+    val b: *T.Tensor = T.bind(s.work, s.b);
+    ret ops.sub(s.work, ops.relu(s.work, ops.add(s.work, ops.mul(s.work, a, b), a)), b) != nil;
+}
+
+fun rows(s: *State) u1 {
+    ret ops.sum_axis(s.work, T.bind(s.work, s.a), 1) != nil;
+}
+
+fun columns(s: *State) u1 {
+    ret ops.sum_axis(s.work, T.bind(s.work, s.a), 0) != nil;
+}
+
+fun train(s: *State) u1 {
+    optim.zero_grad(?s.model);
+    val x:      *T.Tensor = T.bind(s.work, s.a);
+    val h:      *T.Tensor = ops.relu(s.work, nn.forward(s.work, s.hidden, x));
+    val logits: *T.Tensor = nn.forward(s.work, s.output, h);
+    val loss:   *T.Tensor = nn.cross_entropy(s.work, logits, ?LABELS[0], BATCH);
+    ret loss != nil && autograd.backward(s.work, loss) && optim.step(?s.opt);
+}
+
+# forward, then gradients of the activations and of the weights
+val MLP_FLOPS: f64 = 3.0 * 2.0 * (BATCH * FEATURES * HIDDEN + BATCH * HIDDEN * CLASSES)::f64;
+
+val CASE_COUNT: usize            = 10;
+val CASES:      [CASE_COUNT]Case = [CASE_COUNT]Case{
+    Case{name: "matmul 128", side: 128, flops: 2.0 * 128.0 * 128.0 * 128.0, setup: square, step: product},
+    Case{name: "matmul 512", side: 512, flops: 2.0 * 512.0 * 512.0 * 512.0, setup: square, step: product},
+    Case{name: "matmul 1024", side: 1024, flops: 2.0 * 1024.0 * 1024.0 * 1024.0, setup: square, step: product},
+    Case{name: "matmul 2048", side: 2048, flops: 2.0 * 2048.0 * 2048.0 * 2048.0, large: 1, setup: square, step: product},
+    Case{name: "add 1M", flops: ELEMENTS::f64, setup: vectors, step: add},
+    Case{name: "tanh 1M", flops: ELEMENTS::f64, setup: vectors, step: tanh},
+    Case{name: "chain 4x1M", flops: 4.0 * ELEMENTS::f64, setup: vectors, step: chain},
+    Case{name: "sum rows 1024^2", side: SIDE, flops: (SIDE * SIDE)::f64, setup: square, step: rows},
+    Case{name: "sum cols 1024^2", side: SIDE, flops: (SIDE * SIDE)::f64, setup: square, step: columns},
+    Case{name: "mlp step", flops: MLP_FLOPS, training: 1, setup: network, step: train},
+};
+
+# best milliseconds of a case over runs after one warm-up, or a negative value on failure
+fun measure(d: *B.Device, dtype: B.DType, c: *Case, runs: usize) f64 {
+    var data: T.Tape;
+    if (!T.init(?data, 0)) { ret -1.0; }
+    fin { T.dnit(?data); }
+    var work: T.Tape;
+    if (!T.init(?work, c.training)) { ret -1.0; }
+    fin { T.dnit(?work); }
+    if (!T.place(?data, d) || !T.place(?work, d)) { ret -1.0; }
+    data.dtype = dtype;
+    work.dtype = dtype;
+
+    var s: State = State{work: ?work, data: ?data, side: c.side};
+    fin {
+        if (s.ready) {
+            optim.dnit(?s.opt);
+            nn.dnit(?s.model);
+        }
+    }
+    if (!c.setup(?s)) { ret -1.0; }
+
+    var best: f64   = -1.0;
+    var run:  usize = 0;
+    for (run <= runs) {
+        T.reset(?work);
+        val started: time.InstantClock = time.instant();
+        if (sel started.err)           { ret -1.0; }
+        if (!c.step(?s) || !B.sync(d)) { ret -1.0; }
+        val took: time.Elapsed = time.elapsed(started.ok);
+        if (sel took.err) { ret -1.0; }
+
+        val ms: f64 = took.ok::f64 / NS_PER_MS;
+        if (run != 0 && (best < 0.0 || ms < best)) { best = ms; }
+        run = run + 1;
+    }
+    ret best;
+}
+
+fun fixed(x: f64) {
+    val hundredths: u64 = (x * HUNDRED + 0.5)::u64;
+    print.printf("{:>9}.{:02}", hundredths / 100, hundredths % 100);
+}
+
+fun rate(flops: f64, ms: f64) {
+    if (flops == 0.0) {
+        print.printf("{:>12}", "-");
+        ret;
+    }
+    fixed(flops / (ms / 1000.0) / GIGA);
+}
+
+fun count(line: *std_args.Parsed, flag: *std_args.Flag, fallback: usize) usize {
+    if (!std_args.given(line, flag)) { ret fallback; }
+
+    val parsed: res[u64, parse.ParseError] = parse.parse_u64_exact(std_args.value(line, flag), 10);
+    if (sel parsed.err) { ret fallback; }
+    ret parsed.ok::usize;
+}
+
+fun open(threads: usize, d: *B.Device) u1 {
+    var config: cpu.Config = cpu.Config{threads: threads};
+    val driver: B.Driver   = cpu.configured(?config);
+    ret driver.open(driver.context, 0, d);
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    if (sel line.refusal.some) {
+        print.eprintln("usage: bench [--threads n] [--runs n] [--large]");
+        ret 2;
+    }
+    val runs:  usize = count(?line, ?RUNS, DEFAULT_RUNS);
+    val large: u1    = std_args.given(?line, ?LARGE);
+
+    var single: B.Device;
+    if (!open(1, ?single)) { ret 3; }
+    fin { B.close(?single); }
+    var many: B.Device;
+    if (!open(count(?line, ?THREADS, 0), ?many)) { ret 4; }
+    fin { B.close(?many); }
+
+    val threads: usize = cpu.threads(?many);
+    print.printlnf("best of {} runs, 1 thread against {} threads", runs, threads);
+    print.printlnf("{:<18} {:<6} {:>12} {:>12} {:>12} {:>12} {:>9}", "case", "dtype", "ms 1", "GFLOP/s 1", "ms n", "GFLOP/s n", "speedup");
+
+    var p: usize = 0;
+    for (p < 2) {
+        var dtype: B.DType = B.DType.single{};
+        var label: str     = "single";
+        if (p == 1) {
+            dtype = B.DType.double{};
+            label = "double";
+        }
+
+        var i: usize = 0;
+        for (i < CASE_COUNT) {
+            val c: *Case = ?CASES[i];
+            i = i + 1;
+            if (c.large && !large) { cnt; }
+
+            val one: f64 = measure(?single, dtype, c, runs);
+            val all: f64 = measure(?many, dtype, c, runs);
+            if (one < 0.0 || all < 0.0) {
+                print.eprintlnf("{} failed in {}", c.name, label);
+                ret 5;
+            }
+
+            print.printf("{:<18} {:<6} ", c.name, label);
+            fixed(one);
+            print.printf(" ");
+            rate(c.flops, one);
+            print.printf(" ");
+            fixed(all);
+            print.printf(" ");
+            rate(c.flops, all);
+            print.printf(" ");
+            fixed(one / all);
+            print.printf("\n");
+        }
+        p = p + 1;
+    }
+    ret 0;
+}
