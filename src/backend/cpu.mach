@@ -1,4 +1,4 @@
-# reference host device. every operation runs over strided rank-four spaces, with four-by-eight SIMD tiles for contiguous binary32 products
+# reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
 #
 # HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 # splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
@@ -6,24 +6,25 @@
 
 use S: math.scalar;
 use B: smll.backend;
+use smll.backend.cpu.gemm;
 use smll.backend.cpu.pool;
 use A: std.allocator;
 use std.allocator.page;
 use F: std.math.float;
 use std.memory;
+use std.sync.thread;
 use std.system.os;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 
-val LANES: usize = 4;
-val ROWS:  usize = 4;
-val COLS:  usize = 2 * LANES;
-
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
 
 # least work, in element operations, worth one part of a split command
 val GRAIN: usize = 32768;
+
+# least multiply-adds worth one part of a packed product, whose kernel runs far faster per operation
+val PRODUCT_GRAIN: usize = 1048576;
 
 # options for CPU devices opened through a driver
 # ---
@@ -34,17 +35,57 @@ pub rec Config {
 
 val DEFAULTS: Config = Config{};
 
-# a command split into parts along one output axis, at boundaries on multiples of unit
+# cache line, the alignment of packing space
+val LINE: usize = 64;
+
+# least row and column blocks per thread when splitting a product, so uneven blocks still balance
+val BLOCKS_PER_THREAD: usize = 2;
+
+# packing space of HOST, which serves one caller at a time like every device
+#[align(LINE)]
+var HOST_SCRATCH: [gemm.SCRATCH]u8;
+
+# state of a device opened through a driver
 # ---
-# c:     validated command
-# axis:  output axis divided between parts
-# unit:  alignment of part boundaries along axis
-# parts: number of parts
+# workers: threads sharing large commands
+# threads: threads asked for, each with its share of scratch, of which the pool may have started fewer
+# alloc:   allocator holding this record and scratch
+# scratch: gemm.SCRATCH bytes of packing space per thread, by thread index
+rec Context {
+    workers: pool.Pool;
+    threads: usize;
+    alloc:   A.Allocator;
+    scratch: *u8;
+}
+
+# a product split into batches of row and column blocks
+# ---
+# c:       packable product
+# scratch: packing space by thread index
+# rows:    rows per block, a multiple of gemm.ROW_UNIT
+# cols:    columns per block, a multiple of gemm.COLUMN_UNIT
+# across:  row blocks per batch
+# down:    column blocks per batch
+rec Tiling {
+    c:       *B.Command;
+    scratch: *u8;
+    rows:    usize;
+    cols:    usize;
+    across:  usize;
+    down:    usize;
+}
+
+# a command split into parts along one output axis
+# ---
+# c:       validated command
+# axis:    output axis divided between parts
+# scratch: packing space by thread index
+# parts:   number of parts
 rec Split {
-    c:     *B.Command;
-    axis:  usize;
-    unit:  usize;
-    parts: usize;
+    c:       *B.Command;
+    axis:    usize;
+    scratch: *u8;
+    parts:   usize;
 }
 
 fun read(v: *B.View, index: usize) f64 {
@@ -197,141 +238,67 @@ fun evaluate(c: *B.Command) {
     }
 }
 
-# one batch of a binary32 product with contiguous right and output rows
-rec Tile {
-    a:     *f32;
-    b:     *f32;
-    y:     *f32;
-    rows:  usize;
-    cols:  usize;
-    inner: usize;
-    row_a: usize;
-    col_a: usize;
-    row_b: usize;
-    row_y: usize;
+fun same(a: B.DType, b: B.DType) u1 {
+    if (sel a.single) { ret sel b.single; }
+    if (sel a.double) { ret sel b.double; }
+    ret 0;
 }
 
-# accumulate one full tile in registers across the entire contraction
-#[inline("always")]
-fun tile(p: *Tile, row: usize, col: usize) {
-    val a:     *f32  = p.a;
-    val b:     *f32  = p.b;
-    val row_a: usize = p.row_a;
-
-    var acc00: f32x4;
-    var acc01: f32x4;
-    var acc10: f32x4;
-    var acc11: f32x4;
-    var acc20: f32x4;
-    var acc21: f32x4;
-    var acc30: f32x4;
-    var acc31: f32x4;
-
-    var k: usize = 0;
-    for (k < p.inner) {
-        val left:  usize = row * row_a + k * p.col_a;
-        val right: usize = k * p.row_b + col;
-        val lo:    f32x4 = b[right, LANES]::f32x4;
-        val hi:    f32x4 = b[right + LANES, LANES]::f32x4;
-
-        val a0:     f32   = a[left];
-        val scale0: f32x4 = f32x4{a0, a0, a0, a0};
-        acc00 = acc00 + scale0 * lo;
-        acc01 = acc01 + scale0 * hi;
-
-        val a1:     f32   = a[left + row_a];
-        val scale1: f32x4 = f32x4{a1, a1, a1, a1};
-        acc10 = acc10 + scale1 * lo;
-        acc11 = acc11 + scale1 * hi;
-
-        val a2:     f32   = a[left + 2 * row_a];
-        val scale2: f32x4 = f32x4{a2, a2, a2, a2};
-        acc20 = acc20 + scale2 * lo;
-        acc21 = acc21 + scale2 * hi;
-
-        val a3:     f32   = a[left + 3 * row_a];
-        val scale3: f32x4 = f32x4{a3, a3, a3, a3};
-        acc30 = acc30 + scale3 * lo;
-        acc31 = acc31 + scale3 * hi;
-        k     = k + 1;
-    }
-
-    val y:   *f32  = p.y;
-    val out: usize = row * p.row_y + col;
-    y[out, LANES]                       = acc00::[LANES]f32;
-    y[out + LANES, LANES]               = acc01::[LANES]f32;
-    y[out + p.row_y, LANES]             = acc10::[LANES]f32;
-    y[out + p.row_y + LANES, LANES]     = acc11::[LANES]f32;
-    y[out + 2 * p.row_y, LANES]         = acc20::[LANES]f32;
-    y[out + 2 * p.row_y + LANES, LANES] = acc21::[LANES]f32;
-    y[out + 3 * p.row_y, LANES]         = acc30::[LANES]f32;
-    y[out + 3 * p.row_y + LANES, LANES] = acc31::[LANES]f32;
+# output axis along which only the left operand moves
+fun rows_axis(c: *B.Command) usize {
+    if (c.a.strides[3] == 0 && c.b.strides[2] == 0) { ret 2; }
+    ret 3;
 }
 
-# finish a row from its first uncovered column
-fun tail(p: *Tile, row: usize, start: usize) {
-    var col: usize = start;
-    for (col < p.cols) {
-        var sum: f32   = 0.0;
-        var k:   usize = 0;
-        for (k < p.inner) {
-            sum = sum + p.a[row * p.row_a + k * p.col_a] * p.b[k * p.row_b + col];
-            k   = k + 1;
-        }
-        p.y[row * p.row_y + col] = sum;
-        col                      = col + 1;
-    }
+# output axis along which only the right operand moves
+fun cols_axis(c: *B.Command) usize {
+    if (rows_axis(c) == 2) { ret 3; }
+    ret 2;
 }
 
-fun tiles(p: *Tile) {
-    val full_rows: usize = p.rows - p.rows % ROWS;
-    val full_cols: usize = p.cols - p.cols % COLS;
-
-    var row: usize = 0;
-    for (row < full_rows) {
-        var col: usize = 0;
-        for (col < full_cols) {
-            tile(p, row, col);
-            col = col + COLS;
-        }
-        row = row + ROWS;
-    }
-
-    # the last rows need every column, earlier rows only the right edge
-    if (full_cols != p.cols) {
-        row = 0;
-        for (row < full_rows) {
-            tail(p, row, full_cols);
-            row = row + 1;
-        }
-    }
-    for (row < p.rows) {
-        tail(p, row, 0);
-        row = row + 1;
-    }
+# a product over binary32 or binary64 storage whose last two axes are a matrix product, batched over the first two
+fun packable(c: *B.Command) u1 {
+    val dtype: B.DType = c.y.buffer.dtype;
+    if (!sel c.op.product || !(sel dtype.single || sel dtype.double))     { ret 0; }
+    if (!same(c.a.buffer.dtype, dtype) || !same(c.b.buffer.dtype, dtype)) { ret 0; }
+    ret (c.a.strides[3] == 0 && c.b.strides[2] == 0) || (c.a.strides[2] == 0 && c.b.strides[3] == 0);
 }
 
-fun tileable(c: *B.Command) u1 {
-    ret sel c.op.product && sel c.a.buffer.dtype.single && sel c.b.buffer.dtype.single &&
-        sel c.y.buffer.dtype.single && c.alpha == 1.0 && c.beta == 0.0 &&
-        c.a.strides[3] == 0 && c.b.strides[2] == 0 && c.b.strides[3] == 1 && c.y.strides[3] == 1;
+fun element_at(v: *B.View, index: usize) ptr {
+    val data: *u8 = v.buffer.mapped;
+    ret ?data[index * B.size(v.buffer.dtype)];
 }
 
-fun product(c: *B.Command) {
-    val a: *f32 = c.a.buffer.mapped;
-    val b: *f32 = c.b.buffer.mapped;
-    val y: *f32 = c.y.buffer.mapped;
+# one batch of a packable product as a strided matrix product
+fun matrices(c: *B.Command, i0: usize, i1: usize) gemm.Product {
+    val m: usize        = rows_axis(c);
+    val n: usize        = cols_axis(c);
+    var p: gemm.Product = gemm.Product{m: c.dims[m], n: c.dims[n], k: c.inner, alpha: c.alpha, beta: c.beta};
+    p.a       = element_at(?c.a, c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1]);
+    p.a_row   = c.a.strides[m];
+    p.a_depth = c.a.step;
+    p.b       = element_at(?c.b, c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1]);
+    p.b_depth = c.b.step;
+    p.b_col   = c.b.strides[n];
+    p.y       = element_at(?c.y, c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1]);
+    p.y_row   = c.y.strides[m];
+    p.y_col   = c.y.strides[n];
+    ret p;
+}
 
+fun multiply(c: *B.Command, p: *gemm.Product, r: *gemm.Region, scratch: ptr) {
+    if (sel c.y.buffer.dtype.single) { gemm.single(p, r, scratch); }
+    or                               { gemm.double(p, r, scratch); }
+}
+
+fun product(c: *B.Command, scratch: ptr) {
     var i0: usize = 0;
     for (i0 < c.dims[0]) {
         var i1: usize = 0;
         for (i1 < c.dims[1]) {
-            var p: Tile = Tile{rows: c.dims[2], cols: c.dims[3], inner: c.inner,
-                row_a: c.a.strides[2], col_a: c.a.step, row_b: c.b.step, row_y: c.y.strides[2]};
-            p.a = ?a[c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1]];
-            p.b = ?b[c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1]];
-            p.y = ?y[c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1]];
-            tiles(?p);
+            var p: gemm.Product = matrices(c, i0, i1);
+            var r: gemm.Region  = gemm.Region{rows: p.m, cols: p.n};
+            multiply(c, ?p, ?r, scratch);
             i1 = i1 + 1;
         }
         i0 = i0 + 1;
@@ -363,8 +330,8 @@ fun zero(c: *B.Command) {
     }
 }
 
-fun serial(c: *B.Command) {
-    if (tileable(c)) { product(c); }
+fun serial(c: *B.Command, scratch: ptr) {
+    if (packable(c)) { product(c, scratch); }
     or (zeroable(c)) { zero(c); }
     or               { evaluate(c); }
 }
@@ -377,41 +344,34 @@ fun work(c: *B.Command) usize {
     ret B.count(c);
 }
 
-# products keep whole register tiles in one part, so every output takes the same kernel as on one thread
-fun unit(tiled: u1, axis: usize) usize {
-    if (tiled && axis == 2) { ret ROWS; }
-    if (tiled && axis == 3) { ret COLS; }
-    ret 1;
+fun blocks(c: *B.Command, axis: usize) usize {
+    ret c.dims[axis];
 }
 
-fun blocks(c: *B.Command, unit: usize, axis: usize) usize {
-    ret (c.dims[axis] + unit - 1) / unit;
-}
-
-# the outermost axis with a block for every part, else the one with the most blocks
-fun axis(c: *B.Command, tiled: u1, parts: usize) usize {
+# the outermost axis with a coordinate for every part, else the longest
+fun axis(c: *B.Command, parts: usize) usize {
     if (sel c.op.scatter) { ret 2; }
 
     var best: usize = 0;
     var k:    usize = 0;
     for (k < B.RANK) {
-        val n: usize = blocks(c, unit(tiled, k), k);
-        if (n >= parts)                             { ret k; }
-        if (n > blocks(c, unit(tiled, best), best)) { best = k; }
+        if (c.dims[k] >= parts)       { ret k; }
+        if (c.dims[k] > c.dims[best]) { best = k; }
         k = k + 1;
     }
     ret best;
 }
 
 fun boundary(s: *Split, part: usize) usize {
-    val n:  usize = blocks(s.c, s.unit, s.axis);
-    val at: usize = n * part / s.parts * s.unit;
-    if (at > s.c.dims[s.axis]) { ret s.c.dims[s.axis]; }
-    ret at;
+    ret s.c.dims[s.axis] * part / s.parts;
+}
+
+fun scratch_of(base: *u8, thread: usize) ptr {
+    ret ?base[thread * gemm.SCRATCH];
 }
 
 # evaluate the outputs of one part as a narrower command
-fun part(context: ptr, index: usize) {
+fun part(context: ptr, index: usize, thread: usize) {
     val s:    *Split     = context;
     val c:    *B.Command = s.c;
     val k:    usize      = s.axis;
@@ -427,36 +387,93 @@ fun part(context: ptr, index: usize) {
     sub.a.offset = c.a.offset + low * c.a.strides[k];
     sub.b.offset = c.b.offset + low * c.b.strides[k];
     sub.y.offset = c.y.offset + low * c.y.strides[k];
-    serial(?sub);
+    serial(?sub, scratch_of(s.scratch, thread));
 }
 
-fun split(p: *pool.Pool, c: *B.Command) {
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+fun ceiling(n: usize, unit: usize) usize {
+    ret (n + unit - 1) / unit;
+}
+
+# one block of one batch of a product
+fun tile(context: ptr, index: usize, thread: usize) {
+    val t:     *Tiling    = context;
+    val c:     *B.Command = t.c;
+    val per:   usize      = t.across * t.down;
+    val batch: usize      = index / per;
+    val block: usize      = index % per;
+
+    var p: gemm.Product = matrices(c, batch / c.dims[1], batch % c.dims[1]);
+    var r: gemm.Region  = gemm.Region{row: block / t.down * t.rows, col: block % t.down * t.cols};
+    r.rows = least(t.rows, p.m - r.row);
+    r.cols = least(t.cols, p.n - r.col);
+    multiply(c, ?p, ?r, scratch_of(t.scratch, thread));
+}
+
+# halve the larger block until every part has a few, keeping whole register tiles
+fun tiles(x: *Context, c: *B.Command, parts: usize) {
+    val m:       usize = c.dims[rows_axis(c)];
+    val n:       usize = c.dims[cols_axis(c)];
+    val batches: usize = c.dims[0] * c.dims[1];
+    val wanted:  usize = BLOCKS_PER_THREAD * parts;
+
+    var t: Tiling = Tiling{c: c, scratch: x.scratch, rows: least(gemm.BLOCK_ROWS, m), cols: least(gemm.BLOCK_COLS, n)};
+    for {
+        t.across = ceiling(m, t.rows);
+        t.down   = ceiling(n, t.cols);
+        if (batches * t.across * t.down >= wanted) { brk; }
+
+        val rows: usize = ceiling(t.rows / 2, gemm.ROW_UNIT) * gemm.ROW_UNIT;
+        val cols: usize = ceiling(t.cols / 2, gemm.COLUMN_UNIT) * gemm.COLUMN_UNIT;
+        if (t.rows >= t.cols && rows < t.rows) { t.rows = rows; }
+        or (cols < t.cols)                     { t.cols = cols; }
+        or (rows < t.rows)                     { t.rows = rows; }
+        or                                     { brk; }
+    }
+
+    var job: pool.Job = pool.Job{context: ?t, run: tile, parts: batches * t.across * t.down};
+    pool.execute(?x.workers, ?job);
+}
+
+# parts worth splitting a command into, at most one per thread
+fun portions(c: *B.Command, threads: usize) usize {
     var parts: usize = work(c) / GRAIN;
-    if (parts > pool.size(p)) { parts = pool.size(p); }
+    if (packable(c))     { parts = work(c) / PRODUCT_GRAIN; }
+    if (parts > threads) { parts = threads; }
+    ret parts;
+}
+
+fun split(x: *Context, c: *B.Command) {
+    val parts: usize = portions(c, pool.size(?x.workers));
     if (parts < 2) {
-        serial(c);
+        serial(c, x.scratch);
+        ret;
+    }
+    if (packable(c)) {
+        tiles(x, c, parts);
         ret;
     }
 
-    val tiled: u1    = tileable(c);
-    var s:     Split = Split{c: c, axis: axis(c, tiled, parts)};
-    s.unit  = unit(tiled, s.axis);
-    s.parts = parts;
-    if (s.parts > blocks(c, s.unit, s.axis)) { s.parts = blocks(c, s.unit, s.axis); }
+    var s: Split = Split{c: c, axis: axis(c, parts), scratch: x.scratch, parts: parts};
+    if (s.parts > c.dims[s.axis]) { s.parts = c.dims[s.axis]; }
 
     var job: pool.Job = pool.Job{context: ?s, run: part, parts: s.parts};
-    pool.execute(p, ?job);
+    pool.execute(?x.workers, ?job);
 }
 
 # choose a kernel from the physical layout and the storage precision, splitting large commands over the device's workers
 # ---
-# context: nil to run on the calling thread, or the worker pool of an opened device
+# context: nil to run on the calling thread, or the state of an opened device
 # c:       validated command
 # ret:     one on completion, zero for a missing scalar rule
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if (context == nil) { serial(c); }
+    if (context == nil) { serial(c, ?HOST_SCRATCH[0]); }
     or                  { split(context, c); }
     ret 1;
 }
@@ -490,11 +507,12 @@ fun transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, 
 }
 
 fun close(context: ptr) {
-    val p: *pool.Pool = context;
-    pool.stop(p);
+    val x: *Context = context;
+    pool.stop(?x.workers);
 
-    var a: A.Allocator = p.alloc;
-    A.deallocate[pool.Pool](?a, p, 1);
+    var a: A.Allocator = x.alloc;
+    A.deallocate[u8](?a, x.scratch, x.threads * gemm.SCRATCH);
+    A.deallocate[Context](?a, x, 1);
 }
 
 fun enumerate(context: ptr) usize {
@@ -503,24 +521,40 @@ fun enumerate(context: ptr) usize {
 
 fun open(context: ptr, index: usize, d: *B.Device) u1 {
     if (index != 0) { ret 0; }
+    ret launch(context, d, thread.spawn_with);
+}
 
-    val config:  *Config = context;
-    var threads: usize   = config.threads;
+# open a device whose workers start through spawn, running on the calling thread alone if none can
+fun launch(config: *Config, d: *B.Device, spawn: pool.Spawn) u1 {
+    var threads: usize = config.threads;
     if (threads == 0) { threads = os.cpu_count()::usize; }
 
     var a:    A.Allocator;
     val made: err[A.Error] = page.make(?a);
     if (sel made.err) { ret 0; }
 
-    val r: res[*pool.Pool, A.Error] = A.zallocate[pool.Pool](?a, 1);
+    val r: res[*Context, A.Error] = A.zallocate[Context](?a, 1);
     if (sel r.err) { ret 0; }
-    if (!pool.start(r.ok, ?a, threads - 1)) {
-        A.deallocate[pool.Pool](?a, r.ok, 1);
+    val x: *Context = r.ok;
+    x.alloc = a;
+
+    # pages are aligned beyond a cache line, and SCRATCH keeps every thread's share aligned
+    val scratch: res[*u8, A.Error] = A.allocate[u8](?a, threads * gemm.SCRATCH);
+    if (sel scratch.err) {
+        A.deallocate[Context](?a, x, 1);
+        ret 0;
+    }
+    x.scratch = scratch.ok;
+    x.threads = threads;
+
+    if (!pool.start_with(?x.workers, ?a, threads - 1, spawn)) {
+        A.deallocate[u8](?a, x.scratch, threads * gemm.SCRATCH);
+        A.deallocate[Context](?a, x, 1);
         ret 0;
     }
 
     @d        = HOST;
-    d.context = r.ok;
+    d.context = x;
     d.close   = close;
     ret 1;
 }
@@ -532,7 +566,7 @@ pub fun driver() B.Driver {
     ret configured(?DEFAULTS);
 }
 
-# CPU adapter factory with explicit options. opening fails where the target cannot start threads, unless threads is one
+# CPU adapter factory with explicit options. where the target refuses threads the device runs on the calling thread
 # ---
 # config: options read during open
 # ret:    a driver exposing the host at index zero
@@ -543,25 +577,31 @@ pub fun configured(config: *Config) B.Driver {
 # threads a CPU device runs each large command on
 # ---
 # d:   HOST or a device opened through a CPU driver
-# ret: one for HOST, otherwise the configured thread count
+# ret: one for HOST, otherwise the threads that started, counting the caller
 pub fun threads(d: *B.Device) usize {
     if (d.context == nil) { ret 1; }
-    ret pool.size(d.context);
+
+    val x: *Context = d.context;
+    ret pool.size(?x.workers);
 }
 
 # shared host device for default tapes, running every command on the calling thread
 pub val HOST: B.Device = B.Device{supports: supports, allocate: allocate, release: release, transfer: transfer, dispatch: run};
 
 #[testing]
-val SPLIT_THREADS: usize = 5;
+val SPLIT_THREADS:            usize = 5;
 #[testing]
-val VALUE_PRIME:   usize = 7919;
+val VALUE_PRIME:              usize = 7919;
 #[testing]
-val VALUE_RANGE:   usize = 1013;
+val VALUE_RANGE:              usize = 1013;
 #[testing]
-val VALUE_SCALE:   f64   = 101.0;
+val VALUE_SCALE:              f64   = 101.0;
 #[testing]
-val VALUE_SHIFT:   f64   = 5.0;
+val VALUE_SHIFT:              f64   = 5.0;
+#[testing]
+val SINGLE_PRODUCT_TOLERANCE: f64   = 0.0001;
+#[testing]
+val DOUBLE_PRODUCT_TOLERANCE: f64   = 0.000000000001;
 
 #[testing]
 fun filled(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
@@ -586,8 +626,6 @@ fun opened(d: *B.Device) u1 {
 # run a command on one thread and split over a device, from equal outputs, and compare the bytes
 #[testing]
 fun agrees(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
-    if (work(c) < 2 * GRAIN) { ret 0; }
-
     var first:  B.Buffer = filled(a, dtype, n, 1);
     var second: B.Buffer = filled(a, dtype, n, 1);
     fin {
@@ -596,10 +634,35 @@ fun agrees(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n: usiz
     }
 
     c.y.buffer = ?first;
-    if (!run(nil, c)) { ret 0; }
+    if (portions(c, threads(d)) < 2 || !run(nil, c)) { ret 0; }
     c.y.buffer = ?second;
     if (!run(d.context, c)) { ret 0; }
     ret memory.raw_equal(first.mapped, second.mapped, first.bytes);
+}
+
+# relative distance of a packed product from the scalar reference, which accumulates in binary64
+#[testing]
+fun near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize, tolerance: f64) u1 {
+    var packed:    B.Buffer = filled(a, dtype, n, 1);
+    var reference: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?packed);
+        release(nil, ?reference);
+    }
+
+    c.y.buffer = ?packed;
+    if (!packable(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?reference;
+    if (!scalar(nil, c)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val x: f64 = B.load(dtype, packed.mapped, i);
+        val y: f64 = B.load(dtype, reference.mapped, i);
+        if (!(F.abs_f64(x - y) <= tolerance * (1.0 + F.abs_f64(y)))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
 }
 
 test split_products_match {
@@ -611,10 +674,10 @@ test split_products_match {
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 2; }
 
-    # uneven extents leave partial tiles and tails at part edges
-    val m:       usize    = 67;
-    val k:       usize    = 53;
-    val n:       usize    = 71;
+    # uneven extents leave partial register tiles and blocks, and the contraction spans several depth blocks
+    val m:       usize    = 131;
+    val k:       usize    = 301;
+    val n:       usize    = 97;
     val batches: usize    = 3;
     var left:    B.Buffer = filled(?alloc, B.DType.single{}, batches * m * k, 2);
     var right:   B.Buffer = filled(?alloc, B.DType.single{}, k * n, 3);
@@ -623,34 +686,111 @@ test split_products_match {
         release(nil, ?right);
     }
 
+    # the right operand broadcasts over batches
     var c: B.Command = B.command(B.Operation.product{});
     c.dims  = [B.RANK]usize{1, batches, m, n};
     c.inner = k;
     c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, m * k, k, 0}, step: 1};
     c.b     = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
-    var shape: B.Buffer = B.Buffer{dtype: B.DType.single{}};
-    c.y = B.View{buffer: ?shape, strides: [B.RANK]usize{0, m * n, n, 1}};
-    if (!tileable(?c))                                                   { ret 3; }
-    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, batches * m * n)) { ret 4; }
+    c.y     = B.View{strides: [B.RANK]usize{0, m * n, n, 1}};
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, batches * m * n))                { ret 3; }
+    if (!near(?c, ?alloc, B.DType.single{}, batches * m * n, SINGLE_PRODUCT_TOLERANCE)) { ret 4; }
 
-    # a single batch splits along rows, a single row along columns
-    c.dims = [B.RANK]usize{1, 1, m, n};
-    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, m * n)) { ret 5; }
+    # a transposed output walks rows along the last axis
+    c.dims = [B.RANK]usize{1, 1, n, m};
+    c.a    = B.View{buffer: ?left, strides: [B.RANK]usize{0, 0, 0, k}, step: 1};
+    c.b    = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 1, 0}, step: n};
+    c.y    = B.View{strides: [B.RANK]usize{0, 0, 1, n}};
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, m * n))                { ret 5; }
+    if (!near(?c, ?alloc, B.DType.single{}, m * n, SINGLE_PRODUCT_TOLERANCE)) { ret 6; }
 
-    # transposed left operand with blending takes the scalar path in double precision
+    # a transposed left operand blended into the output in double precision
     var wide: B.Buffer = filled(?alloc, B.DType.double{}, m * k, 4);
     var tall: B.Buffer = filled(?alloc, B.DType.double{}, k * n, 5);
     fin {
         release(nil, ?wide);
         release(nil, ?tall);
     }
-    c.a         = B.View{buffer: ?wide, strides: [B.RANK]usize{0, 0, 1, 0}, step: m};
-    c.b         = B.View{buffer: ?tall, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
-    c.alpha     = 2.0;
-    c.beta      = 0.5;
-    shape.dtype = B.DType.double{};
-    c.y.buffer  = ?shape;
-    if (tileable(?c) || !agrees(?c, ?device, ?alloc, B.DType.double{}, m * n)) { ret 6; }
+    c.dims  = [B.RANK]usize{1, 1, m, n};
+    c.a     = B.View{buffer: ?wide, strides: [B.RANK]usize{0, 0, 1, 0}, step: m};
+    c.b     = B.View{buffer: ?tall, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, n, 1}};
+    c.alpha = 2.0;
+    c.beta  = 0.5;
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, m * n))                { ret 7; }
+    if (!near(?c, ?alloc, B.DType.double{}, m * n, DOUBLE_PRODUCT_TOLERANCE)) { ret 8; }
+
+    # mixed precision takes the scalar path, split by rows
+    c.b = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, m * n)) { ret 9; }
+}
+
+#[testing]
+val GRANTED: usize = 2;
+#[testing]
+var spawned: usize = 0;
+
+# starts GRANTED threads, then refuses as a loader-hosted program without a thread backend does
+#[testing]
+fun rationed(f: fun(*u8), arg: *u8, t: *thread.Thread) thread.Operation {
+    if (spawned == GRANTED) { ret thread.Operation.err{thread.ThreadError.unsupported{}}; }
+    spawned = spawned + 1;
+    ret thread.spawn_with(f, arg, t);
+}
+
+# products and pointwise work on a device given fewer threads than asked, down to none
+test refused_threads_still_compute {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val rows: usize    = 257;
+    val cols: usize    = 263;
+    var x:    B.Buffer = filled(?alloc, B.DType.single{}, rows * cols, 9);
+    fin { release(nil, ?x); }
+
+    var c: B.Command = B.command(B.Operation.product{});
+    c.dims  = [B.RANK]usize{1, 1, rows, rows};
+    c.inner = cols;
+    c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 0}, step: 1};
+    c.b     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, rows, 1}};
+
+    var config: Config = Config{threads: SPLIT_THREADS};
+    var some:   B.Device;
+    if (!launch(?config, ?some, rationed) || threads(?some) != GRANTED + 1) { ret 2; }
+    fin { B.close(?some); }
+    if (!agrees(?c, ?some, ?alloc, B.DType.single{}, rows * rows)) { ret 3; }
+
+    var none: B.Device;
+    if (!launch(?config, ?none, rationed) || threads(?none) != 1) { ret 4; }
+    fin { B.close(?none); }
+
+    # one thread never splits, so compare the dispatch directly
+    var first:  B.Buffer = filled(?alloc, B.DType.single{}, rows * rows, 1);
+    var second: B.Buffer = filled(?alloc, B.DType.single{}, rows * rows, 1);
+    fin {
+        release(nil, ?first);
+        release(nil, ?second);
+    }
+    c.y.buffer = ?first;
+    if (!run(nil, ?c)) { ret 5; }
+    c.y.buffer = ?second;
+    if (!run(none.context, ?c) || !memory.raw_equal(first.mapped, second.mapped, first.bytes)) { ret 6; }
+
+    var third:  B.Buffer = filled(?alloc, B.DType.single{}, rows * cols, 1);
+    var fourth: B.Buffer = filled(?alloc, B.DType.single{}, rows * cols, 1);
+    fin {
+        release(nil, ?third);
+        release(nil, ?fourth);
+    }
+    c      = B.command(B.Operation.sigmoid{});
+    c.dims = [B.RANK]usize{1, 1, rows, cols};
+    c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 1}};
+    c.y    = B.View{buffer: ?third, strides: [B.RANK]usize{0, 0, cols, 1}};
+    if (!run(nil, ?c)) { ret 7; }
+    c.y.buffer = ?fourth;
+    if (!run(none.context, ?c) || !memory.raw_equal(third.mapped, fourth.mapped, third.bytes)) { ret 8; }
 }
 
 test split_pointwise_and_reductions_match {

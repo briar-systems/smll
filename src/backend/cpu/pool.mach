@@ -16,20 +16,31 @@ val SPIN: usize = 4096;
 # parts of one job, claimed in any order by any thread, so each part must write disjoint memory
 # ---
 # context: borrowed state for run
-# run:     evaluates one part by zero-based index
+# run:     evaluates one part by zero-based index on the thread of the given index, zero for the submitter
 # parts:   number of parts
 # next:    next unclaimed part
 pub rec Job {
     context: ptr;
-    run:     fun(ptr, usize);
+    run:     fun(ptr, usize, usize);
     parts:   usize;
     next:    i64;
 }
 
+# what one worker thread starts with
+# ---
+# pool:  owning pool
+# index: thread index passed to parts, from one
+rec Seat {
+    pool:  *Pool;
+    index: usize;
+}
+
 # workers and the state they wait on. keep its address stable from start to stop
 # ---
-# alloc:      allocator holding threads
+# alloc:      allocator holding threads and seats
 # threads:    one handle per worker
+# seats:      one start record per worker
+# capacity:   length of threads and seats
 # workers:    spawned threads, excluding the submitting thread
 # lock:       guards sleeping on wake and done
 # wake:       workers sleep here between jobs
@@ -41,6 +52,8 @@ pub rec Job {
 pub rec Pool {
     alloc:      A.Allocator;
     threads:    *thread.Thread;
+    seats:      *Seat;
+    capacity:   usize;
     workers:    usize;
     lock:       Mutex;
     wake:       Condition;
@@ -51,26 +64,48 @@ pub rec Pool {
     job:        *Job;
 }
 
-# spawn the workers of an uninitialized pool
+# starts one thread running an entry with its argument, as thread.spawn_with does
+pub def Spawn: fun(fun(*u8), *u8, *thread.Thread) thread.Operation;
+
+# spawn the workers of an uninitialized pool with the target's threads
 # ---
 # p:       destination with a stable address
-# a:       allocator for the thread handles, copied into the pool
+# a:       allocator for the thread handles and seats, copied into the pool
 # workers: threads to spawn beside the submitting thread, zero for none
-# ret:     one on success, zero with nothing left running on failure
+# ret:     one on success, zero with nothing running when allocation fails
 pub fun start(p: *Pool, a: *A.Allocator, workers: usize) u1 {
+    ret start_with(p, a, workers, thread.spawn_with);
+}
+
+# spawn the workers of an uninitialized pool, keeping as many as start before the first refusal
+#
+# a refused spawn is the target's answer about threads, such as a loader-hosted linux program without a
+# host-thread backend, so the pool runs every job with the workers it has, down to the submitter alone
+# ---
+# p:       destination with a stable address
+# a:       allocator for the thread handles and seats, copied into the pool
+# workers: threads to spawn beside the submitting thread, zero for none
+# spawn:   starts each worker
+# ret:     one on success, zero with nothing running when allocation fails
+pub fun start_with(p: *Pool, a: *A.Allocator, workers: usize, spawn: Spawn) u1 {
     @p = Pool{alloc: @a, lock: mutex.make(), wake: condition.make(), done: condition.make()};
     if (workers == 0) { ret 1; }
 
-    val r: res[*thread.Thread, A.Error] = A.zallocate[thread.Thread](?p.alloc, workers);
-    if (sel r.err) { ret 0; }
-    p.threads = r.ok;
+    val threads: res[*thread.Thread, A.Error] = A.zallocate[thread.Thread](?p.alloc, workers);
+    if (sel threads.err) { ret 0; }
+    val seats: res[*Seat, A.Error] = A.zallocate[Seat](?p.alloc, workers);
+    if (sel seats.err) {
+        A.deallocate[thread.Thread](?p.alloc, threads.ok, workers);
+        ret 0;
+    }
+    p.threads  = threads.ok;
+    p.seats    = seats.ok;
+    p.capacity = workers;
 
     for (p.workers < workers) {
-        val spawned: thread.Operation = thread.spawn_with(serve, p::*u8, ?p.threads[p.workers]);
-        if (sel spawned.err) {
-            stop(p);
-            ret 0;
-        }
+        p.seats[p.workers] = Seat{pool: p, index: p.workers + 1};
+        val spawned: thread.Operation = spawn(serve, (?p.seats[p.workers])::*u8, ?p.threads[p.workers]);
+        if (sel spawned.err) { ret 1; }
         p.workers = p.workers + 1;
     }
     ret 1;
@@ -90,9 +125,14 @@ pub fun stop(p: *Pool) {
         thread.join(?p.threads[i]);
         i = i + 1;
     }
-    if (p.threads != nil) { A.deallocate[thread.Thread](?p.alloc, p.threads, p.workers); }
-    p.threads = nil;
-    p.workers = 0;
+    if (p.capacity != 0) {
+        A.deallocate[Seat](?p.alloc, p.seats, p.capacity);
+        A.deallocate[thread.Thread](?p.alloc, p.threads, p.capacity);
+    }
+    p.seats    = nil;
+    p.threads  = nil;
+    p.capacity = 0;
+    p.workers  = 0;
 }
 
 # threads that take part in a job, counting the submitter
@@ -109,7 +149,7 @@ pub fun size(p: *Pool) usize {
 # job: parts to run with next at zero
 pub fun execute(p: *Pool, job: *Job) {
     if (p.workers == 0 || job.parts < 2) {
-        perform(job);
+        perform(job, 0);
         ret;
     }
 
@@ -120,7 +160,7 @@ pub fun execute(p: *Pool, job: *Job) {
     condition.broadcast(?p.wake);
     mutex.unlock(?p.lock);
 
-    perform(job);
+    perform(job, 0);
 
     var spins: usize = 0;
     for (spins < SPIN && atomic.load(?p.pending) != 0) {
@@ -132,11 +172,11 @@ pub fun execute(p: *Pool, job: *Job) {
     mutex.unlock(?p.lock);
 }
 
-fun perform(job: *Job) {
+fun perform(job: *Job, index: usize) {
     for {
         val part: i64 = atomic.fetch_add(?job.next, 1);
         if (part >= job.parts::i64) { brk; }
-        job.run(job.context, part::usize);
+        job.run(job.context, part::usize, index);
     }
 }
 
@@ -157,13 +197,14 @@ fun await(p: *Pool, seen: i64) i64 {
 }
 
 fun serve(arg: *u8) {
-    val p:    *Pool = arg::*Pool;
+    val seat: *Seat = arg::*Seat;
+    val p:    *Pool = seat.pool;
     var seen: i64   = 0;
     for {
         seen = await(p, seen);
         if (atomic.load(?p.stopping) != 0) { ret; }
 
-        perform(p.job);
+        perform(p.job, seat.index);
         if (atomic.fetch_sub(?p.pending, 1) == 1) {
             mutex.lock(?p.lock);
             condition.signal(?p.done);

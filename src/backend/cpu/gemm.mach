@@ -1,0 +1,526 @@
+# packed, cache-blocked matrix products in binary32 and binary64
+#
+# operands are copied into contiguous panels, so any strides, transposes and broadcast batches take the same
+# register-tiled kernel. every output accumulates its contraction in blocks of fixed depth, in order, so the
+# result depends on neither the region a caller splits off nor the number of threads
+
+use std.types.size.usize;
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    use std.system.cpu;
+}
+
+# contraction block, so a packed right micro-panel stays in the 32 KiB L1 data cache
+val SINGLE_DEPTH: usize = 256;
+val DOUBLE_DEPTH: usize = 128;
+
+# rows of a packed left block, so it shares a 512 KiB L2 cache with a right block
+pub val BLOCK_ROWS: usize = 96;
+
+# columns of a packed right block
+pub val BLOCK_COLS: usize = 240;
+
+# register tile rows of every kernel
+val TILE_ROWS: usize = 4;
+
+# register tile columns of each kernel
+val WIDE_SINGLE_COLS:     usize = 24;
+val WIDE_DOUBLE_COLS:     usize = 12;
+val PORTABLE_SINGLE_COLS: usize = 12;
+val PORTABLE_DOUBLE_COLS: usize = 6;
+
+# largest register tile in elements
+val TILE: usize = 96;
+
+# element sizes, spelled out because a gate is decided before types are known
+val SINGLE_BYTES: usize = 4;
+val DOUBLE_BYTES: usize = 8;
+
+val SINGLE_SCRATCH: usize = (BLOCK_ROWS + BLOCK_COLS) * SINGLE_DEPTH * SINGLE_BYTES;
+val DOUBLE_SCRATCH: usize = (BLOCK_ROWS + BLOCK_COLS) * DOUBLE_DEPTH * DOUBLE_BYTES;
+
+# bytes of packing space one thread needs for either precision
+$if (SINGLE_SCRATCH > DOUBLE_SCRATCH) {
+    pub val SCRATCH: usize = SINGLE_SCRATCH;
+}
+$or {
+    pub val SCRATCH: usize = DOUBLE_SCRATCH;
+}
+
+# least rows a caller should split off, so a region holds whole register tiles
+pub val ROW_UNIT: usize = TILE_ROWS;
+
+# least columns a caller should split off, so a region holds whole register tiles of every kernel
+pub val COLUMN_UNIT: usize = WIDE_SINGLE_COLS;
+
+# one product y = alpha * a b + beta * y of an m by k matrix and a k by n matrix, addressed in elements
+# ---
+# m:       rows of a and y
+# n:       columns of b and y
+# k:       contraction length
+# a:       element at row zero, depth zero of a
+# a_row:   distance between rows of a
+# a_depth: distance along the contraction in a
+# b:       element at depth zero, column zero of b
+# b_depth: distance along the contraction in b
+# b_col:   distance between columns of b
+# y:       element at row zero, column zero of y
+# y_row:   distance between rows of y
+# y_col:   distance between columns of y
+# alpha:   scale of the product
+# beta:    scale of the previous output, zero to overwrite without reading
+pub rec Product {
+    m:       usize;
+    n:       usize;
+    k:       usize;
+    a:       ptr;
+    a_row:   usize;
+    a_depth: usize;
+    b:       ptr;
+    b_depth: usize;
+    b_col:   usize;
+    y:       ptr;
+    y_row:   usize;
+    y_col:   usize;
+    alpha:   f64;
+    beta:    f64;
+}
+
+# rows and columns of the output one call computes
+# ---
+# row:  first row
+# rows: number of rows
+# col:  first column
+# cols: number of columns
+pub rec Region {
+    row:  usize;
+    rows: usize;
+    col:  usize;
+    cols: usize;
+}
+
+# a register tile, its contraction block and the kernel that fills it from packed panels
+# ---
+# [T]:   element type
+# rows:  tile rows
+# cols:  tile columns
+# depth: contraction block
+# tile:  computes rows by cols sums over depth from a left and a right micro-panel into a dense tile
+rec Kernel[T] {
+    rows:  usize;
+    cols:  usize;
+    depth: usize;
+    tile:  fun(*T, *T, usize, *T);
+}
+
+# four rows by three eight-lane vectors
+#[inline("always")]
+#[relax("float-contract")]
+fun wide_single_tile(a: *f32, b: *f32, depth: usize, out: *f32) {
+    var c00: f32x8;
+    var c01: f32x8;
+    var c02: f32x8;
+    var c10: f32x8;
+    var c11: f32x8;
+    var c12: f32x8;
+    var c20: f32x8;
+    var c21: f32x8;
+    var c22: f32x8;
+    var c30: f32x8;
+    var c31: f32x8;
+    var c32: f32x8;
+
+    var p: usize = 0;
+    for (p < depth) {
+        val b0: f32x8 = b[p * 24 + 0, 8]::f32x8;
+        val b1: f32x8 = b[p * 24 + 8, 8]::f32x8;
+        val b2: f32x8 = b[p * 24 + 16, 8]::f32x8;
+        val a0: f32   = a[p * 4 + 0];
+        val s0: f32x8 = f32x8{a0, a0, a0, a0, a0, a0, a0, a0};
+        c00 = c00 + s0 * b0;
+        c01 = c01 + s0 * b1;
+        c02 = c02 + s0 * b2;
+        val a1: f32   = a[p * 4 + 1];
+        val s1: f32x8 = f32x8{a1, a1, a1, a1, a1, a1, a1, a1};
+        c10 = c10 + s1 * b0;
+        c11 = c11 + s1 * b1;
+        c12 = c12 + s1 * b2;
+        val a2: f32   = a[p * 4 + 2];
+        val s2: f32x8 = f32x8{a2, a2, a2, a2, a2, a2, a2, a2};
+        c20 = c20 + s2 * b0;
+        c21 = c21 + s2 * b1;
+        c22 = c22 + s2 * b2;
+        val a3: f32   = a[p * 4 + 3];
+        val s3: f32x8 = f32x8{a3, a3, a3, a3, a3, a3, a3, a3};
+        c30 = c30 + s3 * b0;
+        c31 = c31 + s3 * b1;
+        c32 = c32 + s3 * b2;
+        p   = p + 1;
+    }
+
+    out[0, 8]  = c00::[8]f32;
+    out[8, 8]  = c01::[8]f32;
+    out[16, 8] = c02::[8]f32;
+    out[24, 8] = c10::[8]f32;
+    out[32, 8] = c11::[8]f32;
+    out[40, 8] = c12::[8]f32;
+    out[48, 8] = c20::[8]f32;
+    out[56, 8] = c21::[8]f32;
+    out[64, 8] = c22::[8]f32;
+    out[72, 8] = c30::[8]f32;
+    out[80, 8] = c31::[8]f32;
+    out[88, 8] = c32::[8]f32;
+}
+
+# four rows by three four-lane vectors
+#[inline("always")]
+#[relax("float-contract")]
+fun wide_double_tile(a: *f64, b: *f64, depth: usize, out: *f64) {
+    var c00: f64x4;
+    var c01: f64x4;
+    var c02: f64x4;
+    var c10: f64x4;
+    var c11: f64x4;
+    var c12: f64x4;
+    var c20: f64x4;
+    var c21: f64x4;
+    var c22: f64x4;
+    var c30: f64x4;
+    var c31: f64x4;
+    var c32: f64x4;
+
+    var p: usize = 0;
+    for (p < depth) {
+        val b0: f64x4 = b[p * 12 + 0, 4]::f64x4;
+        val b1: f64x4 = b[p * 12 + 4, 4]::f64x4;
+        val b2: f64x4 = b[p * 12 + 8, 4]::f64x4;
+        val a0: f64   = a[p * 4 + 0];
+        val s0: f64x4 = f64x4{a0, a0, a0, a0};
+        c00 = c00 + s0 * b0;
+        c01 = c01 + s0 * b1;
+        c02 = c02 + s0 * b2;
+        val a1: f64   = a[p * 4 + 1];
+        val s1: f64x4 = f64x4{a1, a1, a1, a1};
+        c10 = c10 + s1 * b0;
+        c11 = c11 + s1 * b1;
+        c12 = c12 + s1 * b2;
+        val a2: f64   = a[p * 4 + 2];
+        val s2: f64x4 = f64x4{a2, a2, a2, a2};
+        c20 = c20 + s2 * b0;
+        c21 = c21 + s2 * b1;
+        c22 = c22 + s2 * b2;
+        val a3: f64   = a[p * 4 + 3];
+        val s3: f64x4 = f64x4{a3, a3, a3, a3};
+        c30 = c30 + s3 * b0;
+        c31 = c31 + s3 * b1;
+        c32 = c32 + s3 * b2;
+        p   = p + 1;
+    }
+
+    out[0, 4]  = c00::[4]f64;
+    out[4, 4]  = c01::[4]f64;
+    out[8, 4]  = c02::[4]f64;
+    out[12, 4] = c10::[4]f64;
+    out[16, 4] = c11::[4]f64;
+    out[20, 4] = c12::[4]f64;
+    out[24, 4] = c20::[4]f64;
+    out[28, 4] = c21::[4]f64;
+    out[32, 4] = c22::[4]f64;
+    out[36, 4] = c30::[4]f64;
+    out[40, 4] = c31::[4]f64;
+    out[44, 4] = c32::[4]f64;
+}
+
+# four rows by three four-lane vectors, a width every host target holds in registers
+#[inline("always")]
+#[relax("float-contract")]
+fun portable_single_tile(a: *f32, b: *f32, depth: usize, out: *f32) {
+    var c00: f32x4;
+    var c01: f32x4;
+    var c02: f32x4;
+    var c10: f32x4;
+    var c11: f32x4;
+    var c12: f32x4;
+    var c20: f32x4;
+    var c21: f32x4;
+    var c22: f32x4;
+    var c30: f32x4;
+    var c31: f32x4;
+    var c32: f32x4;
+
+    var p: usize = 0;
+    for (p < depth) {
+        val b0: f32x4 = b[p * 12 + 0, 4]::f32x4;
+        val b1: f32x4 = b[p * 12 + 4, 4]::f32x4;
+        val b2: f32x4 = b[p * 12 + 8, 4]::f32x4;
+        val a0: f32   = a[p * 4 + 0];
+        val s0: f32x4 = f32x4{a0, a0, a0, a0};
+        c00 = c00 + s0 * b0;
+        c01 = c01 + s0 * b1;
+        c02 = c02 + s0 * b2;
+        val a1: f32   = a[p * 4 + 1];
+        val s1: f32x4 = f32x4{a1, a1, a1, a1};
+        c10 = c10 + s1 * b0;
+        c11 = c11 + s1 * b1;
+        c12 = c12 + s1 * b2;
+        val a2: f32   = a[p * 4 + 2];
+        val s2: f32x4 = f32x4{a2, a2, a2, a2};
+        c20 = c20 + s2 * b0;
+        c21 = c21 + s2 * b1;
+        c22 = c22 + s2 * b2;
+        val a3: f32   = a[p * 4 + 3];
+        val s3: f32x4 = f32x4{a3, a3, a3, a3};
+        c30 = c30 + s3 * b0;
+        c31 = c31 + s3 * b1;
+        c32 = c32 + s3 * b2;
+        p   = p + 1;
+    }
+
+    out[0, 4]  = c00::[4]f32;
+    out[4, 4]  = c01::[4]f32;
+    out[8, 4]  = c02::[4]f32;
+    out[12, 4] = c10::[4]f32;
+    out[16, 4] = c11::[4]f32;
+    out[20, 4] = c12::[4]f32;
+    out[24, 4] = c20::[4]f32;
+    out[28, 4] = c21::[4]f32;
+    out[32, 4] = c22::[4]f32;
+    out[36, 4] = c30::[4]f32;
+    out[40, 4] = c31::[4]f32;
+    out[44, 4] = c32::[4]f32;
+}
+
+# four rows by three two-lane vectors
+#[inline("always")]
+#[relax("float-contract")]
+fun portable_double_tile(a: *f64, b: *f64, depth: usize, out: *f64) {
+    var c00: f64x2;
+    var c01: f64x2;
+    var c02: f64x2;
+    var c10: f64x2;
+    var c11: f64x2;
+    var c12: f64x2;
+    var c20: f64x2;
+    var c21: f64x2;
+    var c22: f64x2;
+    var c30: f64x2;
+    var c31: f64x2;
+    var c32: f64x2;
+
+    var p: usize = 0;
+    for (p < depth) {
+        val b0: f64x2 = b[p * 6 + 0, 2]::f64x2;
+        val b1: f64x2 = b[p * 6 + 2, 2]::f64x2;
+        val b2: f64x2 = b[p * 6 + 4, 2]::f64x2;
+        val a0: f64   = a[p * 4 + 0];
+        val s0: f64x2 = f64x2{a0, a0};
+        c00 = c00 + s0 * b0;
+        c01 = c01 + s0 * b1;
+        c02 = c02 + s0 * b2;
+        val a1: f64   = a[p * 4 + 1];
+        val s1: f64x2 = f64x2{a1, a1};
+        c10 = c10 + s1 * b0;
+        c11 = c11 + s1 * b1;
+        c12 = c12 + s1 * b2;
+        val a2: f64   = a[p * 4 + 2];
+        val s2: f64x2 = f64x2{a2, a2};
+        c20 = c20 + s2 * b0;
+        c21 = c21 + s2 * b1;
+        c22 = c22 + s2 * b2;
+        val a3: f64   = a[p * 4 + 3];
+        val s3: f64x2 = f64x2{a3, a3};
+        c30 = c30 + s3 * b0;
+        c31 = c31 + s3 * b1;
+        c32 = c32 + s3 * b2;
+        p   = p + 1;
+    }
+
+    out[0, 2]  = c00::[2]f64;
+    out[2, 2]  = c01::[2]f64;
+    out[4, 2]  = c02::[2]f64;
+    out[6, 2]  = c10::[2]f64;
+    out[8, 2]  = c11::[2]f64;
+    out[10, 2] = c12::[2]f64;
+    out[12, 2] = c20::[2]f64;
+    out[14, 2] = c21::[2]f64;
+    out[16, 2] = c22::[2]f64;
+    out[18, 2] = c30::[2]f64;
+    out[20, 2] = c31::[2]f64;
+    out[22, 2] = c32::[2]f64;
+}
+
+#[relax("float-contract")]
+fun portable_single(a: *f32, b: *f32, depth: usize, out: *f32) {
+    portable_single_tile(a, b, depth, out);
+}
+
+#[relax("float-contract")]
+fun portable_double(a: *f64, b: *f64, depth: usize, out: *f64) {
+    portable_double_tile(a, b, depth, out);
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2", "fma")]
+    #[relax("float-contract")]
+    fun wide_single(a: *f32, b: *f32, depth: usize, out: *f32) {
+        wide_single_tile(a, b, depth, out);
+    }
+
+    #[extension("avx2", "fma")]
+    #[relax("float-contract")]
+    fun wide_double(a: *f64, b: *f64, depth: usize, out: *f64) {
+        wide_double_tile(a, b, depth, out);
+    }
+}
+
+# where the processor has avx2 and fma
+fun wide() u1 {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        val have: cpu.Features = cpu.features();
+        ret have.avx2 && have.fma;
+    }
+    ret 0;
+}
+
+# eight-lane tiles where the processor has them, otherwise four-lane vectors every host target holds
+fun single_kernel() Kernel[f32] {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) { ret Kernel[f32]{rows: TILE_ROWS, cols: WIDE_SINGLE_COLS, depth: SINGLE_DEPTH, tile: wide_single}; }
+    }
+    ret Kernel[f32]{rows: TILE_ROWS, cols: PORTABLE_SINGLE_COLS, depth: SINGLE_DEPTH, tile: portable_single};
+}
+
+fun double_kernel() Kernel[f64] {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) { ret Kernel[f64]{rows: TILE_ROWS, cols: WIDE_DOUBLE_COLS, depth: DOUBLE_DEPTH, tile: wide_double}; }
+    }
+    ret Kernel[f64]{rows: TILE_ROWS, cols: PORTABLE_DOUBLE_COLS, depth: DOUBLE_DEPTH, tile: portable_double};
+}
+
+# copy a depth block of columns into micro-panels of cols columns, depth-major, zero past the last column
+fun pack_right[T](p: *Product, s: *Kernel[T], depth: usize, length: usize, col: usize, count: usize, out: *T) {
+    val b: *T    = p.b;
+    var d: usize = 0;
+    var j: usize = 0;
+    for (j < count) {
+        var q: usize = 0;
+        for (q < length) {
+            val at: usize = (depth + q) * p.b_depth;
+            var c:  usize = 0;
+            for (c < s.cols) {
+                if (j + c < count) { out[d] = b[at + (col + j + c) * p.b_col]; }
+                or                 { out[d] = 0.0::T; }
+                d = d + 1;
+                c = c + 1;
+            }
+            q = q + 1;
+        }
+        j = j + s.cols;
+    }
+}
+
+# copy a depth block of rows into micro-panels of rows rows, depth-major, zero past the last row
+fun pack_left[T](p: *Product, s: *Kernel[T], row: usize, count: usize, depth: usize, length: usize, out: *T) {
+    val a: *T    = p.a;
+    var d: usize = 0;
+    var i: usize = 0;
+    for (i < count) {
+        var q: usize = 0;
+        for (q < length) {
+            val at: usize = (depth + q) * p.a_depth;
+            var r:  usize = 0;
+            for (r < s.rows) {
+                if (i + r < count) { out[d] = a[at + (row + i + r) * p.a_row]; }
+                or                 { out[d] = 0.0::T; }
+                d = d + 1;
+                r = r + 1;
+            }
+            q = q + 1;
+        }
+        i = i + s.rows;
+    }
+}
+
+# write the valid part of a tile, blending with the previous output on the first depth block only
+fun store[T](p: *Product, s: *Kernel[T], tile: *T, row: usize, rows: usize, col: usize, cols: usize, first: u1) {
+    val y:     *T = p.y;
+    val alpha: T  = p.alpha::T;
+    val beta:  T  = p.beta::T;
+
+    var i: usize = 0;
+    for (i < rows) {
+        var j: usize = 0;
+        for (j < cols) {
+            val at:    usize = (row + i) * p.y_row + (col + j) * p.y_col;
+            var value: T     = alpha * tile[i * s.cols + j];
+            if (!first)        { value = value + y[at]; }
+            or (p.beta != 0.0) { value = value + beta * y[at]; }
+            y[at] = value;
+            j     = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# column blocks, then depth blocks sharing one packed right block, then row blocks of packed left panels
+fun blocked[T](p: *Product, r: *Region, s: *Kernel[T], scratch: ptr) {
+    val left:  *T = scratch;
+    val right: *T = ?left[BLOCK_ROWS * s.depth];
+    var tile:  [TILE]T;
+
+    var col: usize = r.col;
+    for (col < r.col + r.cols) {
+        val cols: usize = least(BLOCK_COLS, r.col + r.cols - col);
+
+        var depth: usize = 0;
+        for (depth < p.k) {
+            val length: usize = least(s.depth, p.k - depth);
+            pack_right[T](p, s, depth, length, col, cols, right);
+
+            var row: usize = r.row;
+            for (row < r.row + r.rows) {
+                val rows: usize = least(BLOCK_ROWS, r.row + r.rows - row);
+                pack_left[T](p, s, row, rows, depth, length, left);
+
+                var j: usize = 0;
+                for (j < cols) {
+                    var i: usize = 0;
+                    for (i < rows) {
+                        s.tile(?left[i * length], ?right[j * length], length, ?tile[0]);
+                        store[T](p, s, ?tile[0], row + i, least(s.rows, rows - i), col + j, least(s.cols, cols - j), depth == 0);
+                        i = i + s.rows;
+                    }
+                    j = j + s.cols;
+                }
+                row = row + rows;
+            }
+            depth = depth + length;
+        }
+        col = col + cols;
+    }
+}
+
+# compute one region of a binary32 product
+# ---
+# p:       product over binary32 storage
+# r:       rows and columns to write, disjoint from any other region computed concurrently
+# scratch: SCRATCH bytes private to the caller, aligned to a cache line
+pub fun single(p: *Product, r: *Region, scratch: ptr) {
+    var k: Kernel[f32] = single_kernel();
+    blocked[f32](p, r, ?k, scratch);
+}
+
+# compute one region of a binary64 product
+# ---
+# p:       product over binary64 storage
+# r:       rows and columns to write, disjoint from any other region computed concurrently
+# scratch: SCRATCH bytes private to the caller, aligned to a cache line
+pub fun double(p: *Product, r: *Region, scratch: ptr) {
+    var k: Kernel[f64] = double_kernel();
+    blocked[f64](p, r, ?k, scratch);
+}
