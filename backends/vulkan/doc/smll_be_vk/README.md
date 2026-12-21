@@ -12,5 +12,6 @@ Version 0.1.0.
 | [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
+| [`region`](region.md) | free space of one memory block, kept as address-ordered runs that merge as regions return |
 
 Depends on `std`, `smll`, `vk`, `shader`.

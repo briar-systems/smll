@@ -3,10 +3,12 @@
 use B: smll.backend;
 use T: smll.tensor;
 use L: smll_be_vk.layout;
+use R: smll_be_vk.region;
 use A: std.allocator;
 use std.allocator.page;
 use std.memory;
 use std.types.error.err;
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use vk.lib.vk;
@@ -20,8 +22,8 @@ val PIPELINES:   u32   = 3;
 val SPECIALIZED: u32   = 5;  # fields of a product blocking
 val FRAMES:      u32   = 3;
 val SETS:        u32   = 256;
-val SPARES:      u32   = 256;        # released allocations kept for reuse by later allocations of their size
-val KEPT:        usize = 268435456;  # bytes of released allocations kept at most
+val BLOCK:       usize = 67108864;   # bytes of driver memory buffers share, a larger buffer taking a block of its own size
+val IDLE:        usize = 268435456;  # bytes of empty blocks kept for reuse at most
 val SUBMIT:      u32   = 128;        # dispatches a frame records before it is submitted, so the device starts early
 val STAGING:     usize = 4194304;
 val FOREVER:     u64   = 0xffffffffffffffff;
@@ -58,16 +60,35 @@ val GENERAL: u32 = 0;
 val LARGE:   u32 = 1;
 val SMALL:   u32 = 2;
 
-# one buffer with its own memory
+# one allocation of driver memory, shared out to buffers of its memory type as regions
+# ---
+# memory: driver memory
+# mapped: host mapping of all of it, nil for memory only the device reaches
+# type:   index of its memory type
+# space:  bytes of it no buffer holds
+# next:   block the device made after this one
+rec Block {
+    memory: vk.DeviceMemory;
+    mapped: ptr;
+    type:   u32;
+    space:  R.Space;
+    next:   *Block;
+}
+
+# one buffer bound to a region of a block
 # ---
 # buffer: storage buffer
-# memory: memory bound to it
-# mapped: host mapping, nil for memory only the device reaches
+# block:  block holding its region
+# offset: first byte of the region in the block
+# extent: bytes of the region
+# mapped: host mapping of the region, nil for memory only the device reaches
 # size:   bytes of the buffer, whole words
-# owner:  allocator the record of a live buffer returns to, nil for a spare
+# owner:  allocator the record returns to, nil for a buffer the device keeps
 rec Allocation {
     buffer: vk.Buffer;
-    memory: vk.DeviceMemory;
+    block:  *Block;
+    offset: usize;
+    extent: usize;
     mapped: ptr;
     size:   usize;
     owner:  *A.Allocator;
@@ -150,9 +171,7 @@ rec Device {
     staging:    Allocation;
     scratch:    Allocation;
     capacity:   usize;
-    spare:      [SPARES]Allocation;
-    spares:     u32;
-    kept:       usize;
+    blocks:     *Block;
 }
 
 fun instance(d: *Device, loader: vk.GetInstanceProcAddr) u1 {
@@ -323,7 +342,7 @@ fun destroy(d: *Device) {
         d.commands.vkDeviceWaitIdle(d.device);
         free(d, ?d.staging);
         free(d, ?d.scratch);
-        drain(d);
+        trim(d, 0);
 
         var i: u32 = 0;
         for (i < FRAMES) {
@@ -397,7 +416,8 @@ fun words(bytes: usize) usize {
     ret (bytes + WORD - 1) / WORD;
 }
 
-# create a buffer in host memory when host is set, otherwise in the fastest memory the device can compute on
+# create a buffer in host memory when host is set, otherwise in the fastest memory the device can compute on.
+# a failure leaves w for free to clear
 fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
     val size: usize = words(bytes) * WORD;
     w.size = size;
@@ -419,74 +439,138 @@ fun create(d: *Device, w: *Allocation, bytes: usize, usage: u32, host: u1) u1 {
     if (type == INVALID) { type = kind(d, bits, HOST_MEMORY); }
     if (type == INVALID) { ret 0; }
 
-    var alloc: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
-        sType: vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize: requirements.size, memoryTypeIndex: type
-    };
-    if (d.commands.vkAllocateMemory(d.device, ?alloc, nil, ?w.memory) != vk.SUCCESS)  { ret 0; }
-    if (d.commands.vkBindBufferMemory(d.device, w.buffer, w.memory, 0) != vk.SUCCESS) { ret 0; }
-    if ((d.memory.memoryTypes[type].propertyFlags & HOST_MEMORY) != HOST_MEMORY)      { ret 1; }
-    ret d.commands.vkMapMemory(d.device, w.memory, 0, vk.WHOLE_SIZE, 0, ?w.mapped) == vk.SUCCESS;
+    # the host buffer is staging, which lives as long as the device and fills a block of its own
+    var grain: usize = BLOCK;
+    if (host)                                     { grain = requirements.size; }
+    if (!place(d, w, ?requirements, type, grain)) { ret 0; }
+    ret d.commands.vkBindBufferMemory(d.device, w.buffer, w.block.memory, w.offset) == vk.SUCCESS;
 }
 
+# destroy a buffer no submitted command can still use and return its region to its block
 fun free(d: *Device, w: *Allocation) {
-    if (w.mapped != nil) { d.commands.vkUnmapMemory(d.device, w.memory); }
     if (w.buffer != nil) { d.commands.vkDestroyBuffer(d.device, w.buffer, nil); }
-    if (w.memory != nil) { d.commands.vkFreeMemory(d.device, w.memory, nil); }
+    if (w.block != nil) {
+        R.give(?w.block.space, w.offset, w.extent);
+        if (R.vacant(?w.block.space)) { trim(d, IDLE); }
+    }
     @w = Allocation{};
 }
 
-# keep an idle allocation for reuse while the spares have room, otherwise destroy it
+# take a region meeting the requirements from the first block of the memory type with room for it,
+# adding a block of grain bytes, or of the region's size when that is larger, when none has
+fun place(d: *Device, w: *Allocation, r: *vk.MemoryRequirements, type: u32, grain: usize) u1 {
+    var b: *Block = d.blocks;
+    for (b != nil) {
+        if (b.type == type && claim(d, w, b, r)) { ret 1; }
+        b = b.next;
+    }
+
+    var size: usize = grain;
+    if (r.size > size) { size = r.size; }
+    b = grow(d, type, size);
+    ret b != nil && claim(d, w, b, r);
+}
+
+# take a region meeting the requirements from one block
+fun claim(d: *Device, w: *Allocation, b: *Block, r: *vk.MemoryRequirements) u1 {
+    # a mapped region starts where a mapping of its own would, so the host reads it aligned as one
+    var alignment: usize = r.alignment;
+    if (b.mapped != nil && d.limits.minMemoryMapAlignment > alignment) { alignment = d.limits.minMemoryMapAlignment; }
+
+    val at: opt[usize] = R.take(?b.space, r.size, alignment);
+    if (sel at.none) { ret 0; }
+
+    w.block  = b;
+    w.offset = at.some;
+    w.extent = r.size;
+    if (b.mapped != nil) {
+        val base: *u8 = b.mapped;
+        w.mapped = ?base[at.some];
+    }
+    ret 1;
+}
+
+# add an empty block of size bytes of a memory type after the device's others, nil when it cannot be made
+fun grow(d: *Device, type: u32, size: usize) *Block {
+    val state: res[*Block, A.Error] = A.zallocate[Block](?d.allocator, 1);
+    if (sel state.err) { ret nil; }
+    val b: *Block = state.ok;
+    b.type = type;
+
+    if (!R.init(?b.space, ?d.allocator, size) || !back(d, b)) {
+        drop(d, b);
+        ret nil;
+    }
+
+    var link: **Block = ?d.blocks;
+    for (@link != nil) {
+        link = ?(@link).next;
+    }
+    @link = b;
+    ret b;
+}
+
+# give a new block its driver memory, mapped when the host reaches its memory type.
+# when the driver has none left the idle blocks are freed and it is asked once more
+fun back(d: *Device, b: *Block) u1 {
+    var info: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize: b.space.size, memoryTypeIndex: b.type
+    };
+    var got:  vk.DeviceMemory = nil;
+    var made: i32             = d.commands.vkAllocateMemory(d.device, ?info, nil, ?got);
+    if (made != vk.SUCCESS && trim(d, 0)) { made = d.commands.vkAllocateMemory(d.device, ?info, nil, ?got); }
+    if (made != vk.SUCCESS)               { ret 0; }
+    b.memory = got;
+
+    if ((d.memory.memoryTypes[b.type].propertyFlags & HOST_MEMORY) != HOST_MEMORY) { ret 1; }
+    var mapped: ptr = nil;
+    if (d.commands.vkMapMemory(d.device, got, 0, vk.WHOLE_SIZE, 0, ?mapped) != vk.SUCCESS) { ret 0; }
+    b.mapped = mapped;
+    ret 1;
+}
+
+# free a block the device does not list, with whatever of it was made
+fun drop(d: *Device, b: *Block) {
+    if (b.mapped != nil) { d.commands.vkUnmapMemory(d.device, b.memory); }
+    if (b.memory != nil) { d.commands.vkFreeMemory(d.device, b.memory, nil); }
+    R.dnit(?b.space);
+    A.deallocate[Block](?d.allocator, b, 1);
+}
+
+# free empty blocks until those left hold at most budget bytes, keeping the earliest.
+# returns whether any block was freed
+fun trim(d: *Device, budget: usize) u1 {
+    var link:  **Block = ?d.blocks;
+    var idle:  usize   = 0;
+    var freed: u1      = 0;
+    for (@link != nil) {
+        val b:    *Block = @link;
+        val size: usize  = b.space.size;
+        if (!R.vacant(?b.space)) {
+            link = ?b.next;
+            cnt;
+        }
+        if (idle + size <= budget) {
+            idle = idle + size;
+            link = ?b.next;
+            cnt;
+        }
+
+        @link = b.next;
+        drop(d, b);
+        freed = 1;
+    }
+    ret freed;
+}
+
+# destroy a tensor's buffer once the queue has finished every command that can name it
 fun release(context: ptr, buffer: *B.Buffer) {
     val d:     *Device      = context;
     val w:     *Allocation  = buffer.handle;
     val owner: *A.Allocator = w.owner;
     settle(d);
-    if (d.spares == SPARES || d.kept + w.size > KEPT) { free(d, w); }
-    or {
-        d.spare[d.spares]       = @w;
-        d.spare[d.spares].owner = nil;
-        d.spares                = d.spares + 1;
-        d.kept                  = d.kept + w.size;
-    }
+    free(d, w);
     A.deallocate[Allocation](owner, w, 1);
-}
-
-# destroy every spare allocation
-fun drain(d: *Device) {
-    for (d.spares > 0) {
-        d.spares = d.spares - 1;
-        free(d, ?d.spare[d.spares]);
-    }
-    d.kept = 0;
-}
-
-# storage for bytes: a spare of that size, else a new allocation, evicting the spares when memory is short.
-# w is left empty on failure
-fun obtain(d: *Device, w: *Allocation, bytes: usize) u1 {
-    if (reuse(d, w, words(bytes) * WORD) || create(d, w, bytes, USAGE, 0)) { ret 1; }
-    free(d, w);
-    if (d.spares == 0) { ret 0; }
-
-    drain(d);
-    if (create(d, w, bytes, USAGE, 0)) { ret 1; }
-    free(d, w);
-    ret 0;
-}
-
-# take a spare allocation of exactly size bytes into w
-fun reuse(d: *Device, w: *Allocation, size: usize) u1 {
-    var i: u32 = 0;
-    for (i < d.spares) {
-        if (d.spare[i].size == size) {
-            @w         = d.spare[i];
-            d.spares   = d.spares - 1;
-            d.spare[i] = d.spare[d.spares];
-            d.kept     = d.kept - size;
-            ret 1;
-        }
-        i = i + 1;
-    }
-    ret 0;
 }
 
 fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
@@ -499,14 +583,15 @@ fun allocate(context: ptr, owner: *A.Allocator, buffer: *B.Buffer) u1 {
     val w: *Allocation = state.ok;
     buffer.handle = w;
 
-    if (!obtain(d, w, buffer.bytes)) {
+    if (!create(d, w, buffer.bytes, USAGE, 0)) {
+        free(d, w);
         A.deallocate[Allocation](owner, w, 1);
         ret 0;
     }
     w.owner       = owner;
     buffer.mapped = w.mapped;
     if (w.mapped != nil) {
-        memory.zero[u8](w.mapped, words(buffer.bytes) * WORD);
+        memory.zero[u8](w.mapped, w.size);
         ret 1;
     }
 
