@@ -45,7 +45,7 @@ for name in FILES:
     count = min(len(sound), extractor.n_samples)
     window[:count] = sound[:count]
 
-    # the extractor's double precision path, as fixture/torch/audio.py takes it
+    # the extractor's double precision path
     features = torch.from_numpy(extractor._np_extract_fbank_features(window[None], "cpu")).float()
     with torch.no_grad():
         states = model.model.encoder(features).last_hidden_state[0]
