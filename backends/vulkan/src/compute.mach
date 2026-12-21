@@ -74,16 +74,36 @@ var s:      L.Shape;
 var group:  u32x3;
 #[gpu.builtin("num_workgroups")]
 var groups: u32x3;
-#[gpu.builtin("local_invocation")]
-var local:  u32x3;
 #[gpu.builtin("local_invocation_index")]
 var lane:   u32;
 
 # workgroup staging holds the bits of either arithmetic
 #[gpu.shared]
 var tile_a: [L.GROUP]u32;
+
+# blocking of this pipeline, sized by the largest so storage fits every specialization
+#[gpu.spec(0)]
+var block_m:  u32 = L.BLOCK_M;
+#[gpu.spec(1)]
+var block_n:  u32 = L.BLOCK_N;
+#[gpu.spec(2)]
+var block_k:  u32 = L.BLOCK_K;
+#[gpu.spec(3)]
+var thread_m: u32 = L.THREAD_M;
+#[gpu.spec(4)]
+var thread_n: u32 = L.THREAD_N;
+
+val LOADS: u32 = L.BLOCK_M * L.BLOCK_K / L.THREADS;
+
+# panel rows are padded so slab stores along the inner axis fall in distinct banks
+val PADDING: u32 = 4;
+val PANEL_A: u32 = L.BLOCK_M + PADDING;
+val PANEL_B: u32 = L.BLOCK_N + PADDING;
+
 #[gpu.shared]
-var tile_b: [L.GROUP]u32;
+var panel_a: [L.BLOCK_K * PANEL_A]u32;
+#[gpu.shared]
+var panel_b: [L.BLOCK_K * PANEL_B]u32;
 
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun barrier(execution: u32, memory: u32, semantics: u32);
@@ -382,39 +402,137 @@ fun element[T]() {
     or { store[T](p.y, pointwise[T](p)); }
 }
 
-# square output tile of one batch, staging both operands through workgroup memory
-fun tiled[T]() {
-    val x:    u32 = local[0];
-    val y:    u32 = local[1];
-    val slot: u32 = y * L.TILE + x;
-    val row:  u32 = group[1] * L.TILE + y;
-    val col:  u32 = group[0] * L.TILE + x;
-    val i0:   u32 = group[2] / s.d1;
-    val i1:   u32 = group[2] % s.d1;
-    val a:    u32 = s.a + i0 * s.a0 + i1 * s.a1 + row * s.a2;
-    val b:    u32 = s.b + i0 * s.b0 + i1 * s.b1 + col * s.b3;
-    val zero: T   = 0i32::T;
+# operand slabs one invocation moves from storage into workgroup memory
+rec Slabs {
+    a: [LOADS]u32;
+    b: [LOADS]u32;
+}
 
-    var sum: T   = 0i32::T;
-    var k:   u32 = 0;
+# read the slabs starting at inner element k into registers, zero beyond the operands.
+# contiguous operands load along their contiguous axis
+fun fetch[T](into: *Slabs, a: u32, b: u32, r0: u32, c0: u32, k: u32) {
+    var t: u32 = 0;
+    for (t < block_m * block_k / L.THREADS) {
+        val n:  u32 = lane + t * L.THREADS;
+        var r:  u32 = n / block_k;
+        var kk: u32 = n % block_k;
+        if (s.astep != 1) {
+            r  = n % block_m;
+            kk = n / block_m;
+        }
+        var v: T = 0i32::T;
+        if (r0 + r < s.d2 && k + kk < s.inner) { v = load[T](L.A, a + (r0 + r) * s.a2 + (k + kk) * s.astep); }
+        into.a[t] = v:~u32;
+        t         = t + 1;
+    }
+    t = 0;
+    for (t < block_k * block_n / L.THREADS) {
+        val n:  u32 = lane + t * L.THREADS;
+        var c:  u32 = n % block_n;
+        var kk: u32 = n / block_n;
+        if (s.b3 != 1) {
+            c  = n / block_k;
+            kk = n % block_k;
+        }
+        var v: T = 0i32::T;
+        if (c0 + c < s.d3 && k + kk < s.inner) { v = load[T](L.B, b + (k + kk) * s.bstep + (c0 + c) * s.b3); }
+        into.b[t] = v:~u32;
+        t         = t + 1;
+    }
+}
+
+# write fetched slabs into the panels, in the same placement fetch read them
+fun stage(from: *Slabs) {
+    var t: u32 = 0;
+    for (t < block_m * block_k / L.THREADS) {
+        val n:  u32 = lane + t * L.THREADS;
+        var r:  u32 = n / block_k;
+        var kk: u32 = n % block_k;
+        if (s.astep != 1) {
+            r  = n % block_m;
+            kk = n / block_m;
+        }
+        panel_a[kk * PANEL_A + r] = from.a[t];
+        t                         = t + 1;
+    }
+    t = 0;
+    for (t < block_k * block_n / L.THREADS) {
+        val n:  u32 = lane + t * L.THREADS;
+        var c:  u32 = n % block_n;
+        var kk: u32 = n / block_n;
+        if (s.b3 != 1) {
+            c  = n / block_k;
+            kk = n % block_k;
+        }
+        panel_b[kk * PANEL_B + c] = from.b[t];
+        t                         = t + 1;
+    }
+}
+
+# one output block of one batch. both operands are staged a slab at a time through workgroup memory, the next
+# slab loading into registers while the current one is multiplied, and each invocation accumulates a block of
+# outputs spread across the tile so neighbours read and write neighbours
+fun blocked[T]() {
+    val tx: u32 = lane % (block_n / thread_n);
+    val ty: u32 = lane / (block_n / thread_n);
+    val r0: u32 = group[1] * block_m;
+    val c0: u32 = group[0] * block_n;
+    val i0: u32 = group[2] / s.d1;
+    val i1: u32 = group[2] % s.d1;
+    val a:  u32 = s.a + i0 * s.a0 + i1 * s.a1;
+    val b:  u32 = s.b + i0 * s.b0 + i1 * s.b1;
+
+    var acc:  [L.THREAD_M * L.THREAD_N]T;
+    var next: Slabs;
+    fetch[T](?next, a, b, r0, c0, 0);
+
+    var k: u32 = 0;
     for (k < s.inner) {
-        # every invocation reaches both barriers, including those outside the output
-        tile_a[slot] = zero:~u32;
-        tile_b[slot] = zero:~u32;
-        if (row < s.d2 && k + x < s.inner) { tile_a[slot] = load[T](L.A, a + (k + x) * s.astep):~u32; }
-        if (col < s.d3 && k + y < s.inner) { tile_b[slot] = load[T](L.B, b + (k + y) * s.bstep):~u32; }
+        stage(?next);
         barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
+        if (k + block_k < s.inner) { fetch[T](?next, a, b, r0, c0, k + block_k); }
 
-        var i: u32 = 0;
-        for (i < L.TILE) {
-            sum = sum + tile_a[y * L.TILE + i]:~T * tile_b[i * L.TILE + x]:~T;
-            i   = i + 1;
+        var kk: u32 = 0;
+        for (kk < block_k) {
+            var left:  [L.THREAD_M]T;
+            var right: [L.THREAD_N]T;
+            var i:     u32 = 0;
+            for (i < thread_m) {
+                left[i] = panel_a[kk * PANEL_A + ty + i * (block_m / thread_m)]:~T;
+                i       = i + 1;
+            }
+            var j: u32 = 0;
+            for (j < thread_n) {
+                right[j] = panel_b[kk * PANEL_B + tx + j * (block_n / thread_n)]:~T;
+                j        = j + 1;
+            }
+            i = 0;
+            for (i < thread_m) {
+                j = 0;
+                for (j < thread_n) {
+                    acc[i * thread_n + j] = acc[i * thread_n + j] + left[i] * right[j];
+                    j                     = j + 1;
+                }
+                i = i + 1;
+            }
+            kk = kk + 1;
         }
         barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
-        k = k + L.TILE;
+        k = k + block_k;
     }
 
-    if (row < s.d2 && col < s.d3) { store[T](s.y + i0 * s.y0 + i1 * s.y1 + row * s.y2 + col * s.y3, sum); }
+    val y: u32 = s.y + i0 * s.y0 + i1 * s.y1;
+    var i: u32 = 0;
+    for (i < thread_m) {
+        val row: u32 = r0 + ty + i * (block_m / thread_m);
+        var j:   u32 = 0;
+        for (j < thread_n) {
+            val col: u32 = c0 + tx + j * (block_n / thread_n);
+            if (row < s.d2 && col < s.d3) { store[T](y + row * s.y2 + col * s.y3, acc[i * thread_n + j]); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
 }
 
 # one inner chunk of one output, reduced across the workgroup by a shared tree
@@ -447,8 +565,7 @@ fun grouped[T]() {
 }
 
 fun run[T]() {
-    if (s.mode == L.TILED)   { tiled[T](); }
-    or (s.mode == L.GROUPED) { grouped[T](); }
+    if (s.mode == L.GROUPED) { grouped[T](); }
     or                       { element[T](); }
 }
 
@@ -457,4 +574,11 @@ fun run[T]() {
 fun main() {
     if (s.number == L.INTEGER) { run[i32](); }
     or                         { run[f32](); }
+}
+
+#[gpu.stage("compute")]
+#[gpu.workgroup(L.THREADS, 1, 1)]
+fun product() {
+    if (s.number == L.INTEGER) { blocked[i32](); }
+    or                         { blocked[f32](); }
 }
