@@ -8,6 +8,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Blocking`](#blocking) | `rec` | product blocking, specialized per pipeline as constants numbered in field order |
 | [`Shape`](#shape) | `rec` | push constants in physical elements, mirroring the backend command |
 
 ---
@@ -17,7 +18,15 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `TILE` | `u32` | `8` | product tile width and height |
-| `GROUP` | `u32` | `TILE * TILE` | invocations per workgroup |
+| `GROUP` | `u32` | `TILE * TILE` | invocations per workgroup of the general kernel |
+| `BLOCK_M` | `u32` | `128` | largest product output rows per workgroup |
+| `BLOCK_N` | `u32` | `128` | largest product output columns per workgroup |
+| `BLOCK_K` | `u32` | `8` | largest inner elements staged per step |
+| `THREAD_M` | `u32` | `8` | largest product output rows per invocation |
+| `THREAD_N` | `u32` | `8` | largest product output columns per invocation |
+| `THREADS` | `u32` | `256` | invocations per product workgroup in every blocking |
+| `LARGE` | `Blocking` | `Blocking{...}` |  |
+| `SMALL` | `Blocking` | `Blocking{...}` |  |
 | `FILL` | `u32` | `0` | alpha everywhere |
 | `COPY` | `u32` | `1` | identity |
 | `ADD` | `u32` | `2` | addition |
@@ -37,7 +46,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `GATHER` | `u32` | `16` | indexed rows |
 | `SCATTER` | `u32` | `17` | segmented row sums |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
-| `TILED` | `u32` | `1` | one workgroup per square output tile of a product |
+| `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
 | `SINGLE` | `u32` | `0` | binary32 storage |
 | `INT32` | `u32` | `1` | two's complement 32-bit storage |
@@ -53,6 +62,29 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `INTEGER` | `u32` | `1` | exact two's complement arithmetic over int32 operands |
 
 ## Types
+
+### Blocking
+
+```mach
+pub rec Blocking {
+    m:    u32;
+    n:    u32;
+    k:    u32;
+    rows: u32;
+    cols: u32;
+}
+```
+
+product blocking, specialized per pipeline as constants numbered in field order.
+rows divide m and cols divide n, with m / rows * n / cols equal to THREADS, and each field at most its maximum
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `m` | `u32` | output rows per workgroup |
+| `n` | `u32` | output columns per workgroup |
+| `k` | `u32` | inner elements staged per step |
+| `rows` | `u32` | output rows per invocation |
+| `cols` | `u32` | output columns per invocation |
 
 ### Shape
 
