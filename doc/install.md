@@ -16,18 +16,10 @@ mach dep add . smll --git https://github.com/briar-systems/smll
 
 ## Vulkan
 
-The Vulkan backend is a second Mach project in the SMLL repository. A git dependency selects the project at a repository's root, so the backend is declared as a path into the copy of SMLL that the first command fetched:
+The Vulkan backend is a package of its own, [smll-be-vulkan](https://github.com/briar-systems/smll-be-vulkan). Add it beside SMLL in a project that should run on a GPU:
 
 ```sh
-mach dep add . smll_be_vk --path dep/smll/backends/vulkan
+mach dep add . smll_be_vk --git https://github.com/briar-systems/smll-be-vulkan
 ```
 
-This also pins the Vulkan bindings and the shader library. The backend always matches the SMLL release beside it, and `mach dep update . smll` moves both.
-
-The program links the system's Vulkan loader. Make three changes to `mach.toml`:
-
-1. Add `env = "gnu"` to `[target.linux-x86_64]` and `[target.linux-aarch64]`, which lets a Linux target link system libraries.
-2. Add `link = ["vulkan-linux", "vulkan-windows", "vulkan-darwin"]` to your `[artifact.app]` table.
-3. Copy the three `[link.vulkan-*]` tables from [the Vulkan demo's manifest](../demo/vulkan/mach.toml).
-
-[The demo's source](../demo/vulkan/src/main.mach) shows the `vkGetInstanceProcAddr` declaration and how to open a device. On Linux a program that links system libraries starts no CPU worker threads until it installs a host-thread backend, as [Devices](devices.md#devices) explains.
+The program links the system's Vulkan loader, which takes a few more lines in `mach.toml`. [The backend's README](https://github.com/briar-systems/smll-be-vulkan#use-it) lists them. [The Vulkan demo](../demo/vulkan) is a complete example.

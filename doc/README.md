@@ -15,6 +15,6 @@
 ## API reference
 
 - [SMLL](smll/README.md)
-- [Vulkan backend](../backends/vulkan/doc/smll_be_vk/README.md)
+- [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan/blob/main/doc/smll_be_vk/README.md)
 
-The reference pages come from Mach documentation comments. Regenerate them with `mach doc .` and `mach doc backends/vulkan` from the repository root. The guides in this directory are maintained separately.
+The reference pages come from Mach documentation comments. Regenerate them with `mach doc .` from the repository root. The guides in this directory are maintained separately.

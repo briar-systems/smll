@@ -17,9 +17,14 @@ mach dep pull .
 mach build .
 ```
 
-The library artifact is `smll`, whose entry is `src/lib/smll.mach`. The Vulkan
-backend is a project of its own in `backends/vulkan`, and every demo is one under
-`demo/`. Run the same commands with that path in place of `.`.
+The library artifact is `smll`, whose entry is `src/lib/smll.mach`. Every demo is
+a project of its own under `demo/`. Run the same commands with that path in place
+of `.`.
+
+The Vulkan backend lives in
+[smll-be-vulkan](https://github.com/briar-systems/smll-be-vulkan). SMLL does not
+depend on it, and the demos that use it pin a commit or release of it. To run a
+demo against a local copy, set its `[dep.smll_be_vk]` to `path` and pull again.
 
 Dependencies are `[dep.<name>]` tables in `mach.toml`, and the exact commit of
 each is its `pin` key there. There is no lock file, and `dep/` is not tracked.
@@ -31,8 +36,6 @@ each is its `pin` key there. There is no lock file, and `dep/` is not tracked.
 ```bash
 mach test .
 mach fmt --check .
-mach test backends/vulkan
-mach fmt --check backends/vulkan
 ```
 
 The tree is canonical: `mach fmt .` must leave it unchanged before a pull
@@ -101,9 +104,9 @@ open issue is backlog. Themes are epic issues with native sub-issues.
 ## Versioning
 
 smll follows [semantic versioning](https://semver.org/). A release bump updates
-`[project].version` in `mach.toml` and `backends/vulkan/mach.toml` in a `chore(release): X.Y.Z` pull request,
-and the tag `vX.Y.Z` is created on its merge commit on `main`. CD refuses a tag
-that is not on `main`.
+`[project].version` in `mach.toml` in a `chore(release): X.Y.Z` pull request, and
+the tag `vX.Y.Z` is created on its merge commit on `main`. CD refuses a tag that
+is not on `main`.
 
 
 ## License
