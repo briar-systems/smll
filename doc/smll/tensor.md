@@ -50,6 +50,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`write`](#write) | write one physical element before exposing its tensor to a graph |
 | [`upload`](#upload) | replace every value of a dense tensor from host values |
 | [`unpack`](#unpack) | replace every value of a dense tensor from packed elements of any precision |
+| [`direct_range`](#direct_range) | return a writable pointer to the host-mapped byte range [offset, offset + n) when the tensor is dense, host-mapped, and already stored in dtype; otherwise nil |
 | [`unpack_range`](#unpack_range) | replace a contiguous range of a dense tensor from packed elements of any precision |
 | [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
@@ -725,6 +726,24 @@ precision move as bytes, and others convert a bounded stretch at a time, so a la
 | `data` | pointer to n readable elements in row-major order, at any alignment |
 | `n` | element count of x |
 | **returns** | one on success, zero with the error on the tensor's tape |
+
+### direct_range
+
+```mach
+pub fun direct_range(x: *Tensor, offset: usize, dtype: smll.backend.DType, n: usize) *u8
+```
+
+return a writable pointer to the host-mapped byte range [offset, offset + n) when
+the tensor is dense, host-mapped, and already stored in dtype; otherwise nil.
+syncs the device and bumps store.version on success.
+
+| Parameter | |
+| :--- | :--- |
+| `x` | dense destination tensor |
+| `offset` | starting element index |
+| `dtype` | expected storage precision |
+| `n` | element count |
+| **returns** | writable byte pointer on direct-read eligibility, or nil to fall back to unpack_range |
 
 ### unpack_range
 

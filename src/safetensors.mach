@@ -78,10 +78,25 @@ val TORCH_HIDDEN:    usize = 3;
 #[testing]
 val TORCH_TOLERANCE: f64   = 0.000001;
 
-# where one parameter's values sit in a checked file
-rec Source {
-    dtype:  B.DType;
-    offset: usize;
+# bytes of an archive at an offset
+# ---
+# context: source state passed to read
+# size:    total archive size in bytes
+# read:    returns length readable bytes at offset, either its own memory or buffer once filled, nil on failure
+rec Payload {
+    context: ptr;
+    size:    usize;
+    read:    fun(ptr, *u8, u64, usize) *u8;
+}
+
+# optional cross-shard bookkeeping for plan_payload (nil for single-archive loads)
+rec ShardCheck {
+    outer:         *T.Tape;
+    idx:           *ShardIndex;
+    sidx:          usize;
+    seen:          *map.Map[str, u1];
+    total_entries: *usize;
+    total_bytes:   *usize;
 }
 
 # one unique shard filename validated in pass 1 and reopened in pass 2
@@ -262,14 +277,14 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
 }
 
 # locate and check one parameter's tensor in a parsed header
-fun locate(entry: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
+fun locate(entry: *json.Value, p: *Parameter, data: usize, out_dtype: *B.DType, out_offset: *usize) u1 {
     if (entry == nil || !json.value_is_object(entry)) { ret 0; }
 
     val kind:    *json.Value = field(entry, "dtype");
     val shape:   *json.Value = field(entry, "shape");
     val offsets: *json.Value = field(entry, "data_offsets");
-    if (kind == nil || shape == nil || offsets == nil || !dtype(kind, ?out.dtype)) { ret 0; }
-    if (!json.value_is_array(shape) || !json.value_is_array(offsets))              { ret 0; }
+    if (kind == nil || shape == nil || offsets == nil || !dtype(kind, out_dtype)) { ret 0; }
+    if (!json.value_is_array(shape) || !json.value_is_array(offsets))             { ret 0; }
 
     val x: *T.Tensor = p.value;
     if (json.value_count(shape) != x.rank || json.value_count(offsets) != 2) { ret 0; }
@@ -283,10 +298,10 @@ fun locate(entry: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
 
     var first: usize = 0;
     var last:  usize = 0;
-    if (!number(child(offsets, 0), ?first) || !number(child(offsets, 1), ?last))    { ret 0; }
-    if (first > last || last > data || last - first != x.count * B.size(out.dtype)) { ret 0; }
+    if (!number(child(offsets, 0), ?first) || !number(child(offsets, 1), ?last))     { ret 0; }
+    if (first > last || last > data || last - first != x.count * B.size(@out_dtype)) { ret 0; }
 
-    out.offset = first;
+    @out_offset = first;
     ret 1;
 }
 
@@ -429,11 +444,6 @@ fun representable_slice(data: *u8, from: B.DType, to: B.DType, count: usize) u1 
     ret 1;
 }
 
-# check the rounded value as well as the source before committing any parameter
-fun representable(data: *u8, from: B.DType, x: *T.Tensor) u1 {
-    ret representable_slice(data, from, x.store.buffer.dtype, x.count);
-}
-
 # read exactly len bytes at offset, looping over short reads and failing on EOF or overflow
 fun read_exact_at(f: *fs.File, buf: *u8, len: usize, offset: u64) u1 {
     if (f == nil || (len > 0 && buf == nil))                   { ret 0; }
@@ -448,6 +458,41 @@ fun read_exact_at(f: *fs.File, buf: *u8, len: usize, offset: u64) u1 {
         done = done + n;
     }
     ret 1;
+}
+
+# read bytes directly from an in-memory Bytes archive without copying
+fun memory_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    if (context == nil) { ret nil; }
+    val bytes: *Bytes = context;
+    if (bytes.data == nil || offset > bytes.length::u64 || len::u64 > bytes.length::u64 - offset) { ret nil; }
+    ret ?bytes.data[offset::usize];
+}
+
+fun memory_payload(bytes: *Bytes) Payload {
+    ret Payload{context: bytes, size: bytes.length, read: memory_read};
+}
+
+# read bytes from an open file into a caller-supplied buffer
+fun file_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    if (context == nil || buf == nil)              { ret nil; }
+    if (!read_exact_at(context, buf, len, offset)) { ret nil; }
+    ret buf;
+}
+
+fun file_payload(f: *fs.File, file_size: usize) Payload {
+    ret Payload{context: f, size: file_size, read: file_read};
+}
+
+# return readable bytes for a stretch, keeping zero-copy sources allocation-free and lazily allocating one reused chunk buffer otherwise
+fun read_stretch(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, len: usize) *u8 {
+    if (@chunk_slot == nil) {
+        val direct: *u8 = payload.read(payload.context, nil, offset, len);
+        if (direct != nil) { ret direct; }
+        val buf: *u8 = T.reserve[u8](scratch, CHUNK_BYTES);
+        if (buf == nil) { ret nil; }
+        @chunk_slot = buf;
+    }
+    ret payload.read(payload.context, @chunk_slot, offset, len);
 }
 
 # accept only a single plain filename component with no separators, drive colons or control bytes
@@ -466,8 +511,8 @@ fun valid_shard_name(name: *u8, len: usize) u1 {
     ret 1;
 }
 
-# stream element-aligned chunks and validate finite/narrowing representability before mutation
-fun stream_representable(f: *fs.File, chunk: *u8, offset: u64, from: B.DType, to: B.DType, count: usize) u1 {
+# validate finite/narrowing representability across element-aligned stretches from a Payload
+fun check_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, from: B.DType, to: B.DType, count: usize) u1 {
     if (count == 0) { ret 1; }
     val width: usize = B.size(from);
     if (width == 0) { ret 0; }
@@ -481,58 +526,170 @@ fun stream_representable(f: *fs.File, chunk: *u8, offset: u64, from: B.DType, to
         if (take > max_elems) { take = max_elems; }
         val bytes: usize = take * width;
         val at:    u64   = offset + (done * width)::u64;
-        if (!read_exact_at(f, chunk, bytes, at))         { ret 0; }
-        if (!representable_slice(chunk, from, to, take)) { ret 0; }
+        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
+        if (got == nil)                                { ret 0; }
+        if (!representable_slice(got, from, to, take)) { ret 0; }
         done = done + take;
     }
     ret 1;
 }
 
-# stream element-aligned chunks from a file directly into a parameter's storage
-fun stream_parameter(f: *fs.File, chunk: *u8, param: *Parameter, offset: u64, from: B.DType, count: usize, strict: u1) u1 {
+# transfer one parameter's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise
+fun transfer_parameter(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, param: *Parameter, offset: u64, from: B.DType, count: usize) u1 {
     if (param == nil || param.value == nil) { ret 0; }
-    if (count == 0)                         { ret 1; }
+    val x: *T.Tensor = param.value;
+    if (count == 0) { ret T.unpack_range(x, 0, from, nil, 0); }
+
     val width: usize = B.size(from);
-    if (width == 0) { ret 0; }
-    val max_elems: usize = CHUNK_BYTES / width;
-    if (max_elems == 0)                                                         { ret 0; }
+    if (width == 0)                                                             { ret 0; }
     if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
 
-    val to:   B.DType = param.value.store.buffer.dtype;
-    var done: usize   = 0;
+    val direct: *u8 = T.direct_range(x, 0, from, count);
+    if (direct != nil) {
+        val total_bytes: usize = count * width;
+        val got:         *u8   = payload.read(payload.context, direct, offset, total_bytes);
+        if (got == nil)    { ret 0; }
+        if (got != direct) { memory.raw_copy(direct, got, total_bytes); }
+        ret 1;
+    }
+
+    val max_elems: usize = CHUNK_BYTES / width;
+    if (max_elems == 0) { ret 0; }
+
+    var done: usize = 0;
     for (done < count) {
         var take: usize = count - done;
         if (take > max_elems) { take = max_elems; }
         val bytes: usize = take * width;
         val at:    u64   = offset + (done * width)::u64;
-        if (!read_exact_at(f, chunk, bytes, at))                                          { ret 0; }
-        if ((strict != 0 || sel to.int32) && !representable_slice(chunk, from, to, take)) { ret 0; }
-        if (!T.unpack_range(param.value, done, from, chunk, take))                        { ret 0; }
+        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
+        if (got == nil)                                { ret 0; }
+        if (!T.unpack_range(x, done, from, got, take)) { ret 0; }
         done = done + take;
     }
     ret 1;
 }
 
-# read a safetensors header prefix and UTF-8 JSON body into the supplied scratch tape
-fun read_header_bytes(t: *T.Tape, f: *fs.File, file_size: usize, out_raw: **u8, out_len: *usize, out_base: *u64, out_data: *usize) u1 {
-    if (file_size < PREFIX) { ret 0; }
+# read a safetensors header prefix and UTF-8 JSON body from a Payload without copying zero-copy sources
+fun read_payload_header(t: *T.Tape, payload: Payload, out_raw: **u8, out_len: *usize, out_base: *u64, out_data: *usize) u1 {
+    if (payload.size < PREFIX) { ret 0; }
     var prefix_buf: [8]u8;
-    if (!read_exact_at(f, ?prefix_buf[0], PREFIX, 0)) { ret 0; }
+    val pfx:        *u8 = payload.read(payload.context, ?prefix_buf[0], 0, PREFIX);
+    if (pfx == nil) { ret 0; }
 
-    val header_u64: u64 = take(?prefix_buf[0]);
+    val header_u64: u64 = take(pfx);
     if (header_u64 > HEADER_MAX::u64) { ret 0; }
     val header_len: usize = header_u64::usize;
-    if (header_len > file_size - PREFIX) { ret 0; }
+    if (header_len == 0 || header_len > payload.size - PREFIX) { ret 0; }
 
-    val raw: *u8 = T.reserve[u8](t, header_len + 1);
-    if (raw == nil)                                      { ret 0; }
-    if (!read_exact_at(f, raw, header_len, PREFIX::u64)) { ret 0; }
-    if (!utf8.validate(raw, header_len))                 { ret 0; }
+    var hdr: *u8 = payload.read(payload.context, nil, PREFIX::u64, header_len);
+    if (hdr == nil) {
+        val raw: *u8 = T.reserve[u8](t, header_len + 1);
+        if (raw == nil) { ret 0; }
+        hdr = payload.read(payload.context, raw, PREFIX::u64, header_len);
+        if (hdr == nil) { ret 0; }
+    }
+    if (!utf8.validate(hdr, header_len)) { ret 0; }
 
-    @out_raw  = raw;
+    @out_raw  = hdr;
     @out_len  = header_len;
     @out_base = (PREFIX + header_len)::u64;
-    @out_data = file_size - PREFIX - header_len;
+    @out_data = payload.size - PREFIX - header_len;
+    ret 1;
+}
+
+# build a flat linked ParamPlan list over every parameter in a model
+fun link_model_plans(m: *Model, plans: *ParamPlan) {
+    var i: usize      = 0;
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        plans[i] = ParamPlan{param: p, dtype: B.DType.double{}, offset: 0, next: i + 1};
+        i        = i + 1;
+        p        = p.next;
+    }
+}
+
+# read and validate one archive's header and all parameters linked from param_head..param_end
+fun plan_payload(
+    chunk_tape: *T.Tape,
+    header_tape: *T.Tape,
+    payload: Payload,
+    chunk_slot: **u8,
+    strict: u1,
+    plans: *ParamPlan,
+    param_head: usize,
+    param_end: usize,
+    shard: *ShardCheck,
+    out_base: *u64) u1 {
+    var raw:       *u8   = nil;
+    var hdr_len:   usize = 0;
+    var data_base: u64   = 0;
+    var data_size: usize = 0;
+    if (!read_payload_header(header_tape, payload, ?raw, ?hdr_len, ?data_base, ?data_size)) { ret 0; }
+
+    var parsed: res[json.Document, json.JsonError] = json.parse(raw, hdr_len, ?header_tape.alloc);
+    if (sel parsed.err) { ret 0; }
+    var doc: json.Document = parsed.ok;
+    fin { json.dnit(?doc); }
+
+    val hdr_root: *json.Value = json.document_root(?doc);
+    if (!json.value_is_object(hdr_root)) { ret 0; }
+
+    var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?header_tape.alloc);
+    fin { map.dnit[str, *json.Value](?entries); }
+    if (!index_header(header_tape, hdr_root, ?entries, data_size)) { ret 0; }
+
+    if (shard != nil) {
+        if (!record_shard_tensors(shard.outer, header_tape, hdr_root, shard.seen, shard.total_entries, shard.total_bytes)) { ret 0; }
+        var e: usize = shard.idx.entry_heads[shard.sidx];
+        for (e < shard.idx.entry_count) {
+            val found_entry: opt[**json.Value] = map.get[str, *json.Value](?entries, ?shard.idx.entries[e].name);
+            if (sel found_entry.none) { ret 0; }
+            e = shard.idx.entries[e].next;
+        }
+    }
+
+    var pi: usize = param_head;
+    for (pi < param_end) {
+        val p:     *Parameter        = plans[pi].param;
+        val found: opt[**json.Value] = map.get[str, *json.Value](?entries, ?p.name);
+        if (sel found.none)                                                          { ret 0; }
+        if (str_equals(p.name, METADATA))                                            { ret 0; }
+        if (!locate(@found.some, p, data_size, ?plans[pi].dtype, ?plans[pi].offset)) { ret 0; }
+        val to: B.DType = p.value.store.buffer.dtype;
+        if ((strict != 0 || sel to.int32) &&
+            !check_payload_representable(payload, chunk_slot, chunk_tape, data_base + plans[pi].offset::u64, plans[pi].dtype, to, p.value.count)) { ret 0; }
+        pi = plans[pi].next;
+    }
+
+    @out_base = data_base;
+    ret 1;
+}
+
+# validate and transfer all model parameters from a single Payload archive
+fun decode_payload(m: *Model, payload: Payload, strict: u1) u1 {
+    if (m == nil || payload.read == nil || payload.size < PREFIX || payload.size > FILE_MAX) { ret 0; }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret 0; }
+    fin { T.dnit(?scratch); }
+
+    val plans: *ParamPlan = T.reserve[ParamPlan](?scratch, m.count + 1);
+    if (plans == nil) { ret 0; }
+    link_model_plans(m, plans);
+
+    var chunk:     *u8 = nil;
+    var data_base: u64 = 0;
+    if (!plan_payload(?scratch, ?scratch, payload, ?chunk, strict, plans, 0, m.count, nil, ?data_base)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < m.count) {
+        val p: *Parameter = plans[i].param;
+        if (!transfer_parameter(payload, ?chunk, ?scratch, p, data_base + plans[i].offset::u64, plans[i].dtype, p.value.count)) { ret 0; }
+        i = i + 1;
+    }
+
+    optim.zero_grad(m);
     ret 1;
 }
 
@@ -550,62 +707,11 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
 # m:      destination model
 # bytes:  complete safetensors archive
 # strict: require finite values in both file and destination precision
-# ret:    one on success
+# ret:    one on success. validation failures leave the model unchanged. a device failure during transfer can leave some parameters replaced, so load the model again before use
 pub fun decode_checked(m: *Model, bytes: Bytes, strict: u1) u1 {
-    if (m == nil || bytes.data == nil || bytes.length < PREFIX || bytes.length > FILE_MAX) { ret 0; }
-
-    val size: u64 = take(bytes.data);
-    if (size > HEADER_MAX::u64 || size::usize > bytes.length - PREFIX) { ret 0; }
-
-    var scratch: T.Tape;
-    if (!T.init(?scratch, 0)) { ret 0; }
-    fin { T.dnit(?scratch); }
-
-    if (!utf8.validate(?bytes.data[PREFIX], size::usize)) { ret 0; }
-    var parsed: res[json.Document, json.JsonError] = json.parse(?bytes.data[PREFIX], size::usize, ?scratch.alloc);
-    if (sel parsed.err) { ret 0; }
-    var doc: json.Document = parsed.ok;
-    fin { json.dnit(?doc); }
-
-    val root: *json.Value = json.document_root(?doc);
-    if (!json.value_is_object(root)) { ret 0; }
-
-    var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?scratch.alloc);
-    fin { map.dnit[str, *json.Value](?entries); }
-    if (!index_header(?scratch, root, ?entries, bytes.length - PREFIX - size::usize)) { ret 0; }
-
-    val base:    usize   = PREFIX + size::usize;
-    val data:    usize   = bytes.length - base;
-    val sources: *Source = T.reserve[Source](?scratch, m.count + 1);
-    if (sources == nil) { ret 0; }
-
-    # nothing changes until every parameter is found with a matching shape
-    var i: usize      = 0;
-    var p: *Parameter = m.first;
-    for (p != nil) {
-        val found: opt[**json.Value] = map.get[str, *json.Value](?entries, ?p.name);
-        if (sel found.none)                             { ret 0; }
-        if (str_equals(p.name, METADATA))               { ret 0; }
-        if (!locate(@found.some, p, data, ?sources[i])) { ret 0; }
-        val to: B.DType = p.value.store.buffer.dtype;
-        if ((strict || sel to.int32) && !representable(?bytes.data[base + sources[i].offset], sources[i].dtype, p.value)) { ret 0; }
-        i = i + 1;
-        p = p.next;
-    }
-
-    i = 0;
-    p = m.first;
-    for (p != nil) {
-        val x: *T.Tensor = p.value;
-        val s: Source    = sources[i];
-        if (!T.unpack(x, s.dtype, ?bytes.data[base + s.offset], x.count)) { ret 0; }
-
-        i = i + 1;
-        p = p.next;
-    }
-
-    optim.zero_grad(m);
-    ret 1;
+    if (m == nil || bytes.data == nil) { ret 0; }
+    var src: Bytes = bytes;
+    ret decode_payload(m, memory_payload(?src), strict);
 }
 
 # atomically write every parameter to a safetensors file
@@ -821,7 +927,7 @@ fun validate_one_shard(
     sidx: usize,
     limit: usize,
     strict: u1,
-    chunk: *u8,
+    chunk_slot: **u8,
     plans: *ParamPlan,
     param_head: usize,
     param_end: usize,
@@ -845,52 +951,19 @@ fun validate_one_shard(
     if (!T.init(?shard_tape, 0)) { ret 0; }
     fin { T.dnit(?shard_tape); }
 
-    var raw:       *u8   = nil;
-    var hdr_len:   usize = 0;
-    var data_base: u64   = 0;
-    var data_size: usize = 0;
-    if (!read_header_bytes(?shard_tape, ?f, shard.size, ?raw, ?hdr_len, ?data_base, ?data_size)) { ret 0; }
-
-    var parsed: res[json.Document, json.JsonError] = json.parse(raw, hdr_len, ?shard_tape.alloc);
-    if (sel parsed.err) { ret 0; }
-    var doc: json.Document = parsed.ok;
-    fin { json.dnit(?doc); }
-
-    val hdr_root: *json.Value = json.document_root(?doc);
-    if (!json.value_is_object(hdr_root)) { ret 0; }
-
-    var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?shard_tape.alloc);
-    fin { map.dnit[str, *json.Value](?entries); }
-    if (!index_header(?shard_tape, hdr_root, ?entries, data_size))                             { ret 0; }
-    if (!record_shard_tensors(outer, ?shard_tape, hdr_root, seen, total_entries, total_bytes)) { ret 0; }
-
-    var e: usize = idx.entry_heads[sidx];
-    for (e < idx.entry_count) {
-        val found_entry: opt[**json.Value] = map.get[str, *json.Value](?entries, ?idx.entries[e].name);
-        if (sel found_entry.none) { ret 0; }
-        e = idx.entries[e].next;
-    }
-
-    var pi: usize = param_head;
-    for (pi < param_end) {
-        val p:     *Parameter        = plans[pi].param;
-        val found: opt[**json.Value] = map.get[str, *json.Value](?entries, ?p.name);
-        if (sel found.none) { ret 0; }
-        var src: Source;
-        if (!locate(@found.some, p, data_size, ?src)) { ret 0; }
-        plans[pi].dtype  = src.dtype;
-        plans[pi].offset = src.offset;
-        val to: B.DType = p.value.store.buffer.dtype;
-        if ((strict || sel to.int32) && !stream_representable(?f, chunk, data_base + src.offset::u64, src.dtype, to, p.value.count)) { ret 0; }
-        pi = plans[pi].next;
-    }
-
-    shard.data_base = data_base;
-    ret 1;
+    var check: ShardCheck = ShardCheck{
+        outer:         outer,
+        idx:           idx,
+        sidx:          sidx,
+        seen:          seen,
+        total_entries: total_entries,
+        total_bytes:   total_bytes,
+    };
+    ret plan_payload(outer, ?shard_tape, file_payload(?f, shard.size), chunk_slot, strict, plans, param_head, param_end, ?check, ?shard.data_base);
 }
 
-# pass 2 for one used shard: reopen confined, verify identity and size, and stream parameters
-fun load_one_shard(root: *file.Root, shard: *ShardInfo, chunk: *u8, plans: *ParamPlan, param_head: usize, param_end: usize, strict: u1) u1 {
+# pass 2 for one used shard: reopen confined, verify identity and size, and transfer parameters
+fun load_one_shard(outer: *T.Tape, root: *file.Root, shard: *ShardInfo, chunk_slot: **u8, plans: *ParamPlan, param_head: usize, param_end: usize) u1 {
     val opened: res[fs.File, E.Error] = file.open_confined(root, shard.name, file.read_options());
     if (sel opened.err) { ret 0; }
     var f: fs.File = opened.ok;
@@ -902,31 +975,32 @@ fun load_one_shard(root: *file.Root, shard: *ShardInfo, chunk: *u8, plans: *Para
     if (sel id.err)                                { ret 0; }
     if (!fs.identity_equal(id.ok, shard.identity)) { ret 0; }
 
-    var pi: usize = param_head;
+    val payload: Payload = file_payload(?f, shard.size);
+    var pi:      usize   = param_head;
     for (pi < param_end) {
         val p: *Parameter = plans[pi].param;
-        if (!stream_parameter(?f, chunk, p, shard.data_base + plans[pi].offset::u64, plans[pi].dtype, p.value.count, strict)) { ret 0; }
+        if (!transfer_parameter(payload, chunk_slot, outer, p, shard.data_base + plans[pi].offset::u64, plans[pi].dtype, p.value.count)) { ret 0; }
         pi = plans[pi].next;
     }
     ret 1;
 }
 
-# restore parameters by name from a safetensors file by streaming 4 MiB chunks
+# restore parameters by name from a safetensors file without holding the full archive in host memory
 # ---
 # m:    model with the expected parameter names and shapes
-# path: source regular file
-# ret:  one on success. file, layout and strict errors leave the model unchanged. a device failure may interrupt a restore
+# path: source regular file; must not be modified in place during the call
+# ret:  one on success. validation failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use
 pub fun load(m: *Model, path: Path) u1 {
     ret load_checked(m, path, FILE_MAX, 0);
 }
 
-# stream a bounded regular safetensors file, validating its layout and optional numerical constraints before mutation
+# stream a bounded regular safetensors file, validating its layout and optional numerical constraints before transfer
 # ---
 # m:      destination model
-# path:   safetensors regular file
+# path:   safetensors regular file; must not be modified in place during the call
 # limit:  maximum file size in bytes up to 64 GiB
 # strict: require finite values before and after conversion (int32 destinations are always checked)
-# ret:    one on success, zero with the model unchanged on validation or file failure
+# ret:    one on success. validation failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use
 pub fun load_checked(m: *Model, path: Path, limit: usize, strict: u1) u1 {
     if (m == nil || path == nil || limit > FILE_MAX) { ret 0; }
 
@@ -938,67 +1012,14 @@ pub fun load_checked(m: *Model, path: Path, limit: usize, strict: u1) u1 {
     var file_size: usize = 0;
     if (!check_regular_size(f, limit, ?file_size)) { ret 0; }
 
-    var scratch: T.Tape;
-    if (!T.init(?scratch, 0)) { ret 0; }
-    fin { T.dnit(?scratch); }
-
-    var raw:       *u8   = nil;
-    var hdr_len:   usize = 0;
-    var data_base: u64   = 0;
-    var data_size: usize = 0;
-    if (!read_header_bytes(?scratch, ?f, file_size, ?raw, ?hdr_len, ?data_base, ?data_size)) { ret 0; }
-
-    var parsed: res[json.Document, json.JsonError] = json.parse(raw, hdr_len, ?scratch.alloc);
-    if (sel parsed.err) { ret 0; }
-    var doc: json.Document = parsed.ok;
-    fin { json.dnit(?doc); }
-
-    val root: *json.Value = json.document_root(?doc);
-    if (!json.value_is_object(root)) { ret 0; }
-
-    var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?scratch.alloc);
-    fin { map.dnit[str, *json.Value](?entries); }
-    if (!index_header(?scratch, root, ?entries, data_size)) { ret 0; }
-
-    val sources: *Source = T.reserve[Source](?scratch, m.count + 1);
-    if (sources == nil) { ret 0; }
-
-    var chunk: *u8 = nil;
-    if (m.count > 0) {
-        chunk = T.reserve[u8](?scratch, CHUNK_BYTES);
-        if (chunk == nil) { ret 0; }
-    }
-
-    var i: usize      = 0;
-    var p: *Parameter = m.first;
-    for (p != nil) {
-        val found: opt[**json.Value] = map.get[str, *json.Value](?entries, ?p.name);
-        if (sel found.none)                                  { ret 0; }
-        if (str_equals(p.name, METADATA))                    { ret 0; }
-        if (!locate(@found.some, p, data_size, ?sources[i])) { ret 0; }
-        val to: B.DType = p.value.store.buffer.dtype;
-        if ((strict || sel to.int32) && !stream_representable(?f, chunk, data_base + sources[i].offset::u64, sources[i].dtype, to, p.value.count)) { ret 0; }
-        i = i + 1;
-        p = p.next;
-    }
-
-    i = 0;
-    p = m.first;
-    for (p != nil) {
-        if (!stream_parameter(?f, chunk, p, data_base + sources[i].offset::u64, sources[i].dtype, p.value.count, strict)) { ret 0; }
-        i = i + 1;
-        p = p.next;
-    }
-
-    optim.zero_grad(m);
-    ret 1;
+    ret decode_payload(m, file_payload(?f, file_size), strict);
 }
 
 # restore parameters from a sharded safetensors directory referenced by a Hugging Face index JSON
 # ---
 # m:          model with the expected parameter names and shapes
-# index_path: path to model.safetensors.index.json; symlinks are refused for the index file and every shard (and the parent directory itself on POSIX)
-# ret:        one on success. file, confinement, layout and strict errors leave the model unchanged
+# index_path: path to model.safetensors.index.json; symlinks are refused for the index file and every shard (and the parent directory itself on POSIX), and files must not be modified in place during the call
+# ret:        one on success. validation and confinement failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use
 pub fun load_sharded(m: *Model, index_path: Path) u1 {
     ret load_sharded_checked(m, index_path, FILE_MAX, 0);
 }
@@ -1009,14 +1030,13 @@ pub fun load_sharded(m: *Model, index_path: Path) u1 {
 # a regular file of at most limit bytes. at most one file handle under the pinned parent directory is kept
 # open at a time, symlinks are refused for the index file and every shard (and the parent directory itself
 # on POSIX), retained non-metadata tensor names across all shards are capped at 100 MB (SEEN_BYTES_MAX),
-# and pass 2 verifies each shard's recorded identity and size (and re-checks strict/int32 chunks) before
-# writing any parameter slice
+# and pass 2 verifies each shard's recorded identity and size before transferring parameter bytes
 # ---
 # m:          destination model
-# index_path: path to safetensors index JSON in the same directory as its shards
+# index_path: path to safetensors index JSON in the same directory as its shards; files must not be modified in place during the call
 # limit:      maximum size in bytes per file (index capped at min(limit, HEADER_MAX)), up to 64 GiB
 # strict:     require finite values before and after conversion (int32 destinations are always checked)
-# ret:        one on success, zero with the model unchanged on validation, confinement or file failure
+# ret:        one on success. validation and confinement failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use
 pub fun load_sharded_checked(m: *Model, index_path: Path, limit: usize, strict: u1) u1 {
     if (m == nil || index_path == nil || limit > FILE_MAX) { ret 0; }
 
@@ -1049,26 +1069,21 @@ pub fun load_sharded_checked(m: *Model, index_path: Path, limit: usize, strict: 
     if (plans == nil || param_heads == nil)              { ret 0; }
     if (!build_param_plans(m, ?idx, plans, param_heads)) { ret 0; }
 
-    var chunk: *u8 = nil;
-    if (m.count > 0) {
-        chunk = T.reserve[u8](?outer, CHUNK_BYTES);
-        if (chunk == nil) { ret 0; }
-    }
-
     var seen_tensors: map.Map[str, u1] = map.init[str, u1](?outer.alloc);
     fin { map.dnit[str, u1](?seen_tensors); }
 
+    var chunk:         *u8   = nil;
     var total_entries: usize = 0;
     var total_bytes:   usize = 0;
     var s:             usize = 0;
     for (s < idx.shard_count) {
-        if (!validate_one_shard(?outer, ?dir_root, ?idx, s, limit, strict, chunk, plans, param_heads[s], m.count, ?seen_tensors, ?total_entries, ?total_bytes)) { ret 0; }
+        if (!validate_one_shard(?outer, ?dir_root, ?idx, s, limit, strict, ?chunk, plans, param_heads[s], m.count, ?seen_tensors, ?total_entries, ?total_bytes)) { ret 0; }
         s = s + 1;
     }
 
     s = 0;
     for (s < idx.shard_count) {
-        if (idx.shards[s].used && !load_one_shard(?dir_root, ?idx.shards[s], chunk, plans, param_heads[s], m.count, strict)) { ret 0; }
+        if (idx.shards[s].used && !load_one_shard(?outer, ?dir_root, ?idx.shards[s], ?chunk, plans, param_heads[s], m.count)) { ret 0; }
         s = s + 1;
     }
 
@@ -1876,4 +1891,126 @@ test load_sharded_rejects_corrupt_index_and_duplicates {
     # 10. directory passed as shard filename (KIND_FILE rejection)
     if (!write_text(index, "{\"weight_map\":{\"a\":\"model-00001-of-00002.safetensors\",\"b\":\"model-00001-of-00002.safetensors\",\"c\":\"dir-shard.safetensors\"}}")) { ret 33; }
     if (load_sharded(?target, index) || !all_equal(?target, SENTINEL))                                                                                                  { ret 34; }
+}
+
+#[testing]
+val PROBE_MAX_READS: usize = 16;
+
+#[testing]
+rec ProbePayload {
+    bytes:    Bytes;
+    a_offset: u64;
+    b_offset: u64;
+    a_reads:  usize;
+    b_reads:  usize;
+    read_n:   usize;
+    fail_buf: ptr;
+    bufs:     [16]ptr;
+    offsets:  [16]u64;
+    lens:     [16]usize;
+}
+
+#[testing]
+fun probe_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    if (context == nil || buf == nil) { ret nil; }
+    val p: *ProbePayload = context;
+    if (p.bytes.data == nil || offset > p.bytes.length::u64 || len::u64 > p.bytes.length::u64 - offset) { ret nil; }
+    if (p.read_n < PROBE_MAX_READS) {
+        p.bufs[p.read_n]    = buf;
+        p.offsets[p.read_n] = offset;
+        p.lens[p.read_n]    = len;
+    }
+    p.read_n = p.read_n + 1;
+    if (offset == p.a_offset)                   { p.a_reads = p.a_reads + 1; }
+    if (offset == p.b_offset)                   { p.b_reads = p.b_reads + 1; }
+    if (p.fail_buf != nil && buf == p.fail_buf) { ret nil; }
+    memory.raw_copy(buf, ?p.bytes.data[offset::usize], len);
+    ret buf;
+}
+
+#[testing]
+fun probe_payload(probe: *ProbePayload) Payload {
+    ret Payload{context: probe, size: probe.bytes.length, read: probe_read};
+}
+
+test payload_pass2_read_failure_and_direct_buffer {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims: [1]usize = [1]usize{2};
+
+    var src: Model;
+    if (!nn.init(?src, 1)) { ret 2; }
+    fin { nn.dnit(?src); }
+    src.memory.dtype = B.DType.single{};
+    val sa: *Parameter = nn.parameter(?src, "a", ?dims[0], 1);
+    val sb: *Parameter = nn.parameter(?src, "b", ?dims[0], 1);
+    if (sa == nil || sb == nil) { ret 3; }
+
+    T.write(sa.value, 0, 1.5);
+    T.write(sa.value, 1, -2.25);
+    T.write(sb.value, 0, 3.75);
+    T.write(sb.value, 1, -4.5);
+
+    val bytes: Bytes = encode(?t, ?src);
+    if (bytes.data == nil || bytes.length < PREFIX) { ret 4; }
+    val data_base:  u64   = (PREFIX + take(bytes.data)::usize)::u64;
+    val elem_bytes: usize = 2 * $size_of(f32);
+    val a_offset:   u64   = data_base;
+    val b_offset:   u64   = data_base + elem_bytes::u64;
+
+    var dst: Model;
+    if (!nn.init(?dst, 2)) { ret 5; }
+    fin { nn.dnit(?dst); }
+    dst.memory.dtype = B.DType.single{};
+    val da: *Parameter = nn.parameter(?dst, "a", ?dims[0], 1);
+    val db: *Parameter = nn.parameter(?dst, "b", ?dims[0], 1);
+    if (da == nil || db == nil) { ret 6; }
+
+    val a_mapped: ptr = da.value.store.buffer.mapped;
+    val b_mapped: ptr = db.value.store.buffer.mapped;
+    if (a_mapped == nil || b_mapped == nil) { ret 7; }
+
+    # 1. strict = 1 reads each tensor twice: Pass 1 into chunk buffer, Pass 2 straight into host-mapped storage
+    fill_model(?dst, SENTINEL);
+    if (!optim.seed(da, 2.0) || !optim.seed(db, -3.0))              { ret 8; }
+    if (T.gradient(da.value) == nil || T.gradient(db.value) == nil) { ret 9; }
+
+    var probe: ProbePayload = ProbePayload{bytes: bytes, a_offset: a_offset, b_offset: b_offset};
+    if (!decode_payload(?dst, probe_payload(?probe), 1))                                          { ret 10; }
+    if (T.get(da.value, 0) != 1.5 || T.get(da.value, 1) != -2.25)                                 { ret 11; }
+    if (T.get(db.value, 0) != 3.75 || T.get(db.value, 1) != -4.5)                                 { ret 12; }
+    if (T.gradient(da.value) != nil || T.gradient(db.value) != nil)                               { ret 13; }
+    if (probe.read_n != 6 || probe.a_reads != 2 || probe.b_reads != 2)                            { ret 14; }
+    if (probe.bufs[2] != probe.bufs[3] || probe.bufs[2] == a_mapped || probe.bufs[3] == b_mapped) { ret 15; }
+    if (probe.bufs[4] != a_mapped || probe.offsets[4] != a_offset || probe.lens[4] != elem_bytes) { ret 16; }
+    if (probe.bufs[5] != b_mapped || probe.offsets[5] != b_offset || probe.lens[5] != elem_bytes) { ret 17; }
+
+    # 2. strict = 0 reads each tensor once straight into host-mapped storage
+    fill_model(?dst, SENTINEL);
+    if (!optim.seed(da, 4.0) || !optim.seed(db, -5.0))              { ret 18; }
+    if (T.gradient(da.value) == nil || T.gradient(db.value) == nil) { ret 19; }
+
+    probe = ProbePayload{bytes: bytes, a_offset: a_offset, b_offset: b_offset};
+    if (!decode_payload(?dst, probe_payload(?probe), 0))                                          { ret 20; }
+    if (T.get(da.value, 0) != 1.5 || T.get(da.value, 1) != -2.25)                                 { ret 21; }
+    if (T.get(db.value, 0) != 3.75 || T.get(db.value, 1) != -4.5)                                 { ret 22; }
+    if (T.gradient(da.value) != nil || T.gradient(db.value) != nil)                               { ret 23; }
+    if (probe.read_n != 4 || probe.a_reads != 1 || probe.b_reads != 1)                            { ret 24; }
+    if (probe.bufs[2] != a_mapped || probe.offsets[2] != a_offset || probe.lens[2] != elem_bytes) { ret 25; }
+    if (probe.bufs[3] != b_mapped || probe.offsets[3] != b_offset || probe.lens[3] != elem_bytes) { ret 26; }
+
+    # 3. Pass-2 failure on second parameter returns 0, keeps gradients, leaves a replaced and b at sentinel
+    fill_model(?dst, SENTINEL);
+    if (!optim.seed(da, 6.0) || !optim.seed(db, -7.0))              { ret 27; }
+    if (T.gradient(da.value) == nil || T.gradient(db.value) == nil) { ret 28; }
+
+    probe = ProbePayload{bytes: bytes, a_offset: a_offset, b_offset: b_offset, fail_buf: b_mapped};
+    if (decode_payload(?dst, probe_payload(?probe), 1))                                           { ret 29; }
+    if (probe.read_n != 6 || probe.a_reads != 2 || probe.b_reads != 2)                            { ret 30; }
+    if (probe.bufs[2] != probe.bufs[3] || probe.bufs[4] != a_mapped || probe.bufs[5] != b_mapped) { ret 31; }
+    if (T.get(da.value, 0) != 1.5 || T.get(da.value, 1) != -2.25)                                 { ret 32; }
+    if (T.get(db.value, 0) != SENTINEL || T.get(db.value, 1) != SENTINEL)                         { ret 33; }
+    if (T.gradient(da.value) == nil || T.gradient(db.value) == nil)                               { ret 34; }
 }
