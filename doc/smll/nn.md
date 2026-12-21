@@ -33,7 +33,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
 | [`buffer`](#buffer) | register a zero-filled persistent tensor that optimizers leave alone |
 | [`linear`](#linear-1) | register a layer with Glorot uniform weights and zero bias |
-| [`forward`](#forward) | compute x times weight plus bias |
+| [`forward`](#forward) | compute x times the transposed weight plus bias |
 | [`embedding`](#embedding-1) | register a lookup table with unit-variance uniform entries |
 | [`lookup`](#lookup) | select the vector of each id |
 | [`batch_norm`](#batch_norm) | register batch normalization with unit scale, zero shift, zero running mean and unit running variance |
@@ -130,7 +130,7 @@ affine transform applied to the last axis
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `weight` | `*Parameter` | matrix shaped [inputs, outputs] |
+| `weight` | `*Parameter` | matrix shaped [outputs, inputs], as PyTorch's Linear stores it |
 | `bias` | `*Parameter` | vector of length outputs |
 
 ### Embedding
@@ -256,8 +256,8 @@ long short-term memory cell with gates in input, forget, cell, output order
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `input` | `*Parameter` | input weights shaped [inputs, 4 hidden] |
-| `hidden` | `*Parameter` | recurrent weights shaped [hidden, 4 hidden] |
+| `input` | `*Parameter` | input weights shaped [4 hidden, inputs] |
+| `hidden` | `*Parameter` | recurrent weights shaped [4 hidden, hidden] |
 | `bias` | `*Parameter` | gate bias of length 4 hidden, forget gate initially one |
 | `size` | `usize` | hidden width |
 
@@ -277,8 +277,8 @@ gated recurrent unit with gates in reset, update, candidate order
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `input` | `*Parameter` | input weights shaped [inputs, 3 hidden] |
-| `hidden` | `*Parameter` | recurrent weights shaped [hidden, 3 hidden] |
+| `input` | `*Parameter` | input weights shaped [3 hidden, inputs] |
+| `hidden` | `*Parameter` | recurrent weights shaped [3 hidden, hidden] |
 | `input_bias` | `*Parameter` | bias added to the input projection, length 3 hidden |
 | `hidden_bias` | `*Parameter` | bias added to the recurrent projection, length 3 hidden |
 | `size` | `usize` | hidden width |
@@ -438,7 +438,7 @@ register a layer with Glorot uniform weights and zero bias
 pub fun forward(t: *Tape, layer: *Linear, x: *Tensor) *Tensor
 ```
 
-compute x times weight plus bias
+compute x times the transposed weight plus bias
 
 | Parameter | |
 | :--- | :--- |
