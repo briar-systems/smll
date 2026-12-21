@@ -2,6 +2,7 @@
 
 use json.lib.json;
 use B: smll.backend;
+use smll.io;
 use smll.io.Bytes;
 use smll.nn.Model;
 use smll.nn.Parameter;
@@ -9,9 +10,10 @@ use smll.optim;
 use T: smll.tensor;
 use A: std.allocator;
 use std.collections.map;
-use std.collections.vector.Vector;
+use std.collections.sort;
 use fs: std.filesystem;
 use std.memory;
+use std.text.utf8;
 use std.types.error.err;
 use std.types.option.opt;
 use std.types.path.Path;
@@ -27,6 +29,13 @@ use smll.nn;
 use O: smll.ops;
 #[testing]
 use F: std.math.float;
+
+val FILE_MAX:     usize = 1 << 36;
+val ENTRY_MAX:    usize = 1 << 20;
+val METADATA_MAX: usize = 1 << 16;
+val EXPONENT:     u64   = 0x7ff0000000000000;
+val INT_LOW:      f64   = -2147483648.0;
+val INT_HIGH:     f64   = 2147483647.0;
 
 val PREFIX:     usize = 8;
 val ALIGNMENT:  usize = 8;
@@ -239,9 +248,67 @@ fun locate(entry: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
     ret 1;
 }
 
-# parsed keys are wire bytes. decode them once before checking uniqueness or matching model names
-fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Value]) u1 {
+rec Range {
+    first: usize;
+    last:  usize;
+}
+
+fun compare(a: *Range, b: *Range) i64 {
+    if (a.first < b.first) { ret -1; }
+    if (a.first > b.first) { ret 1; }
+    ret 0;
+}
+
+# check the complete archive, including tensors the model does not request
+fun interval(entry: *json.Value, data: usize, r: *Range) u1 {
+    if (!json.value_is_object(entry) || json.value_count(entry) != 3) { ret 0; }
+    val kind:    *json.Value = field(entry, "dtype");
+    val shape:   *json.Value = field(entry, "shape");
+    val offsets: *json.Value = field(entry, "data_offsets");
+    if (kind == nil || shape == nil || offsets == nil || !json.value_is_string(kind)) { ret 0; }
+    if (!json.value_is_array(shape) || json.value_count(shape) > T.MAX_RANK ||
+        !json.value_is_array(offsets) || json.value_count(offsets) != 2) { ret 0; }
+    if (!number(child(offsets, 0), ?r.first) || !number(child(offsets, 1), ?r.last) || r.first > r.last || r.last > data) { ret 0; }
+
+    var elements: usize = 1;
+    var i:        usize = 0;
+    for (i < json.value_count(shape)) {
+        var n: usize = 0;
+        if (!number(child(shape, i), ?n) || (n != 0 && elements > FILE_MAX / n)) { ret 0; }
+        elements = elements * n;
+        i        = i + 1;
+    }
+
+    var d: B.DType;
+    if (dtype(kind, ?d)) { ret r.last - r.first == elements * B.size(d); }
+    # integer buffers in external archives can be unused by the destination model
+    var n:    usize = 0;
+    val text: *u8   = json.value_string(kind, ?n);
+    val size: usize = r.last - r.first;
+    if (same(text, n, "I64") || same(text, n, "U64"))                        { ret size == elements * $size_of(u64); }
+    if (same(text, n, "U32"))                                                { ret size == elements * $size_of(u32); }
+    if (same(text, n, "I16") || same(text, n, "U16"))                        { ret size == elements * $size_of(u16); }
+    if (same(text, n, "I8") || same(text, n, "U8") || same(text, n, "BOOL")) { ret size == elements; }
+    ret 0;
+}
+
+fun metadata(entry: *json.Value) u1 {
+    if (!json.value_is_object(entry) || json.value_count(entry) > METADATA_MAX) { ret 0; }
     var i: usize = 0;
+    for (i < json.value_count(entry)) {
+        if (!json.value_is_string(child(entry, i))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# parsed keys are wire bytes. decode them once before checking uniqueness or matching model names
+fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Value], data: usize) u1 {
+    if (json.value_count(root) > ENTRY_MAX) { ret 0; }
+    val ranges: *Range = T.reserve[Range](t, json.value_count(root) + 1);
+    if (ranges == nil) { ret 0; }
+    var used: usize = 0;
+    var i:    usize = 0;
     for (i < json.value_count(root)) {
         val raw: opt[str] = json.value_key(root, i);
         if (sel raw.none) { ret 0; }
@@ -254,9 +321,44 @@ fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Val
         if (sel decoded.err)            { ret 0; }
         if (decoded.ok != str_len(key)) { ret 0; }
 
+        val entry: *json.Value = child(root, i);
+        if (str_equals(key, METADATA)) {
+            if (!metadata(entry)) { ret 0; }
+        }
+        or {
+            if (!interval(entry, data, ?ranges[used]))   { ret 0; }
+            if (ranges[used].first != ranges[used].last) { used = used + 1; }
+        }
+
         val added: res[u1, A.Error] = map.insert[str, *json.Value](entries, key, child(root, i));
         if (sel added.err) { ret 0; }
         if (!added.ok)     { ret 0; }
+        i = i + 1;
+    }
+    sort.sort_by[Range](ranges, used, compare);
+    var at: usize = 0;
+    i = 0;
+    for (i < used) {
+        if (ranges[i].first != at) { ret 0; }
+        at = ranges[i].last;
+        i  = i + 1;
+    }
+    ret at == data;
+}
+
+# check the rounded value as well as the source before committing any parameter
+fun representable(data: *u8, from: B.DType, x: *T.Tensor) u1 {
+    val to:    B.DType = x.store.buffer.dtype;
+    val width: usize   = B.size(from);
+    var i:     usize   = 0;
+    for (i < x.count) {
+        var word: u64;
+        memory.raw_copy(?word, ?data[i * width], width);
+        val v: f64 = B.load(from, ?word, 0);
+        if ((v:~u64 & EXPONENT) == EXPONENT)               { ret 0; }
+        if (sel to.int32 && (v < INT_LOW || v > INT_HIGH)) { ret 0; }
+        B.store(to, ?word, 0, v);
+        if ((B.load(to, ?word, 0):~u64 & EXPONENT) == EXPONENT) { ret 0; }
         i = i + 1;
     }
     ret 1;
@@ -268,7 +370,17 @@ fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Val
 # bytes: safetensors data readable for the duration of this call
 # ret:   one on success, zero with the model unchanged when a parameter is missing or mismatched
 pub fun decode(m: *Model, bytes: Bytes) u1 {
-    if (bytes.data == nil || bytes.length < PREFIX) { ret 0; }
+    ret decode_checked(m, bytes, 0);
+}
+
+# validate the archive and optionally reject nonfinite or overflowing values before loading
+# ---
+# m:      destination model
+# bytes:  complete safetensors archive
+# strict: require finite values in both file and destination precision
+# ret:    one on success
+pub fun decode_checked(m: *Model, bytes: Bytes, strict: u1) u1 {
+    if (bytes.data == nil || bytes.length < PREFIX || bytes.length > FILE_MAX) { ret 0; }
 
     val size: u64 = take(bytes.data);
     if (size > HEADER_MAX::u64 || size::usize > bytes.length - PREFIX) { ret 0; }
@@ -277,6 +389,7 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
     if (!T.init(?scratch, 0)) { ret 0; }
     fin { T.dnit(?scratch); }
 
+    if (!utf8.validate(?bytes.data[PREFIX], size::usize)) { ret 0; }
     var parsed: res[json.Document, json.JsonError] = json.parse(?bytes.data[PREFIX], size::usize, ?scratch.alloc);
     if (sel parsed.err) { ret 0; }
     var doc: json.Document = parsed.ok;
@@ -287,7 +400,7 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
 
     var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?scratch.alloc);
     fin { map.dnit[str, *json.Value](?entries); }
-    if (!index_header(?scratch, root, ?entries)) { ret 0; }
+    if (!index_header(?scratch, root, ?entries, bytes.length - PREFIX - size::usize)) { ret 0; }
 
     val base:    usize   = PREFIX + size::usize;
     val data:    usize   = bytes.length - base;
@@ -302,6 +415,8 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
         if (sel found.none)                             { ret 0; }
         if (str_equals(p.name, METADATA))               { ret 0; }
         if (!locate(@found.some, p, data, ?sources[i])) { ret 0; }
+        val to: B.DType = p.value.store.buffer.dtype;
+        if ((strict || sel to.int32) && !representable(?bytes.data[base + sources[i].offset], sources[i].dtype, p.value)) { ret 0; }
         i = i + 1;
         p = p.next;
     }
@@ -344,13 +459,23 @@ pub fun save(m: *Model, path: Path) u1 {
 # path: source file
 # ret:  one on success. file and layout errors leave the model unchanged. a device failure may interrupt a restore
 pub fun load(m: *Model, path: Path) u1 {
+    ret load_checked(m, path, FILE_MAX, 0);
+}
+
+# read a bounded regular file and validate its layout and optional numerical constraints
+# ---
+# m:      destination model
+# path:   safetensors file
+# limit:  maximum file size in bytes up to 64 GiB
+# strict: require finite values before and after conversion
+# ret:    one on success
+pub fun load_checked(m: *Model, path: Path, limit: usize, strict: u1) u1 {
     var t: T.Tape;
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
 
-    val r: res[Vector[u8], fs.FsError] = fs.read_bytes(?t.alloc, path);
-    if (sel r.err) { ret 0; }
-    ret decode(m, Bytes{data: r.ok.data, length: r.ok.len});
+    if (limit > FILE_MAX) { ret 0; }
+    ret decode_checked(m, io.read_file(?t, path, limit), strict);
 }
 
 test roundtrip_by_name {
@@ -474,7 +599,32 @@ test packed_values_and_escaped_names {
     if (!T.unpack(p.value, B.DType.half{}, ?bits, 1)) { ret 3; }
     val bytes: Bytes = encode(?m.memory, ?m);
     if (bytes.data == nil || !memory.equal[u8](?bytes.data[bytes.length - $size_of(u16)], (?bits)::*u8, $size_of(u16))) { ret 4; }
+    if (decode_checked(?m, bytes, 1))                                                                                   { ret 7; }
     if (!decode(?m, bytes))                                                                                             { ret 5; }
 
     if (nn.buffer(?m, METADATA, nil, 0) == nil || encode(?m.memory, ?m).data != nil) { ret 6; }
+}
+
+test overlapping_tensor_ranges {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val p: *Parameter = nn.parameter(?m, "a", nil, 0);
+    if (p == nil || nn.parameter(?m, "b", nil, 0) == nil) { ret 2; }
+    val bytes: Bytes = encode(?m.memory, ?m);
+    if (bytes.data == nil || !decode_checked(?m, bytes, 1)) { ret 3; }
+
+    # reuse the first tensor's range in the second entry
+    val needle:      *u8   = "[8,16]";
+    val replacement: *u8   = "[0,8] ";
+    var i:           usize = PREFIX;
+    for (i + str_len(needle) <= bytes.length) {
+        if (memory.equal[u8](?bytes.data[i], needle, str_len(needle))) {
+            memory.raw_copy(?bytes.data[i], replacement, str_len(needle));
+            if (decode(?m, bytes)) { ret 4; }
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret 5;
 }
