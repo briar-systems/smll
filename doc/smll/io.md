@@ -125,7 +125,7 @@ restore parameters, learning rate, step counts, optimizer state and model random
 
 | Parameter | |
 | :--- | :--- |
-| `o` | initialized optimizer with the original method, shapes, precision and registration order |
+| `o` | initialized optimizer with the original method, parameter names, shapes, precisions, training flags, optimizer membership and registration order |
 | `bytes` | immutable checkpoint data separate from the destination |
 | **returns** | one on success, zero without changes on incompatible state |
 

@@ -7,22 +7,34 @@ use smll.optim;
 use T: smll.tensor;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
+use std.memory;
 use std.rand;
 use std.types.error.err;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str_len;
 
 #[testing]
 use smll.nn;
 
-val CHECKPOINT_MAGIC:  u64   = 0x0000000254504b43;
+val CHECKPOINT_MAGIC:  u64   = 0x0000000354504b43;
 val CHECKPOINT_HEADER: usize = 8;
 val SGD:               u64   = 1;
 val ADAM:              u64   = 2;
 val ADAMW:             u64   = 3;
 val RMSPROP:           u64   = 4;
 val EXPONENT_MASK:     u64   = 0x7ff0000000000000;
+
+# stable checkpoint codes, independent of backend tag order and byte width
+val F64:       u64 = 1;
+val F32:       u64 = 2;
+val F16:       u64 = 3;
+val BF16:      u64 = 4;
+val I32:       u64 = 5;
+val FIXED:     u64 = 8;
+val TRAINABLE: u64 = 16;
+val OPTIMIZED: u64 = 32;
 
 val MAGIC:        u64   = 0x000000014c4c4d53;
 val HEADER_WORDS: usize = 2;
@@ -220,19 +232,56 @@ fun method_code(o: *optim.Optimizer) u64 {
 }
 
 fun checkpoint_size(o: *optim.Optimizer) usize {
-    val n:     usize        = optim.slots(o.method);
-    var words: usize        = CHECKPOINT_HEADER;
-    var s:     *optim.State = o.first;
-    for (s != nil) {
-        words = words + 2 + n * s.param.value.count;
-        s     = s.next;
+    val slots: usize = optim.slots(o.method);
+    var bytes: usize = CHECKPOINT_HEADER * WORD_BYTES + size(o.model);
+
+    var p: *Parameter = o.model.first;
+    for (p != nil) {
+        bytes = bytes + str_len(p.name) + 1 + WORD_BYTES;
+        p     = p.next;
     }
 
-    ret words * WORD_BYTES + size(o.model);
+    var s: *optim.State = o.first;
+    for (s != nil) {
+        bytes = bytes + (1 + slots * s.param.value.count) * WORD_BYTES;
+        s     = s.next;
+    }
+    ret bytes;
 }
 
-fun precision(x: *T.Tensor) u64 {
-    ret B.size(x.store.buffer.dtype)::u64;
+fun precision(dtype: B.DType) u64 {
+    if (sel dtype.double) { ret F64; }
+    if (sel dtype.single) { ret F32; }
+    if (sel dtype.half)   { ret F16; }
+    if (sel dtype.bfloat) { ret BF16; }
+    ret I32;
+}
+
+# optimizer membership is fixed at initialization, while a parameter may be frozen or thawed later
+fun registry(o: *optim.Optimizer, buf: *u8, off: *usize, writing: u1) u1 {
+    var p: *Parameter   = o.model.first;
+    var s: *optim.State = o.first;
+    for (p != nil) {
+        var flags: u64 = precision(p.value.store.buffer.dtype);
+        if (p.fixed)     { flags = flags | FIXED; }
+        if (p.trainable) { flags = flags | TRAINABLE; }
+        if (s != nil && s.param == p) {
+            flags = flags | OPTIMIZED;
+            s     = s.next;
+        }
+
+        val n: usize = str_len(p.name) + 1;
+        if (writing) {
+            put(buf, off, flags);
+            memory.raw_copy(?buf[@off], p.name, n);
+        }
+        or {
+            if (take(buf, off) != flags || !memory.equal[u8](?buf[@off], p.name, n)) { ret 0; }
+        }
+        @off = @off + n;
+        p    = p.next;
+    }
+    ret s == nil;
 }
 
 # capture a training boundary after stepping and before accumulating new gradients
@@ -256,11 +305,11 @@ pub fun checkpoint(t: *T.Tape, o: *optim.Optimizer) Bytes {
     put(buf, ?off, o.model.rng.s1);
     put(buf, ?off, o.model.rng.s2);
     put(buf, ?off, o.model.rng.s3);
+    if (!registry(o, buf, ?off, 1)) { ret Bytes{}; }
 
     val slots: usize        = optim.slots(o.method);
     var s:     *optim.State = o.first;
     for (s != nil) {
-        put(buf, ?off, precision(s.param.value));
         put(buf, ?off, s.steps);
 
         var i: usize = 0;
@@ -279,19 +328,18 @@ fun finite(v: f64) u1 {
     ret (v:~u64 & EXPONENT_MASK) != EXPONENT_MASK;
 }
 
-fun states(o: *optim.Optimizer, buf: *u8, commit: u1) u1 {
+fun states(o: *optim.Optimizer, buf: *u8, start: usize, total: u64, commit: u1) u1 {
     var scratch: T.Tape;
     if (!T.init(?scratch, 0)) { ret 0; }
     fin { T.dnit(?scratch); }
 
     val slots: usize        = optim.slots(o.method);
-    var off:   usize        = CHECKPOINT_HEADER * WORD_BYTES;
+    var off:   usize        = start;
     var s:     *optim.State = o.first;
     for (s != nil) {
-        if (take(buf, ?off) != precision(s.param.value)) { ret 0; }
-
         val steps: u64 = take(buf, ?off);
-        if (commit) { s.steps = steps; }
+        if (steps > total) { ret 0; }
+        if (commit)        { s.steps = steps; }
 
         var i: usize = 0;
         for (i < slots) {
@@ -306,7 +354,7 @@ fun states(o: *optim.Optimizer, buf: *u8, commit: u1) u1 {
 
 # restore parameters, learning rate, step counts, optimizer state and model random state together
 # ---
-# o:     initialized optimizer with the original method, shapes, precision and registration order
+# o:     initialized optimizer with the original method, parameter names, shapes, precisions, training flags, optimizer membership and registration order
 # bytes: immutable checkpoint data separate from the destination
 # ret:   one on success, zero without changes on incompatible state
 pub fun restore(o: *optim.Optimizer, bytes: Bytes) u1 {
@@ -328,14 +376,14 @@ pub fun restore(o: *optim.Optimizer, bytes: Bytes) u1 {
     if ((rng.s0 | rng.s1 | rng.s2 | rng.s3) == 0) { ret 0; }
 
     # check the state before decode commits any model values
-    if (!states(o, buf, 0)) { ret 0; }
+    if (!registry(o, buf, ?off, 0) || !states(o, buf, off, steps, 0)) { ret 0; }
     val n: usize = size(o.model);
     if (!decode(o.model, Bytes{data: ?buf[bytes.length - n], length: n})) { ret 0; }
 
     o.rate      = rate;
     o.steps     = steps;
     o.model.rng = rng;
-    ret states(o, buf, 1);
+    ret states(o, buf, off, steps, 1);
 }
 
 # atomically save a training checkpoint between optimizer steps
@@ -417,4 +465,36 @@ test adam_resume {
     if (!restore(?o, snapshot) || rand.next(?m.rng) != expected_draw) { ret 9; }
     optim.zero_grad(?m);
     if (!optim.seed(p, -0.25) || !optim.step(?o) || T.get(p.value, 0) != expected) { ret 10; }
+}
+
+test checkpoint_rejects_swapped_optimizer_membership {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val a: *Parameter = nn.parameter(?m, "a", nil, 0);
+    val b: *Parameter = nn.parameter(?m, "b", nil, 0);
+    if (b == nil) { ret 2; }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    nn.freeze(a);
+    var first: optim.Optimizer;
+    if (!optim.init(?first, ?m, optim.adam(), 0.01)) { ret 4; }
+    fin { optim.dnit(?first); }
+    nn.thaw(a);
+    val snapshot: Bytes = checkpoint(?t, ?first);
+    if (snapshot.data == nil) { ret 5; }
+
+    # same names, shapes, training flags and state size, but the slot belongs to a different scalar
+    nn.freeze(b);
+    var second: optim.Optimizer;
+    if (!optim.init(?second, ?m, optim.adam(), 0.5)) { ret 6; }
+    fin { optim.dnit(?second); }
+    nn.thaw(b);
+    T.write(a.value, 0, 2.0);
+    if (restore(?second, snapshot) || second.rate != 0.5 || T.get(a.value, 0) != 2.0) { ret 7; }
+    if (!restore(?first, snapshot) || T.get(a.value, 0) != 0.0)                       { ret 8; }
 }

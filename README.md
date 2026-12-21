@@ -395,7 +395,7 @@ To write another architecture, register parameters with `nn.parameter` under the
 
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Recreate the same architecture in the same order before loading.
 
-For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program. The schedule, warmup and clipping are configuration, set again after `optim.init`.
+For training, call `io.save_checkpoint` after an optimizer step. Use unique, nonempty parameter names. Recreate the model with the same names, shapes, registration order and precisions. Initialize the same optimizer method over the same parameters, restore any later freeze or thaw choices and call `io.load_checkpoint`. Version 3 rejects older training checkpoints because they lack the information needed to match optimizer slots to parameters. The standalone weight format is unchanged. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program. The schedule, warmup and clipping are configuration, set again after `optim.init`.
 
 ## Reference
 
