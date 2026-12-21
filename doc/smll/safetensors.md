@@ -11,7 +11,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | Functions | |
 | :--- | :--- |
 | [`encode`](#encode) | serialize every parameter and buffer under its name |
-| [`decode`](#decode) | restore every parameter by name after checking the whole file, ignoring tensors the model lacks |
+| [`decode`](#decode) | restore every parameter by name after checking its layout, ignoring tensors the model lacks |
 | [`save`](#save) | atomically write every parameter to a safetensors file |
 | [`load`](#load) | restore parameters by name from a safetensors file |
 
@@ -30,7 +30,7 @@ serialize every parameter and buffer under its name
 | Parameter | |
 | :--- | :--- |
 | `t` | scratch tape owning the returned bytes |
-| `m` | model whose parameter names need no JSON escaping |
+| `m` | model with no parameter named __metadata__ |
 | **returns** | safetensors bytes or an empty span on failure |
 
 ### decode
@@ -39,11 +39,11 @@ serialize every parameter and buffer under its name
 pub fun decode(m: *Model, bytes: Bytes) u1
 ```
 
-restore every parameter by name after checking the whole file, ignoring tensors the model lacks
+restore every parameter by name after checking its layout, ignoring tensors the model lacks
 
 | Parameter | |
 | :--- | :--- |
-| `m` | model with plainly named parameters |
+| `m` | model with no parameter named __metadata__ |
 | `bytes` | safetensors data readable for the duration of this call |
 | **returns** | one on success, zero with the model unchanged when a parameter is missing or mismatched |
 
@@ -57,7 +57,7 @@ atomically write every parameter to a safetensors file
 
 | Parameter | |
 | :--- | :--- |
-| `m` | model whose parameter names need no JSON escaping |
+| `m` | model with no parameter named __metadata__ |
 | `path` | destination file |
 | **returns** | one on durable success |
 

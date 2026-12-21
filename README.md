@@ -393,7 +393,7 @@ To write another architecture, register parameters with `nn.parameter` under the
 
 ## Saving weights
 
-`safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A tensor already in that precision moves as bytes and others convert a megabyte-scale stretch at a time through `T.unpack`, so the 3.4 GB of a 1.7B-parameter model reach the GPU in about three seconds once the file is in the page cache. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
+`safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A tensor already in that precision moves as bytes and others convert a megabyte-scale stretch at a time through `T.unpack`, so the 3.4 GB of a 1.7B-parameter model reach the GPU in about three seconds once the file is in the page cache. A loading model may register its parameters in any order, and tensors it lacks are ignored. The loader checks each requested tensor’s layout before changing any parameters. Escaped names are decoded before matching. Duplicate keys and the reserved parameter name `__metadata__` are rejected.
 
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Recreate the same architecture in the same order before loading.
 

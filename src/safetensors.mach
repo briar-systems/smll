@@ -8,6 +8,7 @@ use smll.nn.Parameter;
 use smll.optim;
 use T: smll.tensor;
 use A: std.allocator;
+use std.collections.map;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
 use std.memory;
@@ -16,6 +17,8 @@ use std.types.option.opt;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
 use std.types.string.str_len;
 
 #[testing]
@@ -30,9 +33,7 @@ val ALIGNMENT:  usize = 8;
 val BYTE_BITS:  usize = 8;
 val HEADER_MAX: usize = 100000000;
 val SPACE:      u8    = 32;
-val CONTROL:    u8    = 32;
-val QUOTE:      u8    = 34;
-val BACKSLASH:  u8    = 92;
+val METADATA:   *u8   = "__metadata__";
 val FILE_MODE:  i32   = 420;
 val DIR_MODE:   i32   = 493;
 
@@ -44,6 +45,8 @@ val TORCH_MODEL:  [_]u8;
 #[embed("../fixture/torch/expect.safetensors")]
 val TORCH_EXPECT: [_]u8;
 
+#[testing]
+val SIGNALING_NAN:   u16   = 0x7c01;
 #[testing]
 val TORCH_TIME:      usize = 6;
 #[testing]
@@ -72,14 +75,7 @@ fun code(dtype: B.DType) *u8 {
 }
 
 fun same(bytes: *u8, n: usize, text: *u8) u1 {
-    if (n != str_len(text)) { ret 0; }
-
-    var i: usize = 0;
-    for (i < n) {
-        if (bytes[i] != text[i]) { ret 0; }
-        i = i + 1;
-    }
-    ret 1;
+    ret n == str_len(text) && memory.equal[u8](bytes, text, n);
 }
 
 fun dtype(v: *json.Value, out: *B.DType) u1 {
@@ -93,18 +89,6 @@ fun dtype(v: *json.Value, out: *B.DType) u1 {
     or (same(s, n, "BF16")) { @out = B.DType.bfloat{}; }
     or (same(s, n, "I32"))  { @out = B.DType.int32{}; }
     or                      { ret 0; }
-    ret 1;
-}
-
-# names travel as raw JSON keys, so they must need no escaping
-fun plain(name: *u8) u1 {
-    if (name == nil || name[0] == 0) { ret 0; }
-
-    var i: usize = 0;
-    for (name[i] != 0) {
-        if (name[i] < CONTROL || name[i] == QUOTE || name[i] == BACKSLASH) { ret 0; }
-        i = i + 1;
-    }
     ret 1;
 }
 
@@ -158,7 +142,7 @@ fun header(doc: *json.Document, m: *Model) usize {
     for (p != nil) {
         val x:    *T.Tensor = p.value;
         val size: usize     = x.count * B.size(x.store.buffer.dtype);
-        if (!plain(p.name)) { ret 0; }
+        if (str_equals(p.name, METADATA)) { ret 0; }
 
         var shape: json.Value = json.array_init();
         var i:     usize      = 0;
@@ -186,7 +170,7 @@ fun header(doc: *json.Document, m: *Model) usize {
 # serialize every parameter and buffer under its name
 # ---
 # t:   scratch tape owning the returned bytes
-# m:   model whose parameter names need no JSON escaping
+# m:   model with no parameter named __metadata__
 # ret: safetensors bytes or an empty span on failure
 pub fun encode(t: *T.Tape, m: *Model) Bytes {
     var doc: json.Document;
@@ -200,8 +184,10 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
     # the header is padded with spaces so the data starts aligned
     val text:   usize = json.emit(root, nil, 0);
     val padded: usize = (text + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-    val total:  usize = PREFIX + padded + data;
-    val buf:    *u8   = T.reserve[u8](t, total);
+    if (padded > HEADER_MAX) { ret Bytes{}; }
+
+    val total: usize = PREFIX + padded + data;
+    val buf:   *u8   = T.reserve[u8](t, total);
     if (buf == nil) { ret Bytes{}; }
 
     put(buf, padded::u64);
@@ -211,28 +197,21 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
     var at: usize      = PREFIX + padded;
     var p:  *Parameter = m.first;
     for (p != nil) {
-        val x:      *T.Tensor = p.value;
-        val kind:   B.DType   = x.store.buffer.dtype;
-        val width:  usize     = B.size(kind);
-        val values: *f64      = T.reserve[f64](t, x.count);
-        if (values == nil || !T.download(x, values, x.count)) { ret Bytes{}; }
-
-        var i: usize = 0;
-        for (i < x.count) {
-            var word: u64;
-            B.store(kind, ?word, 0, values[i]);
-            memory.raw_copy(?buf[at], ?word, width);
-            at = at + width;
-            i  = i + 1;
+        # model parameters are dense. copy only their logical bytes, excluding any spare capacity
+        val x:    *T.Tensor = p.value;
+        val size: usize     = x.count * B.size(x.store.buffer.dtype);
+        if (!B.transfer(x.store.buffer, 0, ?buf[at], size, 0)) {
+            T.fail(t, T.Error.backend{});
+            ret Bytes{};
         }
-        p = p.next;
+        at = at + size;
+        p  = p.next;
     }
     ret Bytes{data: buf, length: total};
 }
 
 # locate and check one parameter's tensor in a parsed header
-fun locate(root: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
-    val entry: *json.Value = field(root, p.name);
+fun locate(entry: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
     if (entry == nil || !json.value_is_object(entry)) { ret 0; }
 
     val kind:    *json.Value = field(entry, "dtype");
@@ -260,9 +239,32 @@ fun locate(root: *json.Value, p: *Parameter, data: usize, out: *Source) u1 {
     ret 1;
 }
 
-# restore every parameter by name after checking the whole file, ignoring tensors the model lacks
+# parsed keys are wire bytes. decode them once before checking uniqueness or matching model names
+fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Value]) u1 {
+    var i: usize = 0;
+    for (i < json.value_count(root)) {
+        val raw: opt[str] = json.value_key(root, i);
+        if (sel raw.none) { ret 0; }
+
+        val n:   usize = json.value_key_len(root, i);
+        val key: str   = T.reserve[u8](t, n + 1);
+        if (key == nil) { ret 0; }
+        var wire:    json.Value                 = json.make_string(raw.some, n);
+        val decoded: res[usize, json.JsonError] = json.value_string_decode(?wire, key, n);
+        if (sel decoded.err)            { ret 0; }
+        if (decoded.ok != str_len(key)) { ret 0; }
+
+        val added: res[u1, A.Error] = map.insert[str, *json.Value](entries, key, child(root, i));
+        if (sel added.err) { ret 0; }
+        if (!added.ok)     { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# restore every parameter by name after checking its layout, ignoring tensors the model lacks
 # ---
-# m:     model with plainly named parameters
+# m:     model with no parameter named __metadata__
 # bytes: safetensors data readable for the duration of this call
 # ret:   one on success, zero with the model unchanged when a parameter is missing or mismatched
 pub fun decode(m: *Model, bytes: Bytes) u1 {
@@ -283,6 +285,10 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
     val root: *json.Value = json.document_root(?doc);
     if (!json.value_is_object(root)) { ret 0; }
 
+    var entries: map.Map[str, *json.Value] = map.init[str, *json.Value](?scratch.alloc);
+    fin { map.dnit[str, *json.Value](?entries); }
+    if (!index_header(?scratch, root, ?entries)) { ret 0; }
+
     val base:    usize   = PREFIX + size::usize;
     val data:    usize   = bytes.length - base;
     val sources: *Source = T.reserve[Source](?scratch, m.count + 1);
@@ -292,7 +298,10 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
     var i: usize      = 0;
     var p: *Parameter = m.first;
     for (p != nil) {
-        if (!plain(p.name) || !locate(root, p, data, ?sources[i])) { ret 0; }
+        val found: opt[**json.Value] = map.get[str, *json.Value](?entries, ?p.name);
+        if (sel found.none)                             { ret 0; }
+        if (str_equals(p.name, METADATA))               { ret 0; }
+        if (!locate(@found.some, p, data, ?sources[i])) { ret 0; }
         i = i + 1;
         p = p.next;
     }
@@ -314,7 +323,7 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
 
 # atomically write every parameter to a safetensors file
 # ---
-# m:    model whose parameter names need no JSON escaping
+# m:    model with no parameter named __metadata__
 # path: destination file
 # ret:  one on durable success
 pub fun save(m: *Model, path: Path) u1 {
@@ -450,4 +459,22 @@ test pytorch_weights_reproduce {
     if (!close(h, dense.value))                                                    { ret 8; }
     if (!close(nn.unroll(?t, nn.gru_cell(short), h, nn.State{}, nil), gru.value))  { ret 9; }
     if (!close(nn.unroll(?t, nn.lstm_cell(long), h, nn.State{}, nil), lstm.value)) { ret 10; }
+}
+
+test packed_values_and_escaped_names {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.half{};
+
+    val p: *Parameter = nn.parameter(?m, "a\"b", nil, 0);
+    if (p == nil) { ret 2; }
+    # a signaling NaN loses its payload in a float conversion
+    var bits: u16 = SIGNALING_NAN;
+    if (!T.unpack(p.value, B.DType.half{}, ?bits, 1)) { ret 3; }
+    val bytes: Bytes = encode(?m.memory, ?m);
+    if (bytes.data == nil || !memory.equal[u8](?bytes.data[bytes.length - $size_of(u16)], (?bits)::*u8, $size_of(u16))) { ret 4; }
+    if (!decode(?m, bytes))                                                                                             { ret 5; }
+
+    if (nn.buffer(?m, METADATA, nil, 0) == nil || encode(?m.memory, ?m).data != nil) { ret 6; }
 }
