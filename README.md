@@ -6,6 +6,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 
 - **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 52 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader. The model is a library module, `smll.models.llama`, that reads a Hugging Face `config.json` and registers the published parameter names.
 - **Fine-tunes them.** [The fine-tune demo](demo/finetune) trains all 135 million parameters of SmolLM2-135M on Tiny Shakespeare. In 1 minute 50 seconds on the same card the loss on held out text falls from 3.65 to 3.11 and the model stops answering like an assistant and starts writing verse. With `--adapt` it freezes the model and trains LoRA adapters instead, which fits the 1.7B model on that 8 GB card, and the 1.8 MB adapter file it saves loads in PyTorch's PEFT and gives the same loss there.
+- **Classifies images.** [The ResNet demo](demo/resnet) runs ResNet-18 from the ImageNet weights timm publishes and names what is in a photograph. Its scores agree with PyTorch's within 0.000003 on the CPU and on the GPU. The network is `smll.models.resnet`, which builds ResNet-18, 34, 50 or any other depths and widths under torchvision's parameter names.
 - **Trains real networks on either device.** A convolutional network reaches 98.8% on MNIST in three epochs, and a character transformer learns Tiny Shakespeare in 40 seconds on the GPU. Host and GPU losses agree to six digits.
 - **Uses any GPU.** The Vulkan backend needs Vulkan 1.1 and no optional feature, so it is tied to no vendor's toolkit. It has only been run on an NVIDIA card so far.
 - **Reads and writes PyTorch's weights.** Linear, convolution, embedding, normalization and recurrent layers store their parameters in PyTorch's layouts and gate order, and `safetensors` files move between the two by parameter name. A test loads weights PyTorch initialized and requires the outputs PyTorch computed.
@@ -13,7 +14,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 19,000 lines of Mach plus 2,200 for the Vulkan backend, with 153 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 19,000 lines of Mach plus 2,200 for the Vulkan backend, with 159 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -27,6 +28,7 @@ Measured on one idle machine: a Ryzen 7 5800X3D (16 threads) and an RTX 2080 SUP
 | MNIST convolutional network, one epoch | 10.6 s | 4.9 s | 3.6 s | 0.54 s |
 | Character transformer, one training step | 77 ms | 52 ms | 25 ms | 7.9 ms |
 | GPT-2 generation, one token | 25 ms | 35 ms | 11 ms | 6.2 ms |
+| ResNet-18, 16 images at 224 by 224 | 400 ms | 130 ms | 58 ms | 8.3 ms |
 | SmolLM2-135M fine-tuning step, 4 by 128 tokens | 3.3 s | 2.0 s | 0.53 s | 0.12 s |
 | SmolLM2-135M LoRA step, same tokens | 1.4 s | 0.72 s | 0.27 s | 0.15 s |
 | SmolLM2-1.7B LoRA step, 16-bit frozen weights | | | 1.8 s | 0.65 s |
@@ -53,11 +55,13 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `torch.cat`, `torch.stack`, `x[index]` | `ops.concat`, `ops.stack`, `ops.index_select` |
 | `nn.Linear(i, o)` and `layer(x)` | `nn.linear(?m, "name", i, o)` and `nn.forward(?t, layer, x)` |
 | `nn.Conv2d`, `nn.MaxPool2d`, `nn.Flatten` | `nn.conv2d` with `nn.convolve`, `vision.max_pool2d`, `vision.flatten` |
+| `nn.Linear(bias=False)`, `nn.Conv2d(bias=False)` | set `model.plain = 1` while registering the layer |
 | `nn.Conv2d(groups=, dilation=)` | `nn.grouped_conv2d`, with `gap_y` and `gap_x` of the `vision.Placement` one less than the dilation |
 | `nn.ConvTranspose2d` | `nn.conv_transpose2d` with `nn.convolve_transposed` |
 | `nn.MaxPool2d(padding=)`, `nn.AvgPool2d(padding=)` | `vision.Window{padding: ...}` |
 | `nn.Embedding` | `nn.embedding` with `nn.lookup` |
-| `nn.LayerNorm`, `nn.BatchNorm1d` | `nn.layernorm` with `nn.standardize`, `nn.batch_norm` with `nn.normalize` |
+| `nn.LayerNorm`, `nn.BatchNorm1d`, `nn.BatchNorm2d` | `nn.layernorm` with `nn.standardize`, `nn.batch_norm` with `nn.normalize` |
+| `torchvision.models.resnet18()` | `resnet.build(?model, resnet.resnet18(classes))` with `resnet.logits` |
 | `nn.RMSNorm`, `F.silu` | `nn.rmsnorm` with `nn.rescale`, `ops.silu` |
 | `p.requires_grad_(False)` | `nn.freeze(p)`, `nn.freeze_all(?model)`, and `nn.thaw` to undo |
 | `peft.LoraConfig`, `get_peft_model` | `nn.lora` with `nn.adapt` for one projection, `llama.adapt` for a language model |
@@ -119,6 +123,11 @@ mach dep pull demo/chat
 mach build demo/chat --profile release
 mach run demo/chat --profile release -- vulkan
 
+demo/resnet/fetch.sh
+mach dep pull demo/resnet
+mach build demo/resnet --profile release
+mach run demo/resnet --profile release -- vulkan --check
+
 demo/chat/fetch.sh 135M
 demo/shakespeare/fetch.sh
 mach dep pull demo/finetune
@@ -136,6 +145,7 @@ The demos use local path dependencies. Repeat their dependency pulls after editi
 - [GPT-2](demo/gpt2/src/main.mach) runs the published GPT-2 (124M) weights. `fetch.sh` downloads `model.safetensors` and the tokenizer files, the model is declared under the tensor names of that file and filled by `safetensors.load`, and text goes through the byte-level BPE [tokenizer](src/tokenizer.mach). `mach run demo/gpt2 --profile release -- vulkan` checks three prompts against [values recorded from PyTorch](demo/gpt2/reference.json): identical token ids, next-token logits within 0.01 and an identical 30-token greedy continuation. A third argument is continued as a prompt instead, drawing 120 tokens from the 40 most likely at temperature 0.8. The program caches attention keys and values, so each new token costs one position, and rewinds its tape after every block, so a 900-token prompt needs about 1 GB of device memory.
 - [Chat](demo/chat/src/main.mach) holds a conversation with SmolLM2, a Llama-style chat model, from its published weights. `fetch.sh [135M|360M|1.7B]` downloads one size, 360M by default, and the program reads the model's dimensions from its `config.json`, so one program runs all three. With no question it reads turns from standard input and keeps the conversation, with a question it answers once and reports the rate, and `--check` compares five conversations against [values recorded from PyTorch](demo/chat/reference). `--compact` keeps the weights in 16 bits, which the 1.7B model needs on an 8 GB card. See [its README](demo/chat/README.md).
 - [Fine-tune](demo/finetune/src/main.mach) trains published SmolLM2 weights on Tiny Shakespeare with AdamW, four windows of 128 tokens a step for 150 steps. It trains every parameter of the 135M model, or with `--adapt` LoRA adapters on a frozen model of any of the three sizes, and `--save` writes the result. It checks that the loss over held out text falls by 0.4 and continues the same prompt before and after. Gradient checkpointing is on unless `--keep` is given: a full step then takes 4.5 GB of device memory and 0.67 seconds on an RTX 2080 SUPER, against 6.4 GB and 0.53 seconds with `--keep`. On the host a step takes 3.3 seconds with `--keep`. See [its README](demo/finetune/README.md).
+- [ResNet](demo/resnet/src/main.mach) classifies images with ResNet-18 from the ImageNet weights timm publishes. `fetch.sh` downloads the weights and the class names, the program reads binary PPM images and prints the five likeliest classes of each, and `--check` requires PyTorch's five likeliest classes in PyTorch's order with scores within 0.001 on three images and times a batch of 16. [Details](demo/resnet/README.md).
 - [Bench](demo/bench/src/main.mach) times products, elementwise chains, axis reductions and MLP and convolutional training steps on one CPU thread and on many, in single and double precision. It is a local tool: build it with `mach build demo/bench --profile release` and run `out/linux-x86_64/release/bin/bench` from `demo/bench`, with `--threads n`, `--runs n`, `--only text` to select cases by name and `--large` for 2048 products.
 
 ## One training step
@@ -206,7 +216,7 @@ Masks are ordinary real tensors of zeros and ones that never receive gradients. 
 | `nn.nll` | Log probabilities and int32 targets, picked on the device |
 | `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
 
-`nn.linear` registers `<name>.weight` as `[outputs, inputs]` and `<name>.bias`, and `nn.conv2d` registers `[outputs, inputs, height, width]` filters with a bias, both in PyTorch's names and layouts. `nn.grouped_conv2d` splits the channels into groups, one group per channel being a depthwise convolution, and `nn.conv_transpose2d` registers `[inputs, outputs / groups, height, width]` filters. Both load from a PyTorch `state_dict` as saved. `nn.accuracy(?t, logits, targets)` takes the int32 targets of `nn.nll` and returns one untracked scalar, counting a target tied for the top with k others as 1/k.
+`nn.linear` registers `<name>.weight` as `[outputs, inputs]` and `<name>.bias`, and `nn.conv2d` registers `[outputs, inputs, height, width]` filters with a bias, both in PyTorch's names and layouts. Setting `model.plain = 1` before registering either leaves the bias out, as `bias=False` does, and clearing it afterwards restores the default. `nn.grouped_conv2d` splits the channels into groups, one group per channel being a depthwise convolution, and `nn.conv_transpose2d` registers `[inputs, outputs / groups, height, width]` filters. Both load from a PyTorch `state_dict` as saved. `nn.accuracy(?t, logits, targets)` takes the int32 targets of `nn.nll` and returns one untracked scalar, counting a target tied for the top with k others as 1/k.
 
 `nn.lstm` and `nn.gru` register recurrent cells with weights shaped `[gates * hidden, inputs]` in PyTorch's gate order. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift, and `nn.rmsnorm` divides by the root mean square alone and learns only a scale, as Llama-style models do. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
 
@@ -261,6 +271,21 @@ A `transform.Transform` derives its output layout from its input and writes each
 `tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 and chat demos' references. `tokenizer.special` makes a token such as `<|im_end|>` encode whole wherever text spells it, and `tokenizer.isolate_digits` cuts every digit into a piece of its own, as SmolLM2's tokenizer does. A vocabulary need not hold every byte: a byte without a token is dropped, as Hugging Face drops it when no unknown token is set.
 
 `sample.pick(how, scores, count, ?rng, scratch)` chooses the next token from host scores. A `sample.Settings{temperature, top_k, top_p}` applies its fields in that order, and each reaches greedy choice at its own limit, so the zero record is greedy and a zero `top_p` is too. Start from `sample.tempered(t)` to sample the whole distribution and narrow it from there, or `sample.greedy()`. The caller provides `count` indices of scratch and nothing allocates.
+
+## Image models
+
+`smll.models.resnet` is the residual classifier of torchvision and timm: a 7 by 7 stem, a max pool, four stages of basic or bottleneck blocks with the stride on the 3 by 3 convolution, a mean over the feature map and a linear head.
+
+```mach
+val net: *resnet.ResNet = resnet.build(?model, resnet.resnet18(1000));
+if (net == nil || !safetensors.load(?model, "model.safetensors")) { ret 0; }
+
+val scores: *T.Tensor = resnet.logits(?tape, net, images);
+```
+
+`resnet.resnet18`, `resnet.resnet34` and `resnet.resnet50` give the standard shapes, and a `resnet.Config` written by hand sets the class count, input channels, stem width, the width and depth of each stage and the block kind. `resnet.build` registers every parameter and running statistic under torchvision's name, so published weights load without a mapping. `resnet.features` stops before the head and returns `[batch, features]`, which is what a new head for another task trains on.
+
+On a training tape the network trains like any other. `resnet.freeze_statistics(net, 1)` keeps every batch normalization on its running statistics while it does, the usual way to fine-tune published weights on small batches, and `layer.frozen` does the same for one `nn.BatchNorm`. On an inference tape each block rewinds the tape behind it, so a pass holds one block's intermediates at a time.
 
 ## Language models
 
@@ -331,7 +356,7 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 
 - Elementwise passes are not fused, which is most of the training gap in the performance table.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
-- Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only, and convolution layers always have a bias.
+- Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - A weights file is read whole into host memory before its tensors are uploaded.
 - CPU products on `half` and `bfloat` storage are several times slower than on `single`. Vulkan computes both at full speed.
 - Dropout masks are drawn on the host and uploaded.

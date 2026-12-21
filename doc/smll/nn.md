@@ -99,6 +99,7 @@ pub rec Model {
     first:  *Parameter;
     last:   *Parameter;
     count:  usize;
+    plain:  u1;
 }
 ```
 
@@ -111,6 +112,7 @@ persistent registry of parameters and buffers in creation order. keep its addres
 | `first` | `*Parameter` | first registered tensor |
 | `last` | `*Parameter` | last registered tensor |
 | `count` | `usize` | number of registered tensors, trainable or not |
+| `plain` | `u1` | set while registering linear and convolution layers that take no bias, as PyTorch's bias=False does, and clear it again for the layers that do |
 
 ### Parameter
 
@@ -193,6 +195,7 @@ pub rec BatchNorm {
     momentum: f64;
     epsilon:  f64;
     axis:     usize;
+    frozen:   u1;
 }
 ```
 
@@ -207,6 +210,7 @@ per-feature normalization with batch statistics in training and running statisti
 | `momentum` | `f64` | weight of each new batch in the running statistics |
 | `epsilon` | `f64` | positive stabilizer added to variance |
 | `axis` | `usize` | feature axis of the inputs |
+| `frozen` | `u1` | set to normalize by the running statistics on a training tape too and leave them unchanged, as when a pretrained network is fine-tuned on batches too small or too different to re-estimate them |
 
 ### Conv2d
 
