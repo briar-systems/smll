@@ -1,0 +1,356 @@
+# IDX files, the big-endian tensor format of MNIST and Fashion-MNIST, read as datasets with positioned reads
+
+use smll.data;
+use smll.data.Dataset;
+use smll.data.Example;
+use smll.data.Layout;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.file;
+use std.types.error.err;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.text.string.str_free;
+
+val PREFIX_BYTES:  usize = 4;
+val DIM_BYTES:     usize = 4;
+val MAX_RANK:      usize = data.EXAMPLE_RANK + 1;
+val HEADER_LIMIT:  usize = PREFIX_BYTES + DIM_BYTES * MAX_RANK;
+val BYTE_BITS:     usize = 8;
+val UNSIGNED_BYTE: u8    = 0x08;
+val SIGNED_BYTE:   u8    = 0x09;
+val SHORT:         u8    = 0x0b;
+val INT:           u8    = 0x0c;
+val FLOAT:         u8    = 0x0d;
+val DOUBLE:        u8    = 0x0e;
+val SHORT_BYTES:   usize = 2;
+val INT_BYTES:     usize = 4;
+val DOUBLE_BYTES:  usize = 8;
+
+# reason an IDX pair could not be opened
+# ---
+# io:    a file could not be opened, measured or read
+# magic: the first two bytes are not zero
+# dtype: unknown element type code
+# rank:  zero axes or more than a batch tensor holds
+# dims:  a dimension is zero
+# size:  the file length differs from the length the header implies, so it is truncated or has trailing bytes
+# count: the two files hold different numbers of examples
+pub tag Error: u8 {
+    io: io_error.Error;
+    magic;
+    dtype: u8;
+    rank;
+    dims;
+    size;
+    count;
+}
+
+# validated description of one IDX file
+# ---
+# dtype:  element type code
+# width:  bytes per element
+# rank:   number of axes, the first counting examples
+# dims:   positive size along each axis
+# offset: byte position of the first element
+pub rec Header {
+    dtype:  u8;
+    width:  usize;
+    rank:   usize;
+    dims:   [MAX_RANK]usize;
+    offset: usize;
+}
+
+# one open IDX file
+# ---
+# file:   owned read handle
+# header: validated layout
+# stride: bytes per example
+pub rec Source {
+    file:   fs.File;
+    header: Header;
+    stride: usize;
+}
+
+# examples pairing a features file with a targets file of equal example count
+# ---
+# dataset:  view reading examples on demand, safe across threads
+# features: open features file, one example per first-axis entry
+# targets:  open targets file, one target per first-axis entry
+pub rec Idx {
+    dataset:  Dataset;
+    features: Source;
+    targets:  Source;
+}
+
+fun element_width(dtype: u8) usize {
+    if (dtype == UNSIGNED_BYTE || dtype == SIGNED_BYTE) { ret 1; }
+    if (dtype == SHORT)                                 { ret SHORT_BYTES; }
+    if (dtype == INT || dtype == FLOAT)                 { ret INT_BYTES; }
+    if (dtype == DOUBLE)                                { ret DOUBLE_BYTES; }
+    ret 0;
+}
+
+fun big_endian(bytes: *u8, n: usize) u64 {
+    var v: u64   = 0;
+    var i: usize = 0;
+    for (i < n) {
+        v = (v << BYTE_BITS) | bytes[i]::u64;
+        i = i + 1;
+    }
+    ret v;
+}
+
+# validate a header against the length of its file
+# ---
+# bytes:  the first bytes of the file
+# length: readable bytes, the whole file when shorter than a full header
+# file:   total file length in bytes
+# ret:    the header, or the first violation
+pub fun header(bytes: *u8, length: usize, file: u64) res[Header, Error] {
+    if (length < PREFIX_BYTES)          { ret res[Header, Error].err{Error.size{}}; }
+    if (bytes[0] != 0 || bytes[1] != 0) { ret res[Header, Error].err{Error.magic{}}; }
+
+    var h: Header = Header{dtype: bytes[2], width: element_width(bytes[2]), rank: bytes[3]::usize};
+    if (h.width == 0)                     { ret res[Header, Error].err{Error.dtype{h.dtype}}; }
+    if (h.rank == 0 || h.rank > MAX_RANK) { ret res[Header, Error].err{Error.rank{}}; }
+
+    h.offset = PREFIX_BYTES + DIM_BYTES * h.rank;
+    if (length < h.offset) { ret res[Header, Error].err{Error.size{}}; }
+
+    var total: u64   = h.width::u64;
+    var i:     usize = 0;
+    for (i < h.rank) {
+        val d: u64 = big_endian(?bytes[PREFIX_BYTES + DIM_BYTES * i], DIM_BYTES);
+        if (d == 0)           { ret res[Header, Error].err{Error.dims{}}; }
+        if (total > file / d) { ret res[Header, Error].err{Error.size{}}; }
+        h.dims[i] = d::usize;
+        total     = total * d;
+        i         = i + 1;
+    }
+    if (file != h.offset::u64 + total) { ret res[Header, Error].err{Error.size{}}; }
+    ret res[Header, Error].ok{h};
+}
+
+fun source(s: *Source, p: Path) err[Error] {
+    val opened: res[fs.File, io_error.Error] = fs.open(p);
+    if (sel opened.err) { ret err[Error].err{Error.io{opened.err}}; }
+    s.file = opened.ok;
+
+    val checked: err[Error] = inspect(s);
+    if (sel checked.err) { fs.close(?s.file); }
+    ret checked;
+}
+
+fun inspect(s: *Source) err[Error] {
+    val stat: res[fs.Metadata, io_error.Error] = fs.stat_of(s.file);
+    if (sel stat.err) { ret err[Error].err{Error.io{stat.err}}; }
+
+    var head:   [HEADER_LIMIT]u8;
+    var length: usize = HEADER_LIMIT;
+    if (stat.ok.size < length) { length = stat.ok.size; }
+    val read: err[Error] = read_exact(s.file, ?head[0], length, 0);
+    if (sel read.err) { ret read; }
+
+    val parsed: res[Header, Error] = header(?head[0], length, stat.ok.size::u64);
+    if (sel parsed.err) { ret err[Error].err{parsed.err}; }
+
+    s.header = parsed.ok;
+    s.stride = s.header.width;
+    var i: usize = 1;
+    for (i < s.header.rank) {
+        s.stride = s.stride * s.header.dims[i];
+        i        = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun read_exact(f: fs.File, buffer: *u8, length: usize, offset: u64) err[Error] {
+    var done: usize = 0;
+    for (done < length) {
+        val got: res[usize, io_error.Error] = file.read_at(f, ?buffer[done], length - done, offset + done::u64);
+        if (sel got.err) { ret err[Error].err{Error.io{got.err}}; }
+        if (got.ok == 0) { ret err[Error].err{Error.size{}}; }
+        done = done + got.ok;
+    }
+    ret err[Error].ok{};
+}
+
+fun shape(h: Header) data.Shape {
+    ret data.shape(?h.dims[1], h.rank - 1);
+}
+
+# open and fully validate a features file and a targets file. release with dnit
+# ---
+# x:        destination at a stable address
+# features: path of the features file, such as train-images-idx3-ubyte
+# targets:  path of the targets file, such as train-labels-idx1-ubyte
+# ret:      the first violation with no file left open
+pub fun open(x: *Idx, features: Path, targets: Path) err[Error] {
+    @x = Idx{};
+    val opened_features: err[Error] = source(?x.features, features);
+    if (sel opened_features.err) { ret opened_features; }
+
+    val opened_targets: err[Error] = source(?x.targets, targets);
+    if (sel opened_targets.err) {
+        fs.close(?x.features.file);
+        ret opened_targets;
+    }
+
+    if (x.features.header.dims[0] != x.targets.header.dims[0]) {
+        dnit(x);
+        ret err[Error].err{Error.count{}};
+    }
+
+    var scratch: usize = x.features.stride;
+    if (x.targets.stride > scratch) { scratch = x.targets.stride; }
+    x.dataset = Dataset{context: x, count: x.features.header.dims[0], scratch: scratch, fill: fill,
+        layout: Layout{features: shape(x.features.header), target: shape(x.targets.header)}};
+    ret err[Error].ok{};
+}
+
+# close both files
+# ---
+# x: pair opened by open
+pub fun dnit(x: *Idx) {
+    fs.close(?x.features.file);
+    fs.close(?x.targets.file);
+    @x = Idx{};
+}
+
+fun fill(context: ptr, index: usize, example: Example, scratch: *u8) u1 {
+    val x: *Idx = context;
+    ret load(?x.features, index, example.features, scratch) && load(?x.targets, index, example.target, scratch);
+}
+
+fun load(s: *Source, index: usize, out: *f64, scratch: *u8) u1 {
+    val offset: u64        = s.header.offset::u64 + index::u64 * s.stride::u64;
+    val read:   err[Error] = read_exact(s.file, scratch, s.stride, offset);
+    if (sel read.err) { ret 0; }
+
+    val dtype: u8    = s.header.dtype;
+    val width: usize = s.header.width;
+    val n:     usize = s.stride / width;
+    var i:     usize = 0;
+    for (i < n) {
+        val bits: u64 = big_endian(?scratch[i * width], width);
+        if (dtype == UNSIGNED_BYTE) { out[i] = bits::f64; }
+        or (dtype == SIGNED_BYTE)   { out[i] = (bits::u8:~i8)::f64; }
+        or (dtype == SHORT)         { out[i] = (bits::u16:~i16)::f64; }
+        or (dtype == INT)           { out[i] = (bits::u32:~i32)::f64; }
+        or (dtype == FLOAT)         { out[i] = (bits::u32:~f32)::f64; }
+        or                          { out[i] = bits:~f64; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+val IMAGES:       [_]u8 = "\x00\x00\x08\x03\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\x02\x01\x02\x03\x04\xfb\xfc\xfd\xfe";
+#[testing]
+val LABELS:       [_]u8 = "\x00\x00\x0b\x01\x00\x00\x00\x02\xff\xfe\x01\x00";
+#[testing]
+val SHORT_LABELS: [_]u8 = "\x00\x00\x08\x01\x00\x00\x00\x03\x01\x02\x03";
+
+test header_validation {
+    var bytes: [24]u8             = IMAGES;
+    val good:  res[Header, Error] = header(?bytes[0], 24, 24);
+    if (sel good.err)                                                      { ret 1; }
+    if (good.ok.rank != 3 || good.ok.dims[0] != 2 || good.ok.offset != 16) { ret 2; }
+
+    val truncated: res[Header, Error] = header(?bytes[0], 23, 23);
+    if (!(sel truncated.err && sel truncated.err.size)) { ret 3; }
+    val excess: res[Header, Error] = header(?bytes[0], 24, 25);
+    if (!(sel excess.err && sel excess.err.size)) { ret 4; }
+    val clipped: res[Header, Error] = header(?bytes[0], 10, 10);
+    if (!(sel clipped.err && sel clipped.err.size)) { ret 5; }
+
+    bytes[1] = 8;
+    val magic: res[Header, Error] = header(?bytes[0], 24, 24);
+    if (!(sel magic.err && sel magic.err.magic)) { ret 6; }
+
+    bytes[1] = 0;
+    bytes[2] = 0x0a;
+    val dtype: res[Header, Error] = header(?bytes[0], 24, 24);
+    if (!(sel dtype.err && sel dtype.err.dtype)) { ret 7; }
+
+    bytes[2] = UNSIGNED_BYTE;
+    bytes[3] = 0;
+    val rank: res[Header, Error] = header(?bytes[0], 24, 24);
+    if (!(sel rank.err && sel rank.err.rank)) { ret 8; }
+
+    bytes[3]  = 3;
+    bytes[11] = 0;
+    val dims: res[Header, Error] = header(?bytes[0], 24, 24);
+    if (!(sel dims.err && sel dims.err.dims)) { ret 9; }
+}
+
+#[testing]
+fun release(a: *A.Allocator, t: *fs.TempFile) {
+    fs.temp_close_and_remove(t);
+    str_free(a, t.path);
+}
+
+#[testing]
+fun temp(a: *A.Allocator, bytes: *u8, length: usize, out: *fs.TempFile) u1 {
+    val made: res[fs.TempFile, fs.FsError] = fs.temp_create(a, "smll_idx");
+    if (sel made.err) { ret 0; }
+
+    @out = made.ok;
+    val wrote: err[fs.FsError] = fs.write_bytes(fs.temp_path(out), bytes, length, 0o600);
+    if (sel wrote.err) {
+        release(a, out);
+        ret 0;
+    }
+    ret 1;
+}
+
+test files {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var images:      fs.TempFile;
+    var labels:      fs.TempFile;
+    var short:       fs.TempFile;
+    var image_bytes: [24]u8 = IMAGES;
+    var label_bytes: [12]u8 = LABELS;
+    var short_bytes: [11]u8 = SHORT_LABELS;
+    if (!temp(?a, ?image_bytes[0], 24, ?images)) { ret 2; }
+    fin { release(?a, ?images); }
+    if (!temp(?a, ?label_bytes[0], 12, ?labels)) { ret 3; }
+    fin { release(?a, ?labels); }
+    if (!temp(?a, ?short_bytes[0], 11, ?short)) { ret 4; }
+    fin { release(?a, ?short); }
+
+    var x:      Idx;
+    val opened: err[Error] = open(?x, fs.temp_path(?images), fs.temp_path(?labels));
+    if (sel opened.err) { ret 5; }
+    fin { dnit(?x); }
+    if (x.dataset.count != 2 || !data.same(x.dataset.layout.target, data.Shape{})) { ret 6; }
+
+    var scratch:  [8]u8;
+    var features: [4]f64;
+    var target:   f64;
+    if (x.dataset.scratch > 8 || !data.fill(?x.dataset, 1, Example{features: ?features[0], target: ?target}, ?scratch[0])) {
+        ret 7;
+    }
+    if (features[0] != 251.0 || features[3] != 254.0 || target != 256.0) { ret 8; }
+    if (!data.fill(?x.dataset, 0, Example{features: ?features[0], target: ?target}, ?scratch[0]) || target != -2.0) {
+        ret 9;
+    }
+
+    var mismatched: Idx;
+    val refused:    err[Error] = open(?mismatched, fs.temp_path(?images), fs.temp_path(?short));
+    if (!(sel refused.err && sel refused.err.count)) { ret 10; }
+
+    val missing: err[Error] = open(?mismatched, "smll-missing-idx-file", fs.temp_path(?labels));
+    if (!(sel missing.err && sel missing.err.io)) { ret 11; }
+}
