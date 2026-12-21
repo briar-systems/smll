@@ -1,0 +1,446 @@
+# run the published GPT-2 (124M) weights on the host or a Vulkan device: check them against PyTorch or continue a prompt
+
+use json.lib.json;
+use S: math.scalar;
+use posix_threads.backend;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.nn;
+use smll.ops;
+use smll.safetensors;
+use T: smll.tensor;
+use smll.tokenizer;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std.chrono.duration;
+use std.chrono.time;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.print;
+use std.rand;
+use std.runtime;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use vk.lib.vk;
+
+val WEIGHTS:   *u8 = "demo/gpt2/data/model.safetensors";
+val VOCAB:     *u8 = "demo/gpt2/data/vocab.json";
+val MERGES:    *u8 = "demo/gpt2/data/merges.txt";
+val REFERENCE: *u8 = "demo/gpt2/reference.json";
+
+val VOCABULARY: usize = 50257;
+val CONTEXT:    usize = 1024;
+val WIDTH:      usize = 768;
+val HEADS:      usize = 12;
+val LAYERS:     usize = 12;
+val HIDDEN:     usize = 3072;
+val EPSILON:    f64   = 0.00001;
+val SEED:       u64   = 1;
+
+# largest difference from a PyTorch logit accepted by the check, on values near minus one hundred
+val TOLERANCE: f64 = 0.01;
+
+val NEW_TOKENS:   usize = 120;
+val TOP:          usize = 40;
+val TEMPERATURE:  f64   = 0.8;
+val NAME_BYTES:   usize = 48;
+val TEXT_BYTES:   usize = 4096;
+val FORMAT_BYTES: usize = 32;
+val RANDOM_SHIFT: u64   = 11;
+val UNIT_SCALE:   f64   = 9007199254740992.0;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+# one transformer block under the names the published weights use
+# ---
+# ln_1:   normalization before attention
+# c_attn: joint query, key and value projection
+# c_proj: attention output projection
+# ln_2:   normalization before the perceptron
+# c_fc:   projection to the hidden width
+# c_out:  projection back to the width
+rec Block {
+    ln_1:   *nn.LayerNorm;
+    c_attn: *nn.Linear;
+    c_proj: *nn.Linear;
+    ln_2:   *nn.LayerNorm;
+    c_fc:   *nn.Linear;
+    c_out:  *nn.Linear;
+}
+
+# the model, its tokenizer and the scratch state of one forward pass
+# ---
+# model:  parameters on the device
+# wte:    token embeddings, reused as the output projection
+# wpe:    position embeddings
+# blocks: transformer blocks
+# ln_f:   final normalization
+# tape:   graph of one forward pass
+# words:  tokenizer
+# alloc:  allocator for host buffers
+# ids:    tokens of the running text
+# logits: scores of the next token
+rec Gpt {
+    model:  nn.Model;
+    wte:    *nn.Embedding;
+    wpe:    *nn.Embedding;
+    blocks: [LAYERS]Block;
+    ln_f:   *nn.LayerNorm;
+    tape:   T.Tape;
+    words:  tokenizer.Tokenizer;
+    alloc:  *A.Allocator;
+    ids:    Vector[usize];
+    logits: *f64;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("gpt2: {} failed", what);
+    ret 0;
+}
+
+# write h.<layer>.<suffix> into out
+fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
+    var n: usize = 0;
+    out[0][0] = 'h';
+    out[0][1] = '.';
+    n         = 2;
+    if (layer >= 10) {
+        out[0][n] = '0' + (layer / 10)::u8;
+        n         = n + 1;
+    }
+    out[0][n]     = '0' + (layer % 10)::u8;
+    out[0][n + 1] = '.';
+    n             = n + 2;
+
+    var i: usize = 0;
+    for (suffix[i] != 0) {
+        out[0][n + i] = suffix[i];
+        i             = i + 1;
+    }
+    out[0][n + i] = 0;
+    ret ?out[0][0];
+}
+
+fun build(g: *Gpt) u1 {
+    val m: *nn.Model = ?g.model;
+    g.wte = nn.embedding(m, "wte", VOCABULARY, WIDTH);
+    g.wpe = nn.embedding(m, "wpe", CONTEXT, WIDTH);
+
+    var name: [NAME_BYTES]u8;
+    var i:    usize = 0;
+    for (i < LAYERS) {
+        val b: *Block = ?g.blocks[i];
+        b.ln_1   = nn.layernorm(m, named(?name, i, "ln_1"), WIDTH, EPSILON);
+        b.c_attn = nn.linear(m, named(?name, i, "attn.c_attn"), WIDTH, 3 * WIDTH);
+        b.c_proj = nn.linear(m, named(?name, i, "attn.c_proj"), WIDTH, WIDTH);
+        b.ln_2   = nn.layernorm(m, named(?name, i, "ln_2"), WIDTH, EPSILON);
+        b.c_fc   = nn.linear(m, named(?name, i, "mlp.c_fc"), WIDTH, HIDDEN);
+        b.c_out  = nn.linear(m, named(?name, i, "mlp.c_proj"), HIDDEN, WIDTH);
+        if (b.c_out == nil) { ret 0; }
+        i = i + 1;
+    }
+
+    g.ln_f = nn.layernorm(m, "ln_f", WIDTH, EPSILON);
+    ret g.ln_f != nil;
+}
+
+# scores of the token after count ids, left in g.logits
+fun forward(g: *Gpt, ids: *usize, count: usize) u1 {
+    val t: *T.Tape = ?g.tape;
+    T.reset(t);
+    if (count == 0 || count > CONTEXT) { ret 0; }
+
+    val places: res[*usize, A.Error] = A.allocate[usize](g.alloc, count);
+    if (sel places.err) { ret 0; }
+    fin { A.deallocate[usize](g.alloc, places.ok, count); }
+    var i: usize = 0;
+    for (i < count) {
+        places.ok[i] = i;
+        i            = i + 1;
+    }
+
+    var x: *T.Tensor = ops.add(t, nn.lookup(t, g.wte, T.indices(t, ids, count)), nn.lookup(t, g.wpe, T.indices(t, places.ok, count)));
+    i = 0;
+    for (i < LAYERS) {
+        val b: *Block = ?g.blocks[i];
+
+        # one projection yields queries, keys and values side by side
+        val qkv: *T.Tensor = nn.forward(t, b.c_attn, nn.standardize(t, b.ln_1, x));
+        val q:   *T.Tensor = T.slice(t, qkv, 1, 0, WIDTH);
+        val k:   *T.Tensor = T.slice(t, qkv, 1, WIDTH, WIDTH);
+        val v:   *T.Tensor = T.slice(t, qkv, 1, 2 * WIDTH, WIDTH);
+        x = ops.add(t, x, nn.forward(t, b.c_proj, nn.headed_attention(t, q, k, v, HEADS, 1)));
+
+        val hidden: *T.Tensor = ops.gelu(t, nn.forward(t, b.c_fc, nn.standardize(t, b.ln_2, x)));
+        x = ops.add(t, x, nn.forward(t, b.c_out, hidden));
+        i = i + 1;
+    }
+
+    # only the last position predicts the next token, and the output projection is the token table
+    val last:   *T.Tensor = nn.standardize(t, g.ln_f, T.slice(t, x, 0, count - 1, 1));
+    val table:  *T.Tensor = T.bind(t, g.wte.table.value);
+    val scores: *T.Tensor = ops.matmul(t, last, T.transpose(t, table, 0, 1));
+    ret scores != nil && T.download(scores, g.logits, VOCABULARY);
+}
+
+fun best(g: *Gpt) usize {
+    var top: usize = 0;
+    var i:   usize = 1;
+    for (i < VOCABULARY) {
+        if (g.logits[i] > g.logits[top]) { top = i; }
+        i = i + 1;
+    }
+    ret top;
+}
+
+# draw from the TOP most likely tokens at TEMPERATURE
+fun draw(g: *Gpt, rng: *rand.Rng) usize {
+    var ids:    [TOP]usize;
+    var scores: [TOP]f64;
+    var kept:   usize = 0;
+    var i:      usize = 0;
+    for (i < VOCABULARY) {
+        val score: f64 = g.logits[i];
+        if (kept < TOP || score > scores[kept - 1]) {
+            # insert in descending order, dropping the least likely once full
+            var at: usize = kept;
+            if (kept == TOP) { at = TOP - 1; }
+            or               { kept = kept + 1; }
+            for (at > 0 && scores[at - 1] < score) {
+                scores[at] = scores[at - 1];
+                ids[at]    = ids[at - 1];
+                at         = at - 1;
+            }
+            scores[at] = score;
+            ids[at]    = i;
+        }
+        i = i + 1;
+    }
+
+    var total: f64 = 0.0;
+    i = 0;
+    for (i < TOP) {
+        scores[i] = S.exp_f64((scores[i] - scores[0]) / TEMPERATURE);
+        total     = total + scores[i];
+        i         = i + 1;
+    }
+
+    var point: f64   = (rand.next(rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE * total;
+    var pick:  usize = 0;
+    for (pick + 1 < TOP && point >= scores[pick]) {
+        point = point - scores[pick];
+        pick  = pick + 1;
+    }
+    ret ids[pick];
+}
+
+fun emit(g: *Gpt, id: usize) u1 {
+    var one:  usize      = id;
+    var text: Vector[u8] = vector.init[u8](g.alloc);
+    fin { vector.dnit[u8](?text); }
+    if (!tokenizer.decode(?g.words, ?one, 1, ?text)) { ret 0; }
+
+    val ended: res[usize, A.Error] = vector.push[u8](?text, 0);
+    if (sel ended.err) { ret 0; }
+    print.print(text.data);
+    ret 1;
+}
+
+# continue a prompt with sampled tokens, printing each as it is chosen
+fun generate(g: *Gpt, prompt: *u8) u1 {
+    if (!tokenizer.encode(?g.words, prompt, str_len(prompt), ?g.ids)) { ret fail("tokenizer"); }
+    if (g.ids.len == 0 || g.ids.len + NEW_TOKENS > CONTEXT)           { ret fail("prompt length"); }
+    print.print(prompt);
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+
+    var rng: rand.Rng = rand.make();
+    var n:   usize    = 0;
+    for (n < NEW_TOKENS) {
+        if (!forward(g, g.ids.data, g.ids.len)) { ret fail("forward pass"); }
+
+        val id:    usize               = draw(g, ?rng);
+        val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
+        if (sel added.err || !emit(g, id)) { ret 0; }
+        n = n + 1;
+    }
+
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+    var text: [FORMAT_BYTES]u8;
+    print.printlnf("\n--- {} tokens in {}", NEW_TOKENS, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+    ret 1;
+}
+
+fun member(v: *json.Value, key: *u8) *json.Value {
+    val found: opt[*json.Value] = json.value_find(v, key, str_len(key));
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+fun element(v: *json.Value, index: usize) *json.Value {
+    val found: opt[*json.Value] = json.value_get(v, index);
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+# one reference prompt: the tokenizer, the next-token scores and a greedy continuation must all agree with PyTorch
+fun compare(g: *Gpt, prompt: *json.Value) u1 {
+    val text:   *json.Value = member(prompt, "text");
+    val ids:    *json.Value = member(prompt, "ids");
+    val top:    *json.Value = member(prompt, "top");
+    val greedy: *json.Value = member(prompt, "greedy_ids");
+    if (text == nil || ids == nil || top == nil || greedy == nil) { ret fail("reference layout"); }
+
+    var plain:  [TEXT_BYTES]u8;
+    val length: res[usize, json.JsonError] = json.value_string_decode(text, ?plain[0], TEXT_BYTES - 1);
+    if (sel length.err) { ret fail("reference text"); }
+    plain[length.ok] = 0;
+
+    vector.clear[usize](?g.ids);
+    if (!tokenizer.encode(?g.words, ?plain[0], length.ok, ?g.ids)) { ret fail("tokenizer"); }
+    if (g.ids.len != json.value_count(ids))                        { ret fail("token count"); }
+    var i: usize = 0;
+    for (i < g.ids.len) {
+        if (g.ids.data[i] != json.value_number(element(ids, i))::usize) { ret fail("token ids"); }
+        i = i + 1;
+    }
+
+    # every listed score within tolerance, and the same most likely token
+    if (!forward(g, g.ids.data, g.ids.len)) { ret fail("forward pass"); }
+    var worst: f64 = 0.0;
+    i = 0;
+    for (i < json.value_count(top)) {
+        val pair: *json.Value = element(top, i);
+        val id:   usize       = json.value_number(element(pair, 0))::usize;
+        var gap:  f64         = g.logits[id] - json.value_float(element(pair, 1));
+        if (gap < 0.0)               { gap = -gap; }
+        if (gap > worst)             { worst = gap; }
+        if (i == 0 && best(g) != id) { ret fail("most likely token"); }
+        i = i + 1;
+    }
+    if (!(worst <= TOLERANCE)) { ret fail("logit tolerance"); }
+
+    val steps: usize = json.value_count(greedy);
+    i = 0;
+    for (i < steps) {
+        if (i != 0 && !forward(g, g.ids.data, g.ids.len)) { ret fail("forward pass"); }
+
+        val id: usize = best(g);
+        if (id != json.value_number(element(greedy, i))::usize) { ret fail("greedy continuation"); }
+        val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
+        if (sel added.err) { ret 0; }
+        i = i + 1;
+    }
+
+    print.printlnf("matched: {} tokens, largest logit difference {}, {} greedy tokens", json.value_count(ids), worst, steps);
+    print.print("  ");
+    print.print(?plain[0]);
+    i = g.ids.len - steps;
+    for (i < g.ids.len) {
+        if (!emit(g, g.ids.data[i])) { ret 0; }
+        i = i + 1;
+    }
+    print.println("");
+    ret 1;
+}
+
+fun check(g: *Gpt) u1 {
+    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, REFERENCE);
+    if (sel file.err) { ret fail("reference file"); }
+
+    val parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, g.alloc);
+    if (sel parsed.err) { ret fail("reference json"); }
+    var doc: json.Document = parsed.ok;
+    fin { json.dnit(?doc); }
+
+    val prompts: *json.Value = member(json.document_root(?doc), "prompts");
+    if (prompts == nil || json.value_count(prompts) == 0) { ret fail("reference layout"); }
+
+    var i: usize = 0;
+    for (i < json.value_count(prompts)) {
+        if (!compare(g, element(prompts, i))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun run(g: *Gpt, d: *B.Device, prompt: *u8) u1 {
+    if (!nn.init(?g.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?g.model); }
+    if (!nn.place(?g.model, d, B.DType.single{})) { ret fail("placement"); }
+    if (!build(g))                                { ret fail("layers"); }
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err)                            { ret 0; }
+    if (!safetensors.load(?g.model, WEIGHTS))     { ret fail("weights: run demo/gpt2/fetch.sh first, loading them"); }
+    if (!tokenizer.load(?g.words, VOCAB, MERGES)) { ret fail("tokenizer files"); }
+    fin { tokenizer.dnit(?g.words); }
+
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+    var text: [FORMAT_BYTES]u8;
+    print.printlnf("loaded 124M parameters and the tokenizer in {}", duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+
+    if (!T.init(?g.tape, 0)) { ret fail("tape"); }
+    fin { T.dnit(?g.tape); }
+    g.tape.dtype = B.DType.single{};
+    if (!T.place(?g.tape, d)) { ret fail("tape placement"); }
+
+    val logits: res[*f64, A.Error] = A.allocate[f64](g.alloc, VOCABULARY);
+    if (sel logits.err) { ret 0; }
+    fin { A.deallocate[f64](g.alloc, logits.ok, VOCABULARY); }
+    g.logits = logits.ok;
+
+    g.ids = vector.init[usize](g.alloc);
+    fin { vector.dnit[usize](?g.ids); }
+
+    if (prompt == nil) { ret check(g); }
+    ret generate(g, prompt);
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    # usage: gpt2 [host|vulkan] [prompt], checking against the PyTorch reference when no prompt is given
+    var prompt: *u8 = nil;
+    if (argc > 2) { prompt = argv[2]; }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    val gpu:    u1                     = argc > 1 && str_equals(argv[1], "vulkan");
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 2; }
+    fin { B.close(?device); }
+
+    if (gpu) { print.println("running on the first Vulkan device"); }
+    or       { print.printlnf("running on {} host threads", cpu.threads(?device)); }
+
+    var g: Gpt;
+    g.alloc = ?a;
+    if (!run(?g, ?device, prompt)) { ret 3; }
+    ret 0;
+}

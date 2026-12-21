@@ -1,11 +1,18 @@
-# GPT-2 reference assets
+# GPT-2
 
-The pretrained GPT-2 (124M) weights and tokenizer files, and what PyTorch and Hugging Face produce from them. SMLL is checked against these.
+The pretrained GPT-2 (124M) weights and tokenizer files, what PyTorch and Hugging Face produce from them, and an SMLL program that runs the model and checks itself against those values.
 
 ```sh
 ./demo/gpt2/fetch.sh
-python demo/gpt2/reference.py
+mach dep pull demo/gpt2
+mach build demo/gpt2 --profile release
+mach run demo/gpt2 --profile release -- vulkan
+mach run demo/gpt2 --profile release -- vulkan "The meaning of life is"
 ```
+
+The first argument is `host` or `vulkan`. With no prompt the program runs every prompt of `reference.json` and fails unless the token ids are identical, the listed next-token logits agree within 0.01 and the 30-token greedy continuation is identical. With a prompt it samples 120 tokens from the 40 most likely at temperature 0.8. Each new token reruns the whole sequence, since the model keeps no key and value cache.
+
+`python demo/gpt2/reference.py` regenerates `reference.json`.
 
 - `fetch.sh` downloads `model.safetensors`, `vocab.json` and `merges.txt` from `openai-community/gpt2` at a pinned revision into `data/`, about 550 MB. It verifies each sha256 and skips a file that is already valid.
 - `reference.py` reads `data/` and writes `reference.json`. It needs `torch`, `transformers` and `safetensors` and uses no network.
