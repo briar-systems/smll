@@ -13,6 +13,8 @@ use std.types.size.usize;
 #[testing]
 use smll.autograd;
 #[testing]
+use smll.backend.cpu;
+#[testing]
 use smll.nn;
 #[testing]
 use smll.ops;
@@ -23,6 +25,8 @@ val TOLERANCE:     f64   = 0.00000001;
 val PI:            f64   = 3.141592653589793;
 #[testing]
 val REUSE_PASSES:  usize = 4;
+#[testing]
+val HUGE:          f64   = 1.0e200;
 
 # most state tensors one parameter keeps
 pub val MAX_SLOTS: usize = 2;
@@ -115,6 +119,15 @@ pub tag Schedule: u8 {
     cosine: Cosine;
 }
 
+# bound on the gradients a step consumes, leaving the stored gradients as backward wrote them
+# ---
+# none: every gradient as it is
+# norm: positive finite limit on the L2 norm over all gradients of the step, which scales each by limit / max(norm, limit)
+pub tag Clip: u8 {
+    none;
+    norm: f64;
+}
+
 # optimizer state tied to a fixed parameter registry
 # ---
 # model:    borrowed model
@@ -122,6 +135,7 @@ pub tag Schedule: u8 {
 # rate:     positive base learning rate
 # schedule: multiplier of the base rate over time
 # warmup:   steps of linear ramp from zero before the schedule applies
+# clip:     bound on the gradients of each step
 # steps:    completed steps since initialization
 # count:    registry size at initialization
 # memory:   tape on the model's device owning state, scratch and constants
@@ -129,12 +143,16 @@ pub tag Schedule: u8 {
 # flag:     scalar that turns non-finite when any candidate is non-finite
 # zero:     scalar zero used to propagate non-finite values into flag
 # offset:   scalar holding the step's stabilizer
+# norm:     single element summing the squared gradients of a clipped step, then holding their norm
+# limit:    scalar holding the clip limit
+# scale:    scalar factor every gradient of a clipped step takes
 pub rec Optimizer {
     model:    *Model;
     method:   Method;
     rate:     f64;
     schedule: Schedule;
     warmup:   u64;
+    clip:     Clip;
     steps:    u64;
     count:    usize;
     memory:   T.Tape;
@@ -142,6 +160,9 @@ pub rec Optimizer {
     flag:     *Tensor;
     zero:     *Tensor;
     offset:   *Tensor;
+    norm:     *Tensor;
+    limit:    *Tensor;
+    scale:    *Tensor;
 }
 
 # per-parameter state and its views of the shared scratch buffers
@@ -152,7 +173,10 @@ pub rec Optimizer {
 # candidate: scratch for the proposed value
 # proposed:  scratch for the proposed slots
 # work:      scratch for intermediate terms
-# gradient:  scratch for the penalized gradient
+# gradient:  scratch for the clipped and penalized gradient
+# measured:  gradient the row and column view, nil until a clipped step sees one
+# row:       the measured gradient as one row
+# column:    the measured gradient as one column
 # next:      next state in reverse registration order
 pub rec State {
     param:     *Parameter;
@@ -162,6 +186,9 @@ pub rec State {
     proposed:  [MAX_SLOTS]*Tensor;
     work:      *Tensor;
     gradient:  *Tensor;
+    measured:  *Tensor;
+    row:       *Tensor;
+    column:    *Tensor;
     next:      *State;
 }
 
@@ -239,6 +266,17 @@ fun sound(method: Method) u1 {
     ret a.beta1 >= 0.0 && a.beta1 < 1.0 && a.beta2 >= 0.0 && a.beta2 < 1.0 && a.epsilon > 0.0 && a.decay >= 0.0;
 }
 
+fun bounded(clip: Clip) u1 {
+    if (sel clip.norm) { ret clip.norm > 0.0 && finite(clip.norm); }
+    ret 1;
+}
+
+# precision that holds a sum over many elements, which a 16-bit representation overflows
+fun wide(dtype: B.DType) B.DType {
+    if (sel dtype.half || sel dtype.bfloat) { ret B.DType.single{}; }
+    ret dtype;
+}
+
 fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
     var flat: usize   = like.count;
     val part: *Tensor = T.slice(t, scratch, 0, 0, flat);
@@ -277,7 +315,14 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     o.flag   = T.zeros(?o.memory, nil, 0, 0);
     o.zero   = T.zeros(?o.memory, nil, 0, 0);
     o.offset = T.zeros(?o.memory, nil, 0, 0);
-    if (o.offset == nil) {
+
+    # the norm is the single element of a product, which needs two axes
+    var unit: [2]usize = [2]usize{1, 1};
+    val sums: B.DType  = wide(o.memory.dtype);
+    o.norm  = T.zeros_as(?o.memory, ?unit[0], 2, 0, sums);
+    o.limit = T.zeros_as(?o.memory, nil, 0, 0, sums);
+    o.scale = T.zeros_as(?o.memory, nil, 0, 0, sums);
+    if (o.scale == nil) {
         dnit(o);
         ret 0;
     }
@@ -364,10 +409,16 @@ fun copy(y: *Tensor, a: *Tensor, alpha: f64, beta: f64) u1 {
     ret run(B.Operation.copy{}, y, a, nil, alpha, beta);
 }
 
-# gradient with any L2 penalty, in scratch when a penalty applies
-fun penalized(s: *State, g: *Tensor, value: *Tensor, decay: f64) *Tensor {
-    if (decay == 0.0)                                                           { ret g; }
-    if (!copy(s.gradient, g, 1.0, 0.0) || !copy(s.gradient, value, decay, 1.0)) { ret nil; }
+# gradient the rule consumes: clipped first, then with any L2 penalty. in scratch unless it is g itself
+fun effective(o: *Optimizer, s: *State, g: *Tensor, value: *Tensor, decay: f64) *Tensor {
+    val clipped: u1 = sel o.clip.norm;
+    if (!clipped && decay == 0.0) { ret g; }
+
+    if (clipped) {
+        if (!run(B.Operation.mul{}, s.gradient, g, o.scale, 1.0, 0.0)) { ret nil; }
+    }
+    or (!copy(s.gradient, g, 1.0, 0.0))                       { ret nil; }
+    if (decay != 0.0 && !copy(s.gradient, value, decay, 1.0)) { ret nil; }
     ret s.gradient;
 }
 
@@ -380,7 +431,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
 
     if (sel method.sgd) {
         val c: Sgd     = method.sgd;
-        val d: *Tensor = penalized(s, g, value, c.decay);
+        val d: *Tensor = effective(o, s, g, value, c.decay);
         if (d == nil)          { ret 0; }
         if (c.momentum == 0.0) { ret copy(value, d, -lr, 1.0); }
 
@@ -399,7 +450,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
 
     if (sel method.rmsprop) {
         val c:      RmsProp = method.rmsprop;
-        val d:      *Tensor = penalized(s, g, value, c.decay);
+        val d:      *Tensor = effective(o, s, g, value, c.decay);
         val square: *Tensor = slots[0][0];
         if (d == nil || !run(B.Operation.mul{}, square, d, d, 1.0 - c.alpha, c.alpha)) { ret 0; }
 
@@ -421,11 +472,13 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
         decoupled = 1;
     }
 
-    var d: *Tensor = g;
+    # decoupled decay shrinks the value and stays out of the gradient
+    var penalty: f64 = c.decay;
     if (decoupled) {
+        penalty = 0.0;
         if (c.decay != 0.0 && !copy(value, value, 1.0 - lr * c.decay, 0.0)) { ret 0; }
     }
-    or            { d = penalized(s, g, value, c.decay); }
+    val d: *Tensor = effective(o, s, g, value, penalty);
     if (d == nil) { ret 0; }
 
     val first:  *Tensor = slots[0][0];
@@ -457,6 +510,42 @@ fun check(o: *Optimizer, x: *Tensor) u1 {
     ret run(B.Operation.mul{}, x, x, o.zero, 1.0, 0.0) && K.reduce(B.Operation.sum{}, o.flag, x, 1.0, 1.0);
 }
 
+# g as one row and one column, whose product sums its squares. gradient storage persists, so the views build once
+fun span(o: *Optimizer, s: *State, g: *Tensor) u1 {
+    if (s.measured == g) { ret 1; }
+
+    var row:    [2]usize = [2]usize{1, g.count};
+    var column: [2]usize = [2]usize{g.count, 1};
+    val local:  *Tensor  = T.bind(?o.memory, g);
+    s.row    = T.reshape(?o.memory, local, ?row[0], 2);
+    s.column = T.reshape(?o.memory, local, ?column[0], 2);
+    if (s.row == nil || s.column == nil) { ret 0; }
+
+    s.measured = g;
+    ret 1;
+}
+
+# leave limit / max(norm, limit) in scale for the norm over this step's gradients, and fold the norm into the flag
+fun measure(o: *Optimizer) u1 {
+    if (!sel o.clip.norm)                                      { ret 1; }
+    if (!K.fill(o.norm, 0.0) || !K.fill(o.limit, o.clip.norm)) { ret 0; }
+
+    var s: *State = o.first;
+    for (s != nil) {
+        val g: *Tensor = T.gradient(s.param.value);
+        if (g != nil && (!span(o, s, g) || !K.contract(o.norm, s.row, s.column, 1.0, 1.0))) { ret 0; }
+        s = s.next;
+    }
+
+    # max(norm, limit) is limit + relu(norm - limit). relu can hide a non-finite norm, so the flag takes the norm itself
+    ret run(B.Operation.sqrt{}, o.norm, o.norm, nil, 1.0, 0.0) &&
+        run(B.Operation.mul{}, o.flag, o.norm, o.zero, 1.0, 1.0) &&
+        run(B.Operation.sub{}, o.scale, o.norm, o.limit, 1.0, 0.0) &&
+        run(B.Operation.relu{}, o.scale, o.scale, nil, 1.0, 0.0) &&
+        run(B.Operation.add{}, o.scale, o.scale, o.limit, 1.0, 0.0) &&
+        run(B.Operation.div{}, o.scale, o.limit, o.scale, 1.0, 0.0);
+}
+
 fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
     val n: usize = slots(o.method);
     if (!copy(s.candidate, s.param.value, 1.0, 0.0)) { ret 0; }
@@ -477,15 +566,18 @@ fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
 }
 
 # apply updates to parameters that received gradients, or change nothing
+#
+# with a clip the gradients are measured and scaled on the device as the rule reads them, as PyTorch's
+# clip_grad_norm_ before a step would, and a non-finite norm rejects the step. the stored gradients are not modified
 # ---
 # o:   initialized optimizer
-# ret: one on success, zero without changes on invalid configuration or non-finite proposals
+# ret: one on success, zero without changes on invalid configuration, a non-finite gradient norm or non-finite proposals
 pub fun step(o: *Optimizer) u1 {
-    if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate)) { ret 0; }
+    if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate) || !bounded(o.clip)) { ret 0; }
 
     # every proposal is computed and checked on the device before anything changes
     val lr: f64 = rate(o);
-    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0)) { ret 0; }
+    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0) || !measure(o)) { ret 0; }
 
     var s: *State = o.first;
     for (s != nil) {
@@ -677,6 +769,7 @@ test step_keeps_its_arena {
     var o:    Optimizer;
     if (p == nil || !init(?o, ?m, adam(), 0.1)) { ret 2; }
     fin { dnit(?o); }
+    o.clip = Clip.norm{1.0};
 
     # optimizer memory is never reset, so a step that reserved from it would grow without bound
     var chunk: ptr   = nil;
@@ -693,4 +786,180 @@ test step_keeps_its_arena {
         or (o.memory.pool.chunk != chunk || o.memory.pool.off != used) { ret 4; }
         pass = pass + 1;
     }
+}
+
+# a scalar, a matrix and a scalar that never receives a gradient, under one optimizer. keep its address stable
+#[testing]
+rec Trio {
+    model: Model;
+    opt:   Optimizer;
+    a:     *Parameter;
+    w:     *Parameter;
+    idle:  *Parameter;
+}
+
+#[testing]
+fun trio(f: *Trio, method: Method, rate: f64, clip: Clip) u1 {
+    if (!nn.init(?f.model, 1)) { ret 0; }
+
+    var dims: [2]usize = [2]usize{2, 2};
+    f.a    = nn.parameter(?f.model, "a", nil, 0);
+    f.w    = nn.parameter(?f.model, "w", ?dims[0], 2);
+    f.idle = nn.parameter(?f.model, "idle", nil, 0);
+    if (f.idle == nil || !init(?f.opt, ?f.model, method, rate)) {
+        nn.dnit(?f.model);
+        ret 0;
+    }
+    f.opt.clip = clip;
+    ret 1;
+}
+
+#[testing]
+fun release(f: *Trio) {
+    dnit(?f.opt);
+    nn.dnit(?f.model);
+}
+
+# whether every element of x is within tolerance of v
+#[testing]
+fun all(x: *Tensor, v: f64, tolerance: f64) u1 {
+    var i: usize = 0;
+    for (i < x.count) {
+        if (!(F.abs_f64(T.get(x, i) - v) <= tolerance)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test clip_scales_over_limit {
+    # gradients 3 and four of 2 have norm 5, so a limit of 2.5 halves each
+    var f: Trio;
+    if (!trio(?f, sgd(), 1.0, Clip.norm{2.5})) { ret 1; }
+    fin { release(?f); }
+
+    if (!seed(f.a, 3.0) || !seed(f.w, 2.0) || !step(?f.opt))       { ret 2; }
+    if (T.get(f.a.value, 0) != -1.5 || !all(f.w.value, -1.0, 0.0)) { ret 3; }
+
+    # the stored gradients keep the values backward wrote
+    if (T.get(T.gradient(f.a.value), 0) != 3.0 || !all(T.gradient(f.w.value), 2.0, 0.0)) { ret 4; }
+}
+
+test clip_leaves_under_limit {
+    # at or below the limit the factor is exactly one
+    var limits: [2]f64 = [2]f64{5.0, 40.0};
+    var i:      usize  = 0;
+    for (i < 2) {
+        var f: Trio;
+        if (!trio(?f, sgd(), 1.0, Clip.norm{limits[i]})) { ret 1; }
+        fin { release(?f); }
+
+        if (!seed(f.a, 3.0) || !seed(f.w, 2.0) || !step(?f.opt))       { ret 2; }
+        if (T.get(f.a.value, 0) != -3.0 || !all(f.w.value, -2.0, 0.0)) { ret 3 + i::i32; }
+        i = i + 1;
+    }
+}
+
+test clip_skips_absent_gradients {
+    var f: Trio;
+    if (!trio(?f, sgd(), 1.0, Clip.norm{3.0})) { ret 1; }
+    fin { release(?f); }
+    T.write(f.idle.value, 0, 7.0);
+
+    # the first pass reaches a and w, and the idle parameter neither moves nor counts
+    val version: u64 = f.idle.value.store.version;
+    if (!seed(f.a, 3.0) || !seed(f.w, 2.0) || !step(?f.opt))                    { ret 2; }
+    if (T.get(f.idle.value, 0) != 7.0 || f.idle.value.store.version != version) { ret 3; }
+    if (F.abs_f64(T.get(f.a.value, 0) + 1.8) > TOLERANCE)                       { ret 4; }
+
+    # the second reaches only a, whose norm of 3 is within the limit once w's stale gradient is left out
+    zero_grad(?f.model);
+    if (!seed(f.a, 3.0) || !step(?f.opt))                 { ret 5; }
+    if (F.abs_f64(T.get(f.a.value, 0) + 4.8) > TOLERANCE) { ret 6; }
+    if (!all(f.w.value, -1.2, TOLERANCE))                 { ret 7; }
+}
+
+test clip_matches_reference {
+    # values start at 1 with gradients 3 and four of 2 clipped to half, then take the L2 penalty at rate 0.5
+    var f: Trio;
+    if (!trio(?f, Method.sgd{Sgd{decay: 0.1}}, 0.5, Clip.norm{2.5})) { ret 1; }
+    fin { release(?f); }
+    T.write(f.a.value, 0, 1.0);
+    if (!K.fill(f.w.value, 1.0))                                                              { ret 2; }
+    if (!seed(f.a, 3.0) || !seed(f.w, 2.0) || !step(?f.opt))                                  { ret 3; }
+    if (F.abs_f64(T.get(f.a.value, 0) - 0.2) > TOLERANCE || !all(f.w.value, 0.45, TOLERANCE)) { ret 4; }
+
+    # three Adam steps at rate 0.1 with a limit of 1: norms 5, 0.5 and sqrt(45), so the first and last are clipped.
+    # references computed in float64 from the update rule
+    var ga: [3]f64 = [3]f64{3.0, 0.3, -6.0};
+    var gw: [3]f64 = [3]f64{2.0, 0.2, 1.5};
+    var g:  Trio;
+    if (!trio(?g, adam(), 0.1, Clip.norm{1.0})) { ret 5; }
+    fin { release(?g); }
+
+    var k: usize = 0;
+    for (k < 3) {
+        zero_grad(?g.model);
+        if (!seed(g.a, ga[k]) || !seed(g.w, gw[k]) || !step(?g.opt)) { ret 6; }
+        k = k + 1;
+    }
+    if (F.abs_f64(T.get(g.a.value, 0) + 0.18530605203376863) > TOLERANCE) { ret 7; }
+    if (!all(g.w.value, -0.28624595319146123, TOLERANCE))                 { ret 8; }
+}
+
+test clip_rejects_nonfinite {
+    var f: Trio;
+    if (!trio(?f, adam(), 0.1, Clip.norm{1.0})) { ret 1; }
+    fin { release(?f); }
+
+    # one non-finite gradient rejects the step for every parameter and slot
+    val version: u64 = f.w.value.store.version;
+    if (!seed(f.a, QUIET_NAN) || !seed(f.w, 2.0) || step(?f.opt))                    { ret 2; }
+    if (T.get(f.a.value, 0) != 0.0 || !all(f.w.value, 0.0, 0.0) || f.opt.steps != 0) { ret 3; }
+    if (f.w.value.store.version != version)                                          { ret 4; }
+
+    var s: *State = f.opt.first;
+    for (s != nil) {
+        if (s.steps != 0 || !all(s.slots[0], 0.0, 0.0) || !all(s.slots[1], 0.0, 0.0)) { ret 5; }
+        s = s.next;
+    }
+
+    zero_grad(?f.model);
+    if (!seed(f.a, 3.0) || !seed(f.w, 2.0) || !step(?f.opt))                                  { ret 6; }
+    if (F.abs_f64(T.get(f.a.value, 0) + 0.1) > TOLERANCE || !all(f.w.value, -0.1, TOLERANCE)) { ret 7; }
+
+    # finite gradients whose squares overflow give an infinite norm, which would otherwise scale every gradient to zero
+    var g: Trio;
+    if (!trio(?g, sgd(), 0.1, Clip.norm{1.0})) { ret 8; }
+    fin { release(?g); }
+    T.write(g.a.value, 0, 1.0);
+    if (!seed(g.a, HUGE) || step(?g.opt) || T.get(g.a.value, 0) != 1.0 || g.opt.steps != 0) { ret 9; }
+}
+
+test clip_rejects_unsound_limit {
+    var limits: [4]f64 = [4]f64{0.0, -1.0, QUIET_NAN, HUGE * HUGE};
+    var i:      usize  = 0;
+    for (i < 4) {
+        var f: Trio;
+        if (!trio(?f, sgd(), 1.0, Clip.norm{limits[i]})) { ret 1; }
+        fin { release(?f); }
+
+        if (!seed(f.a, 3.0) || step(?f.opt) || T.get(f.a.value, 0) != 0.0) { ret 2 + i::i32; }
+        i = i + 1;
+    }
+}
+
+test clip_measures_narrow_precision {
+    # four gradients of 300 have a squared norm of 360000, past what binary16 holds
+    var m: Model;
+    if (!nn.init(?m, 1) || !nn.place(?m, ?cpu.HOST, B.DType.half{})) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    var dims: [2]usize   = [2]usize{2, 2};
+    val w:    *Parameter = nn.parameter(?m, "w", ?dims[0], 2);
+    var o:    Optimizer;
+    if (w == nil || !init(?o, ?m, sgd(), 1.0)) { ret 2; }
+    fin { dnit(?o); }
+    o.clip = Clip.norm{1.5};
+
+    if (!seed(w, 300.0) || !step(?o) || !all(w.value, -0.75, 0.0)) { ret 3; }
 }
