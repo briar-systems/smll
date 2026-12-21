@@ -1,0 +1,348 @@
+# train a character-level transformer on Tiny Shakespeare and sample from it, on the host or a Vulkan device
+
+use S: math.scalar;
+use posix_threads.backend;
+use smll.autograd;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.nn;
+use smll.ops;
+use smll.optim;
+use T:      smll.tensor;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std.chrono.duration;
+use std.chrono.time;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.print;
+use std.rand;
+use std.runtime;
+use std.types.error.err;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str_equals;
+use vk.lib.vk;
+
+val TEXT:         *u8   = "demo/shakespeare/data/input.txt";
+val SEED:         u64   = 1337;
+val BYTES:        usize = 256;
+val CONTEXT:      usize = 64;
+val WIDTH:        usize = 128;
+val HEADS:        usize = 4;
+val LAYERS:       usize = 3;
+val HIDDEN:       usize = 512;
+val BATCH:        usize = 32;
+val STEPS:        usize = 1500;
+val WARMUP:       u64   = 100;
+val RATE:         f64   = 0.001;
+val DECAY:        f64   = 0.01;
+val EPSILON:      f64   = 0.00001;
+val REPORT:       usize = 100;
+val TARGET:       f64   = 2.0;
+val SAMPLE:       usize = 500;
+val TEMPERATURE:  f64   = 0.8;
+val RANDOM_SHIFT: u64   = 11;
+val UNIT_SCALE:   f64   = 9007199254740992.0;
+val FORMAT_BYTES: usize = 32;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+# the corpus as character ids
+# ---
+# ids:     one id per byte of the text
+# count:   number of ids
+# symbols: distinct bytes in the text
+# encode:  id of each byte
+# decode:  byte of each id
+rec Corpus {
+    ids:     *usize;
+    count:   usize;
+    symbols: usize;
+    encode:  [BYTES]usize;
+    decode:  [BYTES]u8;
+}
+
+# decoder-only transformer over characters
+# ---
+# model:     parameters on the device
+# tokens:    character embeddings
+# positions: learned position embeddings
+# blocks:    causal pre-norm blocks
+# norm:      final normalization
+# head:      projection to character scores
+# opt:       optimizer state
+# tape:      graph of one step
+# rng:       batch and sampling stream
+rec Net {
+    model:     nn.Model;
+    tokens:    *nn.Embedding;
+    positions: *nn.Embedding;
+    blocks:    [LAYERS]*nn.Encoder;
+    norm:      *nn.LayerNorm;
+    head:      *nn.Linear;
+    opt:       optim.Optimizer;
+    tape:      T.Tape;
+    rng:       rand.Rng;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("shakespeare: {} failed", what);
+    ret 0;
+}
+
+fun load(c: *Corpus, a: *A.Allocator, path: Path) u1 {
+    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(a, path);
+    if (sel file.err) {
+        print.eprintlnf("cannot read {}: run demo/shakespeare/fetch.sh first", path);
+        ret 0;
+    }
+
+    var seen: [BYTES]u1;
+    var i:    usize = 0;
+    for (i < file.ok.len) {
+        seen[file.ok.data[i]] = 1;
+        i                     = i + 1;
+    }
+
+    # ids follow byte order, so the vocabulary is stable across runs
+    i = 0;
+    for (i < BYTES) {
+        if (seen[i]) {
+            c.encode[i]         = c.symbols;
+            c.decode[c.symbols] = i::u8;
+            c.symbols           = c.symbols + 1;
+        }
+        i = i + 1;
+    }
+
+    val ids: res[*usize, A.Error] = A.allocate[usize](a, file.ok.len);
+    if (sel ids.err) { ret 0; }
+    c.ids   = ids.ok;
+    c.count = file.ok.len;
+
+    i = 0;
+    for (i < c.count) {
+        c.ids[i] = c.encode[file.ok.data[i]];
+        i        = i + 1;
+    }
+    ret c.count > CONTEXT + 1;
+}
+
+# character scores shaped [batch * time, symbols] for ids in row-major [batch, time] order
+fun forward(n: *Net, ids: *usize, batch: usize, time: usize) *T.Tensor {
+    val t:      *T.Tape = ?n.tape;
+    var places: [CONTEXT]usize;
+    var i:      usize   = 0;
+    for (i < time) {
+        places[i] = i;
+        i         = i + 1;
+    }
+
+    var shape: [3]usize  = [3]usize{batch, time, WIDTH};
+    val words: *T.Tensor = T.reshape(t, nn.lookup(t, n.tokens, T.indices(t, ids, batch * time)), ?shape[0], 3);
+    var x:     *T.Tensor = ops.add(t, words, nn.lookup(t, n.positions, T.indices(t, ?places[0], time)));
+
+    i = 0;
+    for (i < LAYERS) {
+        x = nn.encode(t, n.blocks[i], x, 1);
+        i = i + 1;
+    }
+
+    val scores: *T.Tensor = nn.forward(t, n.head, nn.standardize(t, n.norm, x));
+    if (scores == nil) { ret nil; }
+
+    var flat: [2]usize = [2]usize{batch * time, scores.dims[2]};
+    ret T.reshape(t, scores, ?flat[0], 2);
+}
+
+fun uniform(r: *rand.Rng) f64 {
+    ret (rand.next(r) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
+}
+
+# one step on random windows of the corpus, returning the loss when asked to read it
+fun step(n: *Net, c: *Corpus, read: u1) f64 {
+    val t: *T.Tape = ?n.tape;
+    T.reset(t);
+    optim.zero_grad(?n.model);
+
+    var inputs:  [BATCH * CONTEXT]usize;
+    var targets: [BATCH * CONTEXT]usize;
+    var b:       usize = 0;
+    for (b < BATCH) {
+        val start: usize = rand.range_u64(?n.rng, 0, (c.count - CONTEXT - 1)::u64)::usize;
+        var i:     usize = 0;
+        for (i < CONTEXT) {
+            inputs[b * CONTEXT + i]  = c.ids[start + i];
+            targets[b * CONTEXT + i] = c.ids[start + i + 1];
+            i                        = i + 1;
+        }
+        b = b + 1;
+    }
+
+    val loss: *T.Tensor = nn.cross_entropy(t, forward(n, ?inputs[0], BATCH, CONTEXT), ?targets[0], BATCH * CONTEXT);
+    if (loss == nil || !autograd.backward(t, loss) || !optim.step(?n.opt)) { ret -1.0; }
+    if (!read)                                                             { ret 0.0; }
+    ret T.get(loss, 0);
+}
+
+# continue a prompt one character at a time, sampling from the tempered distribution
+fun sample(n: *Net, c: *Corpus, a: *A.Allocator) u1 {
+    val t: *T.Tape = ?n.tape;
+    n.tape.training = 0;
+
+    val text: res[*u8, A.Error] = A.zallocate[u8](a, SAMPLE + 1);
+    if (sel text.err) { ret 0; }
+    fin { A.deallocate[u8](a, text.ok, SAMPLE + 1); }
+
+    var window: [CONTEXT]usize;
+    var scores: [BYTES]f64;
+    var length: usize = 1;
+    window[0] = c.encode['\n'];
+
+    var k: usize = 0;
+    for (k < SAMPLE) {
+        T.reset(t);
+        val all: *T.Tensor = forward(n, ?window[0], 1, length);
+        if (all == nil) { ret 0; }
+
+        val last: *T.Tensor = T.slice(t, all, 0, length - 1, 1);
+        if (last == nil || !T.download(last, ?scores[0], c.symbols)) { ret 0; }
+
+        var best: f64   = scores[0];
+        var i:    usize = 1;
+        for (i < c.symbols) {
+            if (scores[i] > best) { best = scores[i]; }
+            i = i + 1;
+        }
+
+        var total: f64 = 0.0;
+        i = 0;
+        for (i < c.symbols) {
+            scores[i] = S.exp_f64((scores[i] - best) / TEMPERATURE);
+            total     = total + scores[i];
+            i         = i + 1;
+        }
+
+        var draw: f64   = uniform(?n.rng) * total;
+        var pick: usize = 0;
+        for (pick + 1 < c.symbols && draw >= scores[pick]) {
+            draw = draw - scores[pick];
+            pick = pick + 1;
+        }
+        text.ok[k] = c.decode[pick];
+
+        # slide the window once it is full
+        if (length == CONTEXT) {
+            i = 0;
+            for (i + 1 < CONTEXT) {
+                window[i] = window[i + 1];
+                i         = i + 1;
+            }
+            length = length - 1;
+        }
+        window[length] = pick;
+        length         = length + 1;
+        k              = k + 1;
+    }
+
+    print.println("--- sample ---");
+    print.println(text.ok);
+    ret 1;
+}
+
+fun run(n: *Net, d: *B.Device, c: *Corpus, a: *A.Allocator) u1 {
+    if (!nn.init(?n.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?n.model); }
+    if (!nn.place(?n.model, d, B.DType.single{})) { ret fail("placement"); }
+
+    n.tokens    = nn.embedding(?n.model, "tokens", c.symbols, WIDTH);
+    n.positions = nn.embedding(?n.model, "positions", CONTEXT, WIDTH);
+    var names: [LAYERS]*u8 = [LAYERS]*u8{"block0", "block1", "block2"};
+    var i:     usize       = 0;
+    for (i < LAYERS) {
+        n.blocks[i] = nn.encoder(?n.model, names[i], WIDTH, HEADS, HIDDEN, EPSILON);
+        i           = i + 1;
+    }
+    n.norm = nn.layernorm(?n.model, "norm", WIDTH, EPSILON);
+    n.head = nn.linear(?n.model, "head", WIDTH, c.symbols);
+    if (n.head == nil || !sel n.model.memory.failure.ok) { ret fail("layers"); }
+
+    if (!optim.init(?n.opt, ?n.model, optim.adamw(DECAY), RATE)) { ret fail("optimizer"); }
+    fin { optim.dnit(?n.opt); }
+    n.opt.warmup   = WARMUP;
+    n.opt.schedule = optim.Schedule.cosine{optim.Cosine{period: STEPS::u64 - WARMUP, floor: 0.1}};
+
+    if (!T.init(?n.tape, 1)) { ret fail("tape"); }
+    fin { T.dnit(?n.tape); }
+    n.tape.dtype = B.DType.single{};
+    if (!T.place(?n.tape, d)) { ret fail("tape placement"); }
+    n.rng = rand.seed(SEED, SEED + 1, SEED + 2, SEED + 3);
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+
+    var last: f64   = 0.0;
+    var s:    usize = 0;
+    for (s < STEPS) {
+        val read: u1  = (s + 1) % REPORT == 0;
+        val loss: f64 = step(n, c, read);
+        if (loss < 0.0) { ret fail("training step"); }
+        if (read) {
+            val took: time.Elapsed = time.elapsed(clock.ok);
+            if (sel took.err) { ret 0; }
+
+            var text: [FORMAT_BYTES]u8;
+            print.printlnf("step {}   loss {}   {}", s + 1, loss, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+            last = loss;
+        }
+        s = s + 1;
+    }
+    if (!(last < TARGET)) { ret fail("loss target"); }
+    ret sample(n, c, a);
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    # usage: shakespeare [host|vulkan] [text file]
+    var path: Path = TEXT;
+    if (argc > 2) { path = argv[2]; }
+
+    var c: Corpus;
+    if (!load(?c, ?a, path)) { ret 2; }
+    print.printlnf("{} characters, {} distinct", c.count, c.symbols);
+
+    var n: Net;
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    val gpu:    u1                     = argc > 1 && str_equals(argv[1], "vulkan");
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 4; }
+    fin { B.close(?device); }
+
+    if (gpu) { print.println("training on the first Vulkan device"); }
+    or       { print.printlnf("training on {} host threads", cpu.threads(?device)); }
+
+    if (!run(?n, ?device, ?c, ?a)) { ret 5; }
+    ret 0;
+}
