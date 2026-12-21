@@ -1,0 +1,173 @@
+# persistent worker threads that share one job at a time with the thread that submits it
+
+use A: std.allocator;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.condition.Condition;
+use std.sync.mutex;
+use std.sync.mutex.Mutex;
+use std.sync.thread;
+use std.types.result.res;
+use std.types.size.usize;
+
+# polls of a shared word before a waiting thread sleeps, so back-to-back jobs skip the wake-up
+val SPIN: usize = 4096;
+
+# parts of one job, claimed in any order by any thread, so each part must write disjoint memory
+# ---
+# context: borrowed state for run
+# run:     evaluates one part by zero-based index
+# parts:   number of parts
+# next:    next unclaimed part
+pub rec Job {
+    context: ptr;
+    run:     fun(ptr, usize);
+    parts:   usize;
+    next:    i64;
+}
+
+# workers and the state they wait on. keep its address stable from start to stop
+# ---
+# alloc:      allocator holding threads
+# threads:    one handle per worker
+# workers:    spawned threads, excluding the submitting thread
+# lock:       guards sleeping on wake and done
+# wake:       workers sleep here between jobs
+# done:       the submitter sleeps here until the job finishes
+# generation: number of jobs published, read by workers to notice a new one
+# pending:    workers yet to finish the current job
+# stopping:   nonzero once stop asks the workers to exit
+# job:        current job, valid while pending is nonzero
+pub rec Pool {
+    alloc:      A.Allocator;
+    threads:    *thread.Thread;
+    workers:    usize;
+    lock:       Mutex;
+    wake:       Condition;
+    done:       Condition;
+    generation: i64;
+    pending:    i64;
+    stopping:   i64;
+    job:        *Job;
+}
+
+# spawn the workers of an uninitialized pool
+# ---
+# p:       destination with a stable address
+# a:       allocator for the thread handles, copied into the pool
+# workers: threads to spawn beside the submitting thread, zero for none
+# ret:     one on success, zero with nothing left running on failure
+pub fun start(p: *Pool, a: *A.Allocator, workers: usize) u1 {
+    @p = Pool{alloc: @a, lock: mutex.make(), wake: condition.make(), done: condition.make()};
+    if (workers == 0) { ret 1; }
+
+    val r: res[*thread.Thread, A.Error] = A.zallocate[thread.Thread](?p.alloc, workers);
+    if (sel r.err) { ret 0; }
+    p.threads = r.ok;
+
+    for (p.workers < workers) {
+        val spawned: thread.Operation = thread.spawn_with(serve, p::*u8, ?p.threads[p.workers]);
+        if (sel spawned.err) {
+            stop(p);
+            ret 0;
+        }
+        p.workers = p.workers + 1;
+    }
+    ret 1;
+}
+
+# join every worker and release the handles
+# ---
+# p: started pool with no job running
+pub fun stop(p: *Pool) {
+    mutex.lock(?p.lock);
+    atomic.store(?p.stopping, 1);
+    condition.broadcast(?p.wake);
+    mutex.unlock(?p.lock);
+
+    var i: usize = 0;
+    for (i < p.workers) {
+        thread.join(?p.threads[i]);
+        i = i + 1;
+    }
+    if (p.threads != nil) { A.deallocate[thread.Thread](?p.alloc, p.threads, p.workers); }
+    p.threads = nil;
+    p.workers = 0;
+}
+
+# threads that take part in a job, counting the submitter
+# ---
+# p:   started pool
+# ret: workers plus one
+pub fun size(p: *Pool) usize {
+    ret p.workers + 1;
+}
+
+# run every part of a job across the workers and the calling thread, returning once all finish
+# ---
+# p:   started pool, used by one submitter at a time
+# job: parts to run with next at zero
+pub fun execute(p: *Pool, job: *Job) {
+    if (p.workers == 0 || job.parts < 2) {
+        perform(job);
+        ret;
+    }
+
+    mutex.lock(?p.lock);
+    p.job = job;
+    atomic.store(?p.pending, p.workers::i64);
+    atomic.store(?p.generation, atomic.load(?p.generation) + 1);
+    condition.broadcast(?p.wake);
+    mutex.unlock(?p.lock);
+
+    perform(job);
+
+    var spins: usize = 0;
+    for (spins < SPIN && atomic.load(?p.pending) != 0) {
+        atomic.spin_hint();
+        spins = spins + 1;
+    }
+    mutex.lock(?p.lock);
+    for (atomic.load(?p.pending) != 0) { condition.wait(?p.done, ?p.lock); }
+    mutex.unlock(?p.lock);
+}
+
+fun perform(job: *Job) {
+    for {
+        val part: i64 = atomic.fetch_add(?job.next, 1);
+        if (part >= job.parts::i64) { brk; }
+        job.run(job.context, part::usize);
+    }
+}
+
+# wait for a generation after seen, or for stop
+fun await(p: *Pool, seen: i64) i64 {
+    var spins: usize = 0;
+    for (spins < SPIN && atomic.load(?p.generation) == seen && atomic.load(?p.stopping) == 0) {
+        atomic.spin_hint();
+        spins = spins + 1;
+    }
+    if (spins < SPIN) { ret atomic.load(?p.generation); }
+
+    mutex.lock(?p.lock);
+    for (atomic.load(?p.generation) == seen && atomic.load(?p.stopping) == 0) { condition.wait(?p.wake, ?p.lock); }
+    val generation: i64 = atomic.load(?p.generation);
+    mutex.unlock(?p.lock);
+    ret generation;
+}
+
+fun serve(arg: *u8) {
+    val p:    *Pool = arg::*Pool;
+    var seen: i64   = 0;
+    for {
+        seen = await(p, seen);
+        if (atomic.load(?p.stopping) != 0) { ret; }
+
+        perform(p.job);
+        if (atomic.fetch_sub(?p.pending, 1) == 1) {
+            mutex.lock(?p.lock);
+            condition.signal(?p.done);
+            mutex.unlock(?p.lock);
+        }
+    }
+}

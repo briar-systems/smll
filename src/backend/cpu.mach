@@ -1,10 +1,18 @@
 # reference host device. every operation runs over strided rank-four spaces, with four-by-eight SIMD tiles for contiguous binary32 products
+#
+# HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
+# splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
+# host callbacks of unary and binary commands may then run on several threads at once
 
 use S: math.scalar;
 use B: smll.backend;
+use smll.backend.cpu.pool;
 use A: std.allocator;
+use std.allocator.page;
 use F: std.math.float;
 use std.memory;
+use std.system.os;
+use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 
@@ -13,6 +21,31 @@ val ROWS:  usize = 4;
 val COLS:  usize = 2 * LANES;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+# least work, in element operations, worth one part of a split command
+val GRAIN: usize = 32768;
+
+# options for CPU devices opened through a driver
+# ---
+# threads: threads sharing each large command, counting the caller, zero for the hardware concurrency
+pub rec Config {
+    threads: usize;
+}
+
+val DEFAULTS: Config = Config{};
+
+# a command split into parts along one output axis, at boundaries on multiples of unit
+# ---
+# c:     validated command
+# axis:  output axis divided between parts
+# unit:  alignment of part boundaries along axis
+# parts: number of parts
+rec Split {
+    c:     *B.Command;
+    axis:  usize;
+    unit:  usize;
+    parts: usize;
+}
 
 fun read(v: *B.View, index: usize) f64 {
     ret B.load(v.buffer.dtype, v.buffer.mapped, index);
@@ -89,14 +122,14 @@ fun element(c: *B.Command, a: usize, b: usize) f64 {
     ret pointwise(c, a, b);
 }
 
-# rows of the segment plan, then starts, then source rows
-fun scatter(c: *B.Command) u1 {
+# rows of the segment plan, then starts, then source rows. segments first to last write distinct rows
+fun scatter(c: *B.Command, first_segment: usize, last_segment: usize) {
     val segments: usize = c.dims[2];
     val starts:   usize = c.b.offset + segments;
     val order:    usize = starts + segments + 1;
 
-    var s: usize = 0;
-    for (s < segments) {
+    var s: usize = first_segment;
+    for (s < last_segment) {
         val row:   usize = index(?c.b, c.b.offset + s);
         val first: usize = index(?c.b, starts + s);
         val last:  usize = index(?c.b, starts + s + 1);
@@ -115,6 +148,11 @@ fun scatter(c: *B.Command) u1 {
         }
         s = s + 1;
     }
+}
+
+fun ready(c: *B.Command) u1 {
+    if (sel c.op.unary && c.unary == nil)   { ret 0; }
+    if (sel c.op.binary && c.binary == nil) { ret 0; }
     ret 1;
 }
 
@@ -124,9 +162,17 @@ fun scatter(c: *B.Command) u1 {
 # c:       validated command
 # ret:     one on completion, zero for a missing scalar rule
 pub fun scalar(context: ptr, c: *B.Command) u1 {
-    if (sel c.op.unary && c.unary == nil)   { ret 0; }
-    if (sel c.op.binary && c.binary == nil) { ret 0; }
-    if (sel c.op.scatter)                   { ret scatter(c); }
+    if (!ready(c)) { ret 0; }
+
+    evaluate(c);
+    ret 1;
+}
+
+fun evaluate(c: *B.Command) {
+    if (sel c.op.scatter) {
+        scatter(c, 0, c.dims[2]);
+        ret;
+    }
 
     var i0: usize = 0;
     for (i0 < c.dims[0]) {
@@ -149,7 +195,6 @@ pub fun scalar(context: ptr, c: *B.Command) u1 {
         }
         i0 = i0 + 1;
     }
-    ret 1;
 }
 
 # one batch of a binary32 product with contiguous right and output rows
@@ -318,22 +363,102 @@ fun zero(c: *B.Command) {
     }
 }
 
-# choose a kernel from the physical layout and the storage precision
-# ---
-# context: unused
-# c:       validated command
-# ret:     one on completion
-pub fun run(context: ptr, c: *B.Command) u1 {
-    if (tileable(c)) {
-        product(c);
-        ret 1;
+fun serial(c: *B.Command) {
+    if (tileable(c)) { product(c); }
+    or (zeroable(c)) { zero(c); }
+    or               { evaluate(c); }
+}
+
+# element operations a command performs, the measure for splitting it
+fun work(c: *B.Command) usize {
+    val op: B.Operation = c.op;
+    if (sel op.scatter)                                 { ret c.inner * c.dims[3]; }
+    if (sel op.product || sel op.sum || sel op.maximum) { ret B.count(c) * c.inner; }
+    ret B.count(c);
+}
+
+# products keep whole register tiles in one part, so every output takes the same kernel as on one thread
+fun unit(tiled: u1, axis: usize) usize {
+    if (tiled && axis == 2) { ret ROWS; }
+    if (tiled && axis == 3) { ret COLS; }
+    ret 1;
+}
+
+fun blocks(c: *B.Command, unit: usize, axis: usize) usize {
+    ret (c.dims[axis] + unit - 1) / unit;
+}
+
+# the outermost axis with a block for every part, else the one with the most blocks
+fun axis(c: *B.Command, tiled: u1, parts: usize) usize {
+    if (sel c.op.scatter) { ret 2; }
+
+    var best: usize = 0;
+    var k:    usize = 0;
+    for (k < B.RANK) {
+        val n: usize = blocks(c, unit(tiled, k), k);
+        if (n >= parts)                             { ret k; }
+        if (n > blocks(c, unit(tiled, best), best)) { best = k; }
+        k = k + 1;
     }
-    if (zeroable(c)) {
-        zero(c);
-        ret 1;
+    ret best;
+}
+
+fun boundary(s: *Split, part: usize) usize {
+    val n:  usize = blocks(s.c, s.unit, s.axis);
+    val at: usize = n * part / s.parts * s.unit;
+    if (at > s.c.dims[s.axis]) { ret s.c.dims[s.axis]; }
+    ret at;
+}
+
+# evaluate the outputs of one part as a narrower command
+fun part(context: ptr, index: usize) {
+    val s:    *Split     = context;
+    val c:    *B.Command = s.c;
+    val k:    usize      = s.axis;
+    val low:  usize      = boundary(s, index);
+    val high: usize      = boundary(s, index + 1);
+    if (sel c.op.scatter) {
+        scatter(c, low, high);
+        ret;
     }
 
-    ret scalar(context, c);
+    var sub: B.Command = @c;
+    sub.dims[k]  = high - low;
+    sub.a.offset = c.a.offset + low * c.a.strides[k];
+    sub.b.offset = c.b.offset + low * c.b.strides[k];
+    sub.y.offset = c.y.offset + low * c.y.strides[k];
+    serial(?sub);
+}
+
+fun split(p: *pool.Pool, c: *B.Command) {
+    var parts: usize = work(c) / GRAIN;
+    if (parts > pool.size(p)) { parts = pool.size(p); }
+    if (parts < 2) {
+        serial(c);
+        ret;
+    }
+
+    val tiled: u1    = tileable(c);
+    var s:     Split = Split{c: c, axis: axis(c, tiled, parts)};
+    s.unit  = unit(tiled, s.axis);
+    s.parts = parts;
+    if (s.parts > blocks(c, s.unit, s.axis)) { s.parts = blocks(c, s.unit, s.axis); }
+
+    var job: pool.Job = pool.Job{context: ?s, run: part, parts: s.parts};
+    pool.execute(p, ?job);
+}
+
+# choose a kernel from the physical layout and the storage precision, splitting large commands over the device's workers
+# ---
+# context: nil to run on the calling thread, or the worker pool of an opened device
+# c:       validated command
+# ret:     one on completion, zero for a missing scalar rule
+pub fun run(context: ptr, c: *B.Command) u1 {
+    if (!ready(c)) { ret 0; }
+
+    if (context == nil) { serial(c); }
+    or                  { split(context, c); }
+    ret 1;
 }
 
 fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
@@ -364,7 +489,13 @@ fun transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, 
     ret 1;
 }
 
-fun close(context: ptr) {}
+fun close(context: ptr) {
+    val p: *pool.Pool = context;
+    pool.stop(p);
+
+    var a: A.Allocator = p.alloc;
+    A.deallocate[pool.Pool](?a, p, 1);
+}
 
 fun enumerate(context: ptr) usize {
     ret 1;
@@ -372,17 +503,246 @@ fun enumerate(context: ptr) usize {
 
 fun open(context: ptr, index: usize, d: *B.Device) u1 {
     if (index != 0) { ret 0; }
-    @d      = HOST;
-    d.close = close;
+
+    val config:  *Config = context;
+    var threads: usize   = config.threads;
+    if (threads == 0) { threads = os.cpu_count()::usize; }
+
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 0; }
+
+    val r: res[*pool.Pool, A.Error] = A.zallocate[pool.Pool](?a, 1);
+    if (sel r.err) { ret 0; }
+    if (!pool.start(r.ok, ?a, threads - 1)) {
+        A.deallocate[pool.Pool](?a, r.ok, 1);
+        ret 0;
+    }
+
+    @d        = HOST;
+    d.context = r.ok;
+    d.close   = close;
     ret 1;
 }
 
-# built-in CPU adapter factory
+# built-in CPU adapter factory using every hardware thread
 # ---
 # ret: a driver exposing the host at index zero
 pub fun driver() B.Driver {
-    ret B.Driver{enumerate: enumerate, open: open};
+    ret configured(?DEFAULTS);
 }
 
-# shared stateless host device for default tapes
+# CPU adapter factory with explicit options. opening fails where the target cannot start threads, unless threads is one
+# ---
+# config: options read during open
+# ret:    a driver exposing the host at index zero
+pub fun configured(config: *Config) B.Driver {
+    ret B.Driver{context: config, enumerate: enumerate, open: open};
+}
+
+# threads a CPU device runs each large command on
+# ---
+# d:   HOST or a device opened through a CPU driver
+# ret: one for HOST, otherwise the configured thread count
+pub fun threads(d: *B.Device) usize {
+    if (d.context == nil) { ret 1; }
+    ret pool.size(d.context);
+}
+
+# shared host device for default tapes, running every command on the calling thread
 pub val HOST: B.Device = B.Device{supports: supports, allocate: allocate, release: release, transfer: transfer, dispatch: run};
+
+#[testing]
+val SPLIT_THREADS: usize = 5;
+#[testing]
+val VALUE_PRIME:   usize = 7919;
+#[testing]
+val VALUE_RANGE:   usize = 1013;
+#[testing]
+val VALUE_SCALE:   f64   = 101.0;
+#[testing]
+val VALUE_SHIFT:   f64   = 5.0;
+
+#[testing]
+fun filled(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
+    var b: B.Buffer = B.Buffer{dtype: dtype, bytes: n * B.size(dtype)};
+    if (!allocate(nil, a, ?b)) { ret b; }
+
+    var i: usize = 0;
+    for (i < n) {
+        B.store(dtype, b.mapped, i, ((i * VALUE_PRIME + salt) % VALUE_RANGE)::f64 / VALUE_SCALE - VALUE_SHIFT);
+        i = i + 1;
+    }
+    ret b;
+}
+
+#[testing]
+fun opened(d: *B.Device) u1 {
+    var config: Config   = Config{threads: SPLIT_THREADS};
+    val driver: B.Driver = configured(?config);
+    ret driver.open(driver.context, 0, d);
+}
+
+# run a command on one thread and split over a device, from equal outputs, and compare the bytes
+#[testing]
+fun agrees(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    if (work(c) < 2 * GRAIN) { ret 0; }
+
+    var first:  B.Buffer = filled(a, dtype, n, 1);
+    var second: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?first);
+        release(nil, ?second);
+    }
+
+    c.y.buffer = ?first;
+    if (!run(nil, c)) { ret 0; }
+    c.y.buffer = ?second;
+    if (!run(d.context, c)) { ret 0; }
+    ret memory.raw_equal(first.mapped, second.mapped, first.bytes);
+}
+
+test split_products_match {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # uneven extents leave partial tiles and tails at part edges
+    val m:       usize    = 67;
+    val k:       usize    = 53;
+    val n:       usize    = 71;
+    val batches: usize    = 3;
+    var left:    B.Buffer = filled(?alloc, B.DType.single{}, batches * m * k, 2);
+    var right:   B.Buffer = filled(?alloc, B.DType.single{}, k * n, 3);
+    fin {
+        release(nil, ?left);
+        release(nil, ?right);
+    }
+
+    var c: B.Command = B.command(B.Operation.product{});
+    c.dims  = [B.RANK]usize{1, batches, m, n};
+    c.inner = k;
+    c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, m * k, k, 0}, step: 1};
+    c.b     = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    var shape: B.Buffer = B.Buffer{dtype: B.DType.single{}};
+    c.y = B.View{buffer: ?shape, strides: [B.RANK]usize{0, m * n, n, 1}};
+    if (!tileable(?c))                                                   { ret 3; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, batches * m * n)) { ret 4; }
+
+    # a single batch splits along rows, a single row along columns
+    c.dims = [B.RANK]usize{1, 1, m, n};
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, m * n)) { ret 5; }
+
+    # transposed left operand with blending takes the scalar path in double precision
+    var wide: B.Buffer = filled(?alloc, B.DType.double{}, m * k, 4);
+    var tall: B.Buffer = filled(?alloc, B.DType.double{}, k * n, 5);
+    fin {
+        release(nil, ?wide);
+        release(nil, ?tall);
+    }
+    c.a         = B.View{buffer: ?wide, strides: [B.RANK]usize{0, 0, 1, 0}, step: m};
+    c.b         = B.View{buffer: ?tall, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c.alpha     = 2.0;
+    c.beta      = 0.5;
+    shape.dtype = B.DType.double{};
+    c.y.buffer  = ?shape;
+    if (tileable(?c) || !agrees(?c, ?device, ?alloc, B.DType.double{}, m * n)) { ret 6; }
+}
+
+test split_pointwise_and_reductions_match {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    val rows: usize    = 601;
+    val cols: usize    = 257;
+    var x:    B.Buffer = filled(?alloc, B.DType.double{}, rows * cols, 6);
+    var bias: B.Buffer = filled(?alloc, B.DType.double{}, cols, 7);
+    fin {
+        release(nil, ?x);
+        release(nil, ?bias);
+    }
+
+    # a row broadcast over every row
+    var c: B.Command = B.command(B.Operation.add{});
+    c.dims = [B.RANK]usize{1, 1, rows, cols};
+    c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 1}};
+    c.b    = B.View{buffer: ?bias, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.y    = B.View{strides: [B.RANK]usize{0, 0, cols, 1}};
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows * cols)) { ret 3; }
+
+    # a transcendental over one long axis, blended into half precision
+    c.op   = B.Operation.tanh{};
+    c.dims = [B.RANK]usize{1, 1, 1, rows * cols};
+    c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.beta = 0.25;
+    if (!agrees(?c, ?device, ?alloc, B.DType.half{}, rows * cols)) { ret 4; }
+
+    # sums along rows and maxima down columns
+    c       = B.command(B.Operation.sum{});
+    c.dims  = [B.RANK]usize{1, 1, 1, rows};
+    c.inner = cols;
+    c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows)) { ret 5; }
+
+    c.op    = B.Operation.maximum{};
+    c.dims  = [B.RANK]usize{1, 1, 1, cols};
+    c.inner = rows;
+    c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, cols)) { ret 6; }
+}
+
+test split_scatter_matches {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # segment s adds two source rows into destination row 7s mod rows, each source row once
+    val segments: usize    = 700;
+    val width:    usize    = 50;
+    val sources:  usize    = 2 * segments;
+    val rows:     usize    = 1500;
+    val length:   usize    = 2 * segments + 1 + sources;
+    var source:   B.Buffer = filled(?alloc, B.DType.double{}, sources * width, 8);
+    var plan:     B.Buffer = B.Buffer{dtype: B.DType.int32{}, bytes: length * B.size(B.DType.int32{})};
+    if (!allocate(nil, ?alloc, ?plan)) { ret 3; }
+    fin {
+        release(nil, ?source);
+        release(nil, ?plan);
+    }
+
+    var s: usize = 0;
+    for (s < segments) {
+        B.store(plan.dtype, plan.mapped, s, ((7 * s) % rows)::f64);
+        B.store(plan.dtype, plan.mapped, segments + s, (2 * s)::f64);
+        s = s + 1;
+    }
+    B.store(plan.dtype, plan.mapped, 2 * segments, sources::f64);
+    var m: usize = 0;
+    for (m < sources) {
+        B.store(plan.dtype, plan.mapped, 2 * segments + 1 + m, ((3 * m) % sources)::f64);
+        m = m + 1;
+    }
+
+    var c: B.Command = B.command(B.Operation.scatter{});
+    c.dims  = [B.RANK]usize{1, 1, segments, width};
+    c.inner = length;
+    c.beta  = 1.0;
+    c.a     = B.View{buffer: ?source, strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+    c.b     = B.View{buffer: ?plan};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows * width)) { ret 4; }
+}
