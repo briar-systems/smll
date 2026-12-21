@@ -3,6 +3,9 @@
 # operands are copied into contiguous panels, so any strides, transposes and broadcast batches take the same
 # register-tiled kernel. every output accumulates its contraction in blocks of fixed depth, in order, so the
 # result depends on neither the region a caller splits off nor the number of threads
+#
+# a product with fewer rows or columns than a register tile, such as one row through a layer, is computed in
+# place when its inner loops walk contiguous memory, since packing would cost as much as the product
 
 use std.types.size.usize;
 
@@ -505,12 +508,200 @@ fun blocked[T](p: *Product, r: *Region, s: *Kernel[T], scratch: ptr) {
     }
 }
 
+# the same product with its operands exchanged, which writes the transposed output
+fun exchanged(p: *Product) Product {
+    var q: Product = @p;
+    q.m       = p.n;
+    q.n       = p.m;
+    q.a       = p.b;
+    q.a_row   = p.b_col;
+    q.a_depth = p.b_depth;
+    q.b       = p.a;
+    q.b_depth = p.a_depth;
+    q.b_col   = p.a_row;
+    q.y_row   = p.y_col;
+    q.y_col   = p.y_row;
+    ret q;
+}
+
+# whether rows of the right operand and of the output are contiguous, so each depth adds a scaled row
+fun rowwise(p: *Product) u1 {
+    ret p.b_col == 1 && p.y_col == 1;
+}
+
+# whether both operands are contiguous along the contraction, so each output is one dot product
+fun depthwise(p: *Product) u1 {
+    ret p.a_depth == 1 && p.b_depth == 1;
+}
+
+# whether a product has fewer rows than a register tile and inner loops over contiguous memory
+fun slim(p: *Product) u1 {
+    ret p.m < TILE_ROWS && (rowwise(p) || depthwise(p));
+}
+
+# y = y + scale * b over n contiguous elements, each computed alike whether a vector or the tail holds it
+#[inline("always")]
+fun accumulate[T, V, L](y: *T, b: *T, scale: T, n: usize) {
+    val lanes:  usize = $length_of(V);
+    var spread: L;
+    var l:      usize = 0;
+    for (l < lanes) {
+        spread[l] = scale;
+        l         = l + 1;
+    }
+    val s: V = spread::V;
+
+    var j: usize = 0;
+    for (j + lanes <= n) {
+        y[j, $length_of(V)] = (y[j, $length_of(V)]::V + s * b[j, $length_of(V)]::V)::L;
+        j                   = j + lanes;
+    }
+    for (j < n) {
+        y[j] = y[j] + scale * b[j];
+        j    = j + 1;
+    }
+}
+
+# sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone
+#[inline("always")]
+fun dot[T, V, L](a: *T, b: *T, n: usize) T {
+    val lanes: usize = $length_of(V);
+    var s0:    V;
+    var s1:    V;
+    var s2:    V;
+    var s3:    V;
+
+    var d: usize = 0;
+    for (d + 4 * lanes <= n) {
+        s0 = s0 + a[d, $length_of(V)]::V * b[d, $length_of(V)]::V;
+        s1 = s1 + a[d + lanes, $length_of(V)]::V * b[d + lanes, $length_of(V)]::V;
+        s2 = s2 + a[d + 2 * lanes, $length_of(V)]::V * b[d + 2 * lanes, $length_of(V)]::V;
+        s3 = s3 + a[d + 3 * lanes, $length_of(V)]::V * b[d + 3 * lanes, $length_of(V)]::V;
+        d  = d + 4 * lanes;
+    }
+    for (d + lanes <= n) {
+        s0 = s0 + a[d, $length_of(V)]::V * b[d, $length_of(V)]::V;
+        d  = d + lanes;
+    }
+
+    val sums:  L     = ((s0 + s1) + (s2 + s3))::L;
+    var total: T     = 0.0::T;
+    var l:     usize = 0;
+    for (l < lanes) {
+        total = total + sums[l];
+        l     = l + 1;
+    }
+    for (d < n) {
+        total = total + a[d] * b[d];
+        d     = d + 1;
+    }
+    ret total;
+}
+
+# one region of a slim product, read straight from its operands
+#[inline("always")]
+fun thin[T, V, L](p: *Product, r: *Region) {
+    val a:     *T = p.a;
+    val b:     *T = p.b;
+    val y:     *T = p.y;
+    val alpha: T  = p.alpha::T;
+    val beta:  T  = p.beta::T;
+
+    var i: usize = r.row;
+    for (i < r.row + r.rows) {
+        if (rowwise(p)) {
+            val out: *T    = ?y[i * p.y_row + r.col];
+            var j:   usize = 0;
+            for (j < r.cols) {
+                if (p.beta == 0.0) { out[j] = 0.0::T; }
+                or                 { out[j] = beta * out[j]; }
+                j = j + 1;
+            }
+
+            var d: usize = 0;
+            for (d < p.k) {
+                accumulate[T, V, L](out, ?b[d * p.b_depth + r.col], alpha * a[i * p.a_row + d * p.a_depth], r.cols);
+                d = d + 1;
+            }
+        }
+        or {
+            var j: usize = r.col;
+            for (j < r.col + r.cols) {
+                val at:    usize = i * p.y_row + j * p.y_col;
+                var value: T     = alpha * dot[T, V, L](?a[i * p.a_row], ?b[j * p.b_col], p.k);
+                if (p.beta != 0.0) { value = value + beta * y[at]; }
+                y[at] = value;
+                j     = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fun portable_single_thin(p: *Product, r: *Region) {
+    thin[f32, f32x4, [4]f32](p, r);
+}
+
+fun portable_double_thin(p: *Product, r: *Region) {
+    thin[f64, f64x2, [2]f64](p, r);
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2", "fma")]
+    fun wide_single_thin(p: *Product, r: *Region) {
+        thin[f32, f32x8, [8]f32](p, r);
+    }
+
+    #[extension("avx2", "fma")]
+    fun wide_double_thin(p: *Product, r: *Region) {
+        thin[f64, f64x4, [4]f64](p, r);
+    }
+}
+
+fun single_thin(p: *Product, r: *Region) {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            wide_single_thin(p, r);
+            ret;
+        }
+    }
+    portable_single_thin(p, r);
+}
+
+fun double_thin(p: *Product, r: *Region) {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide()) {
+            wide_double_thin(p, r);
+            ret;
+        }
+    }
+    portable_double_thin(p, r);
+}
+
+# the slim form of a product and the matching region, when the product or its exchange has one
+fun slimmed(p: *Product, r: *Region, q: *Product, s: *Region) u1 {
+    @q = @p;
+    @s = @r;
+    if (slim(q)) { ret 1; }
+
+    @q = exchanged(p);
+    @s = Region{row: r.col, rows: r.cols, col: r.row, cols: r.rows};
+    ret slim(q);
+}
+
 # compute one region of a binary32 product
 # ---
 # p:       product over binary32 storage
 # r:       rows and columns to write, disjoint from any other region computed concurrently
 # scratch: SCRATCH bytes private to the caller, aligned to a cache line
 pub fun single(p: *Product, r: *Region, scratch: ptr) {
+    var q: Product;
+    var s: Region;
+    if (slimmed(p, r, ?q, ?s)) {
+        single_thin(?q, ?s);
+        ret;
+    }
+
     var k: Kernel[f32] = single_kernel();
     blocked[f32](p, r, ?k, scratch);
 }
@@ -521,6 +712,13 @@ pub fun single(p: *Product, r: *Region, scratch: ptr) {
 # r:       rows and columns to write, disjoint from any other region computed concurrently
 # scratch: SCRATCH bytes private to the caller, aligned to a cache line
 pub fun double(p: *Product, r: *Region, scratch: ptr) {
+    var q: Product;
+    var s: Region;
+    if (slimmed(p, r, ?q, ?s)) {
+        double_thin(?q, ?s);
+        ret;
+    }
+
     var k: Kernel[f64] = double_kernel();
     blocked[f64](p, r, ?k, scratch);
 }

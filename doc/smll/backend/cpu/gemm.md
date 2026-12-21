@@ -8,6 +8,9 @@ operands are copied into contiguous panels, so any strides, transposes and broad
 register-tiled kernel. every output accumulates its contraction in blocks of fixed depth, in order, so the
 result depends on neither the region a caller splits off nor the number of threads
 
+a product with fewer rows or columns than a register tile, such as one row through a layer, is computed in
+place when its inner loops walk contiguous memory, since packing would cost as much as the product
+
 Source: [`src/backend/cpu/gemm.mach`](../../../../src/backend/cpu/gemm.mach)
 
 | Type | | |
