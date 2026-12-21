@@ -20,6 +20,7 @@ val PIPELINES:   u32   = 3;
 val SPECIALIZED: u32   = 5;  # fields of a product blocking
 val FRAMES:      u32   = 3;
 val SETS:        u32   = 256;
+val SUBMIT:      u32   = 128;  # dispatches a frame records before it is submitted, so the device starts early
 val STAGING:     usize = 4194304;
 val FOREVER:     u64   = 0xffffffffffffffff;
 val WORD:        usize = 4;
@@ -74,6 +75,19 @@ rec Hazards {
     written: u32;
 }
 
+# a descriptor set written for one buffer triple, reused by later dispatches of its frame
+# ---
+# a:   first input buffer
+# b:   second input buffer
+# y:   output buffer
+# set: descriptor set naming them in binding order
+rec Binding {
+    a:   vk.Buffer;
+    b:   vk.Buffer;
+    y:   vk.Buffer;
+    set: vk.DescriptorSet;
+}
+
 # one command buffer recorded while earlier ones execute, with its own descriptors and staging range
 # ---
 # pool:        command memory reset when the frame is reused
@@ -81,6 +95,10 @@ rec Hazards {
 # descriptors: descriptor sets for this frame's dispatches
 # fence:       signalled when the frame's submission completes
 # sets:        descriptor sets allocated while recording
+# bindings:    buffer triple of each allocated set
+# dispatches:  dispatches recorded
+# pipeline:    pipeline bound in the command buffer, PIPELINES when none
+# bound:       descriptor set bound in the command buffer, nil when none
 # staged:      bytes of the frame's staging range in use
 # hazards:     accesses not yet ordered by a barrier
 # recording:   commands are being recorded
@@ -91,6 +109,10 @@ rec Frame {
     descriptors: vk.DescriptorPool;
     fence:       vk.Fence;
     sets:        u32;
+    bindings:    [SETS]Binding;
+    dispatches:  u32;
+    pipeline:    u32;
+    bound:       vk.DescriptorSet;
     staged:      usize;
     hazards:     Hazards;
     recording:   u1;
@@ -487,10 +509,13 @@ fun begin(d: *Device) u1 {
     };
     if (d.commands.vkBeginCommandBuffer(f.cmd, ?info) != vk.SUCCESS) { ret 0; }
 
-    f.recording = 1;
-    f.sets      = 0;
-    f.staged    = 0;
-    f.hazards   = Hazards{};
+    f.recording  = 1;
+    f.sets       = 0;
+    f.dispatches = 0;
+    f.pipeline   = PIPELINES;
+    f.bound      = nil;
+    f.staged     = 0;
+    f.hazards    = Hazards{};
     ret 1;
 }
 
@@ -688,16 +713,53 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
     if (x > d.limits.maxComputeWorkGroupCount[0] || rows > d.limits.maxComputeWorkGroupCount[1] ||
         z > d.limits.maxComputeWorkGroupCount[2]) { ret 0; }
 
-    if (!begin(d))                                                    { ret 0; }
-    if (d.frames[d.current].sets == SETS && (!flush(d) || !begin(d))) { ret 0; }
+    if (!begin(d))                                                            { ret 0; }
+    if (d.frames[d.current].dispatches == SUBMIT && (!flush(d) || !begin(d))) { ret 0; }
+    var set: vk.DescriptorSet = cached(?d.frames[d.current], a.buffer, b.buffer, y.buffer);
+    if (set == nil) {
+        set = describe(d, a, b, y);
+        if (set == nil) { ret 0; }
+    }
+
+    val f: *Frame = ?d.frames[d.current];
+    order(d, f, a.buffer, b.buffer, y.buffer);
+    if (f.pipeline != entry) {
+        d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipelines[entry]);
+        f.pipeline = entry;
+    }
+    if (f.bound != set) {
+        d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
+        f.bound = set;
+    }
+    d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
+    d.commands.vkCmdDispatch(f.cmd, x, rows, z);
+    f.dispatches = f.dispatches + 1;
+    ret 1;
+}
+
+# a set the frame already wrote for the buffer triple, or nil
+fun cached(f: *Frame, a: vk.Buffer, b: vk.Buffer, y: vk.Buffer) vk.DescriptorSet {
+    var i: u32 = 0;
+    for (i < f.sets) {
+        val e: *Binding = ?f.bindings[i];
+        if (e.a == a && e.b == b && e.y == y) { ret e.set; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# write a new set for the buffer triple in the recording frame, moving to a fresh frame when its pool is spent
+fun describe(d: *Device, a: *Allocation, b: *Allocation, y: *Allocation) vk.DescriptorSet {
+    if (d.frames[d.current].sets == SETS && (!flush(d) || !begin(d))) { ret nil; }
     val f: *Frame = ?d.frames[d.current];
 
     var set:   vk.DescriptorSet             = nil;
     var alloc: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
         sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: f.descriptors, descriptorSetCount: 1, pSetLayouts: ?d.set_layout
     };
-    if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?set) != vk.SUCCESS) { ret 0; }
-    f.sets = f.sets + 1;
+    if (d.commands.vkAllocateDescriptorSets(d.device, ?alloc, ?set) != vk.SUCCESS) { ret nil; }
+    f.bindings[f.sets] = Binding{a: a.buffer, b: b.buffer, y: y.buffer, set: set};
+    f.sets             = f.sets + 1;
 
     var buffers: [BINDINGS]vk.DescriptorBufferInfo = [BINDINGS]vk.DescriptorBufferInfo{info(a), info(b), info(y)};
     var writes:  [BINDINGS]vk.WriteDescriptorSet;
@@ -708,13 +770,7 @@ fun record(d: *Device, entry: u32, s: *L.Shape, a: *Allocation, b: *Allocation, 
         i = i + 1;
     }
     d.commands.vkUpdateDescriptorSets(d.device, BINDINGS, ?writes[0], 0, nil);
-
-    order(d, f, a.buffer, b.buffer, y.buffer);
-    d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipelines[entry]);
-    d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
-    d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
-    d.commands.vkCmdDispatch(f.cmd, x, rows, z);
-    ret 1;
+    ret set;
 }
 
 # record a flat run of workgroups folded into two grid dimensions
