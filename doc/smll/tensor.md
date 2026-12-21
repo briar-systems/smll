@@ -41,7 +41,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`dense`](#dense) | whether the tensor is its storage's dense row-major layout |
 | [`read`](#read) | read one physical element |
 | [`write`](#write) | write one physical element before exposing its tensor to a graph |
-| [`upload`](#upload) | replace every value of a dense tensor with a single transfer |
+| [`upload`](#upload) | replace every value of a dense tensor from host values |
+| [`unpack`](#unpack) | replace every value of a dense tensor from packed elements of any precision |
 | [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
 | [`get`](#get) | read a logical element in row-major order |
@@ -577,12 +578,29 @@ write one physical element before exposing its tensor to a graph
 pub fun upload(x: *Tensor, values: *f64, n: usize) u1
 ```
 
-replace every value of a dense tensor with a single transfer
+replace every value of a dense tensor from host values
 
 | Parameter | |
 | :--- | :--- |
 | `x` | tensor in its storage's root layout |
 | `values` | pointer to n readable values in row-major order |
+| `n` | element count of x |
+| **returns** | one on success, zero with the error on the tensor's tape |
+
+### unpack
+
+```mach
+pub fun unpack(x: *Tensor, dtype: smll.backend.DType, data: ptr, n: usize) u1
+```
+
+replace every value of a dense tensor from packed elements of any precision. elements in the tensor's own
+precision move as bytes, and others convert a bounded stretch at a time, so a large file loads without a widened copy
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor in its storage's root layout |
+| `dtype` | representation of the source elements |
+| `data` | pointer to n readable elements in row-major order, at any alignment |
 | `n` | element count of x |
 | **returns** | one on success, zero with the error on the tensor's tape |
 

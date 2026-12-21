@@ -29,6 +29,6 @@ Version 0.1.0.
 | [`tensor`](tensor.md) | tensor storage, zero-copy views, host access and operation recording |
 | [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |
-| [`vision`](vision.md) | zero padding, convolution and pooling on images shaped [batch, channels, height, width] |
+| [`vision`](vision.md) | padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width] |
 
 Depends on `std`, `math`, `json`.

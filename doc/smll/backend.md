@@ -22,6 +22,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`real`](#real) | whether a representation holds real numbers |
 | [`load`](#load) | decode one element of host-visible storage |
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
+| [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
 | [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
@@ -306,6 +307,22 @@ encode one element of host-visible storage, rounding to the representation
 | `data` | first element of the storage |
 | `index` | element index |
 | `value` | value to store, truncated toward zero for integers |
+
+### recode
+
+```mach
+pub fun recode(to: DType, out: ptr, from: DType, data: ptr, n: usize)
+```
+
+convert aligned elements from one representation to another, rounding as store does
+
+| Parameter | |
+| :--- | :--- |
+| `to` | representation of the destination |
+| `out` | first destination element |
+| `from` | representation of the source |
+| `data` | first source element, not overlapping the destination |
+| `n` | element count |
 
 ### command
 

@@ -4,15 +4,15 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 
 ## What it does today
 
-- **Runs published models.** [The GPT-2 demo](demo/gpt2) loads the released 124M weights and tokenizer files, reproduces PyTorch's logits within 0.0001 and its greedy continuations token for token, and writes text at about 90 tokens a second on an RTX 2080 SUPER or 36 on a desktop CPU. The program is a 480 KB executable that links only libc and the Vulkan loader.
+- **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 38 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader.
 - **Trains real networks on either device.** A convolutional network reaches 98.8% on MNIST in three epochs, and a character transformer learns Tiny Shakespeare in 40 seconds on the GPU. Host and GPU losses agree to six digits.
 - **Uses any GPU.** The Vulkan backend needs Vulkan 1.1 and no optional feature, so it is tied to no vendor's toolkit. It has only been run on an NVIDIA card so far.
 - **Reads and writes PyTorch's weights.** Linear, convolution, embedding, normalization and recurrent layers store their parameters in PyTorch's layouts and gate order, and `safetensors` files move between the two by parameter name. A test loads weights PyTorch initialized and requires the outputs PyTorch computed.
-- **Covers the working set.** Linear, convolution, pooling, embedding, batch and layer normalization, dropout, LSTM, GRU, multi-head attention and transformer blocks. SGD, momentum, RMSProp, Adam and AdamW with warmup, step and cosine schedules and gradient clipping. A parallel data loader with reproducible augmentation, a byte-level BPE tokenizer, token sampling, checkpoints, and double, single, half, bfloat and int32 storage.
+- **Covers the working set.** Linear, embedding, convolution with groups and dilation, transposed convolution, padded pooling, batch, layer and RMS normalization, dropout, LSTM, GRU, multi-head attention and transformer blocks. SGD, momentum, RMSProp, Adam and AdamW with warmup, step and cosine schedules and gradient clipping. A parallel data loader with reproducible augmentation, a byte-level BPE tokenizer, token sampling, checkpoints, and double, single, half, bfloat and int32 storage.
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 15,000 lines of Mach plus 2,200 for the Vulkan backend, with over 110 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 16,000 lines of Mach plus 2,200 for the Vulkan backend, with 130 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -27,7 +27,15 @@ Measured on one idle machine: a Ryzen 7 5800X3D (16 threads) and an RTX 2080 SUP
 | Character transformer, one training step | 187 ms | 52 ms | 26 ms | 7.9 ms |
 | GPT-2 generation, one token | 27 ms | 35 ms | 11 ms | 6.2 ms |
 
-Generating text from GPT-2 on a CPU is faster than PyTorch, GPU inference and large products are within a factor of two, and training is two to seven times slower. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
+Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27:
+
+| Model | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
+| --- | --- | --- | --- | --- |
+| 135M | 37 | 25 | 52 | 42 |
+| 360M | 15 | 13 | 38 | 40 |
+| 1.7B, 16-bit weights on the GPU | 3.2 | 3.4 | 7.8 | 39 |
+
+Generating text on a CPU matches PyTorch or beats it, GPU inference and large products are within a factor of two, and training is two to seven times slower. The 1.7B model on the GPU is the outlier at a fifth of PyTorch's rate, and has not been profiled yet. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
 
 ## Coming from PyTorch
 
@@ -41,8 +49,12 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `torch.cat`, `torch.stack`, `x[index]` | `ops.concat`, `ops.stack`, `ops.index_select` |
 | `nn.Linear(i, o)` and `layer(x)` | `nn.linear(?m, "name", i, o)` and `nn.forward(?t, layer, x)` |
 | `nn.Conv2d`, `nn.MaxPool2d`, `nn.Flatten` | `nn.conv2d` with `nn.convolve`, `vision.max_pool2d`, `vision.flatten` |
+| `nn.Conv2d(groups=, dilation=)` | `nn.grouped_conv2d`, with `gap_y` and `gap_x` of the `vision.Placement` one less than the dilation |
+| `nn.ConvTranspose2d` | `nn.conv_transpose2d` with `nn.convolve_transposed` |
+| `nn.MaxPool2d(padding=)`, `nn.AvgPool2d(padding=)` | `vision.Window{padding: ...}` |
 | `nn.Embedding` | `nn.embedding` with `nn.lookup` |
 | `nn.LayerNorm`, `nn.BatchNorm1d` | `nn.layernorm` with `nn.standardize`, `nn.batch_norm` with `nn.normalize` |
+| `nn.RMSNorm`, `F.silu` | `nn.rmsnorm` with `nn.rescale`, `ops.silu` |
 | `nn.LSTM`, `nn.GRU` | `nn.lstm`, `nn.gru` with `nn.unroll` |
 | `nn.MultiheadAttention`, `nn.TransformerEncoderLayer` | `nn.multihead` with `nn.attend`, `nn.encoder` with `nn.encode` |
 | `F.cross_entropy(logits, targets)` | `nn.nll(?t, nn.log_softmax(?t, logits), targets)` |
@@ -56,7 +68,7 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `safetensors.torch.save_file`, `load_file` | `safetensors.save`, `safetensors.load` |
 | `torch.autograd.functional.hvp` | `autograd.hessian_vector` |
 | `torch.utils.checkpoint` | `autograd.checkpoint` |
-| `GPT2Tokenizer` | `tokenizer.load`, `tokenizer.encode`, `tokenizer.decode` |
+| `GPT2Tokenizer` and other byte-level BPE tokenizers | `tokenizer.load`, `tokenizer.encode`, `tokenizer.decode` |
 | `torch.multinomial` after top-k and top-p | `sample.pick` |
 
 Three things work differently on purpose.
@@ -95,6 +107,11 @@ demo/gpt2/fetch.sh
 mach dep pull demo/gpt2
 mach build demo/gpt2 --profile release
 mach run demo/gpt2 --profile release -- vulkan "The meaning of life is"
+
+demo/chat/fetch.sh
+mach dep pull demo/chat
+mach build demo/chat --profile release
+mach run demo/chat --profile release -- vulkan
 ```
 
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
@@ -104,6 +121,7 @@ The demos use local path dependencies. Repeat their dependency pulls after editi
 - [MNIST](demo/mnist/src/main.mach) trains a two-layer perceptron or a LeNet-style convolutional network (two 5 by 5 convolutions with 16 and 32 filters, each rectified and max-pooled, then a linear layer) with Adam through the parallel loader. It checks that test accuracy passes 97% for the perceptron and 98% for the network after three epochs. The arguments are `mnist [host|vulkan] [mlp|cnn] [data directory]`. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`. The demo links the Vulkan loader, so on Linux it installs std's thread backend from `mach-posix-threads`, as any program that links a C library and spawns threads must.
 - [Shakespeare](demo/shakespeare/src/main.mach) trains a three-block character-level transformer on Tiny Shakespeare with AdamW, warmup, a cosine schedule and gradients clipped to a global norm of one. It checks that the loss falls below 2.0, then samples 500 characters. It takes the same `host` or `vulkan` argument, and `fetch.sh` downloads the corpus.
 - [GPT-2](demo/gpt2/src/main.mach) runs the published GPT-2 (124M) weights. `fetch.sh` downloads `model.safetensors` and the tokenizer files, the model is declared under the tensor names of that file and filled by `safetensors.load`, and text goes through the byte-level BPE [tokenizer](src/tokenizer.mach). `mach run demo/gpt2 --profile release -- vulkan` checks three prompts against [values recorded from PyTorch](demo/gpt2/reference.json): identical token ids, next-token logits within 0.01 and an identical 30-token greedy continuation. A third argument is continued as a prompt instead, drawing 120 tokens from the 40 most likely at temperature 0.8. The program caches attention keys and values, so each new token costs one position, and rewinds its tape after every block, so a 900-token prompt needs about 1 GB of device memory.
+- [Chat](demo/chat/src/main.mach) holds a conversation with SmolLM2, a Llama-style chat model, from its published weights. `fetch.sh [135M|360M|1.7B]` downloads one size, 360M by default, and the program reads the model's dimensions from its `config.json`, so one program runs all three. With no question it reads turns from standard input and keeps the conversation, with a question it answers once and reports the rate, and `--check` compares five conversations against [values recorded from PyTorch](demo/chat/reference). `--compact` keeps the weights in 16 bits, which the 1.7B model needs on an 8 GB card. See [its README](demo/chat/README.md).
 - [Bench](demo/bench/src/main.mach) times products, elementwise chains, axis reductions and a two-layer MLP training step on one CPU thread and on many, in single and double precision. It is a local tool: build it with `mach build demo/bench --profile release` and run `out/linux-x86_64/release/bin/bench` from `demo/bench`, with `--threads n`, `--runs n` and `--large` for 2048 products.
 
 ## One training step
@@ -154,9 +172,10 @@ A scalar has rank zero. Other dimensions are positive, and a tensor has at most 
 | Embedding lookup | int32 ids of length `n` | `[n, width]` |
 | Batch normalization | Features along a chosen axis | Same shape |
 | Attention | Queries and keys of equal depth, one value per key | One weighted value per query |
-| Convolution | `[N, C, H, W]`, `[F, C, KH, KW]` and a `vision.Placement` of strides and zero border | `[N, F, OH, OW]` |
+| Convolution | `[N, C, H, W]`, `[F, C / G, KH, KW]` filters in `G` groups and a `vision.Placement` of strides, zero border and gaps between taps | `[N, F, OH, OW]` |
+| Transposed convolution | `[N, C, H, W]`, `[C, F / G, KH, KW]` filters and a `vision.Transposition` | `[N, F, OH, OW]`, the image a convolution of that placement would have read |
 | Padding | `[N, C, H, W]` and a `vision.Padding` | A zero border on each side |
-| Pooling | `[N, C, H, W]` and a `vision.Window` | `[N, C, OH, OW]` from complete windows, as a maximum or a mean |
+| Pooling | `[N, C, H, W]` and a `vision.Window` with an optional border and gaps | `[N, C, OH, OW]` from complete windows, as a maximum or a mean |
 | Flatten | `[N, ...]` | `[N, features]` |
 
 Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Index selections with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result. Scatters reject indices outside the target. Gathers trust their indices, since checking them would need a host round trip on every forward pass.
@@ -173,9 +192,9 @@ Masks are ordinary real tensors of zeros and ones that never receive gradients. 
 | `nn.nll` | Log probabilities and int32 targets, picked on the device |
 | `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
 
-`nn.linear` registers `<name>.weight` as `[outputs, inputs]` and `<name>.bias`, and `nn.conv2d` registers `[outputs, inputs, height, width]` filters with a bias, both in PyTorch's names and layouts. `nn.accuracy(?t, logits, targets)` takes the int32 targets of `nn.nll` and returns one untracked scalar, counting a target tied for the top with k others as 1/k.
+`nn.linear` registers `<name>.weight` as `[outputs, inputs]` and `<name>.bias`, and `nn.conv2d` registers `[outputs, inputs, height, width]` filters with a bias, both in PyTorch's names and layouts. `nn.grouped_conv2d` splits the channels into groups, one group per channel being a depthwise convolution, and `nn.conv_transpose2d` registers `[inputs, outputs / groups, height, width]` filters. Both load from a PyTorch `state_dict` as saved. `nn.accuracy(?t, logits, targets)` takes the int32 targets of `nn.nll` and returns one untracked scalar, counting a target tied for the top with k others as 1/k.
 
-`nn.lstm` and `nn.gru` register recurrent cells with weights shaped `[gates * hidden, inputs]` in PyTorch's gate order. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
+`nn.lstm` and `nn.gru` register recurrent cells with weights shaped `[gates * hidden, inputs]` in PyTorch's gate order. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift, and `nn.rmsnorm` divides by the root mean square alone and learns only a scale, as Llama-style models do. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
 
 ## Gradient checkpointing
 
@@ -223,13 +242,13 @@ A `transform.Transform` derives its output layout from its input and writes each
 
 ## Text
 
-`tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 demo's reference.
+`tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 and chat demos' references. `tokenizer.special` makes a token such as `<|im_end|>` encode whole wherever text spells it, and `tokenizer.isolate_digits` cuts every digit into a piece of its own, as SmolLM2's tokenizer does. A vocabulary need not hold every byte: a byte without a token is dropped, as Hugging Face drops it when no unknown token is set.
 
 `sample.pick(how, scores, count, ?rng, scratch)` chooses the next token from host scores. A `sample.Settings{temperature, top_k, top_p}` applies its fields in that order, and each reaches greedy choice at its own limit, so the zero record is greedy and a zero `top_p` is too. Start from `sample.tempered(t)` to sample the whole distribution and narrow it from there, or `sample.greedy()`. The caller provides `count` indices of scratch and nothing allocates.
 
 ## Saving weights
 
-`safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
+`safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A tensor already in that precision moves as bytes and others convert a megabyte-scale stretch at a time through `T.unpack`, so the 3.4 GB of a 1.7B-parameter model reach the GPU in about three seconds once the file is in the page cache. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
 
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Recreate the same architecture in the same order before loading.
 
@@ -271,7 +290,9 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 
 - Elementwise passes are not fused, which is most of the training gap in the performance table.
 - A training tape keeps every intermediate value until it is reset. An inference pass releases them only where the program rewinds.
-- Convolutions have no groups, dilation or transposed form, and pooling uses complete windows only.
+- Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only, and convolution layers always have a bias.
+- A weights file is read whole into host memory before its tensors are uploaded.
+- CPU products on `half` and `bfloat` storage are several times slower than on `single`. Vulkan computes both at full speed.
 - Dropout masks are drawn on the host and uploaded.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Optimizer state lives in the parameter precision, so Adam on half precision parameters rejects small-gradient steps at its default epsilon. An epsilon of `1e-4` works.

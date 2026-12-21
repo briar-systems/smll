@@ -2,47 +2,31 @@
 
 # smll.vision
 
-zero padding, convolution and pooling on images shaped [batch, channels, height, width]. window outputs are strided views
+padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width]. window outputs are strided views
 
 Source: [`src/vision.mach`](../../src/vision.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Window`](#window) | `rec` | unpadded rectangular window with positive extents and steps |
-| [`Padding`](#padding) | `rec` | zero border around every image, in pixels |
+| [`Padding`](#padding) | `rec` | border around every image, in pixels |
+| [`Window`](#window) | `rec` | rectangular pooling window with positive extents and steps |
 | [`Placement`](#placement) | `rec` | how a filter moves over an image |
+| [`Transposition`](#transposition) | `rec` | how a transposed filter spreads an image, stated as the convolution it reverses |
 
 | Functions | |
 | :--- | :--- |
 | [`pad2d`](#pad2d) | surround every image with zeros |
 | [`flatten`](#flatten) | merge the channel and spatial axes into one feature axis, in channel, row, column order |
-| [`conv2d`](#conv2d) | apply cross-correlation over zero-padded images, without bias |
-| [`avg_pool2d`](#avg_pool2d) | average complete windows independently for each channel |
-| [`max_pool2d`](#max_pool2d) | take the maximum of complete windows independently for each channel, splitting the gradient evenly among tied pixels |
+| [`conv2d`](#conv2d) | apply cross-correlation over zero-padded images, every filter reading every channel, without bias |
+| [`grouped_conv2d`](#grouped_conv2d) | apply cross-correlation over zero-padded images whose channels are split into groups, without bias |
+| [`reversible`](#reversible) | whether a transposed placement has positive strides and extras within PyTorch's bound |
+| [`conv_transpose2d`](#conv_transpose2d) | spread every pixel through the filters and add what overlaps, the transpose of grouped_conv2d, without bias |
+| [`avg_pool2d`](#avg_pool2d) | average the windows of each channel, counting the zeros of the border as PyTorch does by default |
+| [`max_pool2d`](#max_pool2d) | take the maximum of the windows of each channel, splitting the gradient evenly among tied pixels |
 
 ---
 
 ## Types
-
-### Window
-
-```mach
-pub rec Window {
-    height:   usize;
-    width:    usize;
-    stride_y: usize;
-    stride_x: usize;
-}
-```
-
-unpadded rectangular window with positive extents and steps
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `height` | `usize` | rows per window |
-| `width` | `usize` | columns per window |
-| `stride_y` | `usize` | vertical step in pixels |
-| `stride_x` | `usize` | horizontal step in pixels |
 
 ### Padding
 
@@ -55,7 +39,7 @@ pub rec Padding {
 }
 ```
 
-zero border around every image, in pixels
+border around every image, in pixels
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -64,6 +48,32 @@ zero border around every image, in pixels
 | `left` | `usize` | columns added before the first |
 | `right` | `usize` | columns added after the last |
 
+### Window
+
+```mach
+pub rec Window {
+    height:   usize;
+    width:    usize;
+    stride_y: usize;
+    stride_x: usize;
+    padding:  Padding;
+    gap_y:    usize;
+    gap_x:    usize;
+}
+```
+
+rectangular pooling window with positive extents and steps
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `height` | `usize` | rows of taps per window |
+| `width` | `usize` | columns of taps per window |
+| `stride_y` | `usize` | vertical step in pixels |
+| `stride_x` | `usize` | horizontal step in pixels |
+| `padding` | `Padding` | border the windows read around the image, at most half the height above and below and half the width beside |
+| `gap_y` | `usize` | rows skipped between neighbouring rows of taps, PyTorch's dilation minus one |
+| `gap_x` | `usize` | columns skipped between neighbouring columns of taps |
+
 ### Placement
 
 ```mach
@@ -71,6 +81,8 @@ pub rec Placement {
     stride_y: usize;
     stride_x: usize;
     padding:  Padding;
+    gap_y:    usize;
+    gap_x:    usize;
 }
 ```
 
@@ -81,6 +93,26 @@ how a filter moves over an image
 | `stride_y` | `usize` | positive vertical step in pixels |
 | `stride_x` | `usize` | positive horizontal step in pixels |
 | `padding` | `Padding` | zero border the filter reads around the image |
+| `gap_y` | `usize` | rows skipped between neighbouring filter rows, PyTorch's dilation minus one |
+| `gap_x` | `usize` | columns skipped between neighbouring filter columns |
+
+### Transposition
+
+```mach
+pub rec Transposition {
+    placement: Placement;
+    extra_y:   usize;
+    extra_x:   usize;
+}
+```
+
+how a transposed filter spreads an image, stated as the convolution it reverses
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `placement` | `Placement` | strides, border and gaps of the reversed convolution, whose border is cropped from the result |
+| `extra_y` | `usize` | rows added below the result, PyTorch's output_padding, fewer than stride_y or no more than gap_y |
+| `extra_x` | `usize` | columns added after the result, fewer than stride_x or no more than gap_x |
 
 ## Functions
 
@@ -119,15 +151,68 @@ merge the channel and spatial axes into one feature axis, in channel, row, colum
 pub fun conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, p: Placement) *Tensor
 ```
 
-apply cross-correlation over zero-padded images, without bias
+apply cross-correlation over zero-padded images, every filter reading every channel, without bias
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input image batch |
 | `kernel` | filters shaped [output channels, input channels, height, width] |
-| `p` | strides and zero padding |
+| `p` | strides, zero padding and gaps between filter taps |
 | **returns** | image batch with one channel per filter or nil on failure |
+
+### grouped_conv2d
+
+```mach
+pub fun grouped_conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: Placement) *Tensor
+```
+
+apply cross-correlation over zero-padded images whose channels are split into groups, without bias
+
+the filters are split into as many runs, and each run reads only the channels of its own group. one group per
+channel is a depthwise convolution
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input image batch |
+| `kernel` | filters shaped [output channels, input channels / groups, height, width] |
+| `groups` | positive number of groups, dividing both channel counts |
+| `p` | strides, zero padding and gaps between filter taps |
+| **returns** | image batch with one channel per filter or nil on failure |
+
+### reversible
+
+```mach
+pub fun reversible(p: Transposition) u1
+```
+
+whether a transposed placement has positive strides and extras within PyTorch's bound
+
+| Parameter | |
+| :--- | :--- |
+| `p` | transposed placement |
+| **returns** | one when conv_transpose2d accepts it |
+
+### conv_transpose2d
+
+```mach
+pub fun conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: Transposition) *Tensor
+```
+
+spread every pixel through the filters and add what overlaps, the transpose of grouped_conv2d, without bias
+
+each axis of n pixels grows to (n - 1) * stride + (taps - 1) * (gap + 1) + 1 + extra, less the cropped border,
+which without extras is the smallest image whose convolution under the same placement has the shape of x
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input image batch |
+| `kernel` | filters shaped [input channels, output channels / groups, height, width] |
+| `groups` | positive number of groups, dividing the input channels |
+| `p` | placement of the reversed convolution and the rows and columns added beyond it |
+| **returns** | image batch with kernel.dims[1] times groups channels, a view inside the cropped border, or nil on failure |
 
 ### avg_pool2d
 
@@ -135,13 +220,13 @@ apply cross-correlation over zero-padded images, without bias
 pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor
 ```
 
-average complete windows independently for each channel
+average the windows of each channel, counting the zeros of the border as PyTorch does by default
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input image batch |
-| `w` | window dimensions and strides |
+| `w` | window dimensions, strides, zero border and gaps |
 | **returns** | pooled image batch or nil on failure |
 
 ### max_pool2d
@@ -150,12 +235,12 @@ average complete windows independently for each channel
 pub fun max_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor
 ```
 
-take the maximum of complete windows independently for each channel, splitting the gradient evenly among tied pixels
+take the maximum of the windows of each channel, splitting the gradient evenly among tied pixels
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input image batch |
-| `w` | window dimensions and strides |
+| `w` | window dimensions, strides, gaps and a border that never wins, as PyTorch pads with negative infinity |
 | **returns** | pooled image batch or nil on failure |
 

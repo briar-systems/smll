@@ -18,6 +18,7 @@ Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 | [`count`](#count) | number of tokens in the vocabulary |
 | [`find`](#find) | look a token up by its exact bytes |
 | [`special`](#special) | make encode emit a token whole wherever text spells it, as Hugging Face does for \<\|endoftext\|> |
+| [`isolate_digits`](#isolate_digits) | make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as Hugging Face's Digits pre-tokenizer with individual digits does |
 | [`encode`](#encode) | append the token ids of text |
 | [`decode`](#decode) | append the bytes that token ids spell |
 
@@ -38,6 +39,7 @@ pub rec Tokenizer {
     merges:   std.collections.map.Map[Pair, Merge];
     base:     [BYTES]usize;
     specials: Vector[usize];
+    apart:    u1;
     word:     Vector[Symbol];
     queue:    std.collections.heap.Heap[Entry, std.collections.heap.Min];
     touched:  Vector[usize];
@@ -55,8 +57,9 @@ a loaded vocabulary, its ranked merges and the scratch state of one encode call.
 | `count` | `usize` | number of tokens |
 | `index` | `std.collections.map.MapBy[Piece, usize]` | token id by its bytes |
 | `merges` | `std.collections.map.Map[Pair, Merge]` | rank and result of every mergeable pair |
-| `base` | `[BYTES]usize` | token id of each single byte |
+| `base` | `[BYTES]usize` | token id of each single byte, ABSENT for a byte the vocabulary has no token for |
 | `specials` | `Vector[usize]` | ids matched whole in text before pre-tokenization |
+| `apart` | `u1` | whether every number character is a pre-token of its own |
 | `word` | `Vector[Symbol]` | symbols of the word being merged |
 | `queue` | `std.collections.heap.Heap[Entry, std.collections.heap.Min]` | pending merges of that word |
 | `touched` | `Vector[usize]` | symbols whose pair changed in the current round |
@@ -78,7 +81,7 @@ build a tokenizer from the text of vocab.json and merges.txt
 | `vocab_length` | number of vocab bytes |
 | `merges` | one space-separated pair per line in rank order, after an optional #version line |
 | `merges_length` | number of merges bytes |
-| **returns** | one on success, zero with nothing held when the files are malformed, a byte has no token or a merge names an unknown token |
+| **returns** | one on success, zero with nothing held when the files are malformed or a merge names an unknown token |
 
 ### load
 
@@ -150,6 +153,19 @@ make encode emit a token whole wherever text spells it, as Hugging Face does for
 | `token` | bytes of a token in the vocabulary |
 | `length` | number of token bytes |
 | **returns** | one on success, zero when the vocabulary lacks the token or allocation fails |
+
+### isolate_digits
+
+```mach
+pub fun isolate_digits(tok: *Tokenizer)
+```
+
+make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as
+Hugging Face's Digits pre-tokenizer with individual digits does
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | loaded tokenizer |
 
 ### encode
 

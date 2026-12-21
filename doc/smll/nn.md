@@ -16,6 +16,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`Embedding`](#embedding) | `rec` | lookup table mapping integer ids to learned vectors |
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
 | [`Conv2d`](#conv2d) | `rec` | cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout |
+| [`ConvTranspose2d`](#convtranspose2d) | `rec` | transposed cross-correlation spreading every pixel through learned filters, in PyTorch's ConvTranspose2d layout |
 | [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
 | [`RmsNorm`](#rmsnorm) | `rec` | root mean square normalization over the last axis with a learned scale and no shift, as Llama-family models use |
 | [`State`](#state) | `rec` | state carried between steps of a recurrent cell |
@@ -40,7 +41,10 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`batch_norm`](#batch_norm) | register batch normalization with unit scale, zero shift, zero running mean and unit running variance |
 | [`normalize`](#normalize) | normalize each feature, updating running statistics on training tapes |
 | [`conv2d`](#conv2d-1) | register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default |
+| [`grouped_conv2d`](#grouped_conv2d) | register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is with the fan-in of one group |
 | [`convolve`](#convolve) | slide the filters over zero-padded images and add each filter's bias to its channel |
+| [`conv_transpose2d`](#conv_transpose2d) | register a transposed convolution with weights and bias uniform within one over the square root of the fan-in PyTorch gives it, the outputs of one group times the filter area |
+| [`convolve_transposed`](#convolve_transposed) | spread every pixel through the filters, crop the border and add each output channel's bias |
 | [`mse`](#mse) | average the squared residuals |
 | [`l1`](#l1) | average the absolute residuals, with zero slope where a residual vanishes |
 | [`smooth_l1`](#smooth_l1) | average residuals that are quadratic below beta and linear above it, continuous in value and slope |
@@ -183,6 +187,7 @@ pub rec Conv2d {
     weight:    *Parameter;
     bias:      *Parameter;
     placement: smll.vision.Placement;
+    groups:    usize;
 }
 ```
 
@@ -190,9 +195,30 @@ cross-correlation of images shaped [batch, channels, height, width] with learned
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `weight` | `*Parameter` | filters shaped [outputs, inputs, height, width] |
+| `weight` | `*Parameter` | filters shaped [outputs, inputs / groups, height, width] |
 | `bias` | `*Parameter` | vector of length outputs |
-| `placement` | `smll.vision.Placement` | strides and zero border of the filters |
+| `placement` | `smll.vision.Placement` | strides, zero border and gaps of the filters |
+| `groups` | `usize` | positive number of channel groups, each read by its own run of filters |
+
+### ConvTranspose2d
+
+```mach
+pub rec ConvTranspose2d {
+    weight: *Parameter;
+    bias:   *Parameter;
+    spread: smll.vision.Transposition;
+    groups: usize;
+}
+```
+
+transposed cross-correlation spreading every pixel through learned filters, in PyTorch's ConvTranspose2d layout
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | filters shaped [inputs, outputs / groups, height, width] |
+| `bias` | `*Parameter` | vector of length outputs |
+| `spread` | `smll.vision.Transposition` | placement of the reversed convolution and the rows and columns added beyond it |
+| `groups` | `usize` | positive number of channel groups, each spread by its own run of filters |
 
 ### LayerNorm
 
@@ -546,7 +572,29 @@ register a convolution with weights and bias uniform within one over the square 
 | `outputs` | positive filter count |
 | `height` | positive filter rows |
 | `width` | positive filter columns |
-| `placement` | positive strides and the zero border convolve applies |
+| `placement` | positive strides, the zero border convolve applies and the gaps between filter taps |
+| **returns** | layer or nil on failure |
+
+### grouped_conv2d
+
+```mach
+pub fun grouped_conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
+    placement: smll.vision.Placement) *Conv2d
+```
+
+register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is
+with the fan-in of one group. one group per input channel is a depthwise convolution
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input channel count |
+| `outputs` | positive filter count |
+| `groups` | positive number of groups, dividing inputs and outputs |
+| `height` | positive filter rows |
+| `width` | positive filter columns |
+| `placement` | positive strides, the zero border convolve applies and the gaps between filter taps |
 | **returns** | layer or nil on failure |
 
 ### convolve
@@ -556,6 +604,43 @@ pub fun convolve(t: *Tape, layer: *Conv2d, x: *Tensor) *Tensor
 ```
 
 slide the filters over zero-padded images and add each filter's bias to its channel
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | images shaped [batch, inputs, height, width] |
+| **returns** | images shaped [batch, outputs, rows, columns] or nil on failure |
+
+### conv_transpose2d
+
+```mach
+pub fun conv_transpose2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
+    spread: smll.vision.Transposition) *ConvTranspose2d
+```
+
+register a transposed convolution with weights and bias uniform within one over the square root of the fan-in
+PyTorch gives it, the outputs of one group times the filter area
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input channel count |
+| `outputs` | positive output channel count |
+| `groups` | positive number of groups, dividing inputs and outputs |
+| `height` | positive filter rows |
+| `width` | positive filter columns |
+| `spread` | placement of the reversed convolution and the rows and columns added beyond it, as vision.reversible accepts |
+| **returns** | layer or nil on failure |
+
+### convolve_transposed
+
+```mach
+pub fun convolve_transposed(t: *Tape, layer: *ConvTranspose2d, x: *Tensor) *Tensor
+```
+
+spread every pixel through the filters, crop the border and add each output channel's bias
 
 | Parameter | |
 | :--- | :--- |
