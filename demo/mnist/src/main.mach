@@ -1,5 +1,5 @@
-# train a perceptron or a convolutional classifier on MNIST with the parallel loader, on the host or a Vulkan device,
-# and report test accuracy
+# train a perceptron, a convolutional classifier or a small residual network on MNIST with the parallel loader, on the
+# host or a Vulkan device, and report test accuracy
 
 use posix_threads.backend;
 use smll.autograd;
@@ -8,6 +8,7 @@ use smll.backend.cpu;
 use smll.data;
 use smll.idx;
 use smll.loader;
+use smll.models.resnet;
 use smll.nn;
 use smll.ops;
 use smll.optim;
@@ -62,6 +63,12 @@ val SECOND_FILTERS: usize = 32;
 val POOLED_SIDE:    usize = (SIDE / POOL - KERNEL + 1) / POOL;
 val CNN_TARGET:     f64   = 0.98;
 
+# the residual network: four stages of one two-convolution block each, on a stem of STEM filters
+val STEM:            usize                = 16;
+val STAGE_WIDTHS:    [resnet.STAGES]usize = [resnet.STAGES]usize{16, 32, 64, 128};
+val STAGE_DEPTHS:    [resnet.STAGES]usize = [resnet.STAGES]usize{1, 1, 1, 1};
+val RESIDUAL_TARGET: f64                  = 0.98;
+
 # dataset mean and deviation of raw pixel values
 val PIXEL_MEAN:      f64 = 33.3285;
 val PIXEL_DEVIATION: f64 = 78.5655;
@@ -101,11 +108,13 @@ rec Convolutional {
 
 # the classifier a run trains
 # ---
-# mlp: perceptron, the default
-# cnn: convolutional network
+# mlp:      perceptron, the default
+# cnn:      convolutional network
+# residual: residual network with batch normalization, from the library
 tag Network: u8 {
-    mlp: Perceptron;
-    cnn: Convolutional;
+    mlp:      Perceptron;
+    cnn:      Convolutional;
+    residual: *resnet.ResNet;
 }
 
 # classifier and everything one device needs to train it
@@ -161,6 +170,11 @@ fun build(m: *nn.Model, n: *Network) u1 {
         n.mlp.output = nn.linear(m, "output", HIDDEN, CLASSES);
         ret n.mlp.output != nil;
     }
+    or (sel n.residual) {
+        val shape: resnet.Config = resnet.Config{classes: CLASSES, channels: 1, stem: STEM, widths: STAGE_WIDTHS, depths: STAGE_DEPTHS};
+        n.residual = resnet.build(m, shape);
+        ret n.residual != nil;
+    }
 
     val edge:   vision.Padding   = vision.Padding{top: BORDER, bottom: BORDER, left: BORDER, right: BORDER};
     val padded: vision.Placement = vision.Placement{stride_y: 1, stride_x: 1, padding: edge};
@@ -173,13 +187,21 @@ fun build(m: *nn.Model, n: *Network) u1 {
 
 # the test accuracy the chosen classifier must reach after the last epoch
 fun target(n: *Network) f64 {
-    if (sel n.mlp) { ret MLP_TARGET; }
+    if (sel n.mlp)      { ret MLP_TARGET; }
+    if (sel n.residual) { ret RESIDUAL_TARGET; }
     ret CNN_TARGET;
 }
 
 fun name(n: *Network) *u8 {
-    if (sel n.mlp) { ret "perceptron"; }
+    if (sel n.mlp)      { ret "perceptron"; }
+    if (sel n.residual) { ret "residual network"; }
     ret "convolutional network";
+}
+
+# a batch as single-channel images
+fun pictures(t: *T.Tape, b: loader.Batch) *T.Tensor {
+    var shape: [4]usize = [4]usize{b.count, 1, SIDE, SIDE};
+    ret T.reshape(t, b.features, ?shape[0], 4);
 }
 
 fun logits(r: *Run, b: loader.Batch) *T.Tensor {
@@ -189,10 +211,10 @@ fun logits(r: *Run, b: loader.Batch) *T.Tensor {
         val hidden: *T.Tensor = ops.relu(t, nn.forward(t, n.mlp.hidden, vision.flatten(t, b.features)));
         ret nn.forward(t, n.mlp.output, hidden);
     }
+    or (sel n.residual) { ret resnet.logits(t, n.residual, pictures(t, b)); }
 
-    var shape:  [4]usize      = [4]usize{b.count, 1, SIDE, SIDE};
     val pool:   vision.Window = vision.Window{height: POOL, width: POOL, stride_y: POOL, stride_x: POOL};
-    val image:  *T.Tensor     = T.reshape(t, b.features, ?shape[0], 4);
+    val image:  *T.Tensor     = pictures(t, b);
     val first:  *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, n.cnn.first, image)), pool);
     val second: *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, n.cnn.second, first)), pool);
     ret nn.forward(t, n.cnn.output, vision.flatten(t, second));
@@ -312,21 +334,26 @@ fun run(r: *Run, d: *B.Device, images: *idx.Idx, held: *idx.Idx) u1 {
     ret safetensors.save(?r.model, WEIGHTS);
 }
 
-# consume the next argument when it is one of two words
+# consume the next argument when it is one of a list of words
 # ---
-# argc:   argument count
-# argv:   arguments
-# next:   index of the next unread argument, advanced past a word
-# first:  the default word
-# second: the other word
-# ret:    one when the second word was given
-fun choice(argc: i64, argv: **u8, next: *i64, first: *u8, second: *u8) u1 {
+# argc:  argument count
+# argv:  arguments
+# next:  index of the next unread argument, advanced past a word
+# words: the words, the first being the default
+# count: number of words
+# ret:   index of the word given, or zero when the argument is none of them
+fun choice(argc: i64, argv: **u8, next: *i64, words: **u8, count: usize) usize {
     if (@next >= argc) { ret 0; }
 
-    val word:  *u8 = argv[@next];
-    val other: u1  = str_equals(word, second);
-    if (other || str_equals(word, first)) { @next = @next + 1; }
-    ret other;
+    var i: usize = 0;
+    for (i < count) {
+        if (str_equals(argv[@next], words[i])) {
+            @next = @next + 1;
+            ret i;
+        }
+        i = i + 1;
+    }
+    ret 0;
 }
 
 #[symbol("main")]
@@ -335,11 +362,13 @@ fun main(argc: i64, argv: **u8) i64 {
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) { ret 1; }
 
-    # usage: mnist [host|vulkan] [mlp|cnn] [data directory]
-    var next: i64  = 1;
-    val gpu:  u1   = choice(argc, argv, ?next, "host", "vulkan");
-    val cnn:  u1   = choice(argc, argv, ?next, "mlp", "cnn");
-    var dir:  Path = DATA;
+    # usage: mnist [host|vulkan] [mlp|cnn|resnet] [data directory]
+    var places: [2]*u8 = [2]*u8{"host", "vulkan"};
+    var kinds:  [3]*u8 = [3]*u8{"mlp", "cnn", "resnet"};
+    var next:   i64    = 1;
+    val gpu:    u1     = choice(argc, argv, ?next, ?places[0], 2) == 1;
+    val kind:   usize  = choice(argc, argv, ?next, ?kinds[0], 3);
+    var dir:    Path   = DATA;
     if (next < argc) { dir = argv[next]; }
 
     var train: idx.Idx;
@@ -353,7 +382,8 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var r: Run;
     r.a = ?a;
-    if (cnn) { r.network = Network.cnn{Convolutional{}}; }
+    if (kind == 1) { r.network = Network.cnn{Convolutional{}}; }
+    if (kind == 2) { r.network = Network.residual{nil}; }
 
     var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
     var driver: B.Driver               = cpu.driver();
