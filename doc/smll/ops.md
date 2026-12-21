@@ -53,6 +53,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`min_axis`](#min_axis) | minimum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`silu`](#silu) | apply the sigmoid linear unit, x times the logistic function of x |
 | [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
+| [`erf`](#erf) | apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x |
+| [`gelu_erf`](#gelu_erf) | apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does by default and BERT-family models are trained with |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
@@ -634,6 +636,39 @@ apply the Gaussian error linear unit in its tanh approximation
 | `t` | tape owning the result and any saved gradients |
 | `x` | input tensor on this tape |
 | **returns** | dense tensor or nil on failure |
+
+### erf
+
+```mach
+pub fun erf(t: *Tape, x: *Tensor) *Tensor
+```
+
+apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x
+
+composed of the operations above from a rational approximation, so it runs on every device and differentiates
+any number of times. its error is below 1.5e-7 everywhere, the resolution of single precision, whatever the
+storage is
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure |
+
+### gelu_erf
+
+```mach
+pub fun gelu_erf(t: *Tape, x: *Tensor) *Tensor
+```
+
+apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does
+by default and BERT-family models are trained with. gelu is its tanh approximation, which GPT-2 uses
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure, within 1e-7 times the magnitude of x of the exact value |
 
 ### sum_to
 

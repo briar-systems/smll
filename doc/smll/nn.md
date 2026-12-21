@@ -65,6 +65,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`dropout`](#dropout) | randomly zero elements during training and rescale survivors |
 | [`attention`](#attention) | apply scaled dot-product attention with broadcast batch axes |
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
+| [`padding_bias`](#padding_bias) | an attention bias that hides the padding of right-padded sequences from every query: zero over the first lengths[b] keys of sequence b and negative infinity over the rest |
 | [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
 | [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
 | [`rmsnorm`](#rmsnorm-1) | register root mean square normalization with unit scale |
@@ -81,6 +82,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`multihead`](#multihead-1) | register multi-head attention over features of one width |
 | [`attend`](#attend) | attend from queries to keys and values, each head over its own slice of the projected width |
 | [`headed_attention`](#headed_attention) | attend with each head over its own slice of the width, for models that apply their own projections |
+| [`biased_attention`](#biased_attention) | attend with each head over its own slice of the width after adding a bias to every score, which is how padding is hidden and how learned position biases enter |
 | [`positional`](#positional-1) | compute sine codes in even columns and cosine codes in odd columns at geometric frequencies |
 | [`encode_positions`](#encode_positions) | add position codes along the second-to-last axis |
 | [`encoder`](#encoder-1) | register a pre-norm encoder block |
@@ -966,6 +968,23 @@ mask future keys before softmax for equal query and key lengths
 | `v` | values shaped [..., key length, value depth] |
 | **returns** | weighted prefix values or nil on failure |
 
+### padding_bias
+
+```mach
+pub fun padding_bias(t: *Tape, lengths: *usize, batch: usize, keys: usize) *Tensor
+```
+
+an attention bias that hides the padding of right-padded sequences from every query: zero over the first
+lengths[b] keys of sequence b and negative infinity over the rest
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `lengths` | batch valid lengths, each from one to keys |
+| `batch` | positive number of sequences |
+| `keys` | positive padded length |
+| **returns** | untracked bias shaped [batch, 1, 1, keys], which broadcasts over heads and queries, or nil on failure |
+
 ### layernorm
 
 ```mach
@@ -1220,6 +1239,25 @@ attend with each head over its own slice of the width, for models that apply the
 | `v` | projected values shaped [..., key length, width] |
 | `heads` | positive number of heads dividing width |
 | `causal` | hide later keys from each query, for equal lengths |
+| **returns** | tensor shaped like q or nil on failure |
+
+### biased_attention
+
+```mach
+pub fun biased_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, heads: usize, bias: *Tensor) *Tensor
+```
+
+attend with each head over its own slice of the width after adding a bias to every score, which is how padding
+is hidden and how learned position biases enter
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `q` | projected queries shaped [..., query length, width] |
+| `k` | projected keys shaped [..., key length, width] |
+| `v` | projected values shaped [..., key length, width] |
+| `heads` | positive number of heads dividing width |
+| `bias` | tensor on this tape that broadcasts against scores shaped [..., heads, query length, key length], such as one from padding_bias |
 | **returns** | tensor shaped like q or nil on failure |
 
 ### positional

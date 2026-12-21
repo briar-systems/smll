@@ -31,5 +31,6 @@ Version 0.1.0.
 | [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |
 | [`vision`](vision.md) | padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width] |
+| [`wordpiece`](wordpiece.md) | WordPiece tokenizer compatible with BERT, read from a Hugging Face vocab.txt |
 
 Depends on `std`, `math`, `json`.

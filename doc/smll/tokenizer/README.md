@@ -8,5 +8,5 @@ The directory's root module is [`smll.tokenizer`](../tokenizer.md).
 
 | Module | |
 | :--- | :--- |
-| [`unicode`](unicode.md) | unicode character classes for byte-level pre-tokenization |
+| [`unicode`](unicode.md) | unicode character tables for pre-tokenization |
 
