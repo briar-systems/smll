@@ -2,7 +2,7 @@
 
 The simple machine learning library for Mach. Build a model from ordinary Mach records and functions, evaluate it eagerly, and differentiate a scalar loss with a reverse tape.
 
-The current implementation runs on the CPU with dense `f64` storage and strided views. It uses `mach-std` for allocation, randomness and files, and `mach-math` for exponentials and logarithms.
+The CPU implementation supports dense `f32` and `f64` storage and strided views. Set `t.dtype = T.DType.single{}` after initialization to allocate new results in single precision. Set `model.memory.dtype` before registering layers to store their parameters in single precision. Double precision is the default. Gradients and optimizer moments use `f64` in both modes. It uses `mach-std` for allocation, randomness and files, and `mach-math` for exponentials and logarithms.
 
 ## Try it
 

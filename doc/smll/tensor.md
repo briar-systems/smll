@@ -9,9 +9,10 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | Type | | |
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | first failure recorded by a tape |
+| [`DType`](#dtype) | `tag` | representation of tensor values in memory |
 | [`Tape`](#tape) | `rec` | owns a single forward pass and at most one backward pass |
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
-| [`Tensor`](#tensor) | `rec` | strided view of f64 elements |
+| [`Tensor`](#tensor) | `rec` | strided view of floating point elements |
 | [`Node`](#node) | `rec` | backward callback and saved inputs for one operation |
 
 | Functions | |
@@ -28,6 +29,8 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | [`from`](#from) | copy row-major values into a dense tensor |
 | [`scalar`](#scalar) | create a constant rank-zero tensor |
 | [`position`](#position) | map a logical index to storage without bounds checks |
+| [`read`](#read) | read a physical element for a kernel without a bounds check |
+| [`write`](#write) | initialize a physical element before exposing its tensor to a graph |
 | [`get`](#get) | read a logical element in row-major order |
 | [`tracked`](#tracked) | check for gradient storage |
 | [`accumulate`](#accumulate) | add a contribution to a tracked tensor during backward |
@@ -72,6 +75,22 @@ first failure recorded by a tape
 | `domain` |  | value outside the operation domain |
 | `configuration` |  | invalid operation settings |
 
+### DType
+
+```mach
+pub tag DType: u8 {
+    double;
+    single;
+}
+```
+
+representation of tensor values in memory. gradients use f64 in both modes
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `double` |  | IEEE binary64, the default |
+| `single` |  | IEEE binary32 |
+
 ### Tape
 
 ```mach
@@ -79,6 +98,7 @@ pub rec Tape {
     pool:     std.allocator.arena.Arena;
     alloc:    std.allocator.Allocator;
     failure:  Error;
+    dtype:    DType;
     training: u1;
     consumed: u1;
     last:     *Node;
@@ -93,6 +113,7 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 | `pool` | `std.allocator.arena.Arena` | arena holding all temporary allocations |
 | `alloc` | `std.allocator.Allocator` | allocator backed by pool |
 | `failure` | `Error` | first failure, cleared by reset |
+| `dtype` | `DType` | storage precision for newly allocated tensors |
 | `training` | `u1` | whether new tensors can track gradients |
 | `consumed` | `u1` | whether backward has run |
 | `last` | `*Node` | newest operation in reverse order |
@@ -102,7 +123,8 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 
 ```mach
 pub rec Storage {
-    data:    *f64;
+    dtype:   DType;
+    data:    ptr;
     grad:    *f64;
     active:  u1;
     version: u64;
@@ -114,7 +136,8 @@ physical elements shared by all views of an allocation
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `data` | `*f64` | dense values, immutable after use in a graph |
+| `dtype` | `DType` | representation of the values |
+| `data` | `ptr` | dense values, immutable after use in a graph |
 | `grad` | `*f64` | adjoints indexed like data, nil when untracked |
 | `active` | `u1` | whether a gradient reached this storage |
 | `version` | `u64` | incremented on weight updates and loads |
@@ -134,7 +157,7 @@ pub rec Tensor {
 }
 ```
 
-strided view of f64 elements. all pointers expire on tape reset or destruction
+strided view of floating point elements. all pointers expire on tape reset or destruction
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -345,6 +368,34 @@ map a logical index to storage without bounds checks
 | `x` | strided tensor |
 | `index` | row-major index below count |
 | **returns** | physical element index including offset |
+
+### read
+
+```mach
+pub fun read(x: *Tensor, p: usize) f64
+```
+
+read a physical element for a kernel without a bounds check
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor |
+| `p` | physical index including the view offset |
+| **returns** | value widened to f64 |
+
+### write
+
+```mach
+pub fun write(x: *Tensor, p: usize, value: f64)
+```
+
+initialize a physical element before exposing its tensor to a graph
+
+| Parameter | |
+| :--- | :--- |
+| `x` | destination tensor |
+| `p` | valid physical index including the view offset |
+| `value` | value rounded to the storage precision |
 
 ### get
 
