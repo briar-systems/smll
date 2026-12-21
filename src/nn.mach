@@ -49,12 +49,15 @@ val CHECK_TOLERANCE: f64 = 0.000001;
 # first:  first registered tensor
 # last:   last registered tensor
 # count:  number of registered tensors, trainable or not
+# plain:  set while registering linear and convolution layers that take no bias, as PyTorch's bias=False does, and
+#         clear it again for the layers that do
 pub rec Model {
     memory: Tape;
     rng:    rand.Rng;
     first:  *Parameter;
     last:   *Parameter;
     count:  usize;
+    plain:  u1;
 }
 
 # one named persistent tensor shared across forward passes
@@ -108,6 +111,8 @@ pub rec Embedding {
 # momentum: weight of each new batch in the running statistics
 # epsilon:  positive stabilizer added to variance
 # axis:     feature axis of the inputs
+# frozen:   set to normalize by the running statistics on a training tape too and leave them unchanged, as when a
+#           pretrained network is fine-tuned on batches too small or too different to re-estimate them
 pub rec BatchNorm {
     weight:   *Parameter;
     bias:     *Parameter;
@@ -116,6 +121,7 @@ pub rec BatchNorm {
     momentum: f64;
     epsilon:  f64;
     axis:     usize;
+    frozen:   u1;
 }
 
 # cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout
@@ -309,8 +315,8 @@ pub fun linear(m: *Model, name: *u8, inputs: usize, outputs: usize) *Linear {
     if (layer == nil) { ret nil; }
 
     layer.weight = register(m, name, "weight", ?dims[0], 2, 1);
-    layer.bias   = register(m, name, "bias", ?outputs, 1, 1);
-    if (layer.bias == nil) { ret nil; }
+    if (!m.plain)                                               { layer.bias = register(m, name, "bias", ?outputs, 1, 1); }
+    if (layer.weight == nil || (!m.plain && layer.bias == nil)) { ret nil; }
 
     val bound: f64 = F.sqrt_f64(GLOROT_FACTOR / (inputs::f64 + outputs::f64));
     if (!uniform(m, layer.weight.value, bound)) { ret nil; }
@@ -331,7 +337,9 @@ fun across(t: *Tape, weight: *Parameter) *Tensor {
 pub fun forward(t: *Tape, layer: *Linear, x: *Tensor) *Tensor {
     if (layer == nil) { ret T.fail(t, T.Error.configuration{}); }
 
-    ret O.add(t, O.matmul(t, x, across(t, layer.weight)), T.bind(t, layer.bias.value));
+    val y: *Tensor = O.matmul(t, x, across(t, layer.weight));
+    if (layer.bias == nil) { ret y; }
+    ret O.add(t, y, T.bind(t, layer.bias.value));
 }
 
 # register a lookup table with unit-variance uniform entries
@@ -418,7 +426,7 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
 
     var center: *Tensor;
     var spread: *Tensor;
-    if (t.training) {
+    if (t.training && !layer.frozen) {
         val mean: *Tensor = O.mean_axis(t, rows, 0);
         center = O.sub(t, rows, mean);
         val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), 0);
@@ -448,20 +456,26 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
     ret T.transpose(t, restored, layer.axis, last);
 }
 
-# register filters and a bias per output, uniform within one over the square root of the fan-in PyTorch counts along the weight's second axis
+# register filters and, unless the model registers plain layers, a bias per output, uniform within one over the square
+# root of the fan-in PyTorch counts along the weight's second axis
 fun filters(m: *Model, name: *u8, dims: *usize, outputs: usize, weight: **Parameter, bias: **Parameter) u1 {
-    val w: *Parameter = register(m, name, "weight", dims, 4, 1);
-    val b: *Parameter = register(m, name, "bias", ?outputs, 1, 1);
-    if (w == nil || b == nil) { ret 0; }
+    val bound: f64        = 1.0 / F.sqrt_f64((dims[1] * dims[2] * dims[3])::f64);
+    val w:     *Parameter = register(m, name, "weight", dims, 4, 1);
+    if (w == nil || !uniform(m, w.value, bound)) { ret 0; }
     @weight = w;
-    @bias   = b;
+    @bias   = nil;
+    if (m.plain) { ret 1; }
 
-    val bound: f64 = 1.0 / F.sqrt_f64((dims[1] * dims[2] * dims[3])::f64);
-    ret uniform(m, w.value, bound) && uniform(m, b.value, bound);
+    val b: *Parameter = register(m, name, "bias", ?outputs, 1, 1);
+    if (b == nil) { ret 0; }
+    @bias = b;
+    ret uniform(m, b.value, bound);
 }
 
-# add each channel's bias to its channel of an image batch
+# add each channel's bias to its channel of an image batch, when the layer has one
 fun biased(t: *Tape, y: *Tensor, bias: *Parameter) *Tensor {
+    if (bias == nil) { ret y; }
+
     # the bias lies along the channel axis and expands over rows and columns
     var dims: [3]usize = [3]usize{bias.value.count, 1, 1};
     ret O.add(t, y, T.reshape(t, T.bind(t, bias.value), ?dims[0], 3));
@@ -1586,6 +1600,16 @@ test batch_statistics {
     val z: *Tensor = normalize(?inference, layer, T.transfer(?inference, x, 0));
     # channel one has running mean 2 and running variance 4.5 after one batch
     if (z == nil || T.get(z, 0) != 0.0 || F.abs_f64(T.get(z, 3) - 4.0 / F.sqrt_f64(4.5 + 0.00001)) > 0.0001) { ret 8; }
+
+    # frozen, a training tape normalizes by the running statistics, leaves them alone and still trains the scale
+    layer.frozen = 1;
+    T.reset(?t);
+    val again: *Tensor = T.from(?t, ?dims[0], 4, ?values[0], 4, 1);
+    val held:  *Tensor = normalize(?t, layer, again);
+    if (held == nil || T.get(held, 0) != T.get(z, 0) || T.get(held, 3) != T.get(z, 3))     { ret 9; }
+    if (T.get(layer.mean.value, 1) != 2.0 || T.get(layer.variance.value, 1) != 4.5)        { ret 10; }
+    if (!autograd.backward(?t, O.sum(?t, held)) || T.gradient(layer.weight.value) == nil)  { ret 11; }
+    if (F.abs_f64(T.get(T.gradient(again), 3) - 1.0 / F.sqrt_f64(4.5 + 0.00001)) > 0.0001) { ret 12; }
 }
 
 test embedding_rows {
@@ -2583,4 +2607,43 @@ test lora_adapts_a_projection {
     # mismatched widths and unsound settings are refused
     if (adapt(?t, c.adapter, plain, plain) != nil || !sel t.failure.shape)    { ret 13; }
     if (lora(?extra, "bad", LORA_INPUTS, LORA_OUTPUTS, 0, LORA_ALPHA) != nil) { ret 14; }
+}
+
+test plain_layers_take_no_bias {
+    var m: Model;
+    if (!init(?m, 21)) { ret 1; }
+    fin { dnit(?m); }
+
+    # a linear layer and a convolution registered plain hold a weight alone, and the next layer has its bias again
+    m.plain = 1;
+    val dense: *Linear = linear(?m, "dense", 3, 2);
+    val conv:  *Conv2d = conv2d(?m, "conv", 2, 3, 3, 3, V.Placement{stride_y: 1, stride_x: 1});
+    m.plain = 0;
+    val full: *Linear = linear(?m, "full", 3, 2);
+    if (dense == nil || conv == nil || full == nil || m.count != 4)                         { ret 2; }
+    if (dense.bias != nil || conv.bias != nil || full.bias == nil)                          { ret 3; }
+    if (!str_equals(m.first.name, "dense.weight") || !str_equals(m.last.name, "full.bias")) { ret 4; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 5; }
+    fin { T.dnit(?t); }
+
+    # zero inputs give zero outputs, where a bias would show
+    var flat:  [2]usize = [2]usize{4, 3};
+    var image: [4]usize = [4]usize{1, 2, 5, 5};
+    val y:     *Tensor  = forward(?t, dense, T.zeros(?t, ?flat[0], 2, 0));
+    val z:     *Tensor  = convolve(?t, conv, T.zeros(?t, ?image[0], 4, 0));
+    if (y == nil || z == nil || y.count != 8 || z.count != 27) { ret 6; }
+
+    var i: usize = 0;
+    for (i < z.count) {
+        if (T.get(z, i) != 0.0 || T.get(y, i % y.count) != 0.0) { ret 7; }
+        i = i + 1;
+    }
+
+    # the plain layer is the product with the transposed weight
+    val x: *Tensor = T.zeros(?t, ?flat[0], 2, 0);
+    T.write(x, 4, 1.0);
+    val row: *Tensor = forward(?t, dense, x);
+    if (row == nil || T.get(row, 2) != T.get(dense.weight.value, 1) || T.get(row, 3) != T.get(dense.weight.value, 4)) { ret 8; }
 }
