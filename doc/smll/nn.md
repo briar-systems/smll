@@ -61,6 +61,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`unroll`](#unroll) | run a cell over the leading time axis, recording every step on the tape |
 | [`multihead`](#multihead-1) | register multi-head attention over features of one width |
 | [`attend`](#attend) | attend from queries to keys and values, each head over its own slice of the projected width |
+| [`headed_attention`](#headed_attention) | attend with each head over its own slice of the width, for models that apply their own projections |
 | [`positional`](#positional-1) | compute sine codes in even columns and cosine codes in odd columns at geometric frequencies |
 | [`encode_positions`](#encode_positions) | add position codes along the second-to-last axis |
 | [`encoder`](#encoder-1) | register a pre-norm encoder block |
@@ -861,6 +862,24 @@ attend from queries to keys and values, each head over its own slice of the proj
 | `value` | values shaped [..., key length, width] |
 | `causal` | hide later keys from each query, for equal lengths |
 | **returns** | tensor shaped like query or nil on failure |
+
+### headed_attention
+
+```mach
+pub fun headed_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, heads: usize, causal: u1) *Tensor
+```
+
+attend with each head over its own slice of the width, for models that apply their own projections
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `q` | projected queries shaped [..., query length, width] |
+| `k` | projected keys shaped [..., key length, width] |
+| `v` | projected values shaped [..., key length, width] |
+| `heads` | positive number of heads dividing width |
+| `causal` | hide later keys from each query, for equal lengths |
+| **returns** | tensor shaped like q or nil on failure |
 
 ### positional
 
