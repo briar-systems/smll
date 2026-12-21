@@ -10,6 +10,8 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | first failure recorded by a tape |
 | [`DType`](#dtype) | `tag` | representation of tensor values in memory |
+| [`Product`](#product) | `rec` | one matrix in a batch, with offsets in physical elements |
+| [`Kernel`](#kernel) | `rec` | synchronous matrix kernel selected by the caller |
 | [`Tape`](#tape) | `rec` | owns a single forward pass and at most one backward pass |
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
 | [`Tensor`](#tensor) | `rec` | strided view of floating point elements |
@@ -57,6 +59,7 @@ pub tag Error: u8 {
     consumed;
     stale;
     domain;
+    backend;
     configuration;
 }
 ```
@@ -73,6 +76,7 @@ first failure recorded by a tape
 | `consumed` |  | a completed backward pass requires reset |
 | `stale` |  | a parameter changed after binding |
 | `domain` |  | value outside the operation domain |
+| `backend` |  | a selected device kernel failed |
 | `configuration` |  | invalid operation settings |
 
 ### DType
@@ -91,6 +95,52 @@ representation of tensor values in memory. gradients use f64 in both modes
 | `double` |  | IEEE binary64, the default |
 | `single` |  | IEEE binary32 |
 
+### Product
+
+```mach
+pub rec Product {
+    a:     *Tensor;
+    b:     *Tensor;
+    y:     *Tensor;
+    left:  usize;
+    right: usize;
+    out:   usize;
+    rows:  usize;
+    cols:  usize;
+    inner: usize;
+}
+```
+
+one matrix in a batch, with offsets in physical elements
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `a` | `*Tensor` | left operand with final dimensions [m, k] |
+| `b` | `*Tensor` | right operand with final dimensions [k, n] |
+| `y` | `*Tensor` | dense destination with final dimensions [m, n] |
+| `left` | `usize` | start of the left matrix |
+| `right` | `usize` | start of the right matrix |
+| `out` | `usize` | start of the output matrix |
+| `rows` | `usize` | number of output rows |
+| `cols` | `usize` | number of output columns |
+| `inner` | `usize` | contraction length |
+
+### Kernel
+
+```mach
+pub rec Kernel {
+    context: ptr;
+    run:     fun(ptr, *Product) u1;
+}
+```
+
+synchronous matrix kernel selected by the caller
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `context` | `ptr` | borrowed state valid through the last dispatch |
+| `run` | `fun(ptr, *Product) u1` | write all result elements and return one on success, nil selects the CPU |
+
 ### Tape
 
 ```mach
@@ -99,6 +149,7 @@ pub rec Tape {
     alloc:    std.allocator.Allocator;
     failure:  Error;
     dtype:    DType;
+    kernel:   Kernel;
     training: u1;
     consumed: u1;
     last:     *Node;
@@ -114,6 +165,7 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 | `alloc` | `std.allocator.Allocator` | allocator backed by pool |
 | `failure` | `Error` | first failure, cleared by reset |
 | `dtype` | `DType` | storage precision for newly allocated tensors |
+| `kernel` | `Kernel` | matrix product implementation retained across resets |
 | `training` | `u1` | whether new tensors can track gradients |
 | `consumed` | `u1` | whether backward has run |
 | `last` | `*Node` | newest operation in reverse order |
