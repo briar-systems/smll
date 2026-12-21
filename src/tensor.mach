@@ -6,6 +6,7 @@ use A: std.allocator;
 use std.allocator.arena;
 use std.allocator.heap;
 use std.allocator.page;
+use std.memory;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
@@ -13,11 +14,15 @@ use std.types.size.usize;
 val INITIAL_CAPACITY: usize = 65536;
 val WIDEST_ELEMENT:   usize = $size_of(f64);
 val INDEX_LIMIT:      usize = 0x7fffffff;
-val HALF_MAX:         f64   = 65504.0;
-val SPARE_BITS:       u64   = 7;
-val SPARE_BUCKETS:    usize = 128;
-val SPARE_MIX:        u64   = 0x9e3779b97f4a7c15;
-val HASH_BITS:        u64   = 64;
+
+# elements converted at a time when a tensor is filled from another precision
+val UNPACK_STRETCH: usize = 1 << 20;
+
+val HALF_MAX:      f64   = 65504.0;
+val SPARE_BITS:    u64   = 7;
+val SPARE_BUCKETS: usize = 128;
+val SPARE_MIX:     u64   = 0x9e3779b97f4a7c15;
+val HASH_BITS:     u64   = 64;
 
 # capacity classes per doubling as a power of two, so a reused buffer is at most an eighth larger than asked
 val CLASS_BITS:   usize = 3;
@@ -733,58 +738,84 @@ pub fun write(x: *Tensor, p: usize, value: f64) {
     if (!B.transfer(b, p * size, ?word, size, 1)) { fail(x.tape, Error.backend{}); }
 }
 
-# replace every value of a dense tensor with a single transfer
+# replace every value of a dense tensor from host values
 # ---
 # x:      tensor in its storage's root layout
 # values: pointer to n readable values in row-major order
 # n:      element count of x
 # ret:    one on success, zero with the error on the tensor's tape
 pub fun upload(x: *Tensor, values: *f64, n: usize) u1 {
+    ret unpack(x, B.DType.double{}, values, n);
+}
+
+# replace every value of a dense tensor from packed elements of any precision. elements in the tensor's own
+# precision move as bytes, and others convert a bounded stretch at a time, so a large file loads without a widened copy
+# ---
+# x:     tensor in its storage's root layout
+# dtype: representation of the source elements
+# data:  pointer to n readable elements in row-major order, at any alignment
+# n:     element count of x
+# ret:   one on success, zero with the error on the tensor's tape
+pub fun unpack(x: *Tensor, dtype: B.DType, data: ptr, n: usize) u1 {
     val t: *Tape = x.tape;
-    if (values == nil || n != x.count || !dense(x)) {
+    if (data == nil || n != x.count || !dense(x)) {
         fail(t, Error.shape{});
         ret 0;
     }
 
     val b: *B.Buffer = x.store.buffer;
-    if (b.mapped != nil) {
-        if (!B.sync(b.device)) {
+    if (b.mapped != nil && !B.sync(b.device)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
+
+    val from: usize = B.size(dtype);
+    val to:   usize = B.size(b.dtype);
+    if (same(dtype, b.dtype)) {
+        if (b.mapped != nil) { memory.raw_copy(b.mapped, data, n * to); }
+        or (!B.transfer(b, 0, data, n * to, 1)) {
             fail(t, Error.backend{});
             ret 0;
         }
-        encode(b.dtype, b.mapped, values, n);
         ret 1;
     }
 
+    # one allocation holds an aligned copy of each stretch and, for unmapped storage, its converted elements
     var a:     A.Allocator;
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) {
         fail(t, Error.allocation{});
         ret 0;
     }
-    val bytes: usize              = n * B.size(b.dtype);
-    val words: usize              = (bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT;
-    val stage: res[*u64, A.Error] = A.allocate[u64](?a, words);
-    if (sel stage.err) {
+    var stretch: usize = n;
+    if (stretch > UNPACK_STRETCH) { stretch = UNPACK_STRETCH; }
+    val words:   usize              = 2 * stretch;
+    val scratch: res[*u64, A.Error] = A.allocate[u64](?a, words);
+    if (sel scratch.err) {
         fail(t, Error.allocation{});
         ret 0;
     }
-    fin { A.deallocate[u64](?a, stage.ok, words); }
+    fin { A.deallocate[u64](?a, scratch.ok, words); }
 
-    encode(b.dtype, stage.ok, values, n);
-    if (!B.transfer(b, 0, stage.ok, bytes, 1)) {
-        fail(t, Error.backend{});
-        ret 0;
+    val source: *u8   = data;
+    val mapped: *u8   = b.mapped;
+    var done:   usize = 0;
+    for (done < n) {
+        var count: usize = n - done;
+        if (count > stretch) { count = stretch; }
+        memory.raw_copy(scratch.ok, ?source[done * from], count * from);
+
+        if (mapped != nil) { B.recode(b.dtype, ?mapped[done * to], dtype, scratch.ok, count); }
+        or {
+            B.recode(b.dtype, ?scratch.ok[stretch], dtype, scratch.ok, count);
+            if (!B.transfer(b, done * to, ?scratch.ok[stretch], count * to, 1)) {
+                fail(t, Error.backend{});
+                ret 0;
+            }
+        }
+        done = done + count;
     }
     ret 1;
-}
-
-fun encode(dtype: B.DType, data: ptr, values: *f64, n: usize) {
-    var i: usize = 0;
-    for (i < n) {
-        B.store(dtype, data, i, values[i]);
-        i = i + 1;
-    }
 }
 
 # copy every logical value to the host in row-major order with a single transfer
@@ -1458,4 +1489,57 @@ test reuse_follows_drifting_shapes {
         if (class(n) < n || class(n) - n > n / 8) { ret 4; }
         n = n + 1;
     }
+}
+
+#[testing]
+val UNPACK_EXTRA: usize = 5;
+#[testing]
+val UNPACK_CYCLE: usize = 251;
+
+test unpack_converts_in_stretches {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+    t.dtype = B.DType.single{};
+
+    # more elements than one stretch, each exact in bfloat, packed one byte off any alignment
+    val n:     usize             = UNPACK_STRETCH + UNPACK_EXTRA;
+    val bytes: res[*u8, A.Error] = A.allocate[u8](?t.alloc, 2 * n + 1);
+    if (sel bytes.err) { ret 2; }
+    fin { A.deallocate[u8](?t.alloc, bytes.ok, 2 * n + 1); }
+
+    var i: usize = 0;
+    for (i < n) {
+        var packed: u16 = 0;
+        B.store(B.DType.bfloat{}, ?packed, 0, (i % UNPACK_CYCLE)::f64 - 100.0);
+        memory.raw_copy(?bytes.ok[1 + 2 * i], ?packed, 2);
+        i = i + 1;
+    }
+
+    var dims: [1]usize = [1]usize{n};
+    val x:    *Tensor  = zeros(?t, ?dims[0], 1, 0);
+    if (x == nil || !unpack(x, B.DType.bfloat{}, ?bytes.ok[1], n)) { ret 3; }
+
+    i = 0;
+    for (i < n) {
+        if (get(x, i) != (i % UNPACK_CYCLE)::f64 - 100.0) { ret 4; }
+        i = i + 1;
+    }
+
+    # the same precision moves as bytes, and other pairs convert through store's rounding
+    var singles: [3]f32   = [3]f32{1.5, -2.25, 3.0e10};
+    var short:   [1]usize = [1]usize{3};
+    val y:       *Tensor  = zeros(?t, ?short[0], 1, 0);
+    if (y == nil || !unpack(y, B.DType.single{}, ?singles[0], 3))                { ret 5; }
+    if (get(y, 0) != 1.5 || get(y, 1) != -2.25 || get(y, 2) != 3.0e10::f32::f64) { ret 6; }
+
+    var counts: [3]i32 = [3]i32{7, -8, 9};
+    if (!unpack(y, B.DType.int32{}, ?counts[0], 3))                { ret 7; }
+    if (get(y, 0) != 7.0 || get(y, 1) != -8.0 || get(y, 2) != 9.0) { ret 8; }
+
+    var third: [3]f64 = [3]f64{1.0 / 3.0, 2.0, -0.5};
+    if (!upload(y, ?third[0], 3) || get(y, 0) != (1.0 / 3.0)::f32::f64) { ret 9; }
+
+    # a count other than the tensor's is refused
+    if (unpack(y, B.DType.single{}, ?singles[0], 2) || !sel t.failure.shape) { ret 10; }
 }
