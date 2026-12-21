@@ -1,4 +1,5 @@
-# train a two-layer classifier on MNIST with the parallel loader, on the host or a Vulkan device, and report test accuracy
+# train a perceptron or a convolutional classifier on MNIST with the parallel loader, on the host or a Vulkan device,
+# and report test accuracy
 
 use posix_threads.backend;
 use smll.autograd;
@@ -13,6 +14,7 @@ use smll.optim;
 use smll.safetensors;
 use T: smll.tensor;
 use smll.transform;
+use smll.vision;
 use vulkan: smll_be_vk.device;
 use A:      std.allocator;
 use std.allocator.page;
@@ -39,14 +41,26 @@ val WORKERS:      usize = 4;
 val DEPTH:        usize = 8;
 val SEED:         u64   = 1;
 val CLASSES:      usize = 10;
-val PIXELS:       usize = 784;
-val HIDDEN:       usize = 256;
+val SIDE:         usize = 28;
+val PIXELS:       usize = SIDE * SIDE;
 val EPOCHS:       u64   = 3;
 val RATE:         f64   = 0.001;
 val REPORT:       usize = 100;
-val TARGET:       f64   = 0.97;
 val FORMAT_BYTES: usize = 32;
 val WEIGHTS:      *u8   = "out/mnist.safetensors";
+
+# the perceptron's width and the test accuracy it must reach
+val HIDDEN:     usize = 256;
+val MLP_TARGET: f64   = 0.97;
+
+# five by five filters, the first over a border that keeps the image size, each followed by a halving maximum
+val KERNEL:         usize = 5;
+val BORDER:         usize = 2;
+val POOL:           usize = 2;
+val FIRST_FILTERS:  usize = 16;
+val SECOND_FILTERS: usize = 32;
+val POOLED_SIDE:    usize = (SIDE / POOL - KERNEL + 1) / POOL;
+val CNN_TARGET:     f64   = 0.985;
 
 # dataset mean and deviation of raw pixel values
 val PIXEL_MEAN:      f64 = 33.3285;
@@ -65,23 +79,50 @@ $or {
 #[library(LOADER)]
 ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
 
-# classifier and everything one device needs to train it
+# two-layer perceptron over the flattened pixels
 # ---
-# model:  parameters on the device
 # hidden: first layer
 # output: class scores
-# opt:    optimizer state
-# tape:   graph of one step
-# a:      allocator for loaders and host buffers
-# host:   logits and one-hot targets of one batch
-rec Run {
-    model:  nn.Model;
+rec Perceptron {
     hidden: *nn.Linear;
     output: *nn.Linear;
-    opt:    optim.Optimizer;
-    tape:   T.Tape;
-    a:      *A.Allocator;
-    host:   *f64;
+}
+
+# LeNet-style classifier: two convolutions, each rectified and pooled, then one linear layer
+# ---
+# first:  filters over the bordered image
+# second: filters over the pooled first maps
+# output: class scores from the pooled second maps
+rec Convolutional {
+    first:  *nn.Conv2d;
+    second: *nn.Conv2d;
+    output: *nn.Linear;
+}
+
+# the classifier a run trains
+# ---
+# mlp: perceptron, the default
+# cnn: convolutional network
+tag Network: u8 {
+    mlp: Perceptron;
+    cnn: Convolutional;
+}
+
+# classifier and everything one device needs to train it
+# ---
+# model:   parameters on the device
+# network: layers of the chosen classifier
+# opt:     optimizer state
+# tape:    graph of one step
+# a:       allocator for loaders and host buffers
+# host:    logits and one-hot targets of one batch
+rec Run {
+    model:   nn.Model;
+    network: Network;
+    opt:     optim.Optimizer;
+    tape:    T.Tape;
+    a:       *A.Allocator;
+    host:    *f64;
 }
 
 fun open(x: *idx.Idx, a: *A.Allocator, dir: Path, images: *u8, labels: *u8) u1 {
@@ -113,11 +154,48 @@ fun start(l: *loader.Loader, r: *Run, x: *idx.Idx, stages: *transform.Transform,
     ret sel started.ok;
 }
 
+# register the layers of the chosen classifier
+fun build(m: *nn.Model, n: *Network) u1 {
+    if (sel n.mlp) {
+        n.mlp.hidden = nn.linear(m, "hidden", PIXELS, HIDDEN);
+        n.mlp.output = nn.linear(m, "output", HIDDEN, CLASSES);
+        ret n.mlp.output != nil;
+    }
+
+    val edge:   vision.Padding   = vision.Padding{top: BORDER, bottom: BORDER, left: BORDER, right: BORDER};
+    val padded: vision.Placement = vision.Placement{stride_y: 1, stride_x: 1, padding: edge};
+    val valid:  vision.Placement = vision.Placement{stride_y: 1, stride_x: 1};
+    n.cnn.first  = nn.conv2d(m, "first", 1, FIRST_FILTERS, KERNEL, KERNEL, padded);
+    n.cnn.second = nn.conv2d(m, "second", FIRST_FILTERS, SECOND_FILTERS, KERNEL, KERNEL, valid);
+    n.cnn.output = nn.linear(m, "output", SECOND_FILTERS * POOLED_SIDE * POOLED_SIDE, CLASSES);
+    ret n.cnn.output != nil;
+}
+
+# the test accuracy the chosen classifier must reach after the last epoch
+fun target(n: *Network) f64 {
+    if (sel n.mlp) { ret MLP_TARGET; }
+    ret CNN_TARGET;
+}
+
+fun name(n: *Network) *u8 {
+    if (sel n.mlp) { ret "perceptron"; }
+    ret "convolutional network";
+}
+
 fun logits(r: *Run, b: loader.Batch) *T.Tensor {
-    val t:     *T.Tape   = ?r.tape;
-    var shape: [2]usize  = [2]usize{b.count, PIXELS};
-    val x:     *T.Tensor = T.reshape(t, b.features, ?shape[0], 2);
-    ret nn.forward(t, r.output, ops.relu(t, nn.forward(t, r.hidden, x)));
+    val t: *T.Tape  = ?r.tape;
+    val n: *Network = ?r.network;
+    if (sel n.mlp) {
+        val hidden: *T.Tensor = ops.relu(t, nn.forward(t, n.mlp.hidden, vision.flatten(t, b.features)));
+        ret nn.forward(t, n.mlp.output, hidden);
+    }
+
+    var shape:  [4]usize      = [4]usize{b.count, 1, SIDE, SIDE};
+    val pool:   vision.Window = vision.Window{height: POOL, width: POOL, stride_y: POOL, stride_x: POOL};
+    val image:  *T.Tensor     = T.reshape(t, b.features, ?shape[0], 4);
+    val first:  *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, n.cnn.first, image)), pool);
+    val second: *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, n.cnn.second, first)), pool);
+    ret nn.forward(t, n.cnn.output, vision.flatten(t, second));
 }
 
 # one shuffled pass over the training split
@@ -187,9 +265,8 @@ fun run(r: *Run, d: *B.Device, images: *idx.Idx, held: *idx.Idx) u1 {
     fin { nn.dnit(?r.model); }
     if (!nn.place(?r.model, d, B.DType.single{})) { ret fail("placement"); }
 
-    r.hidden = nn.linear(?r.model, "hidden", PIXELS, HIDDEN);
-    r.output = nn.linear(?r.model, "output", HIDDEN, CLASSES);
-    if (r.output == nil || !optim.init(?r.opt, ?r.model, optim.adam(), RATE)) { ret fail("optimizer"); }
+    if (!build(?r.model, ?r.network))                      { ret fail("model layers"); }
+    if (!optim.init(?r.opt, ?r.model, optim.adam(), RATE)) { ret fail("optimizer"); }
     fin { optim.dnit(?r.opt); }
 
     if (!T.init(?r.tape, 1)) { ret 0; }
@@ -228,11 +305,28 @@ fun run(r: *Run, d: *B.Device, images: *idx.Idx, held: *idx.Idx) u1 {
         var text: [FORMAT_BYTES]u8;
         val rate: f64 = accuracy(r, ?ordered, held.dataset.count);
         print.printlnf("   test accuracy {}   {}", rate, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
-        if (rate < 0.0)                           { ret fail("evaluation"); }
-        if (epoch + 1 == EPOCHS && rate < TARGET) { ret fail("accuracy target"); }
+        if (rate < 0.0)                                       { ret fail("evaluation"); }
+        if (epoch + 1 == EPOCHS && rate < target(?r.network)) { ret fail("accuracy target"); }
         epoch = epoch + 1;
     }
     ret safetensors.save(?r.model, WEIGHTS);
+}
+
+# consume the next argument when it is one of two words
+# ---
+# argc:   argument count
+# argv:   arguments
+# next:   index of the next unread argument, advanced past a word
+# first:  the default word
+# second: the other word
+# ret:    one when the second word was given
+fun choice(argc: i64, argv: **u8, next: *i64, first: *u8, second: *u8) u1 {
+    if (@next >= argc) { ret 0; }
+
+    val word:  *u8 = argv[@next];
+    val other: u1  = str_equals(word, second);
+    if (other || str_equals(word, first)) { @next = @next + 1; }
+    ret other;
 }
 
 #[symbol("main")]
@@ -241,9 +335,12 @@ fun main(argc: i64, argv: **u8) i64 {
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) { ret 1; }
 
-    # usage: mnist [host|vulkan] [data directory]
-    var dir: Path = DATA;
-    if (argc > 2) { dir = argv[2]; }
+    # usage: mnist [host|vulkan] [mlp|cnn] [data directory]
+    var next: i64  = 1;
+    val gpu:  u1   = choice(argc, argv, ?next, "host", "vulkan");
+    val cnn:  u1   = choice(argc, argv, ?next, "mlp", "cnn");
+    var dir:  Path = DATA;
+    if (next < argc) { dir = argv[next]; }
 
     var train: idx.Idx;
     if (!open(?train, ?a, dir, TRAIN_IMAGES, TRAIN_LABELS)) { ret 2; }
@@ -256,18 +353,18 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var r: Run;
     r.a = ?a;
+    if (cnn) { r.network = Network.cnn{Convolutional{}}; }
 
     var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
     var driver: B.Driver               = cpu.driver();
-    val gpu:    u1                     = argc > 1 && str_equals(argv[1], "vulkan");
     if (gpu) { driver = vulkan.driver(?loader); }
 
     var device: B.Device;
     if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 4; }
     fin { B.close(?device); }
 
-    if (gpu) { print.println("training on the first Vulkan device"); }
-    or       { print.printlnf("training on {} host threads", cpu.threads(?device)); }
+    if (gpu) { print.printlnf("training the {} on the first Vulkan device", name(?r.network)); }
+    or       { print.printlnf("training the {} on {} host threads", name(?r.network), cpu.threads(?device)); }
 
     if (!run(?r, ?device, ?train, ?test)) { ret 5; }
     ret 0;
