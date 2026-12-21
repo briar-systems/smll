@@ -18,7 +18,7 @@ GPT-2's published projections store their weights as `[inputs, outputs]`, the tr
 
 - `fetch.sh` downloads `model.safetensors`, `vocab.json` and `merges.txt` from `openai-community/gpt2` at a pinned revision into `data/`, about 550 MB. It verifies each sha256 and skips a file that is already valid.
 - `reference.py` reads `data/` and writes `reference.json`. It needs `torch`, `transformers` and `safetensors` and uses no network.
-- `unicode.py` writes `src/tokenizer/unicode.mach`, the letter, number and whitespace ranges of the pre-tokenizer. It needs a Python whose `unicodedata` is Unicode 16.0.0, the version `tokenizers` 0.23 classifies with.
+- `unicode.py` writes `src/tokenizer/unicode.mach`: the letter, number and whitespace ranges of the pre-tokenizer, and the tables `smll.wordpiece` normalizes and cuts text by. It needs a Python whose `unicodedata` is Unicode 16.0.0, the version `tokenizers` 0.23 classifies with, and `tokenizers` 0.23.3 itself, which it reads the WordPiece tables out of.
 
 ## reference.json
 

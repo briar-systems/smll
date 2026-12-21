@@ -1,0 +1,572 @@
+# WordPiece tokenizer compatible with BERT, read from a Hugging Face vocab.txt
+
+use smll.tokenizer.unicode;
+use A: std.allocator;
+use std.allocator.page;
+use std.collections.map;
+use std.collections.slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.crypto.hash.fnv1a;
+use fs: std.filesystem;
+use std.memory;
+use std.text.utf8;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str_len;
+
+val NEWLINE: u8 = '\n';
+val RETURN:  u8 = '\r';
+val BLANK:   u8 = ' ';
+
+# the tokens every BERT vocabulary holds
+val UNKNOWN: *u8 = "[UNK]";
+val OPENING: *u8 = "[CLS]";
+val CLOSING: *u8 = "[SEP]";
+val PADDING: *u8 = "[PAD]";
+
+# what marks a piece that continues a word, and the longest word in characters that is cut into pieces at all
+val CONTINUES: *u8   = "##";
+val MARK:      usize = 2;
+val LONGEST:   usize = 100;
+
+# the most bytes one character encodes to, and the fewest ids a framed sentence has
+val WIDEST: usize = 4;
+val FRAME:  usize = 2;
+
+# where one token's bytes sit in the pool
+rec Span {
+    offset: usize;
+    length: usize;
+}
+
+# borrowed token bytes, the key of the vocabulary index
+rec Piece {
+    data:   *u8;
+    length: usize;
+}
+
+# a loaded vocabulary and the scratch state of one encode call. keep its address stable
+# ---
+# alloc:    page allocator behind every table
+# pool:     bytes of every token back to back
+# capacity: allocated size of pool
+# spans:    location of each token in pool, by id
+# count:    number of tokens
+# index:    token id by its bytes
+# unknown:  id of [UNK], which stands for a word the vocabulary cannot spell
+# opening:  id of [CLS], which opens a sentence
+# closing:  id of [SEP], which closes one
+# padding:  id of [PAD], which fills a batch to one length
+# cased:    whether case and accents are kept, zero for an uncased vocabulary
+# word:     the word being cut, after MARK bytes of room for the continuation mark
+# letters:  characters in word
+pub rec WordPiece {
+    alloc:    A.Allocator;
+    pool:     *u8;
+    capacity: usize;
+    spans:    *Span;
+    count:    usize;
+    index:    map.MapBy[Piece, usize];
+    unknown:  usize;
+    opening:  usize;
+    closing:  usize;
+    padding:  usize;
+    cased:    u1;
+    word:     Vector[u8];
+    letters:  usize;
+}
+
+fun hash(p: *Piece) u64 {
+    ret fnv1a.step_bytes(fnv1a.FNV_INIT, p.data, p.length);
+}
+
+fun same(a: *Piece, b: *Piece) u1 {
+    ret a.length == b.length && memory.equal[u8](a.data, b.data, a.length);
+}
+
+# look a token up by its exact bytes
+# ---
+# tok:    loaded tokenizer
+# token:  token bytes, such as [MASK] or ##ing
+# length: number of token bytes
+# id:     receives the token id
+# ret:    one when the vocabulary holds the token
+pub fun find(tok: *WordPiece, token: *u8, length: usize, id: *usize) u1 {
+    var piece: Piece       = Piece{data: token, length: length};
+    val found: opt[*usize] = map.get_by[Piece, usize](?tok.index, ?piece);
+    if (sel found.none) { ret 0; }
+
+    @id = @found.some;
+    ret 1;
+}
+
+# index every line of a vocab.txt by its line number
+fun vocabulary(tok: *WordPiece, text: *u8, length: usize) u1 {
+    var lines: usize = 0;
+    var i:     usize = 0;
+    for (i < length) {
+        if (text[i] == NEWLINE || i + 1 == length) { lines = lines + 1; }
+        i = i + 1;
+    }
+    if (lines == 0) { ret 0; }
+
+    val pool: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, length);
+    if (sel pool.err) { ret 0; }
+    tok.pool     = pool.ok;
+    tok.capacity = length;
+    memory.copy[u8](tok.pool, text, length);
+
+    val spans: res[*Span, A.Error] = A.zallocate[Span](?tok.alloc, lines);
+    if (sel spans.err) { ret 0; }
+    tok.spans = spans.ok;
+    tok.count = lines;
+
+    var id:    usize = 0;
+    var start: usize = 0;
+    i = 0;
+    for (i <= length && id < lines) {
+        if (i < length && tok.pool[i] != NEWLINE) {
+            i = i + 1;
+            cnt;
+        }
+
+        var n: usize = i - start;
+        if (n != 0 && tok.pool[start + n - 1] == RETURN) { n = n - 1; }
+
+        # an empty line still takes its id, and two lines may not spell the same token
+        if (n != 0) {
+            val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: ?tok.pool[start], length: n}, id);
+            if (sel added.err) { ret 0; }
+            if (!added.ok)     { ret 0; }
+        }
+        tok.spans[id] = Span{offset: start, length: n};
+        id            = id + 1;
+        start         = i + 1;
+        i             = i + 1;
+    }
+
+    ret find(tok, UNKNOWN, str_len(UNKNOWN), ?tok.unknown) && find(tok, OPENING, str_len(OPENING), ?tok.opening) &&
+        find(tok, CLOSING, str_len(CLOSING), ?tok.closing) && find(tok, PADDING, str_len(PADDING), ?tok.padding);
+}
+
+# build an uncased tokenizer from the bytes of a vocab.txt
+# ---
+# tok:    uninitialized destination
+# vocab:  one token per line, the line number being its id
+# length: number of vocab bytes
+# ret:    one on success, zero with nothing held when two lines spell one token or [UNK], [CLS], [SEP] or [PAD] is missing
+pub fun parse(tok: *WordPiece, vocab: *u8, length: usize) u1 {
+    @tok = WordPiece{};
+    val made: err[A.Error] = page.make(?tok.alloc);
+    if (sel made.err) { ret 0; }
+
+    tok.index = map.init_by[Piece, usize](?tok.alloc, hash, same);
+    tok.word  = vector.init[u8](?tok.alloc);
+    if (vocab == nil || !vocabulary(tok, vocab, length)) {
+        dnit(tok);
+        ret 0;
+    }
+    ret 1;
+}
+
+# build an uncased tokenizer from a vocab.txt on disk
+# ---
+# tok:   uninitialized destination
+# vocab: path of vocab.txt
+# ret:   one on success, zero with nothing held when the file cannot be read or parse refuses it
+pub fun load(tok: *WordPiece, vocab: Path) u1 {
+    @tok = WordPiece{};
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 0; }
+
+    var words: res[Vector[u8], fs.FsError] = fs.read_bytes(?a, vocab);
+    if (sel words.err) { ret 0; }
+    fin { vector.dnit[u8](?words.ok); }
+
+    ret parse(tok, words.ok.data, words.ok.len);
+}
+
+# release every table
+# ---
+# tok: tokenizer that parse or load built
+pub fun dnit(tok: *WordPiece) {
+    vector.dnit[u8](?tok.word);
+    map.dnit_by[Piece, usize](?tok.index);
+    A.deallocate[Span](?tok.alloc, tok.spans, tok.count);
+    A.deallocate[u8](?tok.alloc, tok.pool, tok.capacity);
+    @tok = WordPiece{};
+}
+
+# number of tokens in the vocabulary
+# ---
+# tok: loaded tokenizer
+# ret: one more than the largest id
+pub fun count(tok: *WordPiece) usize {
+    ret tok.count;
+}
+
+# keep case and accents, as a cased vocabulary needs. a tokenizer starts uncased, lowercasing and dropping accents
+# as Hugging Face does for do_lower_case
+# ---
+# tok: loaded tokenizer
+pub fun keep_case(tok: *WordPiece) {
+    tok.cased = 1;
+}
+
+# start the next word, leaving room before it for the continuation mark
+fun open(tok: *WordPiece) u1 {
+    vector.clear[u8](?tok.word);
+    tok.letters = 0;
+
+    var i: usize = 0;
+    for (i < MARK) {
+        val pushed: res[usize, A.Error] = vector.push[u8](?tok.word, BLANK);
+        if (sel pushed.err) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# append one character to the word being gathered
+fun gather(tok: *WordPiece, cp: u32) u1 {
+    var bytes: [WIDEST]u8;
+    val width: usize               = utf8.encode(cp, ?bytes[0], WIDEST);
+    val added: res[usize, A.Error] = vector.extend[u8](?tok.word, slice.make[u8](?bytes[0], width));
+    tok.letters = tok.letters + 1;
+    ret width != 0 && sel added.ok;
+}
+
+# the end of the longest piece of the word that starts at a byte and that the vocabulary holds, or the start for none
+fun longest(tok: *WordPiece, start: usize, id: *usize) usize {
+    val text: *u8   = tok.word.data;
+    val size: usize = tok.word.len;
+
+    # a piece after the first is looked up with the mark written over the two bytes before it, which are spent
+    var from: usize = start;
+    if (start > MARK) {
+        from = start - MARK;
+        memory.copy[u8](?text[from], CONTINUES, MARK);
+    }
+
+    var end: usize = size;
+    for (end > start) {
+        if (find(tok, ?text[from], end - from, id)) { ret end; }
+
+        # step back one character: over its continuation bytes, then its first
+        end = end - 1;
+        for (end > start && (text[end] & 0xc0) == 0x80) { end = end - 1; }
+    }
+    ret start;
+}
+
+# cut the gathered word into pieces and append their ids, or the unknown token when no cutting spells it whole
+fun flush(tok: *WordPiece, out: *Vector[usize]) u1 {
+    if (tok.letters == 0) { ret 1; }
+
+    val mark:  usize = out.len;
+    var start: usize = MARK;
+    var whole: u1    = tok.letters <= LONGEST;
+    for (whole && start < tok.word.len) {
+        var id:  usize = 0;
+        val end: usize = longest(tok, start, ?id);
+        if (end == start) {
+            whole = 0;
+            brk;
+        }
+
+        val pushed: res[usize, A.Error] = vector.push[usize](out, id);
+        if (sel pushed.err) { ret 0; }
+        start = end;
+    }
+
+    if (!whole) {
+        vector.truncate[usize](out, mark);
+        val pushed: res[usize, A.Error] = vector.push[usize](out, tok.unknown);
+        if (sel pushed.err) { ret 0; }
+    }
+    ret open(tok);
+}
+
+# a character that is a word by itself
+fun alone(tok: *WordPiece, cp: u32, out: *Vector[usize]) u1 {
+    ret flush(tok, out) && gather(tok, cp) && flush(tok, out);
+}
+
+# normalize and cut text as BERT does: drop controls, split at whitespace, set ideographs and punctuation apart,
+# fold case and accents unless cased, then cut every word into the longest pieces the vocabulary holds
+fun pieces(tok: *WordPiece, text: *u8, length: usize, out: *Vector[usize]) u1 {
+    if (!open(tok)) { ret 0; }
+
+    var at: usize = 0;
+    for (at < length) {
+        var cp:    utf8.Codepoint = 0;
+        val width: usize          = utf8.decode(?text[at], length - at, ?cp);
+
+        # a byte that starts no character is dropped, as the replacement character is
+        if (width == 0) {
+            at = at + 1;
+            cnt;
+        }
+        at = at + width;
+
+        if (unicode.control(cp)) { cnt; }
+        if (unicode.space(cp)) {
+            if (!flush(tok, out)) { ret 0; }
+            cnt;
+        }
+
+        # an ideograph is set apart before it is folded, and a compatibility form folds to the unified one
+        val apart: u1 = unicode.ideograph(cp);
+        if (apart && !flush(tok, out)) { ret 0; }
+
+        var folded: [unicode.FOLD_LIMIT]u32 = [unicode.FOLD_LIMIT]u32{cp, 0, 0};
+        var count:  usize                   = 1;
+        if (!tok.cased) { count = unicode.fold(cp, ?folded); }
+
+        var i: usize = 0;
+        for (i < count) {
+            if (unicode.punctuation(folded[i])) {
+                if (!alone(tok, folded[i], out)) { ret 0; }
+            }
+            or (!gather(tok, folded[i])) { ret 0; }
+            i = i + 1;
+        }
+        if (apart && !flush(tok, out)) { ret 0; }
+    }
+    ret flush(tok, out);
+}
+
+# append the token ids of text, without the tokens that frame a sentence. one tokenizer serves one call at a time
+# ---
+# tok:    loaded tokenizer
+# text:   UTF-8 bytes to encode
+# length: number of text bytes
+# out:    caller-owned vector that receives the ids
+# ret:    one on success, zero with out unchanged on allocation failure
+pub fun encode(tok: *WordPiece, text: *u8, length: usize, out: *Vector[usize]) u1 {
+    val mark: usize = out.len;
+    if (text != nil && pieces(tok, text, length, out)) { ret 1; }
+
+    vector.truncate[usize](out, mark);
+    ret 0;
+}
+
+# append one sentence as an encoder takes it: [CLS], the ids of text, [SEP], cut to a limit by dropping the last
+# pieces, as Hugging Face truncates
+# ---
+# tok:    loaded tokenizer
+# text:   UTF-8 bytes to encode
+# length: number of text bytes
+# limit:  the most ids to append, at least two, normally the positions the model has
+# out:    caller-owned vector that receives the ids
+# ret:    one on success, zero with out unchanged when the limit is below two or allocation fails
+pub fun sentence(tok: *WordPiece, text: *u8, length: usize, limit: usize, out: *Vector[usize]) u1 {
+    val mark:   usize               = out.len;
+    val opened: res[usize, A.Error] = vector.push[usize](out, tok.opening);
+    if (limit >= FRAME && sel opened.ok && encode(tok, text, length, out)) {
+        if (out.len - mark > limit - 1) { vector.truncate[usize](out, mark + limit - 1); }
+
+        val closed: res[usize, A.Error] = vector.push[usize](out, tok.closing);
+        if (sel closed.ok) { ret 1; }
+    }
+
+    vector.truncate[usize](out, mark);
+    ret 0;
+}
+
+# append the text that token ids spell: pieces joined, words a blank apart
+# ---
+# tok:   loaded tokenizer
+# ids:   token ids to decode
+# count: number of ids
+# out:   caller-owned vector that receives the bytes
+# ret:   one on success, zero with out unchanged for an id outside the vocabulary or on allocation failure
+pub fun decode(tok: *WordPiece, ids: *usize, count: usize, out: *Vector[u8]) u1 {
+    val mark: usize = out.len;
+
+    var i: usize = 0;
+    for (i < count) {
+        if (ids[i] >= tok.count) { brk; }
+
+        var span:  Span = tok.spans[ids[i]];
+        val joins: u1   = span.length > MARK && memory.equal[u8](?tok.pool[span.offset], CONTINUES, MARK);
+        if (joins) { span = Span{offset: span.offset + MARK, length: span.length - MARK}; }
+        if (!joins && out.len != mark) {
+            val spaced: res[usize, A.Error] = vector.push[u8](out, BLANK);
+            if (sel spaced.err) { brk; }
+        }
+
+        val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
+        if (sel added.err) { brk; }
+        i = i + 1;
+    }
+    if (i == count) { ret 1; }
+
+    vector.truncate[u8](out, mark);
+    ret 0;
+}
+
+#[testing]
+val ROOM:  usize = 512;
+#[testing]
+val VOCAB: *u8   =
+    \\[PAD]
+    \\[UNK]
+    \\[CLS]
+    \\[SEP]
+    \\the
+    \\quick
+    \\##est
+    \\un
+    \\##believ
+    \\##able
+    \\,
+    \\!
+    \\cafe
+    \\中
+    \\文
+    \\奈
+    \\hello
+    \\world
+    \\a
+    \\##b
+    \\##a
+    \\Hello
+    \\é
+    \\##é
+    \\$
+;
+
+# whether text encodes to the tokens of want, which are a blank apart
+#[testing]
+fun spells(tok: *WordPiece, text: *u8, want: *u8) u1 {
+    var ids:   Vector[usize] = vector.init[usize](?tok.alloc);
+    var bytes: Vector[u8]    = vector.init[u8](?tok.alloc);
+    fin {
+        vector.dnit[u8](?bytes);
+        vector.dnit[usize](?ids);
+    }
+    if (!encode(tok, text, str_len(text), ?ids)) { ret 0; }
+
+    # the pieces spelled out, each after a blank
+    var i: usize = 0;
+    for (i < ids.len) {
+        val span:   Span                = tok.spans[ids.data[i]];
+        val spaced: res[usize, A.Error] = vector.push[u8](?bytes, BLANK);
+        val added:  res[usize, A.Error] = vector.extend[u8](?bytes, slice.make[u8](?tok.pool[span.offset], span.length));
+        if (sel spaced.err || sel added.err) { ret 0; }
+        i = i + 1;
+    }
+
+    val n: usize = str_len(want);
+    if (n == 0) { ret bytes.len == 0; }
+    ret bytes.len == n + 1 && memory.equal[u8](?bytes.data[1], want, n);
+}
+
+test words_cut_into_longest_pieces {
+    var tok: WordPiece;
+    if (!parse(?tok, VOCAB, str_len(VOCAB))) { ret 1; }
+    fin { dnit(?tok); }
+    if (count(?tok) != 25 || tok.unknown != 1 || tok.opening != 2 || tok.closing != 3 || tok.padding != 0) { ret 2; }
+
+    if (!spells(?tok, "the quickest", "the quick ##est"))              { ret 3; }
+    if (!spells(?tok, "unbelievable", "un ##believ ##able"))           { ret 4; }
+    if (!spells(?tok, "aba ab abab", "a ##b ##a a ##b a ##b ##a ##b")) { ret 5; }
+
+    # a word that starts well and cannot be finished is unknown as a whole, and so is one no piece starts
+    if (!spells(?tok, "unbelievably the", "[UNK] the"))        { ret 6; }
+    if (!spells(?tok, "zzz", "[UNK]"))                         { ret 7; }
+    if (!spells(?tok, "", "") || !spells(?tok, "  \n\t ", "")) { ret 8; }
+}
+
+test text_is_normalized_as_bert_does {
+    var tok: WordPiece;
+    if (!parse(?tok, VOCAB, str_len(VOCAB))) { ret 1; }
+    fin { dnit(?tok); }
+
+    # case and accents fold, punctuation and ideographs stand alone, controls vanish, any whitespace separates
+    if (!spells(?tok, "The QUICKEST, Caf\xc3\xa9!", "the quick ##est , cafe !"))                     { ret 2; }
+    if (!spells(?tok, "hello,world!!", "hello , world ! !"))                                         { ret 3; }
+    if (!spells(?tok, "hello\xe4\xb8\xad\xe6\x96\x87world", "hello 中 文 world"))                      { ret 4; }
+    if (!spells(?tok, "hel\xc2\xadlo\x7f wor\xe2\x80\x8bld", "hello world"))                         { ret 5; }
+    if (!spells(?tok, "hello\tworld\xc2\xa0the\xe3\x80\x80quick\r\nun", "hello world the quick un")) { ret 6; }
+    if (!spells(?tok, "cafe\xcc\x81 $the", "cafe $ the"))                                            { ret 7; }
+
+    # a compatibility ideograph stands alone as the unified one
+    if (!spells(?tok, "hello\xef\xa4\x8cworld", "hello 奈 world")) { ret 11; }
+
+    # a byte that starts no character is dropped
+    if (!spells(?tok, "hel\xfflo", "hello")) { ret 8; }
+
+    # a cased vocabulary keeps both
+    keep_case(?tok);
+    if (!spells(?tok, "Hello hello", "Hello hello"))                  { ret 9; }
+    if (!spells(?tok, "The \xc3\xa9\xc3\xa9", "[UNK] é ##é"))         { ret 10; }
+    if (!spells(?tok, "hello\xef\xa4\x8cworld", "hello [UNK] world")) { ret 12; }
+}
+
+test long_words_are_unknown {
+    var tok: WordPiece;
+    if (!parse(?tok, VOCAB, str_len(VOCAB))) { ret 1; }
+    fin { dnit(?tok); }
+
+    # a hundred characters are cut, a hundred and one are not
+    var text: [ROOM]u8;
+    var i:    usize = 0;
+    for (i < LONGEST + 1) {
+        text[i] = 'a';
+        i       = i + 1;
+    }
+
+    var ids: Vector[usize] = vector.init[usize](?tok.alloc);
+    fin { vector.dnit[usize](?ids); }
+    if (!encode(?tok, ?text[0], LONGEST, ?ids) || ids.len != LONGEST) { ret 2; }
+    vector.clear[usize](?ids);
+    if (!encode(?tok, ?text[0], LONGEST + 1, ?ids) || ids.len != 1 || ids.data[0] != tok.unknown) { ret 3; }
+}
+
+test sentences_are_framed_and_cut {
+    var tok: WordPiece;
+    if (!parse(?tok, VOCAB, str_len(VOCAB))) { ret 1; }
+    fin { dnit(?tok); }
+
+    var ids:  Vector[usize] = vector.init[usize](?tok.alloc);
+    var text: Vector[u8]    = vector.init[u8](?tok.alloc);
+    fin {
+        vector.dnit[u8](?text);
+        vector.dnit[usize](?ids);
+    }
+
+    val line: *u8 = "the quickest hello";
+    if (!sentence(?tok, line, str_len(line), ROOM, ?ids) || ids.len != 6)   { ret 2; }
+    if (ids.data[0] != tok.opening || ids.data[5] != tok.closing)           { ret 3; }
+    if (!decode(?tok, ?ids.data[1], 4, ?text) || text.len != str_len(line)) { ret 4; }
+    if (!memory.equal[u8](text.data, line, text.len))                       { ret 5; }
+
+    # a limit drops the last pieces and keeps the frame
+    vector.clear[usize](?ids);
+    if (!sentence(?tok, line, str_len(line), 4, ?ids) || ids.len != 4)                { ret 6; }
+    if (ids.data[0] != tok.opening || ids.data[2] != 5 || ids.data[3] != tok.closing) { ret 7; }
+    if (sentence(?tok, line, str_len(line), 1, ?ids) || ids.len != 4)                 { ret 8; }
+    if (decode(?tok, ?tok.count, 1, ?text) || text.len != str_len(line))              { ret 9; }
+}
+
+test rejects_malformed_vocabularies {
+    var tok: WordPiece;
+    if (parse(?tok, "", 0))                                        { ret 1; }
+    if (parse(?tok, "[PAD]\n[CLS]\n[SEP]\nthe\n", 22))             { ret 2; }
+    if (parse(?tok, "[PAD]\n[UNK]\n[CLS]\n[SEP]\nthe\nthe\n", 32)) { ret 3; }
+    if (load(?tok, "/nonexistent/vocab.txt"))                      { ret 4; }
+
+    # a final line without a newline and carriage returns are read, and an empty line keeps its id
+    val text: *u8 = "[PAD]\r\n[UNK]\r\n\r\n[CLS]\r\n[SEP]\r\nthe";
+    if (!parse(?tok, text, str_len(text))) { ret 5; }
+    fin { dnit(?tok); }
+    var id: usize = 0;
+    if (count(?tok) != 6 || tok.opening != 3 || !find(?tok, "the", 3, ?id) || id != 5) { ret 6; }
+}
