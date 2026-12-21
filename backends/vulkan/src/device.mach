@@ -12,6 +12,8 @@ use std.types.size.usize;
 use vk.lib.vk;
 
 val INVALID:     u32   = 0xffffffff;
+val INT32_LOW:   f64   = -2147483648.0;
+val INT32_HIGH:  f64   = 2147483647.0;
 val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
 val BINDINGS:    u32   = 3;
 val FRAMES:      u32   = 3;
@@ -516,15 +518,50 @@ fun opcode(op: B.Operation) u32 {
     ret INVALID;
 }
 
-fun integer(v: *B.View, bit: u32) u32 {
-    if (v.buffer != nil && sel v.buffer.dtype.int32) { ret bit; }
-    ret 0;
+fun storage(v: *B.View) u32 {
+    if (sel v.buffer.dtype.int32) { ret L.INT32; }
+    ret L.SINGLE;
 }
 
-fun shape(c: *B.Command) L.Shape {
-    ret L.Shape{op: opcode(c.op), flags: integer(?c.a, L.A_INTEGER) | integer(?c.b, L.B_INTEGER) | integer(?c.y, L.Y_INTEGER),
+# operations whose host result is always an integer for integer operands
+fun closed(op: B.Operation) u1 {
+    ret sel op.fill || sel op.copy || sel op.add || sel op.sub || sel op.mul || sel op.relu || sel op.step ||
+        sel op.product || sel op.sum || sel op.maximum || sel op.gather || sel op.scatter;
+}
+
+fun reads_b(op: B.Operation) u1 {
+    ret sel op.add || sel op.sub || sel op.mul || sel op.div || sel op.product;
+}
+
+# a scale applied exactly by two's complement arithmetic
+fun whole(x: f64) u1 {
+    ret x >= INT32_LOW && x <= INT32_HIGH && x::i64::f64 == x;
+}
+
+# integer arithmetic reproduces the host exactly when every value read is int32 and the scales are integers.
+# operations with fractional host results truncate only once on store, so they need unit scale and no accumulation
+fun integer(c: *B.Command) u1 {
+    if (!sel c.y.buffer.dtype.int32)                   { ret 0; }
+    if (!sel c.op.fill && !sel c.a.buffer.dtype.int32) { ret 0; }
+    if (reads_b(c.op) && !sel c.b.buffer.dtype.int32)  { ret 0; }
+    if (!whole(c.alpha) || !whole(c.beta))             { ret 0; }
+    ret closed(c.op) || (c.alpha == 1.0 && c.beta == 0.0);
+}
+
+# scale bits in the encoding of the chosen arithmetic
+fun scale(x: f64, number: u32) u32 {
+    if (number == L.INTEGER) { ret x::i32:~u32; }
+    ret x::f32:~u32;
+}
+
+fun shape(c: *B.Command, a: *B.View, b: *B.View) L.Shape {
+    var number: u32 = L.REAL;
+    if (integer(c)) { number = L.INTEGER; }
+
+    val types: u32 = (storage(a) << (L.A * L.TYPE_WIDTH)) | (storage(b) << (L.B * L.TYPE_WIDTH)) | (storage(?c.y) << (L.Y * L.TYPE_WIDTH));
+    ret L.Shape{op: opcode(c.op), types: types, number: number,
         inner:  c.inner::u32, d0: c.dims[0]::u32, d1: c.dims[1]::u32, d2: c.dims[2]::u32, d3: c.dims[3]::u32,
-        chunks: 1, alpha: c.alpha::f32, beta: c.beta::f32,
+        chunks: 1, alpha: scale(c.alpha, number), beta: scale(c.beta, number),
         a:      c.a.offset::u32, a0: c.a.strides[0]::u32, a1: c.a.strides[1]::u32, a2: c.a.strides[2]::u32, a3: c.a.strides[3]::u32, astep: c.a.step::u32,
         b:      c.b.offset::u32, b0: c.b.strides[0]::u32, b1: c.b.strides[1]::u32, b2: c.b.strides[2]::u32, b3: c.b.strides[3]::u32, bstep: c.b.step::u32,
         y:      c.y.offset::u32, y0: c.y.strides[0]::u32, y1: c.y.strides[1]::u32, y2: c.y.strides[2]::u32, y3: c.y.strides[3]::u32, ystep: c.y.step::u32};
@@ -592,18 +629,25 @@ fun reserve(d: *Device, bytes: usize) u1 {
     ret 1;
 }
 
+# replace the storage code of one binding
+fun retype(types: u32, binding: u32, code: u32) u32 {
+    val shift: u32 = binding * L.TYPE_WIDTH;
+    ret (types & ~(L.TYPE_MASK << shift)) | (code << shift);
+}
+
 # reduce long inner axes in two passes: partial results per chunk into scratch, then across chunks
 fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocation, count: usize) u1 {
     val chunks: usize = ceil(c.inner, CHUNK);
     if (!reserve(d, count * chunks * WORD)) { ret 0; }
 
+    # partials are binary32 words in real arithmetic, and integer arithmetic reads every operand as int32
     var first: L.Shape = @s;
     first.mode   = L.GROUPED;
-    first.flags  = s.flags & (L.A_INTEGER | L.B_INTEGER);
+    first.types  = retype(s.types, L.Y, L.SINGLE);
     first.chunk  = CHUNK::u32;
     first.chunks = chunks::u32;
-    first.alpha  = 1.0;
-    first.beta   = 0.0;
+    first.alpha  = scale(1.0, s.number);
+    first.beta   = 0;
     first.y      = 0;
     first.y3     = chunks::u32;
     first.y2     = first.y3 * s.d3;
@@ -614,7 +658,7 @@ fun split(d: *Device, c: *B.Command, s: *L.Shape, a: *Allocation, b: *Allocation
 
     var second: L.Shape = @s;
     if (s.op == L.PRODUCT) { second.op = L.SUM; }
-    second.flags = s.flags & L.Y_INTEGER;
+    second.types = retype(retype(s.types, L.A, L.SINGLE), L.B, L.SINGLE);
     second.inner = chunks::u32;
     second.a     = 0;
     second.a0    = first.y0;
@@ -637,13 +681,15 @@ fun dispatch(context: ptr, c: *B.Command) u1 {
     if (count > INVALID::usize) { ret 0; }
 
     # unused inputs bind the output so every binding names a live buffer
+    var va: *B.View = ?c.y;
+    var vb: *B.View = ?c.y;
+    if (c.a.buffer != nil) { va = ?c.a; }
+    if (c.b.buffer != nil) { vb = ?c.b; }
     val y: *Allocation = c.y.buffer.handle;
-    var a: *Allocation = y;
-    var b: *Allocation = y;
-    if (c.a.buffer != nil) { a = c.a.buffer.handle; }
-    if (c.b.buffer != nil) { b = c.b.buffer.handle; }
+    val a: *Allocation = va.buffer.handle;
+    val b: *Allocation = vb.buffer.handle;
 
-    var s:     L.Shape = shape(c);
+    var s:     L.Shape = shape(c, va, vb);
     val inner: usize   = c.inner;
     val folds: u1      = s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM;
     val tiles: u1      = s.op == L.PRODUCT && c.a.strides[3] == 0 && c.b.strides[2] == 0 &&

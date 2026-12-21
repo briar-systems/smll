@@ -1,4 +1,15 @@
 # strided device kernels over rank-four output spaces sharing one descriptor layout
+#
+# every kernel is generic over its arithmetic. real commands run in f32, converting each operand
+# from its storage on load and rounding to the output storage on store. commands whose operands are
+# all int32 with integer scales run in i32, wrapping modulo 2^32, so they equal the host's binary64
+# result truncated on store whenever that result fits in int32. integer division truncates toward
+# zero, and exp, log, sqrt, sigmoid and tanh reproduce the host's truncated binary64 value exactly.
+#
+# where the host's result is not an int32 the host conversion is undefined and the kernel differs:
+# division by zero or of -2^31 by -1 is undefined, log of a non-positive value and sqrt of a negative
+# value give zero, and exp beyond 21 saturates. int32 operands of real commands, such as casts,
+# fractional scales or scaled transcendentals, round to f32 above 2^24
 
 use shader.math;
 use L: smll_be_vk.layout;
@@ -6,42 +17,45 @@ use L: smll_be_vk.layout;
 val WORKGROUP:              u32 = 2;
 val SHARED_ACQUIRE_RELEASE: u32 = 0x108;
 val NEG_INFINITY:           u32 = 0xff800000;
+val INT32_MIN:              u32 = 0x80000000;
+val INT32_MAX:              i32 = 0x7fffffff;
 
-rec Reals {
-    values: []f32;
-}
+# floor(e^k) for k from zero until e^k leaves int32
+val EXP_FLOOR: [22]i32 = [22]i32{1, 2, 7, 20, 54, 148, 403, 1096, 2980, 8103, 22026, 59874, 162754, 442413,
+    1202604, 3269017, 8886110, 24154952, 65659969, 178482300, 485165195, 1318815734};
+val EXP_LAST: i32 = 21;
+
+# smallest inputs whose binary64 logistic and tanh round to one on the host, and largest whose tanh rounds to minus one
+val SIGMOID_ONE:   i32 = 37;
+val TANH_ONE:      i32 = 19;
+val TANH_NEGATIVE: i32 = -20;
 
 rec Words {
     values: []u32;
 }
 
-# each binding is also viewed as raw words for int32 data and index plans
 #[gpu.storage(0, 0, "readonly")]
-var left:         Reals;
-#[gpu.storage(0, 0, "readonly")]
-var left_words:   Words;
+var left:   Words;
 #[gpu.storage(0, 1, "readonly")]
-var right:        Reals;
-#[gpu.storage(0, 1, "readonly")]
-var right_words:  Words;
+var right:  Words;
 #[gpu.storage(0, 2)]
-var output:       Reals;
-#[gpu.storage(0, 2)]
-var output_words: Words;
+var output: Words;
 #[gpu.push]
-var s:            L.Shape;
+var s:      L.Shape;
 #[gpu.builtin("workgroup_id")]
-var group:        u32x3;
+var group:  u32x3;
 #[gpu.builtin("num_workgroups")]
-var groups:       u32x3;
+var groups: u32x3;
 #[gpu.builtin("local_invocation")]
-var local:        u32x3;
+var local:  u32x3;
 #[gpu.builtin("local_invocation_index")]
-var lane:         u32;
+var lane:   u32;
+
+# workgroup staging holds the bits of either arithmetic
 #[gpu.shared]
-var tile_a:       [L.GROUP]f32;
+var tile_a: [L.GROUP]u32;
 #[gpu.shared]
-var tile_b:       [L.GROUP]f32;
+var tile_b: [L.GROUP]u32;
 
 #[intrinsic("spirv", "core", "OpControlBarrier")]
 fun barrier(execution: u32, memory: u32, semantics: u32);
@@ -53,27 +67,45 @@ rec Place {
     y: u32;
 }
 
-fun load_a(i: u32) f32 {
-    if ((s.flags & L.A_INTEGER) != 0) { ret (left_words.values[i]:~i32)::f32; }
-    ret left.values[i];
-}
-
-fun load_b(i: u32) f32 {
-    if ((s.flags & L.B_INTEGER) != 0) { ret (right_words.values[i]:~i32)::f32; }
-    ret right.values[i];
-}
-
-fun load_y(i: u32) f32 {
-    if ((s.flags & L.Y_INTEGER) != 0) { ret (output_words.values[i]:~i32)::f32; }
+fun word(operand: u32, i: u32) u32 {
+    if (operand == L.A) { ret left.values[i]; }
+    if (operand == L.B) { ret right.values[i]; }
     ret output.values[i];
 }
 
-fun store(i: u32, value: f32) {
-    var out: f32 = s.alpha * value;
-    if (s.beta != 0.0) { out = out + s.beta * load_y(i); }
+fun storage(operand: u32) u32 {
+    ret (s.types >> (operand * L.TYPE_WIDTH)) & L.TYPE_MASK;
+}
 
-    if ((s.flags & L.Y_INTEGER) != 0) { output_words.values[i] = out::i32:~u32; }
-    or                                { output.values[i] = out; }
+fun real(operand: u32, i: u32) f32 {
+    if (storage(operand) == L.INT32) { ret (word(operand, i):~i32)::f32; }
+    ret word(operand, i):~f32;
+}
+
+# element i of an operand in the arithmetic T, whose operands are all int32 when T is i32
+fun load[T](operand: u32, i: u32) T {
+    val x: T = 0i32::T;
+    $if ($type_of(x) == i32) { ret word(operand, i):~i32; }
+    $or                      { ret real(operand, i); }
+}
+
+fun store_real(i: u32, value: f32) {
+    var out: f32 = s.alpha:~f32 * value;
+    if (s.beta != 0) { out = out + s.beta:~f32 * real(L.Y, i); }
+
+    if (storage(L.Y) == L.INT32) { output.values[i] = out::i32:~u32; }
+    or                           { output.values[i] = out:~u32; }
+}
+
+fun store_whole(i: u32, value: i32) {
+    var out: i32 = s.alpha:~i32 * value;
+    if (s.beta != 0) { out = out + s.beta:~i32 * (output.values[i]:~i32); }
+    output.values[i] = out:~u32;
+}
+
+fun store[T](i: u32, value: T) {
+    $if ($type_of(value) == i32) { store_whole(i, value); }
+    $or                          { store_real(i, value); }
 }
 
 fun place(index: u32) Place {
@@ -92,28 +124,34 @@ fun place(index: u32) Place {
     };
 }
 
-fun larger(value: f32, x: f32) f32 {
+fun larger[T](value: T, x: T) T {
     if (x > value || x != x) { ret x; }
     ret value;
 }
 
 # fold inner elements first to last with the given stride into value
-fun fold(value: f32, p: Place, first: u32, last: u32, stride: u32) f32 {
-    var out: f32 = value;
+fun fold[T](value: T, p: Place, first: u32, last: u32, stride: u32) T {
+    var out: T   = value;
     var k:   u32 = first;
     for (k < last) {
-        val x: f32 = load_a(p.a + k * s.astep);
-        if (s.op == L.PRODUCT) { out = out + x * load_b(p.b + k * s.bstep); }
+        val x: T = load[T](L.A, p.a + k * s.astep);
+        if (s.op == L.PRODUCT) { out = out + x * load[T](L.B, p.b + k * s.bstep); }
         or (s.op == L.SUM)     { out = out + x; }
-        or                     { out = larger(out, x); }
+        or                     { out = larger[T](out, x); }
         k = k + stride;
     }
     ret out;
 }
 
-fun empty() f32 {
-    if (s.op == L.MAXIMUM) { ret NEG_INFINITY:~f32; }
-    ret 0.0;
+fun empty[T]() T {
+    var out: T = 0i32::T;
+    $if ($type_of(out) == i32) {
+        if (s.op == L.MAXIMUM) { out = INT32_MIN:~i32; }
+    }
+    $or {
+        if (s.op == L.MAXIMUM) { out = NEG_INFINITY:~f32; }
+    }
+    ret out;
 }
 
 fun sigmoid(x: f32) f32 {
@@ -123,26 +161,81 @@ fun sigmoid(x: f32) f32 {
     ret z / (1.0 + z);
 }
 
-fun pointwise(p: Place) f32 {
-    if (s.op == L.FILL) { ret 1.0; }
+# floor of the square root, exact over int32
+fun root(x: i32) i32 {
+    if (x <= 0) { ret 0; }
 
-    val x: f32 = load_a(p.a);
-    if (s.op == L.COPY) { ret x; }
-    if (s.op == L.RELU) {
-        if (x > 0.0) { ret x; }
-        ret 0.0;
+    val n: u32 = x:~u32;
+    var r: u32 = math.sqrt(x::f32)::u32;
+    for (r * r > n) {
+        r = r - 1;
     }
-    if (s.op == L.STEP) {
-        if (x > 0.0) { ret 1.0; }
-        ret 0.0;
+    for ((r + 1) * (r + 1) <= n) {
+        r = r + 1;
     }
+    ret r:~i32;
+}
+
+# floor of the natural logarithm of a positive integer
+fun logarithm(x: i32) i32 {
+    var m: i32 = 0;
+    for (m < EXP_LAST && x > EXP_FLOOR[m + 1]) {
+        m = m + 1;
+    }
+    ret m;
+}
+
+# truncated exponential, saturating where the host result leaves int32
+fun exponential(x: i32) i32 {
+    if (x < 0)        { ret 0; }
+    if (x > EXP_LAST) { ret INT32_MAX; }
+    ret EXP_FLOOR[x];
+}
+
+# the host's binary64 transcendental of an integer, truncated toward zero
+fun transcend_whole(x: i32) i32 {
+    if (s.op == L.EXP)  { ret exponential(x); }
+    if (s.op == L.LOG)  { ret logarithm(x); }
+    if (s.op == L.SQRT) { ret root(x); }
+    if (s.op == L.SIGMOID) {
+        if (x >= SIGMOID_ONE) { ret 1; }
+        ret 0;
+    }
+    if (x >= TANH_ONE)      { ret 1; }
+    if (x <= TANH_NEGATIVE) { ret -1; }
+    ret 0;
+}
+
+fun transcend_real(x: f32) f32 {
     if (s.op == L.EXP)     { ret math.exp(x); }
     if (s.op == L.LOG)     { ret math.log(x); }
     if (s.op == L.SQRT)    { ret math.sqrt(x); }
     if (s.op == L.SIGMOID) { ret sigmoid(x); }
-    if (s.op == L.TANH)    { ret 2.0 * sigmoid(2.0 * x) - 1.0; }
+    ret 2.0 * sigmoid(2.0 * x) - 1.0;
+}
 
-    val y: f32 = load_b(p.b);
+fun transcend[T](x: T) T {
+    $if ($type_of(x) == i32) { ret transcend_whole(x); }
+    $or                      { ret transcend_real(x); }
+}
+
+fun pointwise[T](p: Place) T {
+    if (s.op == L.FILL) { ret 1i32::T; }
+
+    val x: T = load[T](L.A, p.a);
+    if (s.op == L.COPY) { ret x; }
+    if (s.op == L.RELU) {
+        if (x > 0i32::T) { ret x; }
+        ret 0i32::T;
+    }
+    if (s.op == L.STEP) {
+        if (x > 0i32::T) { ret 1i32::T; }
+        ret 0i32::T;
+    }
+    if (s.op == L.EXP || s.op == L.LOG || s.op == L.SQRT || s.op == L.SIGMOID || s.op == L.TANH) { ret transcend[T](x); }
+
+    # integer division truncates toward zero, as the host's binary64 quotient does on store
+    val y: T = load[T](L.B, p.b);
     if (s.op == L.ADD) { ret x + y; }
     if (s.op == L.SUB) { ret x - y; }
     if (s.op == L.MUL) { ret x * y; }
@@ -150,41 +243,41 @@ fun pointwise(p: Place) f32 {
 }
 
 # plan layout: destination rows, then segment starts, then source rows
-fun scatter(segment: u32, column: u32) {
+fun scatter[T](segment: u32, column: u32) {
     val starts: u32 = s.b + s.d2;
     val order:  u32 = starts + s.d2 + 1;
-    val last:   u32 = right_words.values[starts + segment + 1];
+    val last:   u32 = right.values[starts + segment + 1];
 
-    var sum: f32 = 0.0;
-    var m:   u32 = right_words.values[starts + segment];
+    var sum: T   = 0i32::T;
+    var m:   u32 = right.values[starts + segment];
     for (m < last) {
-        sum = sum + load_a(s.a + right_words.values[order + m] * s.astep + column * s.a3);
+        sum = sum + load[T](L.A, s.a + right.values[order + m] * s.astep + column * s.a3);
         m   = m + 1;
     }
-    store(s.y + right_words.values[s.b + segment] * s.ystep + column * s.y3, sum);
+    store[T](s.y + right.values[s.b + segment] * s.ystep + column * s.y3, sum);
 }
 
-fun element() {
+fun element[T]() {
     val index: u32 = (group[1] * groups[0] + group[0]) * L.GROUP + lane;
     if (index >= s.d0 * s.d1 * s.d2 * s.d3) { ret; }
 
     if (s.op == L.SCATTER) {
-        scatter((index / s.d3) % s.d2, index % s.d3);
+        scatter[T]((index / s.d3) % s.d2, index % s.d3);
         ret;
     }
 
     val p: Place = place(index);
     if (s.op == L.GATHER) {
-        store(p.y, load_a(p.a + right_words.values[p.b] * s.astep));
+        store[T](p.y, load[T](L.A, p.a + right.values[p.b] * s.astep));
     }
     or (s.op == L.PRODUCT || s.op == L.SUM || s.op == L.MAXIMUM) {
-        store(p.y, fold(empty(), p, 0, s.inner, 1));
+        store[T](p.y, fold[T](empty[T](), p, 0, s.inner, 1));
     }
-    or { store(p.y, pointwise(p)); }
+    or { store[T](p.y, pointwise[T](p)); }
 }
 
 # square output tile of one batch, staging both operands through workgroup memory
-fun tiled() {
+fun tiled[T]() {
     val x:    u32 = local[0];
     val y:    u32 = local[1];
     val slot: u32 = y * L.TILE + x;
@@ -194,31 +287,32 @@ fun tiled() {
     val i1:   u32 = group[2] % s.d1;
     val a:    u32 = s.a + i0 * s.a0 + i1 * s.a1 + row * s.a2;
     val b:    u32 = s.b + i0 * s.b0 + i1 * s.b1 + col * s.b3;
+    val zero: T   = 0i32::T;
 
-    var sum: f32 = 0.0;
+    var sum: T   = 0i32::T;
     var k:   u32 = 0;
     for (k < s.inner) {
         # every invocation reaches both barriers, including those outside the output
-        tile_a[slot] = 0.0;
-        tile_b[slot] = 0.0;
-        if (row < s.d2 && k + x < s.inner) { tile_a[slot] = load_a(a + (k + x) * s.astep); }
-        if (col < s.d3 && k + y < s.inner) { tile_b[slot] = load_b(b + (k + y) * s.bstep); }
+        tile_a[slot] = zero:~u32;
+        tile_b[slot] = zero:~u32;
+        if (row < s.d2 && k + x < s.inner) { tile_a[slot] = load[T](L.A, a + (k + x) * s.astep):~u32; }
+        if (col < s.d3 && k + y < s.inner) { tile_b[slot] = load[T](L.B, b + (k + y) * s.bstep):~u32; }
         barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
 
         var i: u32 = 0;
         for (i < L.TILE) {
-            sum = sum + tile_a[y * L.TILE + i] * tile_b[i * L.TILE + x];
+            sum = sum + tile_a[y * L.TILE + i]:~T * tile_b[i * L.TILE + x]:~T;
             i   = i + 1;
         }
         barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
         k = k + L.TILE;
     }
 
-    if (row < s.d2 && col < s.d3) { store(s.y + i0 * s.y0 + i1 * s.y1 + row * s.y2 + col * s.y3, sum); }
+    if (row < s.d2 && col < s.d3) { store[T](s.y + i0 * s.y0 + i1 * s.y1 + row * s.y2 + col * s.y3, sum); }
 }
 
 # one inner chunk of one output, reduced across the workgroup by a shared tree
-fun grouped() {
+fun grouped[T]() {
     val g: u32 = group[1] * groups[0] + group[0];
     if (g >= s.d0 * s.d1 * s.d2 * s.d3 * s.chunks) { ret; }
 
@@ -228,27 +322,33 @@ fun grouped() {
     var last:  u32   = first + s.chunk;
     if (last > s.inner) { last = s.inner; }
 
-    tile_a[lane] = fold(empty(), p, first + lane, last, L.GROUP);
+    tile_a[lane] = fold[T](empty[T](), p, first + lane, last, L.GROUP):~u32;
     barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
 
     var width: u32 = L.GROUP / 2;
     for (width > 0) {
         if (lane < width) {
-            val other: f32 = tile_a[lane + width];
-            if (s.op == L.MAXIMUM) { tile_a[lane] = larger(tile_a[lane], other); }
-            or                     { tile_a[lane] = tile_a[lane] + other; }
+            val mine:  T = tile_a[lane]:~T;
+            val other: T = tile_a[lane + width]:~T;
+            if (s.op == L.MAXIMUM) { tile_a[lane] = larger[T](mine, other):~u32; }
+            or                     { tile_a[lane] = (mine + other):~u32; }
         }
         barrier(WORKGROUP, WORKGROUP, SHARED_ACQUIRE_RELEASE);
         width = width / 2;
     }
 
-    if (lane == 0) { store(p.y + chunk * s.ystep, tile_a[0]); }
+    if (lane == 0) { store[T](p.y + chunk * s.ystep, tile_a[0]:~T); }
+}
+
+fun run[T]() {
+    if (s.mode == L.TILED)   { tiled[T](); }
+    or (s.mode == L.GROUPED) { grouped[T](); }
+    or                       { element[T](); }
 }
 
 #[gpu.stage("compute")]
 #[gpu.workgroup(L.TILE, L.TILE, 1)]
 fun main() {
-    if (s.mode == L.TILED)   { tiled(); }
-    or (s.mode == L.GROUPED) { grouped(); }
-    or                       { element(); }
+    if (s.number == L.INTEGER) { run[i32](); }
+    or                         { run[f32](); }
 }
