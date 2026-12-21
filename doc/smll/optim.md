@@ -267,7 +267,7 @@ per-parameter state and its views of the shared scratch buffers
 | `measured` | `*Tensor` | gradient the row and column view, nil until a clipped step sees one |
 | `row` | `*Tensor` | the measured gradient as one row |
 | `column` | `*Tensor` | the measured gradient as one column |
-| `next` | `*State` | next state in reverse registration order |
+| `next` | `*State` | next state in registration order |
 
 ## Functions
 
