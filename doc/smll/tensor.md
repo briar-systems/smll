@@ -56,6 +56,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
 | [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
+| [`replay_bindings`](#replay_bindings) | pair recomputed bindings with the enclosing tape's forward bindings |
 | [`each_binding`](#each_binding) | visit borrowed parameters in reverse binding order |
 | [`fresh`](#fresh) | check every borrowed parameter still holds the version it was bound at |
 | [`transpose`](#transpose) | swap two axes without copying values |
@@ -803,6 +804,21 @@ retain parameter dependencies before discarding a checkpoint segment
 | `t` | enclosing training tape |
 | `segment` | completed forward pass on a temporary tape |
 | **returns** | one if the segment is fresh and its sources are bound on t |
+
+### replay_bindings
+
+```mach
+pub fun replay_bindings(t: *Tape, segment: *Tape, visit: fun(*Tensor, *Tensor) u1) u1
+```
+
+pair recomputed bindings with the enclosing tape's forward bindings
+
+| Parameter | |
+| :--- | :--- |
+| `t` | enclosing tape that inherited the segment dependencies |
+| `segment` | completed recomputation |
+| `visit` | receives the outer and inner local tensors, stopping at the first failure |
+| **returns** | one if every replayed source belongs to the original pass and every visit succeeded |
 
 ### each_binding
 
