@@ -1,4 +1,5 @@
 # reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
+# and vector lanes for contiguous binary32 and binary64 rows
 #
 # HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 # splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
@@ -7,6 +8,7 @@
 use S: math.scalar;
 use B: smll.backend;
 use smll.backend.cpu.gemm;
+use smll.backend.cpu.lanes;
 use smll.backend.cpu.pool;
 use A: std.allocator;
 use std.allocator.page;
@@ -331,9 +333,10 @@ fun zero(c: *B.Command) {
 }
 
 fun serial(c: *B.Command, scratch: ptr) {
-    if (packable(c)) { product(c, scratch); }
-    or (zeroable(c)) { zero(c); }
-    or               { evaluate(c); }
+    if (packable(c))     { product(c, scratch); }
+    or (zeroable(c))     { zero(c); }
+    or (lanes.covers(c)) { lanes.evaluate(c); }
+    or                   { evaluate(c); }
 }
 
 # element operations a command performs, the measure for splitting it
@@ -599,6 +602,8 @@ val VALUE_SCALE:              f64   = 101.0;
 #[testing]
 val VALUE_SHIFT:              f64   = 5.0;
 #[testing]
+val NAN:                      f64   = (0x7ff8000000000000u64):~f64;
+#[testing]
 val SINGLE_PRODUCT_TOLERANCE: f64   = 0.0001;
 #[testing]
 val DOUBLE_PRODUCT_TOLERANCE: f64   = 0.000000000001;
@@ -791,6 +796,94 @@ test refused_threads_still_compute {
     if (!run(nil, ?c)) { ret 7; }
     c.y.buffer = ?fourth;
     if (!run(none.context, ?c) || !memory.raw_equal(third.mapped, fourth.mapped, third.bytes)) { ret 8; }
+}
+
+# the lane kernels against the scalar reference, bit for bit
+#[testing]
+fun exact(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    var lanes_out: B.Buffer = filled(a, dtype, n, 1);
+    var reference: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?lanes_out);
+        release(nil, ?reference);
+    }
+
+    c.y.buffer = ?lanes_out;
+    if (!lanes.covers(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?reference;
+    if (!scalar(nil, c)) { ret 0; }
+    ret memory.raw_equal(lanes_out.mapped, reference.mapped, lanes_out.bytes);
+}
+
+test lanes_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    # odd extents leave tails after every lane width
+    val rows: usize          = 7;
+    val cols: usize          = 37;
+    var ops:  [9]B.Operation = [9]B.Operation{B.Operation.fill{}, B.Operation.copy{}, B.Operation.relu{}, B.Operation.step{},
+        B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.maximum{}};
+    var dtypes: [2]B.DType = [2]B.DType{B.DType.single{}, B.DType.double{}};
+
+    var d: usize = 0;
+    for (d < 2) {
+        val dtype: B.DType  = dtypes[d];
+        var x:     B.Buffer = filled(?alloc, dtype, rows * cols, 10);
+        var w:     B.Buffer = filled(?alloc, dtype, rows * cols, 11);
+        fin {
+            release(nil, ?x);
+            release(nil, ?w);
+        }
+        B.store(dtype, x.mapped, 3, NAN);
+        B.store(dtype, x.mapped, cols + 5, NAN);
+
+        var i: usize = 0;
+        for (i < 9) {
+            var blend: usize = 0;
+            for (blend < 3) {
+                var c: B.Command = B.command(ops[i]);
+                c.dims = [B.RANK]usize{1, 1, rows, cols};
+                c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 1}};
+                c.b    = B.View{buffer: ?w, strides: [B.RANK]usize{0, 0, 0, 1}};
+                c.y    = B.View{strides: [B.RANK]usize{0, 0, cols, 1}};
+                if (blend == 1) { c.alpha = 0.3; }
+                if (blend == 2) {
+                    c.alpha = -1.5;
+                    c.beta  = 0.7;
+                }
+                if (sel ops[i].maximum) {
+                    # maxima down columns, then along rows
+                    c.dims  = [B.RANK]usize{1, 1, 1, cols};
+                    c.inner = rows;
+                    c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
+                    c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
+                    if (!exact(?c, ?alloc, dtype, cols)) { ret 2; }
+                    c.op = B.Operation.sum{};
+                    if (!exact(?c, ?alloc, dtype, cols)) { ret 3; }
+
+                    c.dims  = [B.RANK]usize{1, 1, 1, rows};
+                    c.inner = cols;
+                    c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
+                    if (!exact(?c, ?alloc, dtype, rows)) { ret 4; }
+                    c.op = B.Operation.maximum{};
+                    if (!exact(?c, ?alloc, dtype, rows)) { ret 5; }
+                }
+                or {
+                    if (!exact(?c, ?alloc, dtype, rows * cols)) { ret 6; }
+
+                    # a scalar broadcast on the left
+                    c.a.strides = [B.RANK]usize{0, 0, 0, 0};
+                    c.b.strides = [B.RANK]usize{0, 0, cols, 1};
+                    if (!exact(?c, ?alloc, dtype, rows * cols)) { ret 7; }
+                }
+                blend = blend + 1;
+            }
+            i = i + 1;
+        }
+        d = d + 1;
+    }
 }
 
 test split_pointwise_and_reductions_match {

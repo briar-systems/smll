@@ -1,0 +1,315 @@
+# contiguous rows of binary32 and binary64 elements, several outputs at a time
+#
+# each lane performs the operations of the scalar reference path in its order and precision, widening binary32
+# operands and rounding once on store, so results are bitwise identical to that path. binary32 rows that need
+# no blending stay in binary32 lanes where that is exact: a single rounding of one sum, difference, product
+# or quotient of binary32 operands equals the reference's binary64 result rounded once, and comparisons
+# and selections round nothing
+
+use B: smll.backend;
+use std.types.size.usize;
+
+# outputs computed together in binary64 lanes
+val LANES: usize = 4;
+
+# outputs computed together in binary32 lanes
+val SINGLE_LANES: usize = 8;
+
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+fun real(dtype: B.DType) u1 {
+    ret sel dtype.single || sel dtype.double;
+}
+
+fun same(a: B.DType, b: B.DType) u1 {
+    if (sel a.single) { ret sel b.single; }
+    if (sel a.double) { ret sel b.double; }
+    ret 0;
+}
+
+fun unary(op: B.Operation) u1 {
+    ret sel op.copy || sel op.relu || sel op.step;
+}
+
+fun binary(op: B.Operation) u1 {
+    ret sel op.add || sel op.sub || sel op.mul || sel op.div;
+}
+
+# a unit or broadcast stride along the output rows
+fun streams(stride: usize) u1 {
+    ret stride <= 1;
+}
+
+# whether every row of a command is a contiguous run in one real precision this module evaluates
+# ---
+# c:   validated command
+# ret: one for fills, copies, rectifiers, arithmetic, sums and maxima over contiguous binary32 or binary64 rows
+pub fun covers(c: *B.Command) u1 {
+    val op:    B.Operation = c.op;
+    val dtype: B.DType     = c.y.buffer.dtype;
+    if (!real(dtype) || c.y.strides[3] != 1) { ret 0; }
+    if (sel op.fill)                         { ret 1; }
+    if (!same(c.a.buffer.dtype, dtype))      { ret 0; }
+
+    if (unary(op))                    { ret streams(c.a.strides[3]); }
+    if (binary(op))                   { ret streams(c.a.strides[3]) && same(c.b.buffer.dtype, dtype) && streams(c.b.strides[3]); }
+    if (sel op.sum || sel op.maximum) { ret c.a.strides[3] == 1 || c.a.step == 1; }
+    ret 0;
+}
+
+# binary32 widening and narrowing scalarize until the compiler maps them to vector conversions
+#[inline("always")]
+#[expect("vector.scalarize")]
+fun load[T](p: *T, i: usize) f64x4 {
+    $if ($type_of(p[0]) == f32) { ret p[i, LANES]::f32x4::f64x4; }
+    $or                         { ret p[i, LANES]::f64x4; }
+}
+
+#[inline("always")]
+#[expect("vector.scalarize")]
+fun keep[T](p: *T, i: usize, v: f64x4) {
+    $if ($type_of(p[0]) == f32) { p[i, LANES] = v::f32x4::[LANES]f32; }
+    $or                         { p[i, LANES] = v::[LANES]f64; }
+}
+
+#[inline("always")]
+fun splat(v: f64) f64x4 {
+    ret f64x4{v, v, v, v};
+}
+
+# the lanes of x where the mask is set, positive zero elsewhere
+#[inline("always")]
+fun masked(x: f64x4, m: u64x4) f64x4 {
+    ret (x:~u64x4 & m):~f64x4;
+}
+
+#[inline("always")]
+fun choose(m: u64x4, x: f64x4, otherwise: f64x4) f64x4 {
+    ret ((x:~u64x4 & m) | (otherwise:~u64x4 & ~m)):~f64x4;
+}
+
+#[inline("always")]
+fun apply(op: B.Operation, x: f64x4, y: f64x4) f64x4 {
+    if (sel op.fill) { ret splat(1.0); }
+    if (sel op.copy) { ret x; }
+    if (sel op.relu) { ret masked(x, x > splat(0.0)); }
+    if (sel op.step) { ret masked(splat(1.0), x > splat(0.0)); }
+    if (sel op.add)  { ret x + y; }
+    if (sel op.sub)  { ret x - y; }
+    if (sel op.mul)  { ret x * y; }
+    ret x / y;
+}
+
+fun apply_scalar(op: B.Operation, x: f64, y: f64) f64 {
+    if (sel op.fill) { ret 1.0; }
+    if (sel op.copy) { ret x; }
+    if (sel op.relu || sel op.step) {
+        if (!(x > 0.0))  { ret 0.0; }
+        if (sel op.relu) { ret x; }
+        ret 1.0;
+    }
+    if (sel op.add) { ret x + y; }
+    if (sel op.sub) { ret x - y; }
+    if (sel op.mul) { ret x * y; }
+    ret x / y;
+}
+
+# alpha times the result, plus beta times the previous output when beta is nonzero
+fun blend_scalar[T](c: *B.Command, y: *T, i: usize, value: f64) {
+    var out: f64 = c.alpha * value;
+    if (c.beta != 0.0) { out = out + c.beta * y[i]::f64; }
+    y[i] = out::T;
+}
+
+#[inline("always")]
+fun blend[T](c: *B.Command, y: *T, i: usize, value: f64x4) {
+    var out: f64x4 = splat(c.alpha) * value;
+    if (c.beta != 0.0) { out = out + splat(c.beta) * load[T](y, i); }
+    keep[T](y, i, out);
+}
+
+# one row of an elementwise command, where a stride of zero repeats an operand's first element
+fun pointwise[T](c: *B.Command, a: *T, step_a: usize, b: *T, step_b: usize, y: *T, n: usize) {
+    val op: B.Operation = c.op;
+    var x:  f64x4;
+    var z:  f64x4;
+    var x0: f64;
+    var z0: f64;
+    if (a != nil) { x0 = a[0]::f64; }
+    if (b != nil) { z0 = b[0]::f64; }
+    x = splat(x0);
+    z = splat(z0);
+
+    var i: usize = 0;
+    for (i + LANES <= n) {
+        if (step_a == 1) { x = load[T](a, i); }
+        if (step_b == 1) { z = load[T](b, i); }
+        blend[T](c, y, i, apply(op, x, z));
+        i = i + LANES;
+    }
+    for (i < n) {
+        if (step_a == 1) { x0 = a[i]::f64; }
+        if (step_b == 1) { z0 = b[i]::f64; }
+        blend_scalar[T](c, y, i, apply_scalar(op, x0, z0));
+        i = i + 1;
+    }
+}
+
+#[inline("always")]
+fun splat_single(v: f32) f32x8 {
+    ret f32x8{v, v, v, v, v, v, v, v};
+}
+
+#[inline("always")]
+fun choose_single(m: u32x8, x: f32x8, otherwise: f32x8) f32x8 {
+    ret ((x:~u32x8 & m) | (otherwise:~u32x8 & ~m)):~f32x8;
+}
+
+#[inline("always")]
+fun apply_single(op: B.Operation, alpha: f32, x: f32x8, y: f32x8) f32x8 {
+    val zero: f32x8 = splat_single(0.0);
+    if (sel op.fill) { ret splat_single(alpha); }
+    if (sel op.copy) { ret x; }
+    if (sel op.relu) { ret choose_single(x > zero, x, zero); }
+    if (sel op.step) { ret choose_single(x > zero, splat_single(1.0), zero); }
+    if (sel op.add)  { ret x + y; }
+    if (sel op.sub)  { ret x - y; }
+    if (sel op.mul)  { ret x * y; }
+    ret x / y;
+}
+
+# a binary32 row with unit scale that overwrites its output, where rounding once in binary32 is exact
+fun native(c: *B.Command) u1 {
+    ret sel c.y.buffer.dtype.single && c.beta == 0.0 && (c.alpha == 1.0 || sel c.op.fill);
+}
+
+fun pointwise_single(c: *B.Command, a: *f32, step_a: usize, b: *f32, step_b: usize, y: *f32, n: usize) {
+    val op:    B.Operation = c.op;
+    val alpha: f32         = c.alpha::f32;
+    var x0:    f32;
+    var z0:    f32;
+    if (a != nil) { x0 = a[0]; }
+    if (b != nil) { z0 = b[0]; }
+    var x: f32x8 = splat_single(x0);
+    var z: f32x8 = splat_single(z0);
+
+    var i: usize = 0;
+    for (i + SINGLE_LANES <= n) {
+        if (step_a == 1) { x = a[i, SINGLE_LANES]::f32x8; }
+        if (step_b == 1) { z = b[i, SINGLE_LANES]::f32x8; }
+        y[i, SINGLE_LANES] = apply_single(op, alpha, x, z)::[SINGLE_LANES]f32;
+        i                  = i + SINGLE_LANES;
+    }
+    pointwise[f32](c, ?a[i * step_a], step_a, ?b[i * step_b], step_b, ?y[i], n - i);
+}
+
+fun maxima_single(c: *B.Command, a: *f32, y: *f32, n: usize) {
+    val step: usize = c.a.step;
+
+    var i: usize = 0;
+    for (i + SINGLE_LANES <= n) {
+        var value: f32x8 = splat_single(NEG_INFINITY::f32);
+        var k:     usize = 0;
+        for (k < c.inner) {
+            val x: f32x8 = a[k * step + i, SINGLE_LANES]::f32x8;
+            value = choose_single((x > value) | (x != x), x, value);
+            k     = k + 1;
+        }
+        y[i, SINGLE_LANES] = value::[SINGLE_LANES]f32;
+        i                  = i + SINGLE_LANES;
+    }
+    across[f32](c, ?a[i], ?y[i], n - i);
+}
+
+fun initial(op: B.Operation) f64 {
+    if (sel op.maximum) { ret NEG_INFINITY; }
+    ret 0.0;
+}
+
+# reductions of neighbouring outputs over neighbouring inputs, one output per lane, each in contraction order
+fun across[T](c: *B.Command, a: *T, y: *T, n: usize) {
+    val op:   B.Operation = c.op;
+    val step: usize       = c.a.step;
+
+    var i: usize = 0;
+    for (i + LANES <= n) {
+        var value: f64x4 = splat(initial(op));
+        var k:     usize = 0;
+        for (k < c.inner) {
+            val x: f64x4 = load[T](a, k * step + i);
+            if (sel op.sum) { value = value + x; }
+            or              { value = choose((x > value) | (x != x), x, value); }
+            k = k + 1;
+        }
+        blend[T](c, y, i, value);
+        i = i + LANES;
+    }
+    for (i < n) {
+        blend_scalar[T](c, y, i, along_one[T](c, ?a[i], step));
+        i = i + 1;
+    }
+}
+
+fun along_one[T](c: *B.Command, a: *T, step: usize) f64 {
+    val op:    B.Operation = c.op;
+    var value: f64         = initial(op);
+    var k:     usize       = 0;
+    for (k < c.inner) {
+        val x: f64 = a[k * step]::f64;
+        if (sel op.sum)          { value = value + x; }
+        or (x > value || x != x) { value = x; }
+        k = k + 1;
+    }
+    ret value;
+}
+
+# reductions over contiguous inputs, one output at a time
+fun along[T](c: *B.Command, a: *T, y: *T, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        blend_scalar[T](c, y, i, along_one[T](c, ?a[i * c.a.strides[3]], 1));
+        i = i + 1;
+    }
+}
+
+fun first[T](v: *B.View, index: usize) *T {
+    if (v.buffer == nil) { ret nil; }
+    val data: *T = v.buffer.mapped;
+    ret ?data[index];
+}
+
+fun rows[T](c: *B.Command) {
+    val op: B.Operation = c.op;
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val a: *T = first[T](?c.a, c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2]);
+                val b: *T = first[T](?c.b, c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2]);
+                val y: *T = first[T](?c.y, c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2]);
+
+                if (sel op.sum || sel op.maximum) {
+                    if (c.a.strides[3] != 1)         { along[T](c, a, y, c.dims[3]); }
+                    or (sel op.maximum && native(c)) { maxima_single(c, a::ptr, y::ptr, c.dims[3]); }
+                    or                               { across[T](c, a, y, c.dims[3]); }
+                }
+                or (native(c)) { pointwise_single(c, a::ptr, c.a.strides[3], b::ptr, c.b.strides[3], y::ptr, c.dims[3]); }
+                or             { pointwise[T](c, a, c.a.strides[3], b, c.b.strides[3], y, c.dims[3]); }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+# evaluate a command this module covers
+# ---
+# c: validated command for which covers holds
+pub fun evaluate(c: *B.Command) {
+    if (sel c.y.buffer.dtype.single) { rows[f32](c); }
+    or                               { rows[f64](c); }
+}
