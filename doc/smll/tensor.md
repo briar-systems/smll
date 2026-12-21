@@ -6,12 +6,11 @@ tensor storage, zero-copy views and reverse-mode differentiation. reset ends eve
 
 Source: [`src/tensor.mach`](../../src/tensor.mach)
 
+Uses types from [`smll.backend`](backend.md).
+
 | Type | | |
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | first failure recorded by a tape |
-| [`DType`](#dtype) | `tag` | representation of tensor values in memory |
-| [`Product`](#product) | `rec` | one matrix in a batch, with offsets in physical elements |
-| [`Kernel`](#kernel) | `rec` | synchronous matrix kernel selected by the caller |
 | [`Tape`](#tape) | `rec` | owns a single forward pass and at most one backward pass |
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
 | [`Tensor`](#tensor) | `rec` | strided view of floating point elements |
@@ -21,6 +20,7 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | :--- | :--- |
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
 | [`init`](#init) | initialize a page-backed tape |
+| [`place`](#place) | select placement before creating tensors |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass |
 | [`fail`](#fail) | retain the first error when an operation fails |
@@ -33,6 +33,7 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | [`position`](#position) | map a logical index to storage without bounds checks |
 | [`read`](#read) | read a physical element for a kernel without a bounds check |
 | [`write`](#write) | initialize a physical element before exposing its tensor to a graph |
+| [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
 | [`get`](#get) | read a logical element in row-major order |
 | [`tracked`](#tracked) | check for gradient storage |
 | [`accumulate`](#accumulate) | add a contribution to a tracked tensor during backward |
@@ -83,68 +84,6 @@ first failure recorded by a tape
 | `backend` |  | a selected device kernel failed |
 | `configuration` |  | invalid operation settings |
 
-### DType
-
-```mach
-pub tag DType: u8 {
-    double;
-    single;
-}
-```
-
-representation of tensor values in memory. gradients use f64 in both modes
-
-| Case | Payload | |
-| :--- | :--- | :--- |
-| `double` |  | IEEE binary64, the default |
-| `single` |  | IEEE binary32 |
-
-### Product
-
-```mach
-pub rec Product {
-    a:     *Tensor;
-    b:     *Tensor;
-    y:     *Tensor;
-    left:  usize;
-    right: usize;
-    out:   usize;
-    rows:  usize;
-    cols:  usize;
-    inner: usize;
-}
-```
-
-one matrix in a batch, with offsets in physical elements
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `a` | `*Tensor` | left operand with final dimensions [m, k] |
-| `b` | `*Tensor` | right operand with final dimensions [k, n] |
-| `y` | `*Tensor` | dense destination with final dimensions [m, n] |
-| `left` | `usize` | start of the left matrix |
-| `right` | `usize` | start of the right matrix |
-| `out` | `usize` | start of the output matrix |
-| `rows` | `usize` | number of output rows |
-| `cols` | `usize` | number of output columns |
-| `inner` | `usize` | contraction length |
-
-### Kernel
-
-```mach
-pub rec Kernel {
-    context: ptr;
-    run:     fun(ptr, *Product) u1;
-}
-```
-
-synchronous matrix kernel selected by the caller
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `context` | `ptr` | borrowed state valid through the last dispatch |
-| `run` | `fun(ptr, *Product) u1` | write all result elements and return one on success, nil selects the CPU |
-
 ### Tape
 
 ```mach
@@ -152,8 +91,9 @@ pub rec Tape {
     pool:     std.allocator.arena.Arena;
     alloc:    std.allocator.Allocator;
     failure:  Error;
-    dtype:    DType;
-    kernel:   Kernel;
+    dtype:    smll.backend.DType;
+    device:   *smll.backend.Device;
+    buffers:  *smll.backend.Buffer;
     training: u1;
     consumed: u1;
     first:    *Node;
@@ -170,8 +110,9 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 | `pool` | `std.allocator.arena.Arena` | arena holding all temporary allocations |
 | `alloc` | `std.allocator.Allocator` | allocator backed by pool |
 | `failure` | `Error` | first failure, cleared by reset |
-| `dtype` | `DType` | storage precision for newly allocated tensors |
-| `kernel` | `Kernel` | matrix product implementation retained across resets |
+| `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
+| `device` | `*smll.backend.Device` | placement selected before the first allocation |
+| `buffers` | `*smll.backend.Buffer` | list of allocations released on reset |
 | `training` | `u1` | whether new tensors can track gradients |
 | `consumed` | `u1` | whether backward has run |
 | `first` | `*Node` | first recorded operation for directional replay |
@@ -183,8 +124,7 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 
 ```mach
 pub rec Storage {
-    dtype:     DType;
-    data:      ptr;
+    buffer:    *smll.backend.Buffer;
     grad:      *f64;
     root:      *Tensor;
     tangent:   *f64;
@@ -199,8 +139,7 @@ physical elements shared by all views of an allocation
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `dtype` | `DType` | representation of the values |
-| `data` | `ptr` | dense values, immutable after use in a graph |
+| `buffer` | `*smll.backend.Buffer` | borrowed device allocation shared across views |
 | `grad` | `*f64` | adjoints indexed like data, nil when untracked |
 | `root` | `*Tensor` | local dense tensor, shared by views |
 | `tangent` | `*f64` | optional forward directional derivatives |
@@ -293,6 +232,20 @@ initialize a page-backed tape
 | `t` | uninitialized destination |
 | `training` | enable gradient recording |
 | **returns** | one on success, zero on allocation failure |
+
+### place
+
+```mach
+pub fun place(t: *Tape, d: *smll.backend.Device) u1
+```
+
+select placement before creating tensors. the device must remain open until tape destruction
+
+| Parameter | |
+| :--- | :--- |
+| `t` | initialized empty tape |
+| `d` | live device or the built-in CPU |
+| **returns** | one on success, zero without changing placement on failure |
 
 ### dnit
 
@@ -466,6 +419,21 @@ initialize a physical element before exposing its tensor to a graph
 | `x` | destination tensor |
 | `p` | valid physical index including the view offset |
 | `value` | value rounded to the storage precision |
+
+### transfer
+
+```mach
+pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor
+```
+
+copy logical values to another tape using its device and precision, detaching the source graph
+
+| Parameter | |
+| :--- | :--- |
+| `t` | receiving tape |
+| `x` | live tensor on any device |
+| `tracked` | request a new independent gradient leaf |
+| **returns** | dense destination or nil on failure |
 
 ### get
 
@@ -665,4 +633,10 @@ reinterpret contiguous elements without copying. use ops.copy for strided inputs
 | `dims` | pointer to rank positive dimensions, nil for a scalar |
 | `rank` | number of dimensions |
 | **returns** | shared view or nil on failure |
+
+## Forwards
+
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `DType` | `tag` | [`smll.backend.DType`](backend.md#dtype) | representation of tensor elements in device storage |
 

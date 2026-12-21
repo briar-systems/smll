@@ -1,5 +1,7 @@
 # tensor storage, zero-copy views and reverse-mode differentiation. reset ends every borrow on a tape
 
+use B: smll.backend;
+use smll.backend.cpu;
 use A: std.allocator;
 use std.allocator.arena;
 use std.allocator.page;
@@ -35,46 +37,7 @@ pub tag Error: u8 {
     configuration;
 }
 
-# representation of tensor values in memory. gradients use f64 in both modes
-# ---
-# double: IEEE binary64, the default
-# single: IEEE binary32
-pub tag DType: u8 {
-    double;
-    single;
-}
-
-# one matrix in a batch, with offsets in physical elements
-# ---
-# a:     left operand with final dimensions [m, k]
-# b:     right operand with final dimensions [k, n]
-# y:     dense destination with final dimensions [m, n]
-# left:  start of the left matrix
-# right: start of the right matrix
-# out:   start of the output matrix
-# rows:  number of output rows
-# cols:  number of output columns
-# inner: contraction length
-pub rec Product {
-    a:     *Tensor;
-    b:     *Tensor;
-    y:     *Tensor;
-    left:  usize;
-    right: usize;
-    out:   usize;
-    rows:  usize;
-    cols:  usize;
-    inner: usize;
-}
-
-# synchronous matrix kernel selected by the caller
-# ---
-# context: borrowed state valid through the last dispatch
-# run:     write all result elements and return one on success, nil selects the CPU
-pub rec Kernel {
-    context: ptr;
-    run:     fun(ptr, *Product) u1;
-}
+fwd smll.backend.DType;
 
 # owns a single forward pass and at most one backward pass. keep its address stable
 # ---
@@ -82,7 +45,8 @@ pub rec Kernel {
 # alloc:    allocator backed by pool
 # failure:  first failure, cleared by reset
 # dtype:    storage precision for newly allocated tensors
-# kernel:   matrix product implementation retained across resets
+# device:   placement selected before the first allocation
+# buffers:  list of allocations released on reset
 # training: whether new tensors can track gradients
 # consumed: whether backward has run
 # first:    first recorded operation for directional replay
@@ -93,8 +57,9 @@ pub rec Tape {
     pool:     arena.Arena;
     alloc:    A.Allocator;
     failure:  Error;
-    dtype:    DType;
-    kernel:   Kernel;
+    dtype:    B.DType;
+    device:   *B.Device;
+    buffers:  *B.Buffer;
     training: u1;
     consumed: u1;
     first:    *Node;
@@ -105,8 +70,7 @@ pub rec Tape {
 
 # physical elements shared by all views of an allocation
 # ---
-# dtype:     representation of the values
-# data:      dense values, immutable after use in a graph
+# buffer:    borrowed device allocation shared across views
 # grad:      adjoints indexed like data, nil when untracked
 # root:      local dense tensor, shared by views
 # tangent:   optional forward directional derivatives
@@ -115,8 +79,7 @@ pub rec Tape {
 # version:   incremented on weight updates and loads
 # owner:     original dense tensor, nil for borrowed storage
 pub rec Storage {
-    dtype:     DType;
-    data:      ptr;
+    buffer:    *B.Buffer;
     grad:      *f64;
     root:      *Tensor;
     tangent:   *f64;
@@ -173,7 +136,7 @@ pub rec Node {
 # training: enable gradient recording
 # ret:      one on success, zero on allocation failure
 pub fun init_with(t: *Tape, backing: *A.Allocator, training: u1) u1 {
-    @t = Tape{training: training};
+    @t = Tape{training: training, device: ?cpu.HOST};
     val opened: err[A.Error] = arena.init(?t.pool, backing, INITIAL_CAPACITY);
     if (sel opened.err) { ret 0; }
 
@@ -199,10 +162,39 @@ pub fun init(t: *Tape, training: u1) u1 {
     ret init_with(t, ?a, training);
 }
 
+# select placement before creating tensors. the device must remain open until tape destruction
+# ---
+# t:   initialized empty tape
+# d:   live device or the built-in CPU
+# ret: one on success, zero without changing placement on failure
+pub fun place(t: *Tape, d: *B.Device) u1 {
+    if (d == nil || t.buffers != nil || t.bindings != nil || t.consumed)                                      { ret 0; }
+    if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
+
+    if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
+    t.device = d;
+    if (d != ?cpu.HOST) { d.users = d.users + 1; }
+    ret 1;
+}
+
+fun release(t: *Tape) u1 {
+    val ok: u1        = B.sync(t.device);
+    var b:  *B.Buffer = t.buffers;
+    for (b != nil) {
+        val next: *B.Buffer = b.next;
+        t.device.release(t.device.context, b);
+        b = next;
+    }
+    t.buffers = nil;
+    ret ok;
+}
+
 # release all tape allocations and invalidate its tensors
 # ---
 # t: initialized tape
 pub fun dnit(t: *Tape) {
+    release(t);
+    if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     arena.dnit(?t.pool);
     @t = Tape{};
 }
@@ -211,6 +203,7 @@ pub fun dnit(t: *Tape) {
 # ---
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
+    val ok: u1 = release(t);
     arena.reset(?t.pool);
     t.first    = nil;
     t.forward  = 0;
@@ -218,6 +211,7 @@ pub fun reset(t: *Tape) {
     t.bindings = nil;
     t.failure  = Error.ok{};
     t.consumed = 0;
+    if (!ok) { fail(t, Error.backend{}); }
 }
 
 # retain the first error when an operation fails
@@ -313,9 +307,15 @@ pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor {
     if (x.store == nil) { ret nil; }
     x.store.root  = x;
     x.store.owner = x;
-    x.store.dtype = t.dtype;
-    if (sel t.dtype.single) { x.store.data = reserve[f32](t, x.count); }
-    or                      { x.store.data = reserve[f64](t, x.count); }
+    var bytes: usize = x.count * $size_of(f64);
+    if (sel t.dtype.single) { bytes = x.count * $size_of(f32); }
+
+    val buffer: *B.Buffer = reserve[B.Buffer](t, 1);
+    if (buffer == nil) { ret nil; }
+    @buffer = B.Buffer{device: t.device, dtype: t.dtype, bytes: bytes, next: t.buffers};
+    if (!t.device.allocate(t.device.context, ?t.alloc, buffer)) { ret fail(t, Error.allocation{}); }
+    x.store.buffer = buffer;
+    t.buffers      = buffer;
 
     if (t.training && tracked) {
         x.store.grad = reserve[f64](t, x.count);
@@ -394,13 +394,27 @@ pub fun position(x: *Tensor, index: usize) usize {
 # p:   physical index including the view offset
 # ret: value widened to f64
 pub fun read(x: *Tensor, p: usize) f64 {
-    if (sel x.store.dtype.single) {
-        val values: *f32 = x.store.data;
-        ret values[p]::f64;
+    val b: *B.Buffer = x.store.buffer;
+    if (!B.sync(b.device)) {
+        fail(x.tape, Error.backend{});
+        ret 0.0;
     }
 
-    val values: *f64 = x.store.data;
-    ret values[p];
+    if (sel b.dtype.single) {
+        val values: *f32 = b.mapped;
+        if (values != nil) { ret values[p]::f64; }
+
+        var v: f32;
+        if (!B.transfer(b, p * $size_of(f32), ?v, $size_of(f32), 0)) { fail(x.tape, Error.backend{}); }
+        ret v::f64;
+    }
+
+    val values: *f64 = b.mapped;
+    if (values != nil) { ret values[p]; }
+
+    var v: f64;
+    if (!B.transfer(b, p * $size_of(f64), ?v, $size_of(f64), 0)) { fail(x.tape, Error.backend{}); }
+    ret v;
 }
 
 # initialize a physical element before exposing its tensor to a graph
@@ -409,14 +423,58 @@ pub fun read(x: *Tensor, p: usize) f64 {
 # p:     valid physical index including the view offset
 # value: value rounded to the storage precision
 pub fun write(x: *Tensor, p: usize, value: f64) {
-    if (sel x.store.dtype.single) {
-        val values: *f32 = x.store.data;
-        values[p] = value::f32;
+    val b: *B.Buffer = x.store.buffer;
+    if (!B.sync(b.device)) {
+        fail(x.tape, Error.backend{});
         ret;
     }
 
-    val values: *f64 = x.store.data;
-    values[p] = value;
+    if (sel b.dtype.single) {
+        val values: *f32 = b.mapped;
+        var v:      f32  = value::f32;
+        if (values != nil)                                           { values[p] = v; }
+        or (!B.transfer(b, p * $size_of(f32), ?v, $size_of(f32), 1)) { fail(x.tape, Error.backend{}); }
+        ret;
+    }
+
+    val values: *f64 = b.mapped;
+    if (values != nil)                                               { values[p] = value; }
+    or (!B.transfer(b, p * $size_of(f64), ?value, $size_of(f64), 1)) { fail(x.tape, Error.backend{}); }
+}
+
+# copy logical values to another tape using its device and precision, detaching the source graph
+# ---
+# t:       receiving tape
+# x:       live tensor on any device
+# tracked: request a new independent gradient leaf
+# ret:     dense destination or nil on failure
+pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor {
+    if (x == nil || !sel x.tape.failure.ok) { ret fail(t, Error.foreign{}); }
+
+    val y: *Tensor = zeros(t, x.dims, x.rank, tracked);
+    if (y == nil) { ret nil; }
+    val src: *B.Buffer = x.store.buffer;
+    val dst: *B.Buffer = y.store.buffer;
+    if (!B.sync(src.device) || !B.sync(dst.device)) { ret fail(t, Error.backend{}); }
+
+    if (x.store.root == x && src.bytes == dst.bytes) {
+        if (src.mapped != nil) {
+            if (!B.transfer(dst, 0, src.mapped, dst.bytes, 1)) { ret fail(t, Error.backend{}); }
+            ret y;
+        }
+        if (dst.mapped != nil) {
+            if (!B.transfer(src, 0, dst.mapped, src.bytes, 0)) { ret fail(t, Error.backend{}); }
+            ret y;
+        }
+    }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        write(y, i, get(x, i));
+        if (!sel x.tape.failure.ok || !sel t.failure.ok) { ret fail(t, Error.backend{}); }
+        i = i + 1;
+    }
+    ret y;
 }
 
 # read a logical element in row-major order
@@ -614,6 +672,10 @@ fun reverse(t: *Tape, loss: *Tensor, merge: u1) u1 {
         }
         binding = binding.next;
     }
+    if (!B.sync(t.device)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
     t.consumed = 1;
     accumulate(loss, loss.offset, 1.0);
 
@@ -655,6 +717,7 @@ rec Binding {
 # source: original tracked tensor that outlives this pass
 # ret:    local tensor or nil on failure
 pub fun bind(t: *Tape, source: *Tensor) *Tensor {
+    if (source != nil && source.store.buffer.device != t.device) { ret fail(t, Error.foreign{}); }
     if (source == nil || source.tape == t || !tracked(source) || source.store.owner != source) {
         ret fail(t, Error.configuration{});
     }
@@ -672,12 +735,11 @@ pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     b = reserve[Binding](t, 1);
     if (b == nil) { ret nil; }
 
-    @local        = @source;
-    local.tape    = t;
-    local.store   = storage;
-    storage.root  = local;
-    storage.dtype = source.store.dtype;
-    storage.data  = source.store.data;
+    @local         = @source;
+    local.tape     = t;
+    local.store    = storage;
+    storage.root   = local;
+    storage.buffer = source.store.buffer;
 
     if (t.training) {
         storage.grad = reserve[f64](t, source.count);
@@ -814,4 +876,57 @@ test binding_requires_dense_owner {
 
     reset(?t);
     if (bind(?t, x) == nil) { ret 4; }
+}
+
+test device_lifetime_and_transfer {
+    val driver: B.Driver = cpu.driver();
+    if (driver.enumerate(driver.context) != 1) { ret 1; }
+
+    var device: B.Device;
+    if (driver.open(driver.context, 1, ?device))  { ret 2; }
+    if (!driver.open(driver.context, 0, ?device)) { ret 3; }
+
+    var host: Tape;
+    if (!init(?host, 0)) { ret 4; }
+    fin { dnit(?host); }
+
+    val values: *Tensor = matrix(?host, 2, 3, 0);
+    if (values == nil) { ret 5; }
+    write(values, 4, 2.5);
+
+    {
+        var other: Tape;
+        if (!init(?other, 1)) { ret 6; }
+        fin { dnit(?other); }
+        if (!place(?other, ?device) || B.close(?device)) { ret 7; }
+        other.dtype = B.DType.single{};
+
+        val x: *Tensor = transfer(?other, transpose(?host, values, 0, 1), 1);
+        if (x == nil || get(x, 3) != 2.5 || !tracked(x)) { ret 8; }
+        if (place(?other, ?cpu.HOST))                    { ret 9; }
+
+        var byte: u8;
+        if (B.transfer(x.store.buffer, x.store.buffer.bytes, ?byte, 1, 0)) { ret 10; }
+
+        reset(?other);
+        if (other.device != ?device || other.buffers != nil) { ret 11; }
+        if (scalar(?other, 0.0) == nil)                      { ret 12; }
+    }
+
+    if (!B.close(?device) || device.dispatch != nil) { ret 13; }
+}
+
+test reject_foreign_parameter {
+    var model: Tape;
+    if (!init(?model, 1)) { ret 1; }
+    fin { dnit(?model); }
+
+    var t: Tape;
+    if (!init(?t, 1)) { ret 2; }
+    fin { dnit(?t); }
+
+    var device: B.Device = cpu.HOST;
+    if (!place(?t, ?device)) { ret 3; }
+    val weight: *Tensor = matrix(?model, 2, 2, 1);
+    if (bind(?t, weight) != nil || !sel t.failure.foreign) { ret 4; }
 }

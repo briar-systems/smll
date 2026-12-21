@@ -1,15 +1,18 @@
 # compare CPU and Vulkan products for strided inputs and uneven tiles
 
-use smll.backend.vulkan;
+use B: smll.backend;
 use smll.ops;
-use T: smll.tensor;
+use T:      smll.tensor;
+use vulkan: smll_be_vk.device;
 use std.print;
 use std.runtime;
 use std.types.size.usize;
+use vk.lib.vk;
 
 val ROWS:   usize = 37;
 val INNER:  usize = 29;
 val COLS:   usize = 41;
+val CHAIN:  usize = 40;
 val PERIOD: usize = 17;
 
 $if ($mach.build.sys == $mach.sys.windows) {
@@ -33,54 +36,113 @@ fun fill(x: *T.Tensor) {
     }
 }
 
-fun compare(d: *vulkan.Device, rows: usize, cols: usize) u1 {
-    var t: T.Tape;
-    if (!T.init(?t, 1)) { ret 0; }
-    fin { T.dnit(?t); }
-    t.dtype = T.DType.single{};
+fun compare(d: *B.Device, rows: usize, cols: usize) u1 {
+    var host: T.Tape;
+    if (!T.init(?host, 1)) { ret 0; }
+    fin { T.dnit(?host); }
+    host.dtype = T.DType.single{};
 
-    val left:  *T.Tensor = T.matrix(?t, INNER, rows, 1);
-    val right: *T.Tensor = T.matrix(?t, INNER, cols + 1, 0);
+    var gpu: T.Tape;
+    if (!T.init(?gpu, 1)) { ret 0; }
+    fin { T.dnit(?gpu); }
+    if (!T.place(?gpu, d)) { ret 0; }
+    gpu.dtype = T.DType.single{};
+
+    val left:  *T.Tensor = T.matrix(?host, INNER, rows, 1);
+    val right: *T.Tensor = T.matrix(?host, INNER, cols + 1, 0);
     if (right == nil) { ret 0; }
     fill(left);
     fill(right);
 
-    val a:   *T.Tensor = T.transpose(?t, left, 0, 1);
-    val b:   *T.Tensor = T.slice(?t, right, 1, 1, cols);
-    val cpu: *T.Tensor = ops.matmul(?t, a, b);
-    t.kernel = vulkan.kernel(d);
-    val gpu: *T.Tensor = ops.matmul(?t, a, b);
-    if (gpu == nil) { ret 0; }
+    val a:         *T.Tensor = T.transpose(?host, left, 0, 1);
+    val b:         *T.Tensor = T.slice(?host, right, 1, 1, cols);
+    val reference: *T.Tensor = ops.matmul(?host, a, b);
+    if (reference == nil) { ret 0; }
+
+    val input:   *T.Tensor = T.transfer(?gpu, left, 1);
+    val weights: *T.Tensor = T.transfer(?gpu, right, 0);
+    val ga:      *T.Tensor = T.transpose(?gpu, input, 0, 1);
+    val gb:      *T.Tensor = T.slice(?gpu, weights, 1, 1, cols);
+    val product: *T.Tensor = ops.matmul(?gpu, ga, gb);
+    if (product == nil || !d.pending) { ret 0; }
+
+    val actual: *T.Tensor = T.transfer(?host, product, 0);
+    if (actual == nil || d.pending) { ret 0; }
 
     var i: usize = 0;
-    for (i < cpu.count) {
-        if (T.get(cpu, i) != T.get(gpu, i)) { ret 0; }
+    for (i < reference.count) {
+        if (T.get(reference, i) != T.get(actual, i)) { ret 0; }
         i = i + 1;
     }
 
-    val diff: *T.Tensor = ops.sub(?t, cpu, gpu);
-    if (!T.backward(?t, ops.sum(?t, diff))) { ret 0; }
+    if (!T.backward(?host, ops.sum(?host, reference))) { ret 0; }
+    if (!T.backward(?gpu, ops.sum(?gpu, product)))     { ret 0; }
     i = 0;
     for (i < left.count) {
-        if (left.store.grad[i] != 0.0) { ret 0; }
+        if (left.store.grad[i] != input.store.grad[i]) { ret 0; }
         i = i + 1;
     }
 
-    print.printlnf("{} x {} product matched across {} values", rows, cols, cpu.count);
+    print.printlnf("{} x {} product matched across {} values and {} gradients", rows, cols, reference.count, left.count);
+    ret 1;
+}
+
+fun chain(first: *B.Device, second: *B.Device) u1 {
+    var a: T.Tape;
+    if (!T.init(?a, 0)) { ret 0; }
+    fin { T.dnit(?a); }
+    if (!T.place(?a, first)) { ret 0; }
+    a.dtype = T.DType.single{};
+
+    var b: T.Tape;
+    if (!T.init(?b, 0)) { ret 0; }
+    fin { T.dnit(?b); }
+    if (!T.place(?b, second)) { ret 0; }
+    b.dtype = T.DType.single{};
+
+    val step:  *T.Tensor = T.scalar(?a, 1.0);
+    var x:     *T.Tensor = T.matrix(?a, ROWS, COLS, 0);
+    val scale: *T.Tensor = T.scalar(?b, 2.0);
+    if (scale == nil || x == nil) { ret 0; }
+    T.write(x, 0, -100.0);
+
+    var i: usize = 0;
+    for (i < CHAIN) {
+        x = ops.add(?a, x, step);
+        i = i + 1;
+    }
+
+    val y: *T.Tensor = ops.relu(?a, x);
+    if (y == nil || !first.pending || second.pending) { ret 0; }
+    val moved: *T.Tensor = T.transfer(?b, y, 0);
+    val z:     *T.Tensor = ops.mul(?b, moved, scale);
+    if (z == nil || first.pending || !second.pending)                    { ret 0; }
+    if (T.get(z, 0) != 0.0 || T.get(z, z.count - 1) != CHAIN::f64 * 2.0) { ret 0; }
+
+    print.printlnf("{} queued additions, ReLU and transfer between independent devices passed", CHAIN);
     ret 1;
 }
 
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
-    var d: vulkan.Device;
-    if (!vulkan.init(?d, vkGetInstanceProcAddr, 0)) {
-        print.eprintln("failed to initialize Vulkan compute");
-        ret 1;
-    }
-    fin { vulkan.dnit(?d); }
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    val driver: B.Driver               = vulkan.driver(?loader);
+    val count:  usize                  = driver.enumerate(driver.context);
+    if (count == 0) { ret 1; }
 
-    if (!compare(?d, 1, 1))       { ret 2; }
-    if (!compare(?d, ROWS, COLS)) { ret 3; }
-    if (!compare(?d, COLS, ROWS)) { ret 4; }
+    var first: B.Device;
+    if (!driver.open(driver.context, 0, ?first)) { ret 2; }
+    fin { B.close(?first); }
+
+    {
+        var second: B.Device;
+        if (!driver.open(driver.context, count - 1, ?second)) { ret 3; }
+        fin { B.close(?second); }
+        if (!chain(?first, ?second)) { ret 4; }
+        if (!compare(?second, 1, 1)) { ret 5; }
+    }
+
+    if (!compare(?first, ROWS, COLS)) { ret 6; }
+    if (!compare(?first, COLS, ROWS)) { ret 7; }
     ret 0;
 }

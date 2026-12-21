@@ -85,14 +85,28 @@ For training, call `io.save_checkpoint` after an optimizer step. Recreate the mo
 
 [Browse the generated API reference](doc/smll/README.md). Edit the Mach docstrings in `src/` and regenerate with `mach doc .`. Check the canonical layout with `mach fmt --check .`.
 
-## Optional Vulkan products
+## Devices
 
-[smll.backend.vulkan](doc/smll/backend/vulkan.md) ships in SMLL. The library build compiles the Mach compute shader to SPIR-V and embeds it. Only programs using Vulkan need to link a loader. The [Vulkan demo](demo/vulkan/src/main.mach) shows how to provide the platform loader, choose an adapter, attach `vulkan.kernel(?device)` to a tape and release the device.
+CPU execution is built in. Applications choose any number of devices explicitly. The [device interface](doc/smll/backend.md) is shared by the [CPU implementation](src/backend/cpu.mach) and [Vulkan package](backends/vulkan). The latter is a separate Mach project in this checkout. Only its consumers pull Vulkan bindings and compile shaders.
+
+1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
+2. Call `T.place(?t, ?device)` before allocating on a tape. Place `model.memory` on the same device before registering parameters. The default is the shared CPU device. Reset preserves placement.
+3. Check `device.supports` for the operation and dtype you need. A rejected kernel records a backend error. Device submissions may complete asynchronously. Host reads and reset synchronize outstanding work. Call `backend.sync(?device)` to wait explicitly.
+4. Use `T.transfer(?dst, x, tracked)` to copy logical elements across tapes or devices. It uses the destination precision and starts a new leaf, so gradients do not cross this boundary. Shared views and parameter bindings stay on their original device.
+5. Release all borrowing tapes before calling `backend.close(?device)`. Closing a device with live tapes fails. Serialize calls to each device.
+
+### Vulkan
+
+[Device implementation](backends/vulkan/src/device.mach) · [Reference](backends/vulkan/doc/smll_be_vk/README.md) · [Demo](demo/vulkan/src/main.mach)
 
 ```sh
+mach dep pull backends/vulkan
+mach build backends/vulkan
 mach dep pull demo/vulkan
 mach build demo/vulkan
 mach run demo/vulkan
 ```
 
-Use a Vulkan 1.1 compute queue with coherent host-visible storage. The kernel accepts binary32 inputs and outputs, including slices, transposes and broadcast batches. Each dispatch packs a pair of matrices into mapped memory, waits for the queue and copies the result back. It reports a backend error if the adapter cannot accommodate a product. Other operations and backward passes run on the CPU. Reuse the device across calls and serialize dispatches because mach-vk uses process-wide command tables.
+The Vulkan package uses one command table per instance and device. It requires Vulkan 1.1 and coherent host-visible storage. Binary32 tensors live in mapped Vulkan buffers. Matrix products use shared-memory tiles. Addition, subtraction, multiplication, division and ReLU dispatch directly on strided views. Reductions, reverse rules and optimizer updates currently execute on the host. The Vulkan demo tests two logical devices, queue reuse, explicit transfers, strided products and gradients.
+
+To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. Each allocation belongs to a tape, so operation metadata can be temporary while buffers remain live until reset or destruction. Copy any command metadata needed after dispatch. Complete all queued accesses before returning from synchronization. The application imports the implementation alongside SMLL.
