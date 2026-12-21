@@ -1,58 +1,79 @@
-use fs: std.filesystem;
-use std.types.path.Path;
-use std.types.error.err;
-use std.types.result.res;
-use std.types.size.usize;
-use std.collections.vector.Vector;
-use T: smll.tensor;
+# versioned little-endian model weights. load into a model with identical registration order and shapes
+
 use smll.nn.Model;
 use smll.nn.Parameter;
 use smll.optim;
+use T: smll.tensor;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.types.error.err;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
 
+val MAGIC:        u64   = 0x000000014c4c4d53;
+val HEADER_WORDS: usize = 2;
+val WORD_BYTES:   usize = 8;
+val BYTE_BITS:    usize = 8;
+val FILE_MODE:    i32   = 420;
+val DIR_MODE:     i32   = 493;
+
+# borrowed byte span for serialized weights
+# ---
+# data:   first byte
+# length: number of readable bytes
 pub rec Bytes {
-    data: *u8;
+    data:   *u8;
     length: usize;
 }
 
-val MAGIC: u64 = 0x000000014c4c4d53;
-
 fun size(m: *Model) usize {
-    var n: usize = 2;
+    var n: usize = HEADER_WORDS;
+
     var p: *Parameter = m.first;
     for (p != nil) {
         n = n + 1 + p.value.rank + p.value.count;
         p = p.next;
     }
-    ret n * 8;
+
+    ret n * WORD_BYTES;
 }
 
 fun put(buf: *u8, off: *usize, value: u64) {
     var i: usize = 0;
-    for (i < 8) {
-        buf[@off] = (value >> (8 * i))::u8;
-        @off = @off + 1;
-        i = i + 1;
+    for (i < WORD_BYTES) {
+        buf[@off] = (value >> (BYTE_BITS * i))::u8;
+        @off      = @off + 1;
+        i         = i + 1;
     }
 }
 
 fun take(buf: *u8, off: *usize) u64 {
-    var value: u64 = 0;
-    var i: usize = 0;
-    for (i < 8) {
-        value = value | (buf[@off]::u64 << (8 * i));
-        @off = @off + 1;
-        i = i + 1;
+    var value: u64   = 0;
+    var i:     usize = 0;
+    for (i < WORD_BYTES) {
+        value = value | (buf[@off]::u64 << (BYTE_BITS * i));
+        @off  = @off + 1;
+        i     = i + 1;
     }
+
     ret value;
 }
 
+# serialize weights in registration order
+# ---
+# t:   scratch tape owning the returned bytes
+# m:   initialized model
+# ret: byte span or an empty span on failure
 pub fun encode(t: *T.Tape, m: *Model) Bytes {
-    val n: usize = size(m);
-    val buf: *u8 = T.reserve[u8](t, n);
+    val n:   usize = size(m);
+    val buf: *u8   = T.reserve[u8](t, n);
     if (buf == nil) { ret Bytes{}; }
+
     var off: usize = 0;
     put(buf, ?off, MAGIC);
     put(buf, ?off, m.count);
+
     var p: *Parameter = m.first;
     for (p != nil) {
         val x: *T.Tensor = p.value;
@@ -62,6 +83,7 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
             put(buf, ?off, x.dims[i]);
             i = i + 1;
         }
+
         i = 0;
         for (i < x.count) {
             put(buf, ?off, x.store.data[i]:~u64);
@@ -69,14 +91,21 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
         }
         p = p.next;
     }
+
     ret Bytes{data: buf, length: n};
 }
 
-# verify against the destination before changing any parameter
+# validate the full layout before restoring weights and clearing gradients
+# ---
+# m:     initialized model
+# bytes: serialized weights readable for the duration of this call
+# ret:   one on success, zero with the model unchanged on invalid layout
 pub fun decode(m: *Model, bytes: Bytes) u1 {
     if (bytes.data == nil || bytes.length != size(m)) { ret 0; }
+
     var off: usize = 0;
     if (take(bytes.data, ?off) != MAGIC || take(bytes.data, ?off) != m.count) { ret 0; }
+
     var p: *Parameter = m.first;
     for (p != nil) {
         val x: *T.Tensor = p.value;
@@ -86,42 +115,59 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
             if (take(bytes.data, ?off) != x.dims[i]) { ret 0; }
             i = i + 1;
         }
-        off = off + x.count * 8;
-        p = p.next;
+        off = off + x.count * WORD_BYTES;
+        p   = p.next;
     }
-    off = 16;
-    p = m.first;
+
+    # only mutate the model after all dimensions match
+    off = HEADER_WORDS * WORD_BYTES;
+    p   = m.first;
     for (p != nil) {
         val x: *T.Tensor = p.value;
-        off = off + 8 * (1 + x.rank);
+        off = off + WORD_BYTES * (1 + x.rank);
         var i: usize = 0;
         for (i < x.count) {
             x.store.data[i] = take(bytes.data, ?off):~f64;
-            i = i + 1;
+            i               = i + 1;
         }
         x.store.version = x.store.version + 1;
-        p = p.next;
+        p               = p.next;
     }
+
     optim.zero_grad(m);
     ret 1;
 }
 
+# atomically replace a weight file with the current model
+# ---
+# m:    initialized model
+# path: filesystem path
+# ret:  one on durable success, zero on allocation or filesystem failure
 pub fun save(m: *Model, path: Path) u1 {
     var t: T.Tape;
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
+
     val buf: Bytes = encode(?t, m);
     if (buf.data == nil) { ret 0; }
-    val r: err[fs.FsError] = fs.replace_bytes_atomic(?t.alloc, path, buf.data, buf.length, 420, 493);
+
+    val r: err[fs.FsError] = fs.replace_bytes_atomic(?t.alloc, path, buf.data, buf.length, FILE_MODE, DIR_MODE);
     ret sel r.ok;
 }
 
+# restore weights from disk before creating a fresh optimizer
+# ---
+# m:    initialized model
+# path: filesystem path
+# ret:  one on success, zero on read or layout failure
 pub fun load(m: *Model, path: Path) u1 {
     var t: T.Tape;
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
+
     val r: res[Vector[u8], fs.FsError] = fs.read_bytes(?t.alloc, path);
     if (sel r.err) { ret 0; }
+
     ret decode(m, Bytes{data: r.ok.data, length: r.ok.len});
 }
 
@@ -132,16 +178,18 @@ test weight_roundtrip {
     var m: Model;
     if (!nn.init(?m, 4)) { ret 1; }
     fin { nn.dnit(?m); }
+
     val l: *nn.Linear = nn.linear(?m, 2, 1);
     if (l == nil) { ret 2; }
-    val w: *T.Tensor = l.weight.value;
-    val original: f64 = T.get(w, 0);
-    val bytes: Bytes = encode(?m.memory, ?m);
+
+    val w:        *T.Tensor = l.weight.value;
+    val original: f64       = T.get(w, 0);
+    val bytes:    Bytes     = encode(?m.memory, ?m);
     if (bytes.data == nil) { ret 3; }
-    w.store.data[0] = 5.0;
-    bytes.data[bytes.length - 16] = 2;
+    w.store.data[0]                           = 5.0;
+    bytes.data[bytes.length - 2 * WORD_BYTES] = 2;
     if (decode(?m, bytes) || T.get(w, 0) != 5.0) { ret 4; }
-    bytes.data[bytes.length - 16] = 1;
-    if (!decode(?m, bytes) || T.get(w, 0) != original) { ret 5; }
+    bytes.data[bytes.length - 2 * WORD_BYTES] = 1;
+    if (!decode(?m, bytes) || T.get(w, 0) != original)                 { ret 5; }
     if (decode(?m, Bytes{data: bytes.data, length: bytes.length - 1})) { ret 6; }
 }

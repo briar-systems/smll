@@ -1,114 +1,172 @@
+# parameter updates and gradient clearing. initialize the optimizer after registering all parameters
+
 use smll.nn.Model;
 use smll.nn.Parameter;
 use T: smll.tensor;
-use std.types.size.usize;
 use F: std.math.float;
+use std.types.size.usize;
 
+val BETA1:         f64 = 0.9;
+val BETA2:         f64 = 0.999;
+val EPSILON:       f64 = 0.00000001;
+val EXPONENT_MASK: u64 = 0x7ff0000000000000;
+val QUIET_NAN:     f64 = (0x7ff8000000000000u64):~f64;
+
+# update rule selected for every parameter
+# ---
+# sgd:  plain stochastic gradient descent
+# adam: bias-corrected adaptive moments
 pub tag Method: u8 {
     sgd;
     adam;
 }
 
+# optimizer state tied to a fixed parameter registry
+# ---
+# model:  borrowed model
+# rate:   positive learning rate for the next step
+# method: update rule
+# count:  parameter count at initialization
+# memory: arena for optimizer state
+# first:  head of the state list
 pub rec Optimizer {
-    model: *Model;
-    rate: f64;
+    model:  *Model;
+    rate:   f64;
     method: Method;
-    count: usize;
+    count:  usize;
     memory: T.Tape;
-    first: *State;
+    first:  *State;
 }
 
 rec State {
     param: *Parameter;
-    m: *f64;
-    v: *f64;
+    m:     *f64;
+    v:     *f64;
     beta1: f64;
     beta2: f64;
-    next: *State;
+    next:  *State;
 }
 
 fun finite(v: f64) u1 {
-    ret ((v:~u64 >> 52) & 2047) != 2047;
+    ret (v:~u64 & EXPONENT_MASK) != EXPONENT_MASK;
 }
 
+# allocate optimizer state for the current parameter set
+# ---
+# o:      uninitialized destination
+# m:      model that outlives the optimizer
+# method: update rule
+# rate:   positive finite learning rate
+# ret:    one on success, zero on invalid configuration or allocation failure
 pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     if (m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate)) { ret 0; }
+
     @o = Optimizer{model: m, count: m.count, method: method, rate: rate};
     if (!T.init(?o.memory, 0)) { ret 0; }
+
     var p: *Parameter = m.first;
     for (p != nil) {
         val s: *State = T.reserve[State](?o.memory, 1);
-        if (s == nil) { dnit(o); ret 0; }
-        @s = State{param: p, next: o.first, beta1: 1.0, beta2: 1.0};
+        if (s == nil) {
+            dnit(o);
+            ret 0;
+        }
+
+        @s      = State{param: p, next: o.first, beta1: 1.0, beta2: 1.0};
         o.first = s;
+
         if (sel method.adam) {
             s.m = T.reserve[f64](?o.memory, p.value.count);
             s.v = T.reserve[f64](?o.memory, p.value.count);
-            if (s.v == nil) { dnit(o); ret 0; }
+            if (s.v == nil) {
+                dnit(o);
+                ret 0;
+            }
         }
         p = p.next;
     }
+
     ret 1;
 }
 
+# release optimizer state while preserving the model
+# ---
+# o: initialized optimizer
 pub fun dnit(o: *Optimizer) {
     T.dnit(?o.memory);
     @o = Optimizer{};
 }
 
+# clear accumulated gradients before a new training step
+# ---
+# m: model whose parameters receive gradients
 pub fun zero_grad(m: *Model) {
     var p: *Parameter = m.first;
     for (p != nil) {
         var i: usize = 0;
         for (i < p.value.count) {
             p.value.store.grad[i] = 0.0;
-            i = i + 1;
+            i                     = i + 1;
         }
         p.value.store.active = 0;
-        p = p.next;
+        p                    = p.next;
     }
 }
 
-# preflight all parameter updates before committing any of them
-fun update(o: *Optimizer, commit: u1) u1 {
-    var s: *State = o.first;
-    for (s != nil) {
-        val x: *T.Tensor = s.param.value;
-        if (x.store.active) {
-            val b1: f64 = s.beta1 * 0.9;
-            val b2: f64 = s.beta2 * 0.999;
-            var i: usize = 0;
-            for (i < x.count) {
-                val g: f64 = x.store.grad[i];
-                var delta: f64 = g;
-                if (sel o.method.adam) {
-                    val m: f64 = 0.9 * s.m[i] + 0.1 * g;
-                    val v: f64 = 0.999 * s.v[i] + 0.001 * g * g;
-                    if (!finite(v)) { ret 0; }
-                    delta = (m / (1.0 - b1)) / (F.sqrt_f64(v / (1.0 - b2)) + 0.00000001);
-                    if (commit) {
-                        s.m[i] = m;
-                        s.v[i] = v;
-                    }
-                }
-                val next: f64 = x.store.data[i] - o.rate * delta;
-                if (!finite(next)) { ret 0; }
-                if (commit) { x.store.data[i] = next; }
-                i = i + 1;
-            }
+fun update_parameter(o: *Optimizer, s: *State, commit: u1) u1 {
+    val x:  *T.Tensor = s.param.value;
+    val b1: f64       = s.beta1 * BETA1;
+    val b2: f64       = s.beta2 * BETA2;
+
+    var i: usize = 0;
+    for (i < x.count) {
+        val g:     f64 = x.store.grad[i];
+        var delta: f64 = g;
+
+        if (sel o.method.adam) {
+            val m: f64 = BETA1 * s.m[i] + (1.0 - BETA1) * g;
+            val v: f64 = BETA2 * s.v[i] + (1.0 - BETA2) * g * g;
+            if (!finite(v)) { ret 0; }
+
+            delta = (m / (1.0 - b1)) / (F.sqrt_f64(v / (1.0 - b2)) + EPSILON);
             if (commit) {
-                s.beta1 = b1;
-                s.beta2 = b2;
-                x.store.version = x.store.version + 1;
+                s.m[i] = m;
+                s.v[i] = v;
             }
         }
-        s = s.next;
+
+        val next: f64 = x.store.data[i] - o.rate * delta;
+        if (!finite(next)) { ret 0; }
+        if (commit)        { x.store.data[i] = next; }
+        i = i + 1;
     }
+
+    if (commit) {
+        s.beta1         = b1;
+        s.beta2         = b2;
+        x.store.version = x.store.version + 1;
+    }
+
     ret 1;
 }
 
+fun update(o: *Optimizer, commit: u1) u1 {
+    var s: *State = o.first;
+    for (s != nil) {
+        if (s.param.value.store.active && !update_parameter(o, s, commit)) { ret 0; }
+        s = s.next;
+    }
+
+    ret 1;
+}
+
+# preflight then apply updates to parameters that received gradients
+# ---
+# o:   initialized optimizer
+# ret: one on success, zero without changes on invalid or nonfinite updates
 pub fun step(o: *Optimizer) u1 {
     if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate)) { ret 0; }
+
     ret update(o, 0) && update(o, 1);
 }
 
@@ -121,13 +179,16 @@ test shared_parameter {
     var m: Model;
     if (!nn.init(?m, 42)) { ret 1; }
     fin { nn.dnit(?m); }
+
     val p: *Parameter = nn.parameter(?m, nil, 0);
     var o: Optimizer;
     if (!init(?o, ?m, Method.sgd{}, 0.25)) { ret 2; }
     fin { dnit(?o); }
+
     var t: T.Tape;
     if (!T.init(?t, 1)) { ret 3; }
     fin { T.dnit(?t); }
+
     var i: usize = 0;
     for (i < 2) {
         T.reset(?t);
@@ -145,14 +206,15 @@ test adam_rejects_nonfinite {
     var m: Model;
     if (!nn.init(?m, 1)) { ret 1; }
     fin { nn.dnit(?m); }
+
     val a: *Parameter = nn.parameter(?m, nil, 0);
     val b: *Parameter = nn.parameter(?m, nil, 0);
     var o: Optimizer;
     if (!init(?o, ?m, Method.adam{}, 0.1)) { ret 2; }
     fin { dnit(?o); }
-    T.accumulate(a.value, 0, (0x7ff8000000000000u64):~f64);
+    T.accumulate(a.value, 0, QUIET_NAN);
     T.accumulate(b.value, 0, 2.0);
     if (step(?o) || T.get(b.value, 0) != 0.0) { ret 3; }
     a.value.store.grad[0] = 0.0;
-    if (!step(?o) || F.abs_f64(T.get(b.value, 0) + 0.1) > 0.00000001) { ret 4; }
+    if (!step(?o) || F.abs_f64(T.get(b.value, 0) + 0.1) > EPSILON) { ret 4; }
 }
