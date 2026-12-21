@@ -41,6 +41,7 @@ Source: [`src/data.mach`](../../src/data.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `MAX_VALUES` | `usize` | `~(0::usize) / $size_of(f64)` | maximum number of f64 values addressable in a host example or batch |
 | `EXAMPLE_RANK` | `usize` | `T.MAX_RANK - 1` | most axes of one example's features or target, leaving one for the batch |
 
 ## Types
@@ -273,7 +274,7 @@ whether a shape fits a batch tensor
 | Parameter | |
 | :--- | :--- |
 | `s` | shape to check |
-| **returns** | one when rank and dimensions are positive and the size cannot overflow |
+| **returns** | one for a scalar or a shape whose positive dimensions fit a host buffer |
 
 ### same
 
@@ -320,7 +321,7 @@ view host arrays as a dataset. keep the record and arrays alive and unchanged wh
 | `targets` | count times the target size values |
 | `count` | number of examples |
 | `layout` | shapes of each example |
-| **returns** | layout error for an invalid shape |
+| **returns** | layout error for an invalid shape or bounds error for absent or oversized arrays |
 
 ### subset
 

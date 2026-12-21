@@ -87,7 +87,7 @@ reason a loader could not start
 | Case | Payload | |
 | :--- | :--- | :--- |
 | `configuration` |  | invalid options or an empty dataset |
-| `layout` |  | a transform rejected its input layout |
+| `layout` |  | a transform rejected its input or the staging sizes overflow |
 | `allocation` |  | staging could not be allocated |
 | `thread` |  | a worker could not be started |
 
