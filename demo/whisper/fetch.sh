@@ -1,11 +1,11 @@
 #!/bin/sh
-# download the published Whisper tiny weights and tokenizer files, and three recordings to transcribe, into data/
+# download the published Whisper tiny weights and tokenizer files, and three recordings to transcribe, into out/data/
 # next to this script
 set -eu
 
 MODEL="https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
 SOUND="https://huggingface.co/datasets/Xenova/transformers.js-docs/resolve/542437c29cc5273cfd29e25c77696f2b349badd7"
-DIR="$(cd "$(dirname "$0")" && pwd)/data"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

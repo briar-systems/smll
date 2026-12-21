@@ -13,7 +13,7 @@ from scipy.signal import resample_poly
 from transformers import WhisperFeatureExtractor, WhisperForConditionalGeneration, WhisperTokenizer
 
 HERE = pathlib.Path(__file__).resolve().parent
-DATA = HERE / "data"
+DATA = HERE / "out" / "data"
 RATE, SPOTS = 16000, 24
 FILES = ("ted_60_16k.wav", "jfk.wav", "japanese-audio.wav")
 

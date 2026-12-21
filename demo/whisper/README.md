@@ -8,15 +8,15 @@ mach dep pull demo/whisper
 mach build demo/whisper --profile release
 mach run demo/whisper --profile release -- vulkan
 mach run demo/whisper --profile release -- vulkan talk.wav interview.wav
-mach run demo/whisper --profile release -- vulkan --translate demo/whisper/data/japanese-audio.wav
+mach run demo/whisper --profile release -- vulkan --translate demo/whisper/out/data/japanese-audio.wav
 mach run demo/whisper --profile release -- vulkan --check
 ```
 
-The first argument is `host` or `vulkan`, and every other one is a recording. With none it transcribes the eleven seconds of `data/jfk.wav`, a 44.1 kHz stereo file:
+The first argument is `host` or `vulkan`, and every other one is a recording. With none it transcribes the eleven seconds of `out/data/jfk.wav`, a 44.1 kHz stereo file:
 
 ```
 running on the first Vulkan device
-demo/whisper/data/jfk.wav <|en|>
+demo/whisper/out/data/jfk.wav <|en|>
  And so my fellow Americans ask not what your country can do for you ask what you can do for your country.
 --- 11 seconds of sound in 339ms
 ```
@@ -58,9 +58,9 @@ The largest differences are 0.00000006 in a feature and 0.000013 in an encoder s
 
 Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. The decoder here runs over every token so far for each new one, where PyTorch keeps the keys and values of the earlier ones.
 
-`python demo/whisper/reference.py` regenerates `reference.json` from `data`. It needs `torch`, `transformers` and `scipy` and uses no network.
+`python demo/whisper/reference.py` regenerates `reference.json` from `out/data`. It needs `torch`, `transformers` and `scipy` and uses no network.
 
-- `fetch.sh` downloads `config.json`, `generation_config.json`, `vocab.json`, `merges.txt`, `added_tokens.json` and `model.safetensors` (151 MB) from `openai/whisper-tiny` at a pinned revision, and three recordings from `Xenova/transformers.js-docs`, into `data`. It verifies each sha256 and skips a file that is already valid. Only `reference.py` reads `generation_config.json`.
+- `fetch.sh` downloads `config.json`, `generation_config.json`, `vocab.json`, `merges.txt`, `added_tokens.json` and `model.safetensors` (151 MB) from `openai/whisper-tiny` at a pinned revision, and three recordings from `Xenova/transformers.js-docs`, into `out/data`. It verifies each sha256 and skips a file that is already valid. Only `reference.py` reads `generation_config.json`.
 
 ## Other sizes
 

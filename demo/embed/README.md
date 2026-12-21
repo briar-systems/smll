@@ -59,9 +59,9 @@ Beyond that check, the tokenizer was compared with Hugging Face's on 8,408 lines
 
 Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER, in batches of 32. The exact GELU is composed of two dozen elementwise passes here, which is most of the CPU gap.
 
-`python demo/embed/reference.py` regenerates `reference.json` from `data`. It needs `torch` and `transformers` and uses no network.
+`python demo/embed/reference.py` regenerates `reference.json` from `out/data`. It needs `torch` and `transformers` and uses no network.
 
-- `fetch.sh` downloads `config.json`, `vocab.txt` and `model.safetensors` (91 MB) from `sentence-transformers/all-MiniLM-L6-v2` at a pinned revision into `data`. It verifies each sha256 and skips a file that is already valid.
+- `fetch.sh` downloads `config.json`, `vocab.txt` and `model.safetensors` (91 MB) from `sentence-transformers/all-MiniLM-L6-v2` at a pinned revision into `out/data`. It verifies each sha256 and skips a file that is already valid.
 
 ## Other encoders
 

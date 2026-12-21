@@ -1,10 +1,10 @@
 #!/bin/sh
-# download the pretrained GPT-2 (124M) weights and tokenizer files into data/ next to this script
+# download the pretrained GPT-2 (124M) weights and tokenizer files into out/data/ next to this script
 set -eu
 
 REVISION="607a30d783dfa663caf39e06633721c8d4cfcd7e"
 BASE="https://huggingface.co/openai-community/gpt2/resolve/$REVISION"
-DIR="$(cd "$(dirname "$0")" && pwd)/data"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

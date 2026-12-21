@@ -1,5 +1,5 @@
 # record what PyTorch computes from the published weights for the images the demo's --check builds, into
-# reference.json next to this script. needs torch, timm and safetensors, and data/model.safetensors from fetch.sh
+# reference.json next to this script. needs torch, timm and safetensors, and out/data/model.safetensors from fetch.sh
 #
 # usage: python demo/resnet/reference.py
 import json, pathlib
@@ -11,7 +11,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 IMAGES, SIDE, TOP = 3, 224, 5
 
 model = timm.create_model("resnet18", pretrained=False, num_classes=1000)
-model.load_state_dict(load_file(str(HERE / "data" / "model.safetensors")))
+model.load_state_dict(load_file(str(HERE / "out" / "data" / "model.safetensors")))
 model.eval()
 
 # the patterns the demo builds: smooth waves in the range a normalized photograph has, different in every image

@@ -9,7 +9,7 @@ import torch
 from transformers import BertModel, BertTokenizerFast
 
 HERE = pathlib.Path(__file__).resolve().parent
-DATA = HERE / "data"
+DATA = HERE / "out" / "data"
 LIMIT, HEAD = 256, 8
 
 # plain sentences, then text that exercises every rule of the tokenizer: accents and case, punctuation, long and

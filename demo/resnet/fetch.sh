@@ -1,5 +1,5 @@
 #!/bin/sh
-# download the ResNet-18 weights timm publishes for ImageNet and the names of the 1000 classes into data next to
+# download the ResNet-18 weights timm publishes for ImageNet and the names of the 1000 classes into out/data next to
 # this script
 #
 # usage: fetch.sh
@@ -9,7 +9,7 @@ MODEL_BASE="https://huggingface.co/timm/resnet18.a1_in1k/resolve/491b427b45c94c7
 MODEL="80c49dee3da4822c009c5a7fe591e9223c5a2cfcf95a4067ca4dfb5a7b89c612"
 LABEL_BASE="https://huggingface.co/datasets/huggingface/label-files/resolve/998629752167c60819e6295813eda1c2db248fd4"
 LABELS="061718cb970df933b3851a1a9bb2fb2ad1deaecdfad5c28b94d39c71db7f6b86"
-DIR="$(cd "$(dirname "$0")" && pwd)/data"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

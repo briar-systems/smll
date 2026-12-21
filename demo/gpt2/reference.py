@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write reference.json: what PyTorch and Hugging Face produce for GPT-2 (124M).
 
-Reads the files fetch.sh downloaded into data/ and nothing from the network.
+Reads the files fetch.sh downloaded into out/data/ and nothing from the network.
 Needs torch, transformers and safetensors.
 """
 
@@ -16,7 +16,7 @@ import torch
 import transformers
 
 HERE = pathlib.Path(__file__).resolve().parent
-DATA = HERE / "data"
+DATA = HERE / "out" / "data"
 OUTPUT = HERE / "reference.json"
 
 REPO = "openai-community/gpt2"

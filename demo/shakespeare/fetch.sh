@@ -1,10 +1,10 @@
 #!/bin/sh
-# download the tiny shakespeare corpus into data/ next to this script
+# download the tiny shakespeare corpus into out/data/ next to this script
 set -eu
 
 REVISION="6f9487a6fe5b420b7ca9afb0d7c078e37c1d1b4e"
 BASE="https://raw.githubusercontent.com/karpathy/char-rnn/$REVISION/data/tinyshakespeare"
-DIR="$(cd "$(dirname "$0")" && pwd)/data"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

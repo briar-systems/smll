@@ -1,5 +1,5 @@
 #!/bin/sh
-# download a SmolLM2 instruct model and its tokenizer files into data/<size> next to this script
+# download a SmolLM2 instruct model and its tokenizer files into out/data/<size> next to this script
 #
 # usage: fetch.sh [135M|360M|1.7B]
 set -eu
@@ -37,7 +37,7 @@ case "$SIZE" in
 esac
 
 BASE="https://huggingface.co/HuggingFaceTB/SmolLM2-$SIZE-Instruct/resolve/$REVISION"
-DIR="$(cd "$(dirname "$0")" && pwd)/data/$SIZE"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data/$SIZE"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

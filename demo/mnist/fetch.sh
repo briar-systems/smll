@@ -1,9 +1,9 @@
 #!/bin/sh
-# download the four MNIST IDX archives, verify their sha256 and decompress them into data/
+# download the four MNIST IDX archives, verify their sha256 and decompress them into out/data/
 set -eu
 
 MIRROR="https://storage.googleapis.com/cvdf-datasets/mnist"
-DATA="$(cd "$(dirname "$0")" && pwd)/data"
+DATA="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 if command -v sha256sum >/dev/null 2>&1; then
     digest() { sha256sum "$1" | cut -d ' ' -f 1; }

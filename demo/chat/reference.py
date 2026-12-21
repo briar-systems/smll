@@ -19,7 +19,7 @@ CONVERSATIONS = [
     ["List three colors.", "Red, green and blue.", "Now list three animals."],
 ]
 
-source = HERE / "data" / SIZE
+source = HERE / "out" / "data" / SIZE
 tok = AutoTokenizer.from_pretrained(source)
 model = AutoModelForCausalLM.from_pretrained(source, torch_dtype=torch.float32).eval()
 

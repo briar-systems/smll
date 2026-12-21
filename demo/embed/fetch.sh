@@ -1,5 +1,5 @@
 #!/bin/sh
-# download the all-MiniLM-L6-v2 sentence encoder, its dimensions and its vocabulary into data next to this script
+# download the all-MiniLM-L6-v2 sentence encoder, its dimensions and its vocabulary into out/data next to this script
 #
 # usage: fetch.sh
 set -eu
@@ -8,7 +8,7 @@ BASE="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110
 CONFIG="953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41"
 VOCAB="07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
 MODEL="53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db"
-DIR="$(cd "$(dirname "$0")" && pwd)/data"
+DIR="$(cd "$(dirname "$0")" && pwd)/out/data"
 
 digest() {
     if command -v sha256sum >/dev/null 2>&1; then

@@ -50,9 +50,9 @@ A `llama.Session` caches the rotated keys and the values of every position, so e
 
 The conversations cover digits, accented text, a blank line inside a question and a second turn. The largest logit difference across all three sizes on either device is 0.00005.
 
-`python demo/chat/reference.py [135M|360M|1.7B]` regenerates a reference from `data/<size>`. It needs `torch` and `transformers` and uses no network.
+`python demo/chat/reference.py [135M|360M|1.7B]` regenerates a reference from `out/data/<size>`. It needs `torch` and `transformers` and uses no network.
 
-- `fetch.sh [135M|360M|1.7B]` downloads `config.json`, `model.safetensors`, `vocab.json` and `merges.txt` from `HuggingFaceTB/SmolLM2-<size>-Instruct` at a pinned revision into `data/<size>`, with `tokenizer.json` and `tokenizer_config.json` for `reference.py` alone. It verifies each sha256 and skips a file that is already valid.
+- `fetch.sh [135M|360M|1.7B]` downloads `config.json`, `model.safetensors`, `vocab.json` and `merges.txt` from `HuggingFaceTB/SmolLM2-<size>-Instruct` at a pinned revision into `out/data/<size>`, with `tokenizer.json` and `tokenizer_config.json` for `reference.py` alone. It verifies each sha256 and skips a file that is already valid.
 
 ## Tokenizer
 

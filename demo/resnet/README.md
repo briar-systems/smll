@@ -36,9 +36,9 @@ Images are binary PPM files, which any image tool writes, so the program needs n
 
 Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. PyTorch's convolutions are cuDNN's and MKL's. SMLL's are a patch matrix and a matrix product on both devices.
 
-`python demo/resnet/reference.py` regenerates `reference.json` from `data/model.safetensors`. It needs `torch`, `timm` and `safetensors` and uses no network.
+`python demo/resnet/reference.py` regenerates `reference.json` from `out/data/model.safetensors`. It needs `torch`, `timm` and `safetensors` and uses no network.
 
-- `fetch.sh` downloads `model.safetensors` (47 MB) from `timm/resnet18.a1_in1k` and the class names from `huggingface/label-files`, both at pinned revisions, into `data`. It verifies each sha256 and skips a file that is already valid.
+- `fetch.sh` downloads `model.safetensors` (47 MB) from `timm/resnet18.a1_in1k` and the class names from `huggingface/label-files`, both at pinned revisions, into `out/data`. It verifies each sha256 and skips a file that is already valid.
 
 ## Other depths
 
