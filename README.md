@@ -4,7 +4,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 
 ## What it does today
 
-- **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 38 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader.
+- **Runs published language models.** [The chat demo](demo/chat) holds a conversation with SmolLM2 from its released weights at 135M, 360M or 1.7B parameters. It is a Llama-style model: rotary positions, grouped attention heads, RMS normalization and a gated perceptron. [The GPT-2 demo](demo/gpt2) runs the released 124M weights. Both reproduce PyTorch's logits within 0.0001 and its greedy continuations token for token, on the CPU and on the GPU. The 360M model answers at 52 tokens a second on an RTX 2080 SUPER and 15 on a desktop CPU, and the 1.7B model fits that 8 GB card with its weights kept in the 16 bits they are published in. Each program is a 500 KB executable that links only libc and the Vulkan loader.
 - **Trains real networks on either device.** A convolutional network reaches 98.8% on MNIST in three epochs, and a character transformer learns Tiny Shakespeare in 40 seconds on the GPU. Host and GPU losses agree to six digits.
 - **Uses any GPU.** The Vulkan backend needs Vulkan 1.1 and no optional feature, so it is tied to no vendor's toolkit. It has only been run on an NVIDIA card so far.
 - **Reads and writes PyTorch's weights.** Linear, convolution, embedding, normalization and recurrent layers store their parameters in PyTorch's layouts and gate order, and `safetensors` files move between the two by parameter name. A test loads weights PyTorch initialized and requires the outputs PyTorch computed.
@@ -31,11 +31,11 @@ Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27
 
 | Model | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
-| 135M | 37 | 25 | 52 | 42 |
-| 360M | 15 | 13 | 38 | 40 |
-| 1.7B, 16-bit weights on the GPU | 3.2 | 3.4 | 7.8 | 39 |
+| 135M | 37 | 25 | 73 | 42 |
+| 360M | 15 | 13 | 52 | 40 |
+| 1.7B, 16-bit weights on the GPU | 3.2 | 3.4 | 17 | 39 |
 
-Generating text on a CPU matches PyTorch or beats it, GPU inference and large products are within a factor of two, and training is two to seven times slower. The 1.7B model on the GPU is the outlier at a fifth of PyTorch's rate, and has not been profiled yet. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
+Generating text matches PyTorch or beats it on a CPU and with the smaller models on a GPU, the 1.7B model and large products are within a factor of two or so, and training is two to seven times slower. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
 
 ## Coming from PyTorch
 

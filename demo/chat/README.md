@@ -23,9 +23,9 @@ The published weights are `bfloat`, so `--compact` loses nothing: the logits are
 
 | Size | Download | Tokens a second on an RTX 2080 SUPER | On a Ryzen 7 5800X3D |
 | --- | --- | --- | --- |
-| 135M | 270 MB | 52 | 37 |
-| 360M | 725 MB | 38 | 15 |
-| 1.7B | 3.4 GB | 7.8 with `--compact` | 3.2 |
+| 135M | 270 MB | 73 | 37 |
+| 360M | 725 MB | 52 | 15 |
+| 1.7B | 3.4 GB | 17 with `--compact` | 3.2 |
 
 ## What the model needs
 
