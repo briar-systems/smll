@@ -826,7 +826,7 @@ pub fun dropout(t: *Tape, x: *Tensor, probability: f64, rng: *rand.Rng) *Tensor 
 # v:   values shaped [..., key length, value depth]
 # ret: weighted values or nil on failure
 pub fun attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
-    ret scaled_attention(t, q, k, v, 0);
+    ret scaled_attention(t, q, k, v, 0, nil);
 }
 
 # mask future keys before softmax for equal query and key lengths
@@ -837,15 +837,46 @@ pub fun attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
 # v:   values shaped [..., key length, value depth]
 # ret: weighted prefix values or nil on failure
 pub fun causal_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
-    ret scaled_attention(t, q, k, v, 1);
+    ret scaled_attention(t, q, k, v, 1, nil);
 }
 
-fun scaled_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, causal: u1) *Tensor {
+# an attention bias that hides the padding of right-padded sequences from every query: zero over the first
+# lengths[b] keys of sequence b and negative infinity over the rest
+# ---
+# t:       tape owning the result
+# lengths: batch valid lengths, each from one to keys
+# batch:   positive number of sequences
+# keys:    positive padded length
+# ret:     untracked bias shaped [batch, 1, 1, keys], which broadcasts over heads and queries, or nil on failure
+pub fun padding_bias(t: *Tape, lengths: *usize, batch: usize, keys: usize) *Tensor {
+    if (lengths == nil || batch == 0 || keys == 0) { ret T.fail(t, T.Error.shape{}); }
+
+    val values: *f64 = T.reserve[f64](t, batch * keys);
+    if (values == nil) { ret nil; }
+
+    var b: usize = 0;
+    for (b < batch) {
+        if (lengths[b] == 0 || lengths[b] > keys) { ret T.fail(t, T.Error.shape{}); }
+
+        var j: usize = lengths[b];
+        for (j < keys) {
+            values[b * keys + j] = NEG_INFINITY;
+            j                    = j + 1;
+        }
+        b = b + 1;
+    }
+
+    var dims: [4]usize = [4]usize{batch, 1, 1, keys};
+    ret T.from(t, ?dims[0], 4, values, batch * keys, 0);
+}
+
+fun scaled_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, causal: u1, bias: *Tensor) *Tensor {
     if (!T.valid(t, k) || k.rank < 2) { ret T.fail(t, T.Error.shape{}); }
 
     val kt:     *Tensor = T.transpose(t, k, k.rank - 2, k.rank - 1);
     val factor: f64     = 1.0 / F.sqrt_f64(k.dims[k.rank - 1]::f64);
-    val scores: *Tensor = O.scale(t, O.matmul(t, q, kt), factor);
+    var scores: *Tensor = O.scale(t, O.matmul(t, q, kt), factor);
+    if (bias != nil)              { scores = O.add(t, scores, bias); }
     if (!causal || scores == nil) { ret O.matmul(t, softmax(t, scores), v); }
 
     val width: usize = scores.dims[scores.rank - 1];
@@ -1378,7 +1409,28 @@ pub fun headed_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, heads: us
     val width: usize = q.dims[q.rank - 1];
     if (heads == 0 || width % heads != 0)                           { ret T.fail(t, T.Error.configuration{}); }
     if (k.dims[k.rank - 1] != width || v.dims[v.rank - 1] != width) { ret T.fail(t, T.Error.shape{}); }
-    ret merge_heads(t, scaled_attention(t, split_heads(t, q, heads), split_heads(t, k, heads), split_heads(t, v, heads), causal));
+    ret merge_heads(t, scaled_attention(t, split_heads(t, q, heads), split_heads(t, k, heads), split_heads(t, v, heads), causal, nil));
+}
+
+# attend with each head over its own slice of the width after adding a bias to every score, which is how padding
+# is hidden and how learned position biases enter
+# ---
+# t:     tape owning the result and any saved gradients
+# q:     projected queries shaped [..., query length, width]
+# k:     projected keys shaped [..., key length, width]
+# v:     projected values shaped [..., key length, width]
+# heads: positive number of heads dividing width
+# bias:  tensor on this tape that broadcasts against scores shaped [..., heads, query length, key length], such as
+#        one from padding_bias
+# ret:   tensor shaped like q or nil on failure
+pub fun biased_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, heads: usize, bias: *Tensor) *Tensor {
+    if (!T.valid(t, q) || !T.valid(t, k) || !T.valid(t, v) || !T.valid(t, bias)) { ret nil; }
+    if (q.rank < 2 || k.rank < 2 || v.rank < 2)                                  { ret T.fail(t, T.Error.shape{}); }
+
+    val width: usize = q.dims[q.rank - 1];
+    if (heads == 0 || width % heads != 0)                           { ret T.fail(t, T.Error.configuration{}); }
+    if (k.dims[k.rank - 1] != width || v.dims[v.rank - 1] != width) { ret T.fail(t, T.Error.shape{}); }
+    ret merge_heads(t, scaled_attention(t, split_heads(t, q, heads), split_heads(t, k, heads), split_heads(t, v, heads), 0, bias));
 }
 
 # fixed sinusoidal position codes, computed once on the host and kept in model memory without registration
@@ -2174,6 +2226,53 @@ test headed_attention_slices {
 
     # a head count that does not divide the width is refused
     if (headed_attention(?t, x, x, x, 3, 1) != nil) { ret 4; }
+}
+
+test padding_is_hidden {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # two sequences of width four padded to five positions, the first three long and the second full
+    var dims:   [3]usize = [3]usize{2, 5, 4};
+    var values: [40]f64;
+    var i:      usize    = 0;
+    for (i < 40) {
+        values[i] = S.sin_f64(i::f64 * 0.7);
+        i         = i + 1;
+    }
+    val x: *Tensor = T.from(?t, ?dims[0], 3, ?values[0], 40, 0);
+
+    var lengths: [2]usize = [2]usize{3, 5};
+    val bias:    *Tensor  = padding_bias(?t, ?lengths[0], 2, 5);
+    val got:     *Tensor  = biased_attention(?t, x, x, x, 2, bias);
+    if (bias == nil || bias.rank != 4 || bias.dims[0] != 2 || bias.dims[3] != 5 || got == nil) { ret 2; }
+
+    # the valid positions of the short sequence come out as if it had been attended alone, and the full one as unbiased
+    val short: *Tensor = T.slice(?t, T.slice(?t, x, 0, 0, 1), 1, 0, 3);
+    val alone: *Tensor = headed_attention(?t, short, short, short, 2, 0);
+    val whole: *Tensor = headed_attention(?t, x, x, x, 2, 0);
+    if (alone == nil || whole == nil) { ret 3; }
+
+    i = 0;
+    for (i < 12) {
+        if (F.abs_f64(T.get(got, i) - T.get(alone, i)) > CHECK_TOLERANCE) { ret 4; }
+        i = i + 1;
+    }
+    if (F.abs_f64(T.get(got, 0) - T.get(whole, 0)) <= CHECK_TOLERANCE) { ret 5; }
+
+    i = 20;
+    for (i < 40) {
+        if (F.abs_f64(T.get(got, i) - T.get(whole, i)) > CHECK_TOLERANCE) { ret 6; }
+        i = i + 1;
+    }
+
+    # a length of zero would leave a query nothing to attend to, and one past the padding is no length
+    lengths[0] = 0;
+    if (padding_bias(?t, ?lengths[0], 2, 5) != nil || !sel t.failure.shape) { ret 7; }
+    T.reset(?t);
+    lengths[0] = 6;
+    if (padding_bias(?t, ?lengths[0], 2, 5) != nil || !sel t.failure.shape) { ret 8; }
 }
 
 #[testing]
