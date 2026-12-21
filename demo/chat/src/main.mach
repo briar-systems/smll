@@ -1,17 +1,13 @@
-# chat with a SmolLM2 model from its published weights, on the host or a Vulkan device. the model is a Llama-style
-# transformer: root mean square normalization, rotary positions, grouped key and value heads and a gated perceptron
+# chat with a SmolLM2 model from its published weights, on the host or a Vulkan device, through smll.models.llama
 
 use json.lib.json;
-use S: math.scalar;
 use posix_threads.backend;
 use B: smll.backend;
 use smll.backend.cpu;
-use K: smll.kernel;
+use smll.models.llama;
 use smll.nn;
-use smll.ops;
 use smll.safetensors;
 use smll.sample;
-use T: smll.tensor;
 use smll.tokenizer;
 use vulkan: smll_be_vk.device;
 use A:      std.allocator;
@@ -61,11 +57,9 @@ val TURN:      *u8 = "<|im_end|>";
 val OPENING:   *u8 = "<|im_start|>";
 val NEWLINE:   *u8 = "\n";
 
-val NAME_BYTES:   usize = 96;
 val PATH_BYTES:   usize = 512;
 val TEXT_BYTES:   usize = 4096;
 val FORMAT_BYTES: usize = 32;
-val MAX_LAYERS:   usize = 100;
 val DECIMAL:      usize = 10;
 val MILLION:      usize = 1000000;
 
@@ -103,89 +97,27 @@ val ROOT: std_args.Command = std_args.Command{
     operand_min: 0, operand_max: 2, passthrough: false,
 };
 
-# dimensions of the model, read from its config.json
-# ---
-# vocabulary: tokens
-# width:      features per position
-# layers:     transformer blocks
-# heads:      query heads
-# shared:     key and value heads, each serving heads / shared query heads
-# hidden:     width of the gated perceptron
-# epsilon:    stabilizer of every normalization
-# theta:      base of the rotary frequencies
-rec Shape {
-    vocabulary: usize;
-    width:      usize;
-    layers:     usize;
-    heads:      usize;
-    shared:     usize;
-    hidden:     usize;
-    epsilon:    f64;
-    theta:      f64;
-}
-
-# one transformer block under the names the published weights use, with the keys and values it has computed
-# ---
-# input_norm: normalization before attention
-# q:          query projection, [width, width]
-# k:          key projection, [shared * depth, width]
-# v:          value projection, [shared * depth, width]
-# o:          attention output projection, [width, width]
-# post_norm:  normalization before the perceptron
-# gate:       projection whose SiLU gates the perceptron, [hidden, width]
-# up:         projection the gate multiplies, [hidden, width]
-# down:       projection back to the width, [width, hidden]
-# keys:       rotated keys of every position seen so far, one row each
-# values:     values of every position seen so far, one row each
-rec Block {
-    input_norm: *nn.RmsNorm;
-    q:          *nn.Parameter;
-    k:          *nn.Parameter;
-    v:          *nn.Parameter;
-    o:          *nn.Parameter;
-    post_norm:  *nn.RmsNorm;
-    gate:       *nn.Parameter;
-    up:         *nn.Parameter;
-    down:       *nn.Parameter;
-    keys:       *T.Tensor;
-    values:     *T.Tensor;
-}
-
 # the model, its tokenizer and the state of one conversation
 # ---
-# shape:  dimensions of the model
-# model:  parameters on the device
-# embed:  token embeddings, reused as the output projection
-# blocks: transformer blocks
-# norm:   final normalization
-# kept:   tape owning the caches and rotary tables, never reset
-# cosine: cosine of every position's rotary angles, [CONTEXT, depth]
-# sine:   sine of every position's rotary angles, [CONTEXT, depth]
-# seen:   positions held by the caches
-# tape:   values of one forward pass
-# words:  tokenizer
-# stop:   token that ends a turn
-# alloc:  allocator for host buffers
-# ids:    tokens of the conversation
-# logits: scores of the next token
-# ranked: scratch for ranking the scores when one is drawn
+# model:   parameters on the device
+# net:     the Llama-style model registered on it
+# session: keys and values of the conversation so far
+# words:   tokenizer
+# stop:    token that ends a turn
+# alloc:   allocator for host buffers
+# ids:     tokens of the conversation
+# logits:  scores of the next token
+# ranked:  scratch for ranking the scores when one is drawn
 rec Chat {
-    shape:  Shape;
-    model:  nn.Model;
-    embed:  *nn.Embedding;
-    blocks: *Block;
-    norm:   *nn.RmsNorm;
-    kept:   T.Tape;
-    cosine: *T.Tensor;
-    sine:   *T.Tensor;
-    seen:   usize;
-    tape:   T.Tape;
-    words:  tokenizer.Tokenizer;
-    stop:   usize;
-    alloc:  *A.Allocator;
-    ids:    Vector[usize];
-    logits: *f64;
-    ranked: *usize;
+    model:   nn.Model;
+    net:     *llama.Llama;
+    session: llama.Session;
+    words:   tokenizer.Tokenizer;
+    stop:    usize;
+    alloc:   *A.Allocator;
+    ids:     Vector[usize];
+    logits:  *f64;
+    ranked:  *usize;
 }
 
 fun fail(what: *u8) u1 {
@@ -205,25 +137,6 @@ fun append(out: *u8, cap: usize, text: *u8) u1 {
         i           = i + 1;
     }
     ret 1;
-}
-
-# write model.layers.<layer>.<suffix> into out
-fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
-    var digits: [3]u8;
-    var n:      usize = 0;
-    if (layer >= DECIMAL) {
-        digits[n] = '0' + (layer / DECIMAL)::u8;
-        n         = n + 1;
-    }
-    digits[n]     = '0' + (layer % DECIMAL)::u8;
-    digits[n + 1] = 0;
-
-    out[0][0] = 0;
-    append(?out[0][0], NAME_BYTES, "model.layers.");
-    append(?out[0][0], NAME_BYTES, ?digits[0]);
-    append(?out[0][0], NAME_BYTES, ".");
-    append(?out[0][0], NAME_BYTES, suffix);
-    ret ?out[0][0];
 }
 
 # the path of a file under a directory, with an optional suffix
@@ -246,229 +159,11 @@ fun element(v: *json.Value, index: usize) *json.Value {
     ret found.some;
 }
 
-# read the dimensions a Llama-style config.json states
-fun configure(g: *Chat, directory: *u8) u1 {
-    var path: [PATH_BYTES]u8;
-    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, inside(?path, directory, "config.json", ""));
-    if (sel file.err) { ret 0; }
-
-    val parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, g.alloc);
-    if (sel parsed.err) { ret 0; }
-    var doc: json.Document = parsed.ok;
-    fin { json.dnit(?doc); }
-
-    val root:    *json.Value = json.document_root(?doc);
-    val vocab:   *json.Value = member(root, "vocab_size");
-    val width:   *json.Value = member(root, "hidden_size");
-    val layers:  *json.Value = member(root, "num_hidden_layers");
-    val heads:   *json.Value = member(root, "num_attention_heads");
-    val shared:  *json.Value = member(root, "num_key_value_heads");
-    val hidden:  *json.Value = member(root, "intermediate_size");
-    val epsilon: *json.Value = member(root, "rms_norm_eps");
-    val theta:   *json.Value = member(root, "rope_theta");
-    if (vocab == nil || width == nil || layers == nil || heads == nil)    { ret 0; }
-    if (shared == nil || hidden == nil || epsilon == nil || theta == nil) { ret 0; }
-
-    val s: *Shape = ?g.shape;
-    s.vocabulary = json.value_number(vocab)::usize;
-    s.width      = json.value_number(width)::usize;
-    s.layers     = json.value_number(layers)::usize;
-    s.heads      = json.value_number(heads)::usize;
-    s.shared     = json.value_number(shared)::usize;
-    s.hidden     = json.value_number(hidden)::usize;
-    s.epsilon    = json.value_float(epsilon);
-    s.theta      = json.value_float(theta);
-
-    # heads divide the width into even depths, and shared heads divide the heads
-    if (s.vocabulary == 0 || s.layers == 0 || s.layers > MAX_LAYERS || s.hidden == 0)       { ret 0; }
-    if (s.heads == 0 || s.shared == 0 || s.heads % s.shared != 0 || s.width % s.heads != 0) { ret 0; }
-    ret s.width / s.heads % 2 == 0 && s.epsilon > 0.0 && s.theta > 1.0;
-}
-
-# register one projection of a block, shaped [outputs, inputs] as a bias-free linear layer stores it
-fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) *nn.Parameter {
-    var name: [NAME_BYTES]u8;
-    var dims: [2]usize = [2]usize{outputs, inputs};
-    ret nn.parameter(m, named(?name, layer, suffix), ?dims[0], 2);
-}
-
-# x times the transposed weight
-fun project(t: *T.Tape, weight: *nn.Parameter, x: *T.Tensor) *T.Tensor {
-    ret ops.matmul(t, x, T.transpose(t, T.bind(t, weight.value), 0, 1));
-}
-
-fun build(g: *Chat) u1 {
-    val m:      *nn.Model = ?g.model;
-    val s:      *Shape    = ?g.shape;
-    val narrow: usize     = s.width / s.heads * s.shared;
-    g.embed = nn.embedding(m, "model.embed_tokens", s.vocabulary, s.width);
-
-    var name: [NAME_BYTES]u8;
-    var i:    usize = 0;
-    for (i < s.layers) {
-        val b: *Block = ?g.blocks[i];
-        b.input_norm = nn.rmsnorm(m, named(?name, i, "input_layernorm"), s.width, s.epsilon);
-        b.q          = projection(m, i, "self_attn.q_proj.weight", s.width, s.width);
-        b.k          = projection(m, i, "self_attn.k_proj.weight", s.width, narrow);
-        b.v          = projection(m, i, "self_attn.v_proj.weight", s.width, narrow);
-        b.o          = projection(m, i, "self_attn.o_proj.weight", s.width, s.width);
-        b.post_norm  = nn.rmsnorm(m, named(?name, i, "post_attention_layernorm"), s.width, s.epsilon);
-        b.gate       = projection(m, i, "mlp.gate_proj.weight", s.width, s.hidden);
-        b.up         = projection(m, i, "mlp.up_proj.weight", s.width, s.hidden);
-        b.down       = projection(m, i, "mlp.down_proj.weight", s.hidden, s.width);
-        if (b.down == nil) { ret 0; }
-        i = i + 1;
-    }
-
-    g.norm = nn.rmsnorm(m, "model.norm", s.width, s.epsilon);
-    ret g.norm != nil;
-}
-
-# the caches of every block and the rotary tables, on the tape that is never reset
-fun prepare(g: *Chat) u1 {
-    val s:      *Shape   = ?g.shape;
-    val depth:  usize    = s.width / s.heads;
-    val half:   usize    = depth / 2;
-    var narrow: [2]usize = [2]usize{CONTEXT, depth * s.shared};
-
-    var i: usize = 0;
-    for (i < s.layers) {
-        g.blocks[i].keys   = T.zeros(?g.kept, ?narrow[0], 2, 0);
-        g.blocks[i].values = T.zeros(?g.kept, ?narrow[0], 2, 0);
-        if (g.blocks[i].values == nil) { ret 0; }
-        i = i + 1;
-    }
-
-    val count: usize              = CONTEXT * depth;
-    val table: res[*f64, A.Error] = A.allocate[f64](g.alloc, 2 * count);
-    if (sel table.err) { ret 0; }
-    fin { A.deallocate[f64](g.alloc, table.ok, 2 * count); }
-
-    # position p turns pair j of a head by p * theta^(-j / half), and both halves of a head share the angles
-    var p: usize = 0;
-    for (p < CONTEXT) {
-        var j: usize = 0;
-        for (j < depth) {
-            val angle: f64 = p::f64 * S.pow_f64(s.theta, -((j % half)::f64) / half::f64);
-            table.ok[p * depth + j]         = S.cos_f64(angle);
-            table.ok[count + p * depth + j] = S.sin_f64(angle);
-            j                               = j + 1;
-        }
-        p = p + 1;
-    }
-
-    var dims: [2]usize = [2]usize{CONTEXT, depth};
-    g.cosine = T.from(?g.kept, ?dims[0], 2, table.ok, count, 0);
-    g.sine   = T.from(?g.kept, ?dims[0], 2, ?table.ok[count], count, 0);
-    ret g.cosine != nil && g.sine != nil;
-}
-
-# append rows to a cache at the positions they belong to and return every row held afterwards
-fun extend(g: *Chat, cache: *T.Tensor, rows: *T.Tensor, count: usize) *T.Tensor {
-    val t:     *T.Tape   = ?g.tape;
-    val bound: *T.Tensor = T.bind(t, cache);
-    val place: *T.Tensor = T.slice(t, bound, 0, g.seen, count - g.seen);
-    if (place == nil || rows == nil)                                            { ret nil; }
-    if (!K.pointwise(B.Operation.copy{}, place, rows, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
-    ret T.slice(t, bound, 0, 0, count);
-}
-
-# rows of a rotary table for the fresh positions, shaped [fresh, 1, depth] to turn every head alike
-fun angles(g: *Chat, table: *T.Tensor, fresh: usize) *T.Tensor {
-    val t:    *T.Tape  = ?g.tape;
-    var dims: [3]usize = [3]usize{fresh, 1, g.shape.width / g.shape.heads};
-    ret T.reshape(t, T.slice(t, T.bind(t, table), 0, g.seen, fresh), ?dims[0], 3);
-}
-
-# turn each pair of features of x, shaped [fresh, heads, depth], by its position's angle
-fun rotate(t: *T.Tape, x: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
-    if (x == nil) { ret nil; }
-
-    val half:   usize     = x.dims[2] / 2;
-    val turned: *T.Tensor = ops.concat(t, ops.scale(t, T.slice(t, x, 2, half, half), -1.0), T.slice(t, x, 2, 0, half), 2);
-    ret ops.add(t, ops.mul(t, x, cosine), ops.mul(t, turned, sine));
-}
-
-# attention of one block: fresh queries over every cached key, each shared head serving a group of query heads
-fun attend(g: *Chat, b: *Block, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor, count: usize) *T.Tensor {
-    val t:     *T.Tape = ?g.tape;
-    val s:     *Shape  = ?g.shape;
-    val fresh: usize   = count - g.seen;
-    val depth: usize   = s.width / s.heads;
-    val group: usize   = s.heads / s.shared;
-
-    var wide:   [3]usize  = [3]usize{fresh, s.heads, depth};
-    var narrow: [3]usize  = [3]usize{fresh, s.shared, depth};
-    var flat:   [2]usize  = [2]usize{fresh, s.shared * depth};
-    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.q, h), ?wide[0], 3), cosine, sine);
-    val k:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.k, h), ?narrow[0], 3), cosine, sine);
-    val keys:   *T.Tensor = extend(g, b.keys, T.reshape(t, k, ?flat[0], 2), count);
-    val values: *T.Tensor = extend(g, b.values, project(t, b.v, h), count);
-
-    # queries as [shared, group, fresh, depth] against keys and values as [shared, 1, count, depth]
-    var grouped: [4]usize  = [4]usize{fresh, s.shared, group, depth};
-    var heads:   [3]usize  = [3]usize{count, s.shared, depth};
-    var single:  [4]usize  = [4]usize{s.shared, 1, count, depth};
-    val qs:      *T.Tensor = T.transpose(t, T.transpose(t, T.reshape(t, q, ?grouped[0], 4), 0, 1), 1, 2);
-    val ks:      *T.Tensor = T.reshape(t, T.transpose(t, T.reshape(t, keys, ?heads[0], 3), 0, 1), ?single[0], 4);
-    val vs:      *T.Tensor = T.reshape(t, T.transpose(t, T.reshape(t, values, ?heads[0], 3), 0, 1), ?single[0], 4);
-
-    # a whole sequence needs the causal mask, and one new position sees everything before it
-    var mixed: *T.Tensor = nil;
-    if (g.seen == 0) { mixed = nn.causal_attention(t, qs, ks, vs); }
-    or               { mixed = nn.attention(t, qs, ks, vs); }
-
-    var merged: [2]usize  = [2]usize{fresh, s.width};
-    val rows:   *T.Tensor = ops.copy(t, T.transpose(t, T.transpose(t, mixed, 1, 2), 0, 1));
-    ret project(t, b.o, T.reshape(t, rows, ?merged[0], 2));
-}
-
-# scores of the token after count ids, left in g.logits. only ids past g.seen are computed: the keys and values
-# of earlier positions come from the caches, so a continued conversation costs one position per token
-fun forward(g: *Chat, ids: *usize, count: usize) u1 {
-    val t: *T.Tape = ?g.tape;
-    T.reset(t);
-    if (count <= g.seen || count > CONTEXT) { ret 0; }
-
-    val fresh: usize = count - g.seen;
-    if (g.seen != 0 && fresh != 1) { ret 0; }
-
-    # nothing is differentiated, so each block hands its intermediates back before the next one runs
-    val tokens: *T.Tensor = T.indices(t, ?ids[g.seen], fresh);
-    val start:  T.Mark    = T.mark(t);
-    val cosine: *T.Tensor = angles(g, g.cosine, fresh);
-    val sine:   *T.Tensor = angles(g, g.sine, fresh);
-    var x:      *T.Tensor = nn.lookup(t, g.embed, tokens);
-
-    var i: usize = 0;
-    for (i < g.shape.layers) {
-        val b: *Block = ?g.blocks[i];
-        x = ops.add(t, x, attend(g, b, nn.rescale(t, b.input_norm, x), cosine, sine, count));
-
-        val h: *T.Tensor = nn.rescale(t, b.post_norm, x);
-        x = ops.add(t, x, project(t, b.down, ops.mul(t, ops.silu(t, project(t, b.gate, h)), project(t, b.up, h))));
-        if (!T.rewind(t, start, ?x, 1)) { ret 0; }
-        i = i + 1;
-    }
-
-    # only the last position predicts the next token, and the output projection is the token table
-    val last:   *T.Tensor = nn.rescale(t, g.norm, T.slice(t, x, 0, fresh - 1, 1));
-    val table:  *T.Tensor = T.bind(t, g.embed.table.value);
-    val scores: *T.Tensor = ops.matmul(t, last, T.transpose(t, table, 0, 1));
-    if (scores == nil || !T.download(scores, g.logits, g.shape.vocabulary)) { ret 0; }
-    g.seen = count;
-    ret 1;
-}
-
-# run every token the model has not seen: a new conversation in one pass, later tokens one position at a time
+# run every token of the conversation the model has not seen and leave the scores of the next one in g.logits
 fun advance(g: *Chat) u1 {
-    if (g.ids.len == 0 || g.ids.len > CONTEXT)             { ret 0; }
-    if (g.seen == 0 && !forward(g, g.ids.data, g.ids.len)) { ret 0; }
-
-    for (g.seen < g.ids.len) {
-        if (!forward(g, g.ids.data, g.seen + 1)) { ret 0; }
-    }
-    ret 1;
+    # with nothing new the scores of the last pass still stand
+    if (g.session.seen == g.ids.len) { ret 1; }
+    ret llama.feed(?g.session, g.ids.data, g.ids.len, g.logits);
 }
 
 fun emit(g: *Chat, id: usize) u1 {
@@ -514,7 +209,7 @@ fun answer(g: *Chat, question: *u8, drawn: *usize) u1 {
     for (@drawn < NEW_TOKENS) {
         if (!advance(g)) { ret fail("forward pass"); }
 
-        val id:    usize               = sample.pick(how, g.logits, g.shape.vocabulary, ?rng, g.ranked);
+        val id:    usize               = sample.pick(how, g.logits, g.net.config.vocabulary, ?rng, g.ranked);
         val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
         if (sel added.err) { ret 0; }
         @drawn = @drawn + 1;
@@ -563,7 +258,7 @@ fun converse(g: *Chat) u1 {
         if (g.ids.len + length + NEW_TOKENS > CONTEXT) {
             print.println("(the conversation is full, starting a new one)");
             vector.clear[usize](?g.ids);
-            g.seen = 0;
+            llama.restart(?g.session);
         }
         if (!answer(g, ?line[0], ?drawn)) { ret 0; }
     }
@@ -597,7 +292,7 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
     }
 
     vector.clear[usize](?g.ids);
-    g.seen = 0;
+    llama.restart(?g.session);
     if (!tokenizer.encode(?g.words, text.data, text.len, ?g.ids)) { ret fail("tokenizer"); }
     if (g.ids.len != json.value_count(ids))                       { ret fail("token count"); }
     i = 0;
@@ -614,9 +309,9 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
         val pair: *json.Value = element(top, i);
         val id:   usize       = json.value_number(element(pair, 0))::usize;
         var gap:  f64         = g.logits[id] - json.value_float(element(pair, 1));
-        if (gap < 0.0)                                                   { gap = -gap; }
-        if (gap > worst)                                                 { worst = gap; }
-        if (i == 0 && sample.argmax(g.logits, g.shape.vocabulary) != id) { ret fail("most likely token"); }
+        if (gap < 0.0)                                                        { gap = -gap; }
+        if (gap > worst)                                                      { worst = gap; }
+        if (i == 0 && sample.argmax(g.logits, g.net.config.vocabulary) != id) { ret fail("most likely token"); }
         i = i + 1;
     }
     if (!(worst <= TOLERANCE)) { ret fail("logit tolerance"); }
@@ -627,7 +322,7 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
     for (i < steps) {
         if (!advance(g)) { ret fail("forward pass"); }
 
-        val id: usize = sample.argmax(g.logits, g.shape.vocabulary);
+        val id: usize = sample.argmax(g.logits, g.net.config.vocabulary);
         if (id != json.value_number(element(greedy, i))::usize) { ret fail("greedy continuation"); }
         val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
         if (sel added.err) { ret 0; }
@@ -681,33 +376,32 @@ fun vocabulary(g: *Chat, directory: *u8) u1 {
 
 fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact: u1) u1 {
     var home:      [PATH_BYTES]u8;
+    var file:      [PATH_BYTES]u8;
     val directory: *u8 = inside(?home, DATA, size, "");
     if (directory == nil) { ret fail("model path"); }
-    if (!configure(g, directory)) {
+
+    var shape: llama.Config;
+    if (!llama.read(g.alloc, inside(?file, directory, "config.json", ""), ?shape)) {
         print.eprintlnf("chat: no usable config.json in {}, run demo/chat/fetch.sh {} first", directory, size);
         ret 0;
     }
 
-    val s:      *Shape               = ?g.shape;
-    val blocks: res[*Block, A.Error] = A.zallocate[Block](g.alloc, s.layers);
-    if (sel blocks.err) { ret 0; }
-    fin { A.deallocate[Block](g.alloc, blocks.ok, s.layers); }
-    g.blocks = blocks.ok;
-
     if (!nn.init(?g.model, SEED)) { ret fail("model"); }
     fin { nn.dnit(?g.model); }
+
     # the published weights are bfloat, so storing them that way loses nothing
     var stored: B.DType = B.DType.single{};
     if (compact)                        { stored = B.DType.bfloat{}; }
     if (!nn.place(?g.model, d, stored)) { ret fail("placement"); }
-    if (!build(g))                      { ret fail("layers"); }
+
+    g.net = llama.build(?g.model, shape);
+    if (g.net == nil) { ret fail("layers"); }
 
     val clock: time.InstantClock = time.instant();
     if (sel clock.err) { ret 0; }
 
-    var weights: [PATH_BYTES]u8;
-    if (!safetensors.load(?g.model, inside(?weights, directory, "model.safetensors", ""))) { ret fail("weights"); }
-    if (!vocabulary(g, directory))                                                         { ret fail("tokenizer files"); }
+    if (!safetensors.load(?g.model, inside(?file, directory, "model.safetensors", ""))) { ret fail("weights"); }
+    if (!vocabulary(g, directory))                                                      { ret fail("tokenizer files"); }
     fin { tokenizer.dnit(?g.words); }
 
     val took: time.Elapsed = time.elapsed(clock.ok);
@@ -715,24 +409,17 @@ fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact:
     var text: [FORMAT_BYTES]u8;
     print.printlnf("loaded {}M parameters and the tokenizer in {}", parameters(g) / MILLION, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
 
-    if (!T.init(?g.tape, 0)) { ret fail("tape"); }
-    fin { T.dnit(?g.tape); }
-    g.tape.dtype = B.DType.single{};
-    if (!T.place(?g.tape, d)) { ret fail("tape placement"); }
+    if (!llama.open(?g.session, g.net, B.DType.single{}, CONTEXT)) { ret fail("session"); }
+    fin { llama.close(?g.session); }
 
-    if (!T.init(?g.kept, 0)) { ret fail("cache"); }
-    fin { T.dnit(?g.kept); }
-    g.kept.dtype = B.DType.single{};
-    if (!T.place(?g.kept, d) || !prepare(g)) { ret fail("cache"); }
-
-    val logits: res[*f64, A.Error] = A.allocate[f64](g.alloc, s.vocabulary);
+    val logits: res[*f64, A.Error] = A.allocate[f64](g.alloc, shape.vocabulary);
     if (sel logits.err) { ret 0; }
-    fin { A.deallocate[f64](g.alloc, logits.ok, s.vocabulary); }
+    fin { A.deallocate[f64](g.alloc, logits.ok, shape.vocabulary); }
     g.logits = logits.ok;
 
-    val ranked: res[*usize, A.Error] = A.allocate[usize](g.alloc, s.vocabulary);
+    val ranked: res[*usize, A.Error] = A.allocate[usize](g.alloc, shape.vocabulary);
     if (sel ranked.err) { ret 0; }
-    fin { A.deallocate[usize](g.alloc, ranked.ok, s.vocabulary); }
+    fin { A.deallocate[usize](g.alloc, ranked.ok, shape.vocabulary); }
     g.ranked = ranked.ok;
 
     g.ids = vector.init[usize](g.alloc);
