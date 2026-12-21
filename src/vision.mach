@@ -1,4 +1,4 @@
-# zero padding, convolution and pooling on images shaped [batch, channels, height, width]. window outputs are strided views
+# padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width]. window outputs are strided views
 
 use B: smll.backend;
 use K: smll.kernel;
@@ -13,7 +13,8 @@ use smll.autograd;
 #[testing]
 use F: std.math.float;
 
-val IMAGE_RANK: usize = 4;
+val IMAGE_RANK:   usize = 4;
+val NEG_INFINITY: f64   = (0xfff0000000000000u64):~f64;
 
 #[testing]
 val CHECK_TOLERANCE: f64   = 0.000001;
@@ -21,21 +22,10 @@ val CHECK_TOLERANCE: f64   = 0.000001;
 val WEIGHT_PERIOD:   usize = 11;
 #[testing]
 val WEIGHT_STEP:     f64   = 0.25;
+#[testing]
+val RAMP_STEP:       usize = 7;
 
-# unpadded rectangular window with positive extents and steps
-# ---
-# height:   rows per window
-# width:    columns per window
-# stride_y: vertical step in pixels
-# stride_x: horizontal step in pixels
-pub rec Window {
-    height:   usize;
-    width:    usize;
-    stride_y: usize;
-    stride_x: usize;
-}
-
-# zero border around every image, in pixels
+# border around every image, in pixels
 # ---
 # top:    rows added above
 # bottom: rows added below
@@ -48,58 +38,123 @@ pub rec Padding {
     right:  usize;
 }
 
+# rectangular pooling window with positive extents and steps
+# ---
+# height:   rows of taps per window
+# width:    columns of taps per window
+# stride_y: vertical step in pixels
+# stride_x: horizontal step in pixels
+# padding:  border the windows read around the image, at most half the height above and below and half the width beside
+# gap_y:    rows skipped between neighbouring rows of taps, PyTorch's dilation minus one
+# gap_x:    columns skipped between neighbouring columns of taps
+pub rec Window {
+    height:   usize;
+    width:    usize;
+    stride_y: usize;
+    stride_x: usize;
+    padding:  Padding;
+    gap_y:    usize;
+    gap_x:    usize;
+}
+
 # how a filter moves over an image
 # ---
 # stride_y: positive vertical step in pixels
 # stride_x: positive horizontal step in pixels
 # padding:  zero border the filter reads around the image
+# gap_y:    rows skipped between neighbouring filter rows, PyTorch's dilation minus one
+# gap_x:    columns skipped between neighbouring filter columns
 pub rec Placement {
     stride_y: usize;
     stride_x: usize;
     padding:  Padding;
+    gap_y:    usize;
+    gap_x:    usize;
 }
 
+# how a transposed filter spreads an image, stated as the convolution it reverses
+# ---
+# placement: strides, border and gaps of the reversed convolution, whose border is cropped from the result
+# extra_y:   rows added below the result, PyTorch's output_padding, fewer than stride_y or no more than gap_y
+# extra_x:   columns added after the result, fewer than stride_x or no more than gap_x
+pub rec Transposition {
+    placement: Placement;
+    extra_y:   usize;
+    extra_x:   usize;
+}
+
+# where the taps of every window fall on an image that already carries its border
+# ---
+# height:   rows of taps per window
+# width:    columns of taps per window
+# stride_y: rows between neighbouring windows
+# stride_x: columns between neighbouring windows
+# pitch_y:  rows between neighbouring rows of taps
+# pitch_x:  columns between neighbouring columns of taps
+# rows:     windows down the image
+# cols:     windows across the image
 rec Geometry {
-    window: Window;
-    rows:   usize;
-    cols:   usize;
+    height:   usize;
+    width:    usize;
+    stride_y: usize;
+    stride_x: usize;
+    pitch_y:  usize;
+    pitch_x:  usize;
+    rows:     usize;
+    cols:     usize;
 }
 
-fun geometry(t: *Tape, x: *Tensor, w: Window) *Geometry {
+# pixels a run of taps spans, or zero when it is empty or longer than limit
+fun span(taps: usize, gap: usize, limit: usize) usize {
+    if (taps == 0 || taps > limit) { ret 0; }
+    if (taps == 1)                 { ret 1; }
+
+    # the gaps between the taps share the pixels the taps leave over
+    if (gap > (limit - taps) / (taps - 1)) { ret 0; }
+    ret (taps - 1) * (gap + 1) + 1;
+}
+
+# lay height by width taps over x, which already carries the border of p
+fun geometry(t: *Tape, x: *Tensor, height: usize, width: usize, p: Placement) *Geometry {
     if (!T.valid(t, x)) { ret nil; }
-    if (x.rank != IMAGE_RANK || w.height == 0 || w.width == 0 ||
-        w.stride_y == 0 || w.stride_x == 0 || w.height > x.dims[2] || w.width > x.dims[3]) {
+    if (x.rank != IMAGE_RANK || p.stride_y == 0 || p.stride_x == 0) {
+        T.fail(t, T.Error.shape{});
+        ret nil;
+    }
+
+    val tall: usize = span(height, p.gap_y, x.dims[2]);
+    val wide: usize = span(width, p.gap_x, x.dims[3]);
+    if (tall == 0 || wide == 0) {
         T.fail(t, T.Error.shape{});
         ret nil;
     }
 
     val g: *Geometry = T.reserve[Geometry](t, 1);
     if (g == nil) { ret nil; }
-    g.window = w;
-    g.rows   = (x.dims[2] - w.height) / w.stride_y + 1;
-    g.cols   = (x.dims[3] - w.width) / w.stride_x + 1;
+    @g = Geometry{height: height, width: width, stride_y: p.stride_y, stride_x: p.stride_x, pitch_y: p.gap_y + 1, pitch_x: p.gap_x + 1,
+        rows: (x.dims[2] - tall) / p.stride_y + 1, cols: (x.dims[3] - wide) / p.stride_x + 1};
     ret g;
 }
 
-# copy or accumulate every window offset between images and patch columns, one injective command per offset
+# copy or accumulate every tap between images and patch columns, one injective command per tap
 fun patches(image: *Tensor, columns: *Tensor, g: *Geometry, fold: u1) u1 {
-    val t:     *Tape  = columns.tape;
-    val w:     Window = g.window;
-    val depth: usize  = image.dims[1];
-    val total: usize  = image.dims[0] * g.rows * g.cols;
+    val t:     *Tape = columns.tape;
+    val depth: usize = image.dims[1];
+    val total: usize = image.dims[0] * g.rows * g.cols;
 
-    # the matrix is [channel, height, width] by [batch, rows, cols] in row-major order, so each offset is one
+    # the matrix is [channel, height, width] by [batch, rows, cols] in row-major order, so each tap is one
     # row per channel and a unit horizontal stride walks the image and the row together
     var cells:  [4]usize = [4]usize{depth, image.dims[0], g.rows, g.cols};
-    var across: [4]usize = [4]usize{w.height * w.width * total, g.rows * g.cols, g.cols, 1};
-    var within: [4]usize = [4]usize{image.strides[1], image.strides[0], w.stride_y * image.strides[2], w.stride_x * image.strides[3]};
+    var across: [4]usize = [4]usize{g.height * g.width * total, g.rows * g.cols, g.cols, 1};
+    var within: [4]usize = [4]usize{image.strides[1], image.strides[0], g.stride_y * image.strides[2], g.stride_x * image.strides[3]};
 
     var r: usize = 0;
-    for (r < w.height) {
+    for (r < g.height) {
         var c: usize = 0;
-        for (c < w.width) {
-            val patch:  *Tensor = T.strided(t, columns, ?cells[0], ?across[0], 4, (r * w.width + c) * total);
-            val pixels: *Tensor = T.strided(image.tape, image, ?cells[0], ?within[0], 4, r * image.strides[2] + c * image.strides[3]);
+        for (c < g.width) {
+            val first:  usize   = r * g.pitch_y * image.strides[2] + c * g.pitch_x * image.strides[3];
+            val patch:  *Tensor = T.strided(t, columns, ?cells[0], ?across[0], 4, (r * g.width + c) * total);
+            val pixels: *Tensor = T.strided(image.tape, image, ?cells[0], ?within[0], 4, first);
             if (patch == nil || pixels == nil) { ret 0; }
 
             var ok: u1;
@@ -115,12 +170,11 @@ fun patches(image: *Tensor, columns: *Tensor, g: *Geometry, fold: u1) u1 {
 
 fun unfold_pull(n: *T.Node) {
     val g: *Geometry = n.context;
-    ops.accumulate(n.left, fold(n.output.tape, T.gradient(n.output), n.left, g));
+    ops.accumulate(n.left, fold(n.output.tape, T.gradient(n.output), n.left.dims, g));
 }
 
 fun unfold(t: *Tape, x: *Tensor, g: *Geometry) *Tensor {
-    val w: Window  = g.window;
-    val y: *Tensor = T.matrix(t, x.dims[1] * w.height * w.width, x.dims[0] * g.rows * g.cols, T.tracked(x));
+    val y: *Tensor = T.matrix(t, x.dims[1] * g.height * g.width, x.dims[0] * g.rows * g.cols, T.tracked(x));
     if (y == nil)             { ret nil; }
     if (!patches(x, y, g, 0)) { ret T.fail(t, T.Error.backend{}); }
     ret T.record(y, x, nil, g, unfold_pull);
@@ -131,11 +185,11 @@ fun fold_pull(n: *T.Node) {
     ops.accumulate(n.left, unfold(n.output.tape, T.gradient(n.output), g));
 }
 
-# sum patch columns back into images shaped like x, adding overlapping windows
-fun fold(t: *Tape, columns: *Tensor, x: *Tensor, g: *Geometry) *Tensor {
+# sum patch columns back into images of the given four dimensions, adding overlapping windows
+fun fold(t: *Tape, columns: *Tensor, dims: *usize, g: *Geometry) *Tensor {
     if (columns == nil) { ret nil; }
 
-    val y: *Tensor = T.zeros(t, x.dims, x.rank, T.tracked(columns));
+    val y: *Tensor = T.zeros(t, dims, IMAGE_RANK, T.tracked(columns));
     if (y == nil)                   { ret nil; }
     if (!patches(y, columns, g, 1)) { ret T.fail(t, T.Error.backend{}); }
     ret T.record(y, columns, nil, g, fold_pull);
@@ -157,6 +211,25 @@ fun pad_pull(n: *T.Node) {
     ops.accumulate(n.left, interior(n.output.tape, T.gradient(n.output), n.context));
 }
 
+# surround every image with a border of one value
+fun bordered(t: *Tape, x: *Tensor, p: Padding, value: f64) *Tensor {
+    if (!T.valid(t, x))                                             { ret nil; }
+    if (x.rank != IMAGE_RANK)                                       { ret T.fail(t, T.Error.shape{}); }
+    if (p.top == 0 && p.bottom == 0 && p.left == 0 && p.right == 0) { ret x; }
+
+    var dims: [4]usize = [4]usize{x.dims[0], x.dims[1], x.dims[2] + p.top + p.bottom, x.dims[3] + p.left + p.right};
+    val y:    *Tensor  = T.blank(t, ?dims[0], IMAGE_RANK, T.tracked(x));
+    val ctx:  *Padding = T.reserve[Padding](t, 1);
+    if (y == nil || ctx == nil) { ret nil; }
+    @ctx = p;
+
+    val inside: *Tensor = interior(t, y, ctx);
+    if (inside == nil)                                                        { ret nil; }
+    if (!K.fill(y, value))                                                    { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Operation.copy{}, inside, x, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, nil, ctx, pad_pull);
+}
+
 # surround every image with zeros
 # ---
 # t:   tape owning the result and any saved gradients
@@ -164,20 +237,7 @@ fun pad_pull(n: *T.Node) {
 # p:   border widths
 # ret: dense image batch grown by the border, x itself when every width is zero, or nil on failure
 pub fun pad2d(t: *Tape, x: *Tensor, p: Padding) *Tensor {
-    if (!T.valid(t, x))                                             { ret nil; }
-    if (x.rank != IMAGE_RANK)                                       { ret T.fail(t, T.Error.shape{}); }
-    if (p.top == 0 && p.bottom == 0 && p.left == 0 && p.right == 0) { ret x; }
-
-    var dims: [4]usize = [4]usize{x.dims[0], x.dims[1], x.dims[2] + p.top + p.bottom, x.dims[3] + p.left + p.right};
-    val y:    *Tensor  = T.zeros(t, ?dims[0], IMAGE_RANK, T.tracked(x));
-    val ctx:  *Padding = T.reserve[Padding](t, 1);
-    if (y == nil || ctx == nil) { ret nil; }
-    @ctx = p;
-
-    val inside: *Tensor = interior(t, y, ctx);
-    if (inside == nil)                                                        { ret nil; }
-    if (!K.pointwise(B.Operation.copy{}, inside, x, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
-    ret T.record(y, x, nil, ctx, pad_pull);
+    ret bordered(t, x, p, 0.0);
 }
 
 # x itself when it is the dense layout of its storage, otherwise a dense copy
@@ -199,36 +259,121 @@ pub fun flatten(t: *Tape, x: *Tensor) *Tensor {
     ret T.reshape(t, compact(t, x), ?dims[0], 2);
 }
 
-# apply cross-correlation over zero-padded images, without bias
+# apply cross-correlation over zero-padded images, every filter reading every channel, without bias
 # ---
 # t:      tape owning the result and any saved gradients
 # x:      input image batch
 # kernel: filters shaped [output channels, input channels, height, width]
-# p:      strides and zero padding
+# p:      strides, zero padding and gaps between filter taps
 # ret:    image batch with one channel per filter or nil on failure
 pub fun conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, p: Placement) *Tensor {
+    ret grouped_conv2d(t, x, kernel, 1, p);
+}
+
+# apply cross-correlation over zero-padded images whose channels are split into groups, without bias
+#
+# the filters are split into as many runs, and each run reads only the channels of its own group. one group per
+# channel is a depthwise convolution
+# ---
+# t:      tape owning the result and any saved gradients
+# x:      input image batch
+# kernel: filters shaped [output channels, input channels / groups, height, width]
+# groups: positive number of groups, dividing both channel counts
+# p:      strides, zero padding and gaps between filter taps
+# ret:    image batch with one channel per filter or nil on failure
+pub fun grouped_conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: Placement) *Tensor {
     if (!T.valid(t, kernel) || !T.valid(t, x)) { ret nil; }
-    if (kernel.rank != IMAGE_RANK || x.rank != IMAGE_RANK || kernel.dims[1] != x.dims[1]) {
+    if (kernel.rank != IMAGE_RANK || x.rank != IMAGE_RANK || groups == 0 || kernel.dims[0] % groups != 0 ||
+        x.dims[1] % groups != 0 || kernel.dims[1] != x.dims[1] / groups) {
         ret T.fail(t, T.Error.shape{});
     }
 
-    val w:      Window    = Window{height: kernel.dims[2], width: kernel.dims[3], stride_y: p.stride_y, stride_x: p.stride_x};
     val padded: *Tensor   = pad2d(t, x, p.padding);
-    val g:      *Geometry = geometry(t, padded, w);
+    val g:      *Geometry = geometry(t, padded, kernel.dims[2], kernel.dims[3], p);
     if (g == nil) { ret nil; }
 
-    # each filter is a row and each patch a column
-    var shape:   [2]usize = [2]usize{kernel.dims[0], kernel.count / kernel.dims[0]};
-    val weights: *Tensor  = T.reshape(t, compact(t, kernel), ?shape[0], 2);
-    ret batch_first(t, ops.matmul(t, weights, unfold(t, padded, g)), g, x.dims[0], kernel.dims[0]);
+    val columns: *Tensor = unfold(t, padded, g);
+    if (columns == nil) { ret nil; }
+
+    # in each group every filter is a row and every patch of the group's channels a column
+    var bank:    [3]usize = [3]usize{groups, kernel.dims[0] / groups, kernel.count / kernel.dims[0]};
+    var split:   [3]usize = [3]usize{groups, bank[2], columns.dims[1]};
+    val weights: *Tensor  = T.reshape(t, compact(t, kernel), ?bank[0], 3);
+    val patches: *Tensor  = T.reshape(t, columns, ?split[0], 3);
+    ret batch_first(t, ops.matmul(t, weights, patches), g, x.dims[0], kernel.dims[0]);
 }
 
-# reduce every complete window of every channel along its flattened pixels
-fun pool(t: *Tape, x: *Tensor, w: Window, reduce: fun(*Tape, *Tensor, usize) *Tensor) *Tensor {
-    val g: *Geometry = geometry(t, x, w);
+# whether a transposed placement has positive strides and extras within PyTorch's bound
+# ---
+# p:   transposed placement
+# ret: one when conv_transpose2d accepts it
+pub fun reversible(p: Transposition) u1 {
+    val s: Placement = p.placement;
+    if (s.stride_y == 0 || s.stride_x == 0) { ret 0; }
+
+    # an extra stays below the stride or below the distance between neighbouring taps
+    ret (p.extra_y < s.stride_y || p.extra_y <= s.gap_y) && (p.extra_x < s.stride_x || p.extra_x <= s.gap_x);
+}
+
+# spread every pixel through the filters and add what overlaps, the transpose of grouped_conv2d, without bias
+#
+# each axis of n pixels grows to (n - 1) * stride + (taps - 1) * (gap + 1) + 1 + extra, less the cropped border,
+# which without extras is the smallest image whose convolution under the same placement has the shape of x
+# ---
+# t:      tape owning the result and any saved gradients
+# x:      input image batch
+# kernel: filters shaped [input channels, output channels / groups, height, width]
+# groups: positive number of groups, dividing the input channels
+# p:      placement of the reversed convolution and the rows and columns added beyond it
+# ret:    image batch with kernel.dims[1] times groups channels, a view inside the cropped border, or nil on failure
+pub fun conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: Transposition) *Tensor {
+    if (!T.valid(t, kernel) || !T.valid(t, x)) { ret nil; }
+    if (kernel.rank != IMAGE_RANK || x.rank != IMAGE_RANK || groups == 0 || x.dims[1] % groups != 0 ||
+        kernel.dims[0] != x.dims[1] || !reversible(p)) {
+        ret T.fail(t, T.Error.shape{});
+    }
+
+    val s: Placement = p.placement;
+    val g: *Geometry = T.reserve[Geometry](t, 1);
+    if (g == nil) { ret nil; }
+    @g = Geometry{height: kernel.dims[2], width: kernel.dims[3], stride_y: s.stride_y, stride_x: s.stride_x, pitch_y: s.gap_y + 1,
+        pitch_x: s.gap_x + 1, rows: x.dims[2], cols: x.dims[3]};
+
+    # the image the reversed convolution read, border included
+    val tall: usize    = (g.rows - 1) * g.stride_y + (g.height - 1) * g.pitch_y + 1 + p.extra_y;
+    val wide: usize    = (g.cols - 1) * g.stride_x + (g.width - 1) * g.pitch_x + 1 + p.extra_x;
+    var dims: [4]usize = [4]usize{x.dims[0], kernel.dims[1] * groups, tall, wide};
+    if (s.padding.top + s.padding.bottom >= dims[2] || s.padding.left + s.padding.right >= dims[3]) {
+        ret T.fail(t, T.Error.shape{});
+    }
+
+    # in each group every pixel of the group's channels is a column and every filter tap a row
+    var bank:    [3]usize = [3]usize{groups, x.dims[1] / groups, kernel.count / kernel.dims[0]};
+    var split:   [3]usize = [3]usize{groups, bank[1], x.count / x.dims[1]};
+    var shape:   [2]usize = [2]usize{groups * bank[2], split[2]};
+    val weights: *Tensor  = T.transpose(t, T.reshape(t, compact(t, kernel), ?bank[0], 3), 1, 2);
+    val pixels:  *Tensor  = T.reshape(t, compact(t, T.transpose(t, x, 0, 1)), ?split[0], 3);
+    val y:       *Tensor  = fold(t, T.reshape(t, ops.matmul(t, weights, pixels), ?shape[0], 2), ?dims[0], g);
+    if (y == nil) { ret nil; }
+    ret interior(t, y, ?s.padding);
+}
+
+# reduce every window of every channel along its flattened pixels, over a border of one value
+fun pool(t: *Tape, x: *Tensor, w: Window, border: f64, reduce: fun(*Tape, *Tensor, usize) *Tensor) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+
+    # the border may be half the window and no wider, the bound PyTorch sets
+    val p: Padding = w.padding;
+    if (p.top > w.height / 2 || p.bottom > w.height / 2 || p.left > w.width / 2 || p.right > w.width / 2) {
+        ret T.fail(t, T.Error.shape{});
+    }
+
+    val steps:  Placement = Placement{stride_y: w.stride_y, stride_x: w.stride_x, gap_y: w.gap_y, gap_x: w.gap_x};
+    val padded: *Tensor   = bordered(t, x, p, border);
+    val g:      *Geometry = geometry(t, padded, w.height, w.width, steps);
     if (g == nil) { ret nil; }
 
-    val patches: *Tensor = unfold(t, x, g);
+    val patches: *Tensor = unfold(t, padded, g);
     if (patches == nil) { ret nil; }
 
     var dims:    [3]usize = [3]usize{x.dims[1], w.height * w.width, patches.dims[1]};
@@ -236,24 +381,24 @@ fun pool(t: *Tape, x: *Tensor, w: Window, reduce: fun(*Tape, *Tensor, usize) *Te
     ret batch_first(t, reduce(t, windows, 1), g, x.dims[0], x.dims[1]);
 }
 
-# average complete windows independently for each channel
+# average the windows of each channel, counting the zeros of the border as PyTorch does by default
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input image batch
-# w:   window dimensions and strides
+# w:   window dimensions, strides, zero border and gaps
 # ret: pooled image batch or nil on failure
 pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
-    ret pool(t, x, w, ops.mean_axis);
+    ret pool(t, x, w, 0.0, ops.mean_axis);
 }
 
-# take the maximum of complete windows independently for each channel, splitting the gradient evenly among tied pixels
+# take the maximum of the windows of each channel, splitting the gradient evenly among tied pixels
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input image batch
-# w:   window dimensions and strides
+# w:   window dimensions, strides, gaps and a border that never wins, as PyTorch pads with negative infinity
 # ret: pooled image batch or nil on failure
 pub fun max_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
-    ret pool(t, x, w, ops.max_axis);
+    ret pool(t, x, w, NEG_INFINITY, ops.max_axis);
 }
 
 test overlap_gradients {
@@ -282,7 +427,9 @@ test overlap_gradients {
 rec Case {
     x:         *Tensor;
     kernel:    *Tensor;
+    groups:    usize;
     placement: Placement;
+    spread:    Transposition;
     window:    Window;
 }
 
@@ -408,6 +555,93 @@ test max_pool_gradients {
     if (autograd.gradcheck(pooled_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0) { ret 3; }
 }
 
+# integers cycling with a period coprime to the step, so results and gradients are exact
+#[testing]
+fun ramp(t: *Tape, dims: *usize, period: usize, shift: f64) *Tensor {
+    val x: *Tensor = T.zeros(t, dims, IMAGE_RANK, 1);
+    if (x == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, ((i * RAMP_STEP) % period)::f64 - shift);
+        i = i + 1;
+    }
+    ret x;
+}
+
+#[testing]
+fun equals(x: *Tensor, want: *f64, n: usize) u1 {
+    if (x == nil || x.count != n) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        if (T.get(x, i) != want[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# pool distinct negative pixels and compare the result and its weighted gradient with PyTorch's
+#[testing]
+fun pool_matches(w: Window, maximum: u1, want: *f64, n: usize, slopes: *f64) u1 {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    var shape: [4]usize = [4]usize{1, 2, 3, 4};
+    val x:     *Tensor  = ramp(?t, ?shape[0], 25, 25.0);
+    var y:     *Tensor;
+    if (maximum) { y = max_pool2d(?t, x, w); }
+    or           { y = avg_pool2d(?t, x, w); }
+    ret equals(y, want, n) && autograd.backward(?t, weigh(?t, y)) && equals(T.gradient(x), slopes, x.count);
+}
+
+# references from fixture/torch/conv.py
+test padded_pool_reference {
+    # an uneven border under rows of taps two apart. a border of zeros would win every window it touches
+    val uneven:   Window  = Window{height: 2, width: 3, stride_y: 1, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1}, gap_y: 1};
+    var sparse:   [12]f64 = [12]f64{-15.0, -1.0, -12.0, -4.0, -15.0, -1.0, -6.0, -6.0, -3.0, -2.0, -6.0, -6.0};
+    var sparse_x: [24]f64 = [24]f64{0.0, 0.0, 0.0, 1.75, 0.0, 3.0, 0.0, 3.5, 0.0, 1.5, 0.0, 0.0,
+        0.0, 0.0, 3.25, 0.0, 0.0, 9.75, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0};
+    if (!pool_matches(uneven, 1, ?sparse[0], 12, ?sparse_x[0])) { ret 1; }
+
+    val even:     Window  = Window{height: 3, width: 3, stride_y: 2, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}};
+    var halved:   [8]f64  = [8]f64{-15.0, -1.0, -12.0, -1.0, -6.0, -2.0, -3.0, -3.0};
+    var halved_x: [24]f64 = [24]f64{0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, 0.0, 1.5, 0.0, 0.0,
+        0.0, 0.0, 2.25, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 5.25, 0.0, 0.0};
+    if (!pool_matches(even, 1, ?halved[0], 8, ?halved_x[0])) { ret 2; }
+
+    # the average divides by the whole window wherever it lies, so the zeros of the border count
+    val wide: Window  = Window{height: 2, width: 2, stride_y: 1, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}};
+    var mean: [24]f64 = [24]f64{-6.25, -7.25, -1.0, -11.75, -13.0, -1.25, -10.25, -10.0, -6.0, -4.75, -4.25, -5.75,
+        -4.0, -2.75, -5.0, -7.25, -10.25, -9.25, -5.75, -13.5, -7.75, -2.5, -6.0, -3.5};
+    var mean_x: [24]f64 = [24]f64{0.6875, 0.8125, 0.8125, 0.9375, 1.0625, 1.1875, 1.1875, 1.3125, 1.4375, 1.5625, 1.5625, 1.0,
+        0.8125, 0.9375, 0.9375, 1.0625, 1.1875, 1.3125, 1.3125, 1.4375, 1.5625, 1.0, 1.0, 1.125};
+    if (!pool_matches(wide, 0, ?mean[0], 24, ?mean_x[0])) { ret 3; }
+}
+
+#[testing]
+fun averaged_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+    ret weigh(t, avg_pool2d(t, T.bind(t, c.x), c.window));
+}
+
+test padded_pool_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 2, 4, 5};
+    var c:    Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 1.9),
+        window: Window{height: 3, width: 3, stride_y: 2, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}}};
+    if (c.x == nil)                                                         { ret 2; }
+    if (autograd.gradcheck(pooled_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0) { ret 3; }
+
+    c.window = Window{height: 2, width: 3, stride_y: 1, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}, gap_x: 1};
+    if (autograd.gradcheck(averaged_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0) { ret 4; }
+    if (autograd.gradcheck(pooled_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0)   { ret 5; }
+}
+
 #[testing]
 fun filtered_loss(t: *Tape, context: ptr) *Tensor {
     val c: *Case = context;
@@ -457,6 +691,234 @@ test convolution_gradients {
 
     var list: [2]*Tensor = [2]*Tensor{c.x, c.kernel};
     if (autograd.gradcheck(filtered_loss, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+#[testing]
+fun grouped_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+    ret weigh(t, flatten(t, grouped_conv2d(t, T.bind(t, c.x), T.bind(t, c.kernel), c.groups, c.placement)));
+}
+
+#[testing]
+fun spread_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+    ret weigh(t, conv_transpose2d(t, T.bind(t, c.x), T.bind(t, c.kernel), c.groups, c.spread));
+}
+
+# references from fixture/torch/conv.py
+test grouped_dilated_convolution {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 4, 4, 3};
+    var filter: [4]usize = [4]usize{4, 2, 2, 2};
+    val x:      *Tensor  = ramp(?t, ?shape[0], 11, 5.0);
+    val k:      *Tensor  = ramp(?t, ?filter[0], 5, 2.0);
+
+    # two groups of two channels, each read by two filters whose columns lie two apart, under an uneven border
+    val p:    Placement = Placement{stride_y: 2, stride_x: 1, padding: Padding{top: 1, bottom: 1, left: 2}, gap_x: 1};
+    val y:    *Tensor   = grouped_conv2d(?t, x, k, 2, p);
+    var want: [36]f64   = [36]f64{9.0, -6.0, 2.0, -6.0, -2.0, 1.0, 2.0, 10.0, -11.0, -4.0, 4.0, 2.0,
+        4.0, 12.0, -24.0, 4.0, 4.0, -12.0, -7.0, 4.0, 16.0, -13.0, 12.0, 6.0,
+        -10.0, 4.0, -8.0, -4.0, 10.0, -8.0, 2.0, -2.0, -19.0, 12.0, -6.0, 2.0};
+    if (y == nil || y.dims[0] != 1 || y.dims[1] != 4 || y.dims[2] != 3 || y.dims[3] != 3) { ret 2; }
+    if (!equals(y, ?want[0], 36))                                                         { ret 3; }
+    if (!autograd.backward(?t, weigh(?t, y)))                                             { ret 4; }
+
+    var want_x: [48]f64 = [48]f64{0.0, -1.25, -1.5, -5.0, 1.5, 1.75, -0.75, -2.0, -2.25, -6.5, 2.25, 2.5,
+        -3.5, -4.5, 1.0, 1.0, -5.5, -6.25, 2.75, 1.0, 1.0, 1.0, -7.75, -8.5,
+        4.0, 8.0, 8.75, 4.5, -4.5, -4.5, 8.25, 7.5, 8.25, 2.5, 1.0, 1.0,
+        -1.75, -3.0, -3.25, -3.0, 3.25, 3.5, -8.0, -1.0, -1.25, -4.5, 1.25, 1.5};
+    var want_k: [32]f64 = [32]f64{20.25, -6.25, 1.5, -7.5, -0.75, -5.5, 3.0, 5.75, 16.25, -6.25, 2.0, -13.25,
+        -0.75, -4.5, 2.0, 3.75, -13.75, -14.5, -11.5, 0.5, 9.0, 18.5, 20.0, 10.25,
+        -18.0, -1.5, -19.5, 5.0, 17.0, 5.0, 24.25, -6.25};
+    if (!equals(T.gradient(x), ?want_x[0], 48)) { ret 5; }
+    if (!equals(T.gradient(k), ?want_k[0], 32)) { ret 6; }
+}
+
+# references from fixture/torch/conv.py
+test depthwise_convolution {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{2, 3, 3, 3};
+    var filter: [4]usize = [4]usize{6, 1, 2, 2};
+    val x:      *Tensor  = ramp(?t, ?shape[0], 13, 6.0);
+    val k:      *Tensor  = ramp(?t, ?filter[0], 9, 4.0);
+
+    # one group per channel and two filters per group, whose rows lie two apart and so skip the middle row
+    val y:    *Tensor = grouped_conv2d(?t, x, k, 3, Placement{stride_y: 1, stride_x: 1, gap_y: 1});
+    var want: [24]f64 = [24]f64{20.0, -13.0, 16.0, -15.0, -19.0, -20.0, -18.0, -17.0, -18.0, -26.0, -12.0, -31.0,
+        -13.0, 19.0, -15.0, 19.0, -20.0, -21.0, -17.0, -16.0, -26.0, 31.0, -31.0, 28.0};
+    if (y == nil || y.dims[0] != 2 || y.dims[1] != 6 || y.dims[2] != 1 || y.dims[3] != 2) { ret 2; }
+    if (!equals(y, ?want[0], 24))                                                         { ret 3; }
+    if (!autograd.backward(?t, weigh(?t, y)))                                             { ret 4; }
+
+    var want_x: [54]f64 = [54]f64{-8.5, -1.25, 10.75, 0.0, 0.0, 0.0, 4.0, 3.75, -1.25, -6.5, -22.75, -17.25,
+        0.0, 0.0, 0.0, 16.0, 24.75, 7.75, 3.5, -8.5, -7.5, 0.0, 0.0, 0.0,
+        -22.5, 7.0, 13.75, -10.25, -1.25, 12.5, 0.0, 0.0, 0.0, 4.75, 4.25, -1.5,
+        -7.25, -25.25, -19.0, 0.0, 0.0, 0.0, 17.75, 27.25, 8.5, 1.0, -6.25, -8.25,
+        0.0, 0.0, 0.0, -16.0, -4.0, 15.5};
+    var want_k: [24]f64 = [24]f64{-11.0, -8.5, 4.0, 6.5, -15.5, -12.0, 5.5, 9.0, 20.5, 25.0, -11.0, -6.5,
+        25.0, 30.5, -13.5, -8.0, 3.5, 10.0, -3.0, -35.5, 9.5, -5.0, 13.5, -10.75};
+    if (!equals(T.gradient(x), ?want_x[0], 54)) { ret 5; }
+    if (!equals(T.gradient(k), ?want_k[0], 24)) { ret 6; }
+}
+
+test grouped_convolution_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims:   [4]usize = [4]usize{2, 4, 4, 5};
+    var filter: [4]usize = [4]usize{6, 2, 2, 3};
+    var c:      Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 0.2), kernel: autograd.leaf(?leaves, ?filter[0], IMAGE_RANK, 2.6),
+        groups: 2, placement: Placement{stride_y: 2, stride_x: 1, padding: Padding{top: 1, bottom: 2, left: 2}, gap_y: 1, gap_x: 1}};
+    if (c.kernel == nil) { ret 2; }
+
+    var list: [2]*Tensor = [2]*Tensor{c.x, c.kernel};
+    if (autograd.gradcheck(grouped_loss, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+# references from fixture/torch/conv.py
+test transposed_convolution {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 4, 2, 2};
+    var filter: [4]usize = [4]usize{4, 2, 2, 2};
+    val x:      *Tensor  = ramp(?t, ?shape[0], 11, 5.0);
+    val k:      *Tensor  = ramp(?t, ?filter[0], 9, 4.0);
+
+    # two groups of two channels spread into two channels each. the extra row below stays zero, and the crop is uneven
+    val p:    Transposition = Transposition{placement: Placement{stride_y: 2, stride_x: 1, padding: Padding{top: 1, left: 1}, gap_x: 1}, extra_y: 1};
+    val y:    *Tensor       = conv_transpose2d(?t, x, k, 2, p);
+    var want: [48]f64       = [48]f64{-7.0, 6.0, -5.0, -20.0, -22.0, 15.0, 5.0, 6.0, -5.0, 0.0, 0.0, 0.0,
+        -8.0, 2.0, -6.0, -15.0, -20.0, 20.0, 10.0, 8.0, 0.0, 0.0, 0.0, 0.0,
+        -8.0, -20.0, 17.0, 2.0, 2.0, 10.0, 18.0, -23.0, -19.0, 0.0, 0.0, 0.0,
+        -7.0, -22.0, 18.0, -2.0, 6.0, 6.0, 14.0, -19.0, -23.0, 0.0, 0.0, 0.0};
+    if (y == nil || y.dims[0] != 1 || y.dims[1] != 4 || y.dims[2] != 4 || y.dims[3] != 3) { ret 2; }
+    if (!equals(y, ?want[0], 48))                                                         { ret 3; }
+    if (!autograd.backward(?t, weigh(?t, y)))                                             { ret 4; }
+
+    var want_x: [16]f64 = [16]f64{-1.25, 2.0, 12.25, 8.75, 4.25, 13.0, -6.0, 6.0, 13.25, 3.75, 16.0, -13.25,
+        -13.0, -19.5, -20.75, -11.25};
+    var want_k: [32]f64 = [32]f64{8.75, 7.25, 14.5, 6.25, 10.0, 8.0, 16.25, 6.25, 0.0, 8.0, -3.0, 7.75,
+        0.0, 9.0, -3.75, 8.25, -11.25, -16.25, -10.5, -21.75, -12.5, -17.75, -11.0, -9.75,
+        2.25, 15.25, 0.0, 19.25, 2.5, 16.75, -0.25, 18.0};
+    if (!equals(T.gradient(x), ?want_x[0], 16)) { ret 5; }
+    if (!equals(T.gradient(k), ?want_k[0], 32)) { ret 6; }
+}
+
+test transposed_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims:   [4]usize = [4]usize{2, 4, 2, 3};
+    var filter: [4]usize = [4]usize{4, 3, 3, 2};
+    var c:      Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 0.2), kernel: autograd.leaf(?leaves, ?filter[0], IMAGE_RANK, 2.6),
+        groups: 2, spread: Transposition{placement: Placement{stride_y: 2, stride_x: 3, padding: Padding{top: 1, right: 1}, gap_x: 1}, extra_y: 1, extra_x: 2}};
+    if (c.kernel == nil) { ret 2; }
+
+    var list: [2]*Tensor = [2]*Tensor{c.x, c.kernel};
+    if (autograd.gradcheck(spread_loss, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+# references from fixture/torch/conv.py
+test transposed_curvature {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{2, 4, 2, 2};
+    var filter: [4]usize = [4]usize{4, 1, 3, 2};
+    val x:      *Tensor  = ramp(?t, ?shape[0], 11, 5.0);
+    val k:      *Tensor  = ramp(?t, ?filter[0], 5, 2.0);
+    val v:      *Tensor  = ramp(?t, ?shape[0], 9, 4.0);
+
+    # overlapping filters couple the pixels of an image, so the Hessian of the weighted squares is far from diagonal
+    val p:    Transposition = Transposition{placement: Placement{stride_y: 2, stride_x: 1, padding: Padding{bottom: 1}}, extra_y: 1};
+    val y:    *Tensor       = conv_transpose2d(?t, x, k, 2, p);
+    var want: [60]f64       = [60]f64{10.0, -2.0, -6.0, -11.0, 13.0, -5.0, -3.0, 16.0, -4.0, -8.0, 16.0, -5.0,
+        -10.0, 9.0, -10.0, -10.0, 14.0, -5.0, -8.0, 15.0, -6.0, -3.0, -19.0, 14.0,
+        -11.0, -5.0, 10.0, 10.0, -5.0, -11.0, 6.0, -2.0, -2.0, -9.0, 15.0, -5.0,
+        -9.0, 10.0, -4.0, 5.0, -15.0, 6.0, 10.0, -8.0, 8.0, -8.0, 16.0, -5.0,
+        -10.0, 9.0, -10.0, 14.0, -22.0, 16.0, 9.0, -11.0, 6.0, -8.0, 12.0, -9.0};
+    if (!equals(y, ?want[0], 60)) { ret 2; }
+
+    val hv:      *Tensor = autograd.hessian_vector(?t, weigh(?t, ops.mul(?t, y, y)), x, v);
+    var want_hv: [32]f64 = [32]f64{-178.0, 201.0, 17.5, -138.0, -30.5, -58.5, 107.0, -45.0, -110.0, -129.0, 124.0, -37.5,
+        10.0, -71.0, 56.0, 129.0, 118.0, -247.0, -137.5, 168.0, 33.0, 76.0, -80.5, 55.5,
+        31.0, -30.5, -48.0, -80.0, 68.5, 45.5, -3.0, -61.0};
+    if (!equals(hv, ?want_hv[0], 32)) { ret 3; }
+}
+
+# whether an operation failed with a shape error, clearing the tape for the next attempt
+#[testing]
+fun refused(t: *Tape, y: *Tensor) u1 {
+    val failed: u1 = y == nil && sel t.failure.shape;
+    T.reset(t);
+    ret failed;
+}
+
+#[testing]
+fun accepted(t: *Tape, y: *Tensor) u1 {
+    val passed: u1 = y != nil && sel t.failure.ok;
+    T.reset(t);
+    ret passed;
+}
+
+test refused_configurations {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var image:  [4]usize  = [4]usize{1, 4, 4, 3};
+    var paired: [4]usize  = [4]usize{4, 2, 2, 2};
+    var odd:    [4]usize  = [4]usize{3, 2, 2, 2};
+    val unit:   Placement = Placement{stride_y: 1, stride_x: 1};
+
+    # groups must divide the channels and the filters, and the filters must read exactly one group
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 0, unit))) { ret 2; }
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 3, unit))) { ret 3; }
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 4, unit))) { ret 4; }
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?odd[0], 5, 2.0), 2, unit)))    { ret 5; }
+    if (!refused(?t, conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), unit)))            { ret 6; }
+
+    # two rows of taps three apart span the four rows exactly, and four apart no longer fit
+    val fitting: Placement = Placement{stride_y: 1, stride_x: 1, gap_y: 2, gap_x: 1};
+    val tall:    Placement = Placement{stride_y: 1, stride_x: 1, gap_y: 3};
+    val wide:    Placement = Placement{stride_y: 1, stride_x: 1, gap_x: 2};
+    if (!accepted(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, fitting))) { ret 7; }
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, tall)))     { ret 8; }
+    if (!refused(?t, grouped_conv2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, wide)))     { ret 9; }
+
+    # an extra row needs a stride or a gap larger than it
+    val reached: Transposition = Transposition{placement: unit, extra_y: 1};
+    val gapped:  Transposition = Transposition{placement: Placement{stride_y: 1, stride_x: 1, gap_y: 1}, extra_y: 1};
+    val still:   Transposition = Transposition{placement: Placement{stride_y: 1}};
+    if (reversible(reached) || reversible(still) || !reversible(gapped))                                            { ret 10; }
+    if (!refused(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, reached))) { ret 11; }
+    if (!accepted(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, gapped))) { ret 12; }
+    if (!refused(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 3, gapped)))  { ret 13; }
+    if (!refused(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?odd[0], 5, 2.0), 1, gapped)))     { ret 14; }
+
+    # the crop must leave a pixel: four rows under two rows of taps spread to five
+    val kept:    Transposition = Transposition{placement: Placement{stride_y: 1, stride_x: 1, padding: Padding{top: 2, bottom: 2}}};
+    val emptied: Transposition = Transposition{placement: Placement{stride_y: 1, stride_x: 1, padding: Padding{top: 3, bottom: 2}}};
+    if (!accepted(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, kept)))   { ret 15; }
+    if (!refused(?t, conv_transpose2d(?t, ramp(?t, ?image[0], 11, 5.0), ramp(?t, ?paired[0], 5, 2.0), 2, emptied))) { ret 16; }
+
+    # a pooling border may be half the window and no wider
+    val half: Window = Window{height: 2, width: 3, stride_y: 1, stride_x: 1, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}};
+    val over: Window = Window{height: 2, width: 3, stride_y: 1, stride_x: 1, padding: Padding{right: 2}};
+    if (!accepted(?t, max_pool2d(?t, ramp(?t, ?image[0], 11, 5.0), half))) { ret 17; }
+    if (!refused(?t, max_pool2d(?t, ramp(?t, ?image[0], 11, 5.0), over)))  { ret 18; }
+    if (!refused(?t, avg_pool2d(?t, ramp(?t, ?image[0], 11, 5.0), over)))  { ret 19; }
 }
 
 test flatten_order {
