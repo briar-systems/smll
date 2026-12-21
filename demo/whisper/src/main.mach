@@ -1,0 +1,545 @@
+# write down what is said in a recording with Whisper tiny from its published weights, on the host or a Vulkan
+# device, and check the language, the tokens and the features against the ones Hugging Face computes
+
+use json.lib.json;
+use posix_threads.backend;
+use smll.audio;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.models.whisper;
+use smll.nn;
+use smll.safetensors;
+use T: smll.tensor;
+use smll.tokenizer;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std_args: std.args;
+use std.chrono.duration;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use F:  std.math.float;
+use std.memory;
+use std.print;
+use std.runtime;
+use std.types.bool.false;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use vk.lib.vk;
+
+# the files fetch.sh downloads and the values reference.py records
+val FOLDER:    *u8 = "demo/whisper/data/";
+val CONFIG:    *u8 = "demo/whisper/data/config.json";
+val VOCAB:     *u8 = "demo/whisper/data/vocab.json";
+val MERGES:    *u8 = "demo/whisper/data/merges.txt";
+val ADDED:     *u8 = "demo/whisper/data/added_tokens.json";
+val WEIGHTS:   *u8 = "demo/whisper/data/model.safetensors";
+val SOUND:     *u8 = "demo/whisper/data/jfk.wav";
+val REFERENCE: *u8 = "demo/whisper/reference.json";
+val SEED:      u64 = 1;
+
+# the tokens that open a transcription after the start token, and the ones languages lie between
+val OPENING:     *u8   = "<|startoftranscript|>";
+val TRANSLATE:   *u8   = "<|translate|>";
+val LANGUAGE_AT: usize = 1;
+val TASK_AT:     usize = 2;
+val AUTO:        *u8   = "auto";
+
+# where a long recording may be cut: at the quietest fortieth of a second of a window's last sixth
+val SEARCH:  usize = 6;
+val STRETCH: usize = 40;
+
+# the largest differences from the recorded values the check accepts
+val FEATURE_TOLERANCE: f64 = 0.00001;
+val STATE_TOLERANCE:   f64 = 0.0005;
+
+val NAME_BYTES:   usize = 16;
+val PATH_BYTES:   usize = 256;
+val FORMAT_BYTES: usize = 32;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+val CHECK: std_args.Flag = std_args.Flag{long: "check", short: 'c', value: nil, repeat: false, negatable: false,
+    help: "compare against the values recorded from Hugging Face instead of transcribing"};
+val LANGUAGE: std_args.Flag = std_args.Flag{long: "language", short: 'l', value: "code", repeat: false, negatable: false,
+    help: "language spoken, as en or ja. the model tells which when this is not given"};
+val TRANSLATION: std_args.Flag = std_args.Flag{long: "translate", short: 't', value: nil, repeat: false, negatable: false,
+    help: "write the speech down in English whatever language it is in"};
+
+val FLAG_COUNT: usize                      = 3;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?CHECK, ?LANGUAGE, ?TRANSLATION};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "whisper", aliases: Slice[str]{data: nil, size: 0}, help: "write down what is said in a recording", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: 64, passthrough: false,
+};
+
+val USAGE: *u8 = "usage: whisper [host|vulkan] [--check] [--language code] [--translate] [recording.wav ...]";
+
+# the model, its tokenizer and the recording it is hearing
+# ---
+# alloc:     allocator for host buffers
+# model:     parameters on the device
+# net:       the network registered on it
+# rules:     how a transcription opens, what it may not say and where it stops
+# heard:     inference tape holding what the encoder made of the current window
+# work:      inference tape of one decoded token
+# words:     the tokenizer
+# added:     the special tokens by name
+# languages: ids of the tokens that name a language
+# mel:       how sound becomes features
+# frames:    frames of one window
+# features:  the features of the current window
+# said:      tokens of the current window
+# text:      the same as text
+# language:  token that names the language spoken, or zero to let the model tell
+# told:      language the model told last
+rec Listener {
+    alloc:     *A.Allocator;
+    model:     nn.Model;
+    net:       *whisper.Whisper;
+    rules:     whisper.Rules;
+    heard:     T.Tape;
+    work:      T.Tape;
+    words:     tokenizer.Tokenizer;
+    added:     json.Document;
+    languages: Vector[usize];
+    mel:       audio.Mel;
+    frames:    usize;
+    features:  *f64;
+    said:      Vector[usize];
+    text:      Vector[u8];
+    language:  usize;
+    told:      usize;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("whisper: {} failed", what);
+    ret 0;
+}
+
+fun member(v: *json.Value, key: *u8) *json.Value {
+    if (v == nil) { ret nil; }
+
+    val found: opt[*json.Value] = json.value_find(v, key, str_len(key));
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+fun element(v: *json.Value, index: usize) *json.Value {
+    if (v == nil) { ret nil; }
+
+    val found: opt[*json.Value] = json.value_get(v, index);
+    if (sel found.none) { ret nil; }
+    ret found.some;
+}
+
+# the id of a special token
+fun token(g: *Listener, name: *u8, out: *usize) u1 {
+    val found: *json.Value = member(json.document_root(?g.added), name);
+    if (found == nil || !json.value_is_number(found)) { ret 0; }
+    @out = json.value_number(found)::usize;
+    ret 1;
+}
+
+# the name of a special token written into out, or nil for an id that is not one
+fun named(g: *Listener, id: usize, out: *[NAME_BYTES]u8) *u8 {
+    val root: *json.Value = json.document_root(?g.added);
+    var i:    usize       = 0;
+    for (i < json.value_count(root)) {
+        val v:      *json.Value = element(root, i);
+        val key:    opt[str]    = json.value_key(root, i);
+        val length: usize       = json.value_key_len(root, i);
+        i = i + 1;
+        if (v == nil || json.value_number(v)::usize != id || length >= NAME_BYTES) { cnt; }
+        if (sel key.some) {
+            memory.copy[u8](?out[0][0], key.some, length);
+            out[0][length] = 0;
+            ret ?out[0][0];
+        }
+    }
+    ret nil;
+}
+
+# gather the tokens that name a language: the ones between the start token and the translation task
+fun tongues(g: *Listener) u1 {
+    var first: usize = 0;
+    var last:  usize = 0;
+    if (!token(g, OPENING, ?first) || !token(g, TRANSLATE, ?last)) { ret 0; }
+
+    var id: usize = first + 1;
+    for (id < last) {
+        val pushed: res[usize, A.Error] = vector.push[usize](?g.languages, id);
+        if (sel pushed.err) { ret 0; }
+        id = id + 1;
+    }
+    ret g.languages.len != 0;
+}
+
+# run the encoder over one window of sound
+fun hear(g: *Listener, samples: *f64, count: usize) *whisper.Heard {
+    val mels: usize = g.net.config.mels;
+    if (!audio.log_mel(g.mel, samples, count, g.frames, g.features)) { ret nil; }
+
+    T.reset(?g.heard);
+    var dims: [3]usize = [3]usize{1, mels, g.frames};
+    ret whisper.hear(?g.heard, g.net, T.from(?g.heard, ?dims[0], 3, g.features, mels * g.frames, 0));
+}
+
+# write down one window: tell its language unless one was given, decode its tokens and turn them into text
+fun write(g: *Listener, h: *whisper.Heard) u1 {
+    g.told = g.language;
+    if (g.told == 0 && g.rules.prefix.len > LANGUAGE_AT) {
+        val best: usize = whisper.likeliest(?g.work, g.net, h, g.rules.prefix.data, 1, g.languages.data, g.languages.len);
+        if (best == g.languages.len) { ret fail("language"); }
+        g.told = g.languages.data[best];
+    }
+    if (g.rules.prefix.len > LANGUAGE_AT) { g.rules.prefix.data[LANGUAGE_AT] = g.told; }
+
+    vector.clear[usize](?g.said);
+    vector.clear[u8](?g.text);
+    if (!whisper.transcribe(?g.work, g.net, h, ?g.rules, g.net.config.positions, ?g.said)) { ret fail("decoding"); }
+
+    # what is left above the stop token marks time, not speech
+    var kept: usize = 0;
+    var i:    usize = 0;
+    for (i < g.said.len) {
+        if (g.said.data[i] < g.rules.stop) {
+            g.said.data[kept] = g.said.data[i];
+            kept              = kept + 1;
+        }
+        i = i + 1;
+    }
+    g.said.len = kept;
+
+    if (!tokenizer.decode(?g.words, g.said.data, g.said.len, ?g.text)) { ret fail("text"); }
+    val ended: res[usize, A.Error] = vector.push[u8](?g.text, 0);
+    ret !sel ended.err;
+}
+
+# where the window that starts at start ends: at the end of the sound when that is near enough, or else in the
+# quietest stretch of the window's last part, so that a cut falls in a pause and not in a word
+fun cut(g: *Listener, s: *audio.Sound, start: usize) usize {
+    val window: usize = g.frames * g.mel.hop;
+    if (s.count - start <= window) { ret s.count; }
+
+    val stretch: usize = s.rate / STRETCH;
+    var at:      usize = start + window - window / SEARCH;
+    var best:    usize = start + window;
+    var least:   f64   = -1.0;
+    for (at + stretch <= start + window) {
+        var power: f64   = 0.0;
+        var i:     usize = 0;
+        for (i < stretch) {
+            power = power + s.samples[at + i] * s.samples[at + i];
+            i     = i + 1;
+        }
+        if (least < 0.0 || power < least) {
+            least = power;
+            best  = at + stretch / 2;
+        }
+        at = at + stretch;
+    }
+    ret best;
+}
+
+# read a recording at the rate the model hears
+fun open(g: *Listener, path: *u8, out: *audio.Sound) u1 {
+    var raw: audio.Sound;
+    if (!audio.load(g.alloc, path, ?raw)) {
+        print.eprintlnf("whisper: {} is not a WAV file this reads", path);
+        ret 0;
+    }
+    if (raw.rate == g.mel.rate) {
+        @out = raw;
+        ret 1;
+    }
+
+    val done: u1 = audio.resample(?raw, g.mel.rate, out);
+    audio.release(?raw);
+    if (!done) { ret fail("resampling"); }
+    ret 1;
+}
+
+# write down a whole recording, window after window
+fun listen(g: *Listener, path: *u8) u1 {
+    var s: audio.Sound;
+    if (!open(g, path, ?s)) { ret 0; }
+    fin { audio.release(?s); }
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+
+    var start: usize = 0;
+    var shown: usize = 0;
+    for (start < s.count) {
+        val end: usize          = cut(g, ?s, start);
+        val h:   *whisper.Heard = hear(g, ?s.samples[start], end - start);
+        if (h == nil)     { ret fail("encoding"); }
+        if (!write(g, h)) { ret 0; }
+
+        if (shown != g.told) {
+            var name: [NAME_BYTES]u8;
+            if (named(g, g.told, ?name) != nil) { print.printlnf("{} {}", path, ?name[0]); }
+            shown = g.told;
+        }
+        print.print(g.text.data);
+        start = end;
+    }
+    print.println("");
+
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+    var text: [FORMAT_BYTES]u8;
+    print.printlnf("--- {} seconds of sound in {}", s.count / s.rate, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+    ret 1;
+}
+
+# the largest difference between recorded values and a tensor at the recorded places of its last two axes
+fun gap(spots: *json.Value, x: *T.Tensor, worst: *f64) u1 {
+    if (spots == nil || x == nil) { ret 0; }
+
+    val wide: usize              = x.dims[x.rank - 1];
+    val host: res[*f64, A.Error] = A.allocate[f64](?x.tape.alloc, x.count);
+    if (sel host.err) { ret 0; }
+    fin { A.deallocate[f64](?x.tape.alloc, host.ok, x.count); }
+    if (!T.download(x, host.ok, x.count)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < json.value_count(spots)) {
+        val spot: *json.Value = element(spots, i);
+        if (spot == nil || json.value_count(spot) != 3) { ret 0; }
+
+        val at:   usize = json.value_number(element(spot, 0))::usize * wide + json.value_number(element(spot, 1))::usize;
+        val away: f64   = F.abs_f64(host.ok[at] - json.value_float(element(spot, 2)));
+        if (at >= x.count) { ret 0; }
+        if (away > @worst) { @worst = away; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# compare the language, the tokens and, where no resampling stands between, the features and encoder states of
+# each recording's first window with the recorded ones
+fun check(g: *Listener) u1 {
+    val file: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, REFERENCE);
+    if (sel file.err) { ret fail("reference file"); }
+
+    val parsed: res[json.Document, json.JsonError] = json.parse(file.ok.data, file.ok.len, g.alloc);
+    if (sel parsed.err) { ret fail("reference json"); }
+    var doc: json.Document = parsed.ok;
+    fin { json.dnit(?doc); }
+
+    val recordings: *json.Value = member(json.document_root(?doc), "recordings");
+    if (recordings == nil || json.value_count(recordings) == 0) { ret fail("reference layout"); }
+
+    val window: usize = g.frames * g.mel.hop;
+    var total:  usize = 0;
+    var near:   f64   = 0.0;
+    var deep:   f64   = 0.0;
+    var i:      usize = 0;
+    for (i < json.value_count(recordings)) {
+        val entry:    *json.Value = element(recordings, i);
+        val file_at:  *json.Value = member(entry, "file");
+        val language: *json.Value = member(entry, "language");
+        val ids:      *json.Value = member(entry, "ids");
+        if (file_at == nil || language == nil || ids == nil) { ret fail("reference layout"); }
+
+        var path:   [PATH_BYTES]u8;
+        var spoken: [NAME_BYTES]u8;
+        val folder: usize = str_len(FOLDER);
+        memory.copy[u8](?path[0], FOLDER, folder);
+        val name: res[usize, json.JsonError] = json.value_string_decode(file_at, ?path[folder], PATH_BYTES - folder - 1);
+        val code: res[usize, json.JsonError] = json.value_string_decode(language, ?spoken[0], NAME_BYTES - 1);
+        if (sel name.err) { ret fail("reference text"); }
+        if (sel code.err) { ret fail("reference text"); }
+        path[folder + name.ok] = 0;
+        spoken[code.ok]        = 0;
+
+        var s: audio.Sound;
+        if (!open(g, ?path[0], ?s)) { ret 0; }
+        fin { audio.release(?s); }
+
+        var count: usize = s.count;
+        if (count > window) { count = window; }
+        val h: *whisper.Heard = hear(g, s.samples, count);
+        if (h == nil) { ret fail("encoding"); }
+
+        # places are recorded as a band and a frame of the features and as a position and a column of the states
+        val features: *json.Value = member(entry, "features");
+        if (features != nil) {
+            var dims: [2]usize = [2]usize{g.net.config.mels, g.frames};
+            if (!gap(features, T.from(?g.work, ?dims[0], 2, g.features, dims[0] * dims[1], 0), ?near)) { ret fail("features"); }
+            if (!gap(member(entry, "states"), h.states, ?deep))                                        { ret fail("states"); }
+        }
+
+        g.language = 0;
+        if (!write(g, h)) { ret 0; }
+
+        var label: [NAME_BYTES]u8;
+        val told:  *u8 = named(g, g.told, ?label);
+        if (told == nil || !str_equals(told, ?spoken[0])) {
+            print.eprintlnf("whisper: {} is heard as {}, and Hugging Face hears {}", ?path[0], told, ?spoken[0]);
+            ret 0;
+        }
+        if (json.value_count(ids) != g.said.len) { ret fail("token count"); }
+
+        var j: usize = 0;
+        for (j < g.said.len) {
+            if (g.said.data[j] != json.value_number(element(ids, j))::usize) { ret fail("token ids"); }
+            j = j + 1;
+        }
+        total = total + g.said.len;
+        print.printlnf("{} {}{}", ?path[0], told, g.text.data);
+        i = i + 1;
+    }
+    if (!(near <= FEATURE_TOLERANCE) || !(deep <= STATE_TOLERANCE)) {
+        print.eprintlnf("whisper: features differ by {} and encoder states by {}", near, deep);
+        ret 0;
+    }
+
+    print.printlnf("matched: {} recordings, {} token ids, largest difference in a feature {} and in an encoder state {}",
+        json.value_count(recordings), total, near, deep);
+    ret 1;
+}
+
+fun run(g: *Listener, d: *B.Device, line: *std_args.Parsed) u1 {
+    if (!nn.init(?g.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?g.model); }
+    if (!nn.place(?g.model, d, B.DType.single{})) { ret fail("placement"); }
+
+    var shape: whisper.Config;
+    val added: res[Vector[u8], fs.FsError] = fs.read_bytes(g.alloc, ADDED);
+    if (sel added.err) {
+        print.eprintln("whisper: no model, run demo/whisper/fetch.sh first");
+        ret 0;
+    }
+    if (!whisper.read(g.alloc, CONFIG, ?shape) || !whisper.rules(g.alloc, CONFIG, ?g.rules)) { ret fail("config"); }
+    fin { whisper.release(?g.rules); }
+
+    val parsed: res[json.Document, json.JsonError] = json.parse(added.ok.data, added.ok.len, g.alloc);
+    if (sel parsed.err) { ret fail("special tokens"); }
+    g.added = parsed.ok;
+    fin { json.dnit(?g.added); }
+
+    if (!tokenizer.load(?g.words, VOCAB, MERGES)) { ret fail("tokenizer"); }
+    fin { tokenizer.dnit(?g.words); }
+
+    g.net = whisper.build(?g.model, shape);
+    if (g.net == nil)                         { ret fail("layers"); }
+    if (!safetensors.load(?g.model, WEIGHTS)) { ret fail("weights"); }
+
+    if (!T.init(?g.heard, 0)) { ret fail("tape"); }
+    fin { T.dnit(?g.heard); }
+    if (!T.init(?g.work, 0)) { ret fail("tape"); }
+    fin { T.dnit(?g.work); }
+    g.heard.dtype = B.DType.single{};
+    g.work.dtype  = B.DType.single{};
+    if (!T.place(?g.heard, d) || !T.place(?g.work, d)) { ret fail("tape placement"); }
+
+    g.languages = vector.init[usize](g.alloc);
+    g.said      = vector.init[usize](g.alloc);
+    g.text      = vector.init[u8](g.alloc);
+    fin {
+        vector.dnit[u8](?g.text);
+        vector.dnit[usize](?g.said);
+        vector.dnit[usize](?g.languages);
+    }
+    if (!tongues(g)) { ret fail("languages"); }
+
+    # two frames of features to every position the encoder holds
+    g.mel    = audio.whisper(shape.mels);
+    g.frames = 2 * shape.frames;
+    val features: res[*f64, A.Error] = A.allocate[f64](g.alloc, shape.mels * g.frames);
+    if (sel features.err) { ret 0; }
+    fin { A.deallocate[f64](g.alloc, features.ok, shape.mels * g.frames); }
+    g.features = features.ok;
+
+    if (std_args.given(line, ?CHECK)) { ret check(g); }
+
+    g.language = 0;
+    if (std_args.given(line, ?LANGUAGE) && !str_equals(std_args.value(line, ?LANGUAGE), AUTO)) {
+        var name: [NAME_BYTES]u8;
+        val code: *u8 = std_args.value(line, ?LANGUAGE);
+        if (str_len(code) + 5 > NAME_BYTES) { ret fail("language"); }
+        memory.copy[u8](?name[0], "<|", 2);
+        memory.copy[u8](?name[2], code, str_len(code));
+        memory.copy[u8](?name[2 + str_len(code)], "|>\0", 3);
+        if (!token(g, ?name[0], ?g.language)) {
+            print.eprintlnf("whisper: the model knows no language {}", code);
+            ret 0;
+        }
+    }
+    if (std_args.given(line, ?TRANSLATION) && g.rules.prefix.len > TASK_AT && !token(g, TRANSLATE, ?g.rules.prefix.data[TASK_AT])) {
+        ret fail("translation");
+    }
+
+    # the first operand may name the device, and every other one is a recording
+    var i:     usize = 0;
+    var asked: usize = 0;
+    for {
+        val word: opt[str] = std_args.operand(line, i);
+        if (sel word.none) { brk; }
+        if (i > 0 || (!str_equals(word.some, "host") && !str_equals(word.some, "vulkan"))) {
+            if (!listen(g, word.some)) { ret 0; }
+            asked = asked + 1;
+        }
+        i = i + 1;
+    }
+    if (asked == 0) { ret listen(g, SOUND); }
+    ret 1;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    if (sel line.refusal.some) {
+        print.eprintln(USAGE);
+        ret 2;
+    }
+
+    val place: opt[str] = std_args.operand(?line, 0);
+    var gpu:   u1       = 0;
+    if (sel place.some) { gpu = str_equals(place.some, "vulkan"); }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 3; }
+    fin { B.close(?device); }
+
+    if (gpu) { print.println("running on the first Vulkan device"); }
+    or       { print.printlnf("running on {} host threads", cpu.threads(?device)); }
+
+    var g: Listener;
+    g.alloc = ?a;
+    if (!run(?g, ?device, ?line)) { ret 4; }
+    ret 0;
+}
