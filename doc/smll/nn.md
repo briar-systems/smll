@@ -20,6 +20,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`Conv2d`](#conv2d) | `rec` | cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout |
 | [`ConvTranspose2d`](#convtranspose2d) | `rec` | transposed cross-correlation spreading every pixel through learned filters, in PyTorch's ConvTranspose2d layout |
 | [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
+| [`GroupNorm`](#groupnorm) | `rec` | normalization of images over groups of channels, each sample by its own statistics, in PyTorch's GroupNorm layout |
 | [`RmsNorm`](#rmsnorm) | `rec` | root mean square normalization over the last axis with a learned scale and no shift, as Llama-family models use |
 | [`State`](#state) | `rec` | state carried between steps of a recurrent cell |
 | [`Cell`](#cell) | `rec` | a recurrent step over one time slice, so any cell runs through unroll |
@@ -71,6 +72,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`padding_bias`](#padding_bias) | an attention bias that hides the padding of right-padded sequences from every query: zero over the first lengths[b] keys of sequence b and negative infinity over the rest |
 | [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
 | [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
+| [`groupnorm`](#groupnorm-1) | register group normalization with unit scale and zero shift |
+| [`group_normalize`](#group_normalize) | standardize each group of channels of each sample over its channels and positions, then scale and shift each channel |
 | [`rmsnorm`](#rmsnorm-1) | register root mean square normalization with unit scale |
 | [`rescale`](#rescale) | divide the last axis by the root of its mean square, then scale each feature |
 | [`lora`](#lora-1) | register a low-rank adapter for a projection of inputs to outputs, under \<name>.lora_A.weight and \<name>.lora_B.weight as PEFT saves them |
@@ -293,6 +296,27 @@ learnable layer normalization over the last axis
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | per-feature scale, initially one |
 | `bias` | `*Parameter` | per-feature shift, initially zero |
+| `epsilon` | `f64` | positive stabilizer added to variance |
+
+### GroupNorm
+
+```mach
+pub rec GroupNorm {
+    weight:  *Parameter;
+    bias:    *Parameter;
+    groups:  usize;
+    epsilon: f64;
+}
+```
+
+normalization of images over groups of channels, each sample by its own statistics, in PyTorch's GroupNorm layout.
+one group is layer normalization over channels and positions, and one group per channel is instance normalization
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | per-channel scale, initially one |
+| `bias` | `*Parameter` | per-channel shift, initially zero |
+| `groups` | `usize` | positive number of groups, dividing the channels |
 | `epsilon` | `f64` | positive stabilizer added to variance |
 
 ### RmsNorm
@@ -1071,6 +1095,39 @@ standardize the last axis, then scale and shift each feature
 | `t` | tape owning the result and any saved gradients |
 | `layer` | layer owned by a live model |
 | `x` | input shaped [..., width] |
+| **returns** | tensor of the input shape or nil on failure |
+
+### groupnorm
+
+```mach
+pub fun groupnorm(m: *Model, name: *u8, groups: usize, channels: usize, epsilon: f64) *GroupNorm
+```
+
+register group normalization with unit scale and zero shift
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `groups` | positive number of groups, dividing channels |
+| `channels` | positive extent of the channel axis |
+| `epsilon` | positive stabilizer added to variance |
+| **returns** | layer or nil on failure |
+
+### group_normalize
+
+```mach
+pub fun group_normalize(t: *Tape, layer: *GroupNorm, x: *Tensor) *Tensor
+```
+
+standardize each group of channels of each sample over its channels and positions, then scale and shift each
+channel. training and inference compute the same
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | input shaped [batch, channels, ...], with any number of position axes |
 | **returns** | tensor of the input shape or nil on failure |
 
 ### rmsnorm

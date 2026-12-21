@@ -52,6 +52,9 @@ Uses types from [`smll.backend`](backend.md).
 | [`max_axis`](#max_axis) | maximum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`min_axis`](#min_axis) | minimum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`silu`](#silu) | apply the sigmoid linear unit, x times the logistic function of x |
+| [`leaky_relu`](#leaky_relu) | apply the leaky rectifier: x where it is positive and slope times x elsewhere, zero included |
+| [`elu`](#elu) | apply the exponential linear unit: x where it is positive and alpha (exp(x) - 1) elsewhere |
+| [`softplus`](#softplus) | apply the smooth rectifier ln(1 + exp(x)), which is x itself past SOFTPLUS_LINEAR as in PyTorch's Softplus |
 | [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
 | [`erf`](#erf) | apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x |
 | [`gelu_erf`](#gelu_erf) | apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does by default and BERT-family models are trained with |
@@ -616,6 +619,50 @@ pub fun silu(t: *Tape, x: *Tensor) *Tensor
 ```
 
 apply the sigmoid linear unit, x times the logistic function of x
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| **returns** | dense tensor or nil on failure |
+
+### leaky_relu
+
+```mach
+pub fun leaky_relu(t: *Tape, x: *Tensor, slope: f64) *Tensor
+```
+
+apply the leaky rectifier: x where it is positive and slope times x elsewhere, zero included
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `slope` | factor on the inputs that are not positive, 0.01 in PyTorch's LeakyReLU |
+| **returns** | dense tensor or nil on failure |
+
+### elu
+
+```mach
+pub fun elu(t: *Tape, x: *Tensor, alpha: f64) *Tensor
+```
+
+apply the exponential linear unit: x where it is positive and alpha (exp(x) - 1) elsewhere
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `alpha` | what large negative inputs approach the negative of, 1 in PyTorch's ELU |
+| **returns** | dense tensor or nil on failure |
+
+### softplus
+
+```mach
+pub fun softplus(t: *Tape, x: *Tensor) *Tensor
+```
+
+apply the smooth rectifier ln(1 + exp(x)), which is x itself past SOFTPLUS_LINEAR as in PyTorch's Softplus
 
 | Parameter | |
 | :--- | :--- |

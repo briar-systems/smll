@@ -16,6 +16,7 @@ Source: [`src/vision.mach`](../../src/vision.mach)
 | Functions | |
 | :--- | :--- |
 | [`pad2d`](#pad2d) | surround every image with zeros |
+| [`upsample2d`](#upsample2d) | enlarge images by whole factors, every pixel repeated over a block, as PyTorch's nearest interpolation does |
 | [`flatten`](#flatten) | merge the channel and spatial axes into one feature axis, in channel, row, column order |
 | [`conv2d`](#conv2d) | apply cross-correlation over zero-padded images, every filter reading every channel, without bias |
 | [`grouped_conv2d`](#grouped_conv2d) | apply cross-correlation over zero-padded images whose channels are split into groups, without bias |
@@ -130,6 +131,22 @@ surround every image with zeros
 | `x` | input image batch |
 | `p` | border widths |
 | **returns** | dense image batch grown by the border, x itself when every width is zero, or nil on failure |
+
+### upsample2d
+
+```mach
+pub fun upsample2d(t: *Tape, x: *Tensor, rows: usize, columns: usize) *Tensor
+```
+
+enlarge images by whole factors, every pixel repeated over a block, as PyTorch's nearest interpolation does
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input image batch shaped [batch, channels, height, width] |
+| `rows` | positive number of rows each row becomes |
+| `columns` | positive number of columns each column becomes |
+| **returns** | image batch shaped [batch, channels, height * rows, width * columns], x itself when both factors are one, or nil on failure |
 
 ### flatten
 

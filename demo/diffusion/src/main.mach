@@ -1,0 +1,669 @@
+# train a diffusion model on MNIST from nothing and draw the digits asked for, on the host or a Vulkan device: a
+# small U-Net learns to see the image in a noised one, and a picture is drawn from pure noise by seeing an image in
+# it, noising that a little less, and seeing again
+
+use S: math.scalar;
+use posix_threads.backend;
+use smll.autograd;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.idx;
+use smll.loader;
+use smll.nn;
+use smll.ops;
+use smll.optim;
+use smll.safetensors;
+use T: smll.tensor;
+use smll.transform;
+use smll.vision;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std_args: std.args;
+use std.chrono.duration;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use fs: std.filesystem;
+use F:  std.math.float;
+use std.print;
+use std.rand;
+use std.runtime;
+use std.types.bool.false;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use vk.lib.vk;
+
+# the images demo/mnist/fetch.sh downloads, and where the trained model and its drawing go
+val IMAGES:  *u8 = "demo/mnist/data/train-images-idx3-ubyte";
+val LABELS:  *u8 = "demo/mnist/data/train-labels-idx1-ubyte";
+val WEIGHTS: *u8 = "out/diffusion.safetensors";
+val DRAWING: *u8 = "out/digits.pgm";
+
+val BATCH:   usize = 128;
+val WORKERS: usize = 4;
+val DEPTH:   usize = 8;
+val SEED:    u64   = 1;
+val CLASSES: usize = 10;
+val SIDE:    usize = 28;
+val PIXELS:  usize = SIDE * SIDE;
+val EPOCHS:  usize = 4;
+val RATE:    f64   = 0.001;
+val REPORT:  usize = 100;
+
+# pixels run from minus one to one
+val MIDDLE: f64 = 127.5;
+
+# the noising process: a thousand steps whose noise variance grows evenly from the first value to the last
+val STEPS:      usize = 1000;
+val BETA_FIRST: f64   = 0.0001;
+val BETA_LAST:  f64   = 0.02;
+
+# a label is hidden this often in training, so the model also learns digits in general, and a drawing follows its
+# label this many times as strongly as the difference between the two predictions says
+val HIDDEN:   f64 = 0.1;
+val GUIDANCE: f64 = 2.0;
+
+# steps a drawing takes through the noising process, and the digits drawn when none are asked for
+val STRIDES: usize = 50;
+val ROWS:    usize = 6;
+val MARGIN:  usize = 2;
+val MOST:    usize = 100;
+
+# the network: a stem of WIDTH filters, two halvings that each double the width, and GROUPS groups in every
+# normalization. the step number enters as CODE sines and cosines, widened to SIGNAL features
+val WIDTH:    usize = 16;
+val GROUPS:   usize = 8;
+val CODE:     usize = 64;
+val SIGNAL:   usize = 128;
+val EPSILON:  f64   = 0.00001;
+val LONGEST:  f64   = 10000.0;
+val TAU:      f64   = 6.283185307179586;
+val UNIT:     f64   = 9007199254740992.0;
+val MANTISSA: u64   = 11;
+
+val NAME_BYTES:   usize = 64;
+val FORMAT_BYTES: usize = 32;
+val HEADER_BYTES: usize = 32;
+val DECIMAL:      usize = 10;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+val DRAW: std_args.Flag = std_args.Flag{long: "draw", short: 'd', value: nil, repeat: false, negatable: false,
+    help: "draw with the model the last training saved instead of training"};
+val PASSES: std_args.Flag = std_args.Flag{long: "epochs", short: 'e', value: "count", repeat: false, negatable: false,
+    help: "passes over the training images"};
+
+val FLAG_COUNT: usize                      = 2;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?DRAW, ?PASSES};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "diffusion", aliases: Slice[str]{data: nil, size: 0}, help: "train a diffusion model and draw digits", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: MOST + 1, passthrough: false,
+};
+
+val USAGE: *u8 = "usage: diffusion [host|vulkan] [--draw] [--epochs count] [digit ...]";
+
+# two convolutions, each after a normalization and a SiLU, with the step and label signal added between them and
+# the input added to the result
+# ---
+# before:  normalization of the input
+# first:   convolution to the block's width
+# told:    projection of the signal to one value per channel
+# between: normalization before the second convolution
+# second:  convolution at the block's width
+# across:  one by one convolution of the input when the width changes, or nil
+rec Block {
+    before:  *nn.GroupNorm;
+    first:   *nn.Conv2d;
+    told:    *nn.Linear;
+    between: *nn.GroupNorm;
+    second:  *nn.Conv2d;
+    across:  *nn.Conv2d;
+}
+
+# the U-Net: down through two halvings, across the middle, and back up with what each size saw on the way down.
+# most of the work is done at half and a quarter of the image size, where it is cheap
+# ---
+# widen:  first projection of the step code
+# signal: second projection of the step code
+# digit:  projection of a one-hot label, whose bias alone stands for no label
+# stem:   convolution from the image
+# halve:  strided convolutions to half and to a quarter of the size, each doubling the width
+# down:   a block at half size
+# middle: two blocks at a quarter of the size
+# up:     a block at half size and one at full size, each reading what its size saw on the way down as well
+# norm:   normalization before the last convolution
+# last:   convolution to the image seen
+rec Net {
+    widen:  *nn.Linear;
+    signal: *nn.Linear;
+    digit:  *nn.Linear;
+    stem:   *nn.Conv2d;
+    halve:  [2]*nn.Conv2d;
+    down:   Block;
+    middle: [2]Block;
+    up:     [2]Block;
+    norm:   *nn.GroupNorm;
+    last:   *nn.Conv2d;
+}
+
+# the model and everything one device needs to train it and draw with it
+# ---
+# a:      allocator for the loader and host buffers
+# model:  parameters on the device
+# net:    the layers
+# opt:    optimizer state
+# tape:   graph of one step
+# rng:    source of noise, steps and hidden labels
+# kept:   share of the image left at each step of the noising process, the running product of one minus beta
+# noise:  noise of one batch, and what the network saw in a drawing
+# codes:  step codes of one batch
+# scale:  per image, how much of the image a noised image keeps
+# spread: per image, how much noise it takes
+# shown:  per image, one when its label is shown
+# labels: one-hot labels of a drawing
+# canvas: the images being drawn
+rec Run {
+    a:      *A.Allocator;
+    model:  nn.Model;
+    net:    Net;
+    opt:    optim.Optimizer;
+    tape:   T.Tape;
+    rng:    rand.Rng;
+    kept:   [STEPS]f64;
+    noise:  *f64;
+    codes:  *f64;
+    scale:  *f64;
+    spread: *f64;
+    shown:  *f64;
+    labels: *f64;
+    canvas: *f64;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("diffusion: {} failed", what);
+    ret 0;
+}
+
+# write head and tail back to back into out
+fun named(out: *[NAME_BYTES]u8, head: *u8, tail: *u8) *u8 {
+    var at: usize = 0;
+    var i:  usize = 0;
+    for (head[i] != 0 && at + 1 < NAME_BYTES) {
+        out[0][at] = head[i];
+        at         = at + 1;
+        i          = i + 1;
+    }
+    i = 0;
+    for (tail[i] != 0 && at + 1 < NAME_BYTES) {
+        out[0][at] = tail[i];
+        at         = at + 1;
+        i          = i + 1;
+    }
+    out[0][at] = 0;
+    ret ?out[0][0];
+}
+
+# a convolution three wide that keeps the image size, or halves it with a stride of two
+fun conv(m: *nn.Model, name: *u8, inputs: usize, outputs: usize, stride: usize) *nn.Conv2d {
+    val border: vision.Padding   = vision.Padding{top: 1, bottom: 1, left: 1, right: 1};
+    val place:  vision.Placement = vision.Placement{stride_y: stride, stride_x: stride, padding: border};
+    ret nn.conv2d(m, name, inputs, outputs, 3, 3, place);
+}
+
+fun block(m: *nn.Model, k: *Block, name: *u8, inputs: usize, outputs: usize) u1 {
+    var text: [NAME_BYTES]u8;
+    k.before  = nn.groupnorm(m, named(?text, name, ".norm1"), GROUPS, inputs, EPSILON);
+    k.first   = conv(m, named(?text, name, ".conv1"), inputs, outputs, 1);
+    k.told    = nn.linear(m, named(?text, name, ".time"), SIGNAL, outputs);
+    k.between = nn.groupnorm(m, named(?text, name, ".norm2"), GROUPS, outputs, EPSILON);
+    k.second  = conv(m, named(?text, name, ".conv2"), outputs, outputs, 1);
+    k.across  = nil;
+    if (inputs != outputs) {
+        val still: vision.Placement = vision.Placement{stride_y: 1, stride_x: 1};
+        k.across = nn.conv2d(m, named(?text, name, ".skip"), inputs, outputs, 1, 1, still);
+        if (k.across == nil) { ret 0; }
+    }
+    ret k.before != nil && k.first != nil && k.told != nil && k.between != nil && k.second != nil;
+}
+
+fun build(m: *nn.Model, n: *Net) u1 {
+    n.widen  = nn.linear(m, "time.0", CODE, SIGNAL);
+    n.signal = nn.linear(m, "time.2", SIGNAL, SIGNAL);
+    n.digit  = nn.linear(m, "label", CLASSES, SIGNAL);
+    n.stem   = conv(m, "stem", 1, WIDTH, 1);
+    if (n.widen == nil || n.signal == nil || n.digit == nil || n.stem == nil) { ret 0; }
+
+    if (!block(m, ?n.down, "down", 2 * WIDTH, 2 * WIDTH))                                                                       { ret 0; }
+    if (!block(m, ?n.middle[0], "middle.0", 4 * WIDTH, 4 * WIDTH) || !block(m, ?n.middle[1], "middle.1", 4 * WIDTH, 4 * WIDTH)) { ret 0; }
+    if (!block(m, ?n.up[0], "up.0", 6 * WIDTH, 2 * WIDTH) || !block(m, ?n.up[1], "up.1", 3 * WIDTH, WIDTH))                     { ret 0; }
+
+    n.halve[0] = conv(m, "halve.0", WIDTH, 2 * WIDTH, 2);
+    n.halve[1] = conv(m, "halve.1", 2 * WIDTH, 4 * WIDTH, 2);
+    n.norm     = nn.groupnorm(m, "norm", GROUPS, WIDTH, EPSILON);
+    n.last     = conv(m, "last", WIDTH, 1, 1);
+    ret n.halve[0] != nil && n.halve[1] != nil && n.norm != nil && n.last != nil;
+}
+
+fun pass(t: *T.Tape, k: *Block, x: *T.Tensor, signal: *T.Tensor) *T.Tensor {
+    var h: *T.Tensor = nn.convolve(t, k.first, ops.silu(t, nn.group_normalize(t, k.before, x)));
+    if (h == nil) { ret nil; }
+
+    # one value per channel, the same at every position
+    var along: [4]usize = [4]usize{h.dims[0], h.dims[1], 1, 1};
+    h = ops.add(t, h, T.reshape(t, nn.forward(t, k.told, signal), ?along[0], 4));
+    h = nn.convolve(t, k.second, ops.silu(t, nn.group_normalize(t, k.between, h)));
+    if (k.across == nil) { ret ops.add(t, h, x); }
+    ret ops.add(t, h, nn.convolve(t, k.across, x));
+}
+
+# the images the network sees in noised ones
+# ---
+# t:      tape owning the result
+# n:      the network
+# x:      noised images shaped [batch, 1, SIDE, SIDE]
+# codes:  step codes shaped [batch, CODE]
+# labels: one-hot labels shaped [batch, CLASSES], all zero for an image whose label is hidden
+# ret:    images of the shape of x, or nil on failure
+fun predict(t: *T.Tape, n: *Net, x: *T.Tensor, codes: *T.Tensor, labels: *T.Tensor) *T.Tensor {
+    val step:   *T.Tensor = nn.forward(t, n.signal, ops.silu(t, nn.forward(t, n.widen, codes)));
+    val signal: *T.Tensor = ops.add(t, step, nn.forward(t, n.digit, labels));
+
+    val full: *T.Tensor = nn.convolve(t, n.stem, x);
+    val half: *T.Tensor = pass(t, ?n.down, nn.convolve(t, n.halve[0], full), signal);
+    var h:    *T.Tensor = pass(t, ?n.middle[0], nn.convolve(t, n.halve[1], half), signal);
+    h = pass(t, ?n.middle[1], h, signal);
+    h = pass(t, ?n.up[0], ops.concat(t, vision.upsample2d(t, h, 2, 2), half, 1), signal);
+    h = pass(t, ?n.up[1], ops.concat(t, vision.upsample2d(t, h, 2, 2), full, 1), signal);
+    ret nn.convolve(t, n.last, ops.silu(t, nn.group_normalize(t, n.norm, h)));
+}
+
+# a number between zero and one, never zero
+fun chance(r: *Run) f64 {
+    ret ((rand.next(?r.rng) >> MANTISSA) + 1)::f64 / UNIT;
+}
+
+# fill a buffer with standard normal noise, two values to a pair of chances
+fun scatter(r: *Run, out: *f64, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        val reach: f64 = F.sqrt_f64(-2.0 * S.ln_f64(chance(r)));
+        val turn:  f64 = TAU * chance(r);
+        out[i] = reach * S.cos_f64(turn);
+        if (i + 1 < count) { out[i + 1] = reach * S.sin_f64(turn); }
+        i = i + 2;
+    }
+}
+
+# the code of a step: sines and cosines at wavelengths from one step to LONGEST of them
+fun code(step: usize, out: *f64) {
+    val half: usize = CODE / 2;
+    var j:    usize = 0;
+    for (j < half) {
+        val angle: f64 = step::f64 * S.exp_f64(-S.ln_f64(LONGEST) * j::f64 / half::f64);
+        out[j]        = S.sin_f64(angle);
+        out[half + j] = S.cos_f64(angle);
+        j             = j + 1;
+    }
+}
+
+# one shuffled pass over the training images: noise each one to a random step and learn to see the image in it
+fun train(r: *Run, l: *loader.Loader, epoch: usize) u1 {
+    val t: *T.Tape = ?r.tape;
+    r.tape.training = 1;
+    loader.begin(l, epoch::u64);
+
+    var n:     usize = 0;
+    var total: f64   = 0.0;
+    var read:  usize = 0;
+    for {
+        T.reset(t);
+        optim.zero_grad(?r.model);
+        val step: loader.Step = loader.next(l, t);
+        if (sel step.done)   { brk; }
+        if (!sel step.batch) { ret 0; }
+
+        val b: loader.Batch = step.batch;
+        var i: usize        = 0;
+        for (i < b.count) {
+            val at: usize = rand.range_u64(?r.rng, 0, STEPS::u64)::usize;
+            r.scale[i]  = F.sqrt_f64(r.kept[at]);
+            r.spread[i] = F.sqrt_f64(1.0 - r.kept[at]);
+            r.shown[i]  = 1.0;
+            if (chance(r) < HIDDEN) { r.shown[i] = 0.0; }
+            code(at, ?r.codes[i * CODE]);
+            i = i + 1;
+        }
+        scatter(r, r.noise, b.count * PIXELS);
+
+        var image:  [4]usize  = [4]usize{b.count, 1, SIDE, SIDE};
+        var each:   [4]usize  = [4]usize{b.count, 1, 1, 1};
+        var coded:  [2]usize  = [2]usize{b.count, CODE};
+        var column: [2]usize  = [2]usize{b.count, 1};
+        val clean:  *T.Tensor = T.reshape(t, b.features, ?image[0], 4);
+        val noise:  *T.Tensor = T.from(t, ?image[0], 4, r.noise, b.count * PIXELS, 0);
+        val scale:  *T.Tensor = T.from(t, ?each[0], 4, r.scale, b.count, 0);
+        val spread: *T.Tensor = T.from(t, ?each[0], 4, r.spread, b.count, 0);
+        val noised: *T.Tensor = ops.add(t, ops.mul(t, clean, scale), ops.mul(t, noise, spread));
+        val labels: *T.Tensor = ops.mul(t, b.targets, T.from(t, ?column[0], 2, r.shown, b.count, 0));
+        val seen:   *T.Tensor = predict(t, ?r.net, noised, T.from(t, ?coded[0], 2, r.codes, b.count * CODE, 0), labels);
+        val loss:   *T.Tensor = nn.mse(t, seen, clean);
+        if (loss == nil || !autograd.backward(t, loss) || !optim.step(?r.opt)) { ret 0; }
+
+        # reading the loss waits for the device, so do it rarely
+        n = n + 1;
+        if (n % REPORT == 0) {
+            total = total + T.get(loss, 0);
+            read  = read + 1;
+        }
+    }
+    print.printf("epoch {}   loss {}", epoch + 1, total / read::f64);
+    ret 1;
+}
+
+# draw one image per digit asked for: start from noise and step back through the noising process, at each step
+# seeing an image with and without the label and following the label GUIDANCE times as strongly
+fun draw(r: *Run, digits: *usize, count: usize) u1 {
+    val t: *T.Tape = ?r.tape;
+    r.tape.training = 0;
+
+    # every image twice, the second time with its label hidden
+    var i: usize = 0;
+    for (i < 2 * count * CLASSES) {
+        r.labels[i] = 0.0;
+        i           = i + 1;
+    }
+    i = 0;
+    for (i < count) {
+        r.labels[i * CLASSES + digits[i]] = 1.0;
+        i                                 = i + 1;
+    }
+    scatter(r, r.canvas, count * PIXELS);
+
+    var stride: usize = STRIDES;
+    for (stride > 0) {
+        val at:     usize = stride * STEPS / STRIDES - 1;
+        var before: f64   = 1.0;
+        if (stride > 1) { before = r.kept[(stride - 1) * STEPS / STRIDES - 1]; }
+
+        i = 0;
+        for (i < 2 * count) {
+            code(at, ?r.codes[i * CODE]);
+            i = i + 1;
+        }
+        i = 0;
+        for (i < count * PIXELS) {
+            r.canvas[count * PIXELS + i] = r.canvas[i];
+            i                            = i + 1;
+        }
+
+        T.reset(t);
+        var image: [4]usize  = [4]usize{2 * count, 1, SIDE, SIDE};
+        var coded: [2]usize  = [2]usize{2 * count, CODE};
+        var named: [2]usize  = [2]usize{2 * count, CLASSES};
+        val seen:  *T.Tensor = predict(t, ?r.net, T.from(t, ?image[0], 4, r.canvas, 2 * count * PIXELS, 0),
+            T.from(t, ?coded[0], 2, r.codes, 2 * count * CODE, 0), T.from(t, ?named[0], 2, r.labels, 2 * count * CLASSES, 0));
+        if (seen == nil || !T.download(seen, r.noise, 2 * count * PIXELS)) { ret 0; }
+
+        # the image seen, held to the range of pixels, under the noise it leaves unexplained at the step before
+        i = 0;
+        for (i < count * PIXELS) {
+            val plain: f64 = r.noise[count * PIXELS + i];
+            var clean: f64 = plain + GUIDANCE * (r.noise[i] - plain);
+            if (clean > 1.0)  { clean = 1.0; }
+            if (clean < -1.0) { clean = -1.0; }
+
+            val noise: f64 = (r.canvas[i] - F.sqrt_f64(r.kept[at]) * clean) / F.sqrt_f64(1.0 - r.kept[at]);
+            r.canvas[i] = F.sqrt_f64(before) * clean + F.sqrt_f64(1.0 - before) * noise;
+            i           = i + 1;
+        }
+        stride = stride - 1;
+    }
+    ret 1;
+}
+
+# write the drawn images as one grey picture, ten to a row
+fun save(r: *Run, count: usize, path: *u8) u1 {
+    var columns: usize = count;
+    if (columns > CLASSES) { columns = CLASSES; }
+    val rows:   usize = (count + columns - 1) / columns;
+    val width:  usize = columns * (SIDE + MARGIN) + MARGIN;
+    val height: usize = rows * (SIDE + MARGIN) + MARGIN;
+
+    val bytes: res[*u8, A.Error] = A.zallocate[u8](r.a, HEADER_BYTES + width * height);
+    if (sel bytes.err) { ret 0; }
+    fin { A.deallocate[u8](r.a, bytes.ok, HEADER_BYTES + width * height); }
+
+    # P5, the width and the height, and 255 for the brightest value
+    var head:   [HEADER_BYTES]u8;
+    var digits: [HEADER_BYTES]u8;
+    var at:     usize    = 0;
+    var sizes:  [3]usize = [3]usize{width, height, 255};
+    head[0] = 'P';
+    head[1] = '5';
+    at      = 2;
+    var s: usize = 0;
+    for (s < 3) {
+        var n:            usize = sizes[s];
+        var count_digits: usize = 0;
+        for (count_digits == 0 || n != 0) {
+            digits[count_digits] = '0' + (n % DECIMAL)::u8;
+            count_digits         = count_digits + 1;
+            n                    = n / DECIMAL;
+        }
+        head[at] = '\n';
+        at       = at + 1;
+        for (count_digits > 0) {
+            count_digits = count_digits - 1;
+            head[at]     = digits[count_digits];
+            at           = at + 1;
+        }
+        s = s + 1;
+    }
+    head[at] = '\n';
+    at       = at + 1;
+
+    var i: usize = 0;
+    for (i < at) {
+        bytes.ok[i] = head[i];
+        i           = i + 1;
+    }
+
+    i = 0;
+    for (i < count * PIXELS) {
+        val image: usize = i / PIXELS;
+        val y:     usize = MARGIN + (image / columns) * (SIDE + MARGIN) + (i % PIXELS) / SIDE;
+        val x:     usize = MARGIN + (image % columns) * (SIDE + MARGIN) + i % SIDE;
+        var grey:  f64   = (r.canvas[i] + 1.0) * MIDDLE;
+        if (grey < 0.0)   { grey = 0.0; }
+        if (grey > 255.0) { grey = 255.0; }
+        bytes.ok[at + y * width + x] = grey::u8;
+        i                            = i + 1;
+    }
+
+    val wrote: err[fs.FsError] = fs.write_bytes(path, bytes.ok, at + width * height, 0o644);
+    ret !sel wrote.err;
+}
+
+fun run(r: *Run, d: *B.Device, line: *std_args.Parsed) u1 {
+    if (!nn.init(?r.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?r.model); }
+    if (!nn.place(?r.model, d, B.DType.single{})) { ret fail("placement"); }
+    if (!build(?r.model, ?r.net))                 { ret fail("model layers"); }
+
+    if (!optim.init(?r.opt, ?r.model, optim.adam(), RATE)) { ret fail("optimizer"); }
+    fin { optim.dnit(?r.opt); }
+
+    if (!T.init(?r.tape, 1)) { ret 0; }
+    fin { T.dnit(?r.tape); }
+    r.tape.dtype = B.DType.single{};
+    if (!T.place(?r.tape, d)) { ret fail("tape placement"); }
+
+    # the digits to draw: the ones asked for, or every digit ROWS times
+    var digits: [MOST]usize;
+    var count:  usize = 0;
+    var i:      usize = 0;
+    for {
+        val word: opt[str] = std_args.operand(line, i);
+        if (sel word.none) { brk; }
+        if (i > 0 || (!str_equals(word.some, "host") && !str_equals(word.some, "vulkan"))) {
+            if (str_len(word.some) != 1 || word.some[0] < '0' || word.some[0] > '9' || count == MOST) {
+                print.eprintln(USAGE);
+                ret 0;
+            }
+            digits[count] = (word.some[0] - '0')::usize;
+            count         = count + 1;
+        }
+        i = i + 1;
+    }
+    if (count == 0) {
+        for (count < ROWS * CLASSES) {
+            digits[count] = count % CLASSES;
+            count         = count + 1;
+        }
+    }
+
+    var most: usize = 2 * count;
+    if (most < BATCH) { most = BATCH; }
+    val room: usize              = most * (2 * PIXELS + CODE + CLASSES + 3);
+    val host: res[*f64, A.Error] = A.allocate[f64](r.a, room);
+    if (sel host.err) { ret 0; }
+    fin { A.deallocate[f64](r.a, host.ok, room); }
+    r.noise  = host.ok;
+    r.canvas = ?host.ok[most * PIXELS];
+    r.codes  = ?host.ok[2 * most * PIXELS];
+    r.labels = ?host.ok[most * (2 * PIXELS + CODE)];
+    r.scale  = ?host.ok[most * (2 * PIXELS + CODE + CLASSES)];
+    r.spread = ?host.ok[most * (2 * PIXELS + CODE + CLASSES + 1)];
+    r.shown  = ?host.ok[most * (2 * PIXELS + CODE + CLASSES + 2)];
+
+    r.rng = rand.seed(SEED, SEED + 1, SEED + 2, SEED + 3);
+    var left: f64 = 1.0;
+    i = 0;
+    for (i < STEPS) {
+        left      = left * (1.0 - (BETA_FIRST + (BETA_LAST - BETA_FIRST) * i::f64 / (STEPS - 1)::f64));
+        r.kept[i] = left;
+        i         = i + 1;
+    }
+
+    if (std_args.given(line, ?DRAW)) {
+        if (!safetensors.load(?r.model, WEIGHTS)) {
+            print.eprintlnf("diffusion: no model at {}, train one first", WEIGHTS);
+            ret 0;
+        }
+    }
+    or {
+        var epochs: usize = EPOCHS;
+        if (std_args.given(line, ?PASSES)) {
+            val text: *u8 = std_args.value(line, ?PASSES);
+            epochs = 0;
+            i      = 0;
+            for (text[i] >= '0' && text[i] <= '9') {
+                epochs = epochs * DECIMAL + (text[i] - '0')::usize;
+                i      = i + 1;
+            }
+            if (text[i] != 0 || epochs == 0) {
+                print.eprintln(USAGE);
+                ret 0;
+            }
+        }
+
+        var images: idx.Idx;
+        val opened: err[idx.Error] = idx.open(?images, IMAGES, LABELS);
+        if (sel opened.err) {
+            print.eprintln("diffusion: no images, run demo/mnist/fetch.sh first");
+            ret 0;
+        }
+        fin { idx.dnit(?images); }
+
+        var mean:      f64                    = MIDDLE;
+        var deviation: f64                    = MIDDLE;
+        var scale:     transform.Normalize;
+        var classes:   transform.OneHot;
+        var stages:    [2]transform.Transform = [2]transform.Transform{transform.normalize(?scale, ?mean, ?deviation, 1),
+            transform.one_hot(?classes, CLASSES)};
+
+        var shuffled: loader.Loader;
+        val options:  loader.Options = loader.Options{batch: BATCH, workers: WORKERS, depth: DEPTH, seed: SEED, shuffle: 1,
+            partial: 1, targets: loader.Targets.real{}};
+        val started: err[loader.Error] = loader.init(?shuffled, r.a, images.dataset, ?stages[0], 2, options);
+        if (sel started.err) { ret fail("loader"); }
+        fin { loader.dnit(?shuffled); }
+
+        var epoch: usize = 0;
+        for (epoch < epochs) {
+            val clock: time.InstantClock = time.instant();
+            if (sel clock.err)               { ret 0; }
+            if (!train(r, ?shuffled, epoch)) { ret fail("training step"); }
+            val took: time.Elapsed = time.elapsed(clock.ok);
+            if (sel took.err) { ret 0; }
+
+            var text: [FORMAT_BYTES]u8;
+            print.printlnf("   {}", duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+            epoch = epoch + 1;
+        }
+        if (!safetensors.save(?r.model, WEIGHTS)) { ret fail("saving"); }
+    }
+
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err)               { ret 0; }
+    if (!draw(r, ?digits[0], count)) { ret fail("drawing"); }
+    if (!save(r, count, DRAWING))    { ret fail("writing the drawing"); }
+    val took: time.Elapsed = time.elapsed(clock.ok);
+    if (sel took.err) { ret 0; }
+
+    var text: [FORMAT_BYTES]u8;
+    print.printlnf("drew {} digits in {} to {}", count, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES), DRAWING);
+    ret 1;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    if (sel line.refusal.some) {
+        print.eprintln(USAGE);
+        ret 2;
+    }
+
+    val place: opt[str] = std_args.operand(?line, 0);
+    var gpu:   u1       = 0;
+    if (sel place.some) { gpu = str_equals(place.some, "vulkan"); }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 3; }
+    fin { B.close(?device); }
+
+    if (gpu) { print.println("running on the first Vulkan device"); }
+    or       { print.printlnf("running on {} host threads", cpu.threads(?device)); }
+
+    var r: Run;
+    r.a = ?a;
+    if (!run(?r, ?device, ?line)) { ret 4; }
+    ret 0;
+}
