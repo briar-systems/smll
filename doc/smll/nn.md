@@ -1095,7 +1095,7 @@ pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, fi
 
 causal attention over a suffix of queries against a longer key and value history
 
-inference streams long histories through bounded tiles. training retains differentiable scores
+long histories stream through bounded tiles. backward reconstructs probabilities from row statistics
 
 | Parameter | |
 | :--- | :--- |

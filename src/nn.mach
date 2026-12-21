@@ -1072,6 +1072,11 @@ pub fun dropout(t: *Tape, x: *Tensor, probability: f64, rng: *rand.Rng) *Tensor 
 # v:   values shaped [..., key length, value depth]
 # ret: weighted values or nil on failure
 pub fun attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
+    if (!T.valid(t, q) || !T.valid(t, k) || !T.valid(t, v)) { ret nil; }
+    if (q.rank < 2 || k.rank < 2 || v.rank < 2)             { ret T.fail(t, T.Error.shape{}); }
+    val keys: usize = k.dims[k.rank - 2];
+    if (v.dims[v.rank - 2] != keys) { ret T.fail(t, T.Error.shape{}); }
+    if (keys > ATTENTION_TILE)      { ret tiled_attention(t, q, k, v, keys); }
     ret scaled_attention(t, q, k, v, nil);
 }
 
@@ -1107,7 +1112,7 @@ fun future(t: *Tape, rows: usize, keys: usize, first: usize, start: usize, value
 
 # causal attention over a suffix of queries against a longer key and value history
 #
-# inference streams long histories through bounded tiles. training retains differentiable scores
+# long histories stream through bounded tiles. backward reconstructs probabilities from row statistics
 # ---
 # t:     tape for all three inputs
 # q:     queries shaped [..., rows, depth]
@@ -1121,7 +1126,7 @@ pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, fi
     val rows: usize = q.dims[q.rank - 2];
     val keys: usize = k.dims[k.rank - 2];
     if (first > keys || rows > keys - first || v.dims[v.rank - 2] != keys) { ret T.fail(t, T.Error.shape{}); }
-    if (!t.training && keys > ATTENTION_TILE)                              { ret online(t, q, k, v, first); }
+    if (keys > ATTENTION_TILE)                                             { ret tiled_attention(t, q, k, v, first); }
 
     val values: *f64 = T.reserve[f64](t, rows * keys);
     if (values == nil) { ret nil; }
@@ -1130,25 +1135,62 @@ pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, fi
     ret scaled_attention(t, q, k, v, mask);
 }
 
-# keep the running row maximum, exponential mass and weighted numerator across key tiles
-fun online_block(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize, mask: *f64) *Tensor {
-    val rows:   usize   = q.dims[q.rank - 2];
-    val end:    usize   = first + rows;
+rec Statistics {
+    peak: *Tensor;
+    mass: *Tensor;
+}
+
+rec History {
+    v:     *Tensor;
+    first: usize;
+    stats: *Statistics;
+}
+
+fun swap_last(t: *Tape, x: *Tensor) *Tensor {
+    if (x == nil) { ret nil; }
+    ret T.transpose(t, x, x.rank - 2, x.rank - 1);
+}
+
+fun stripe(t: *Tape, x: *Tensor, start: usize, count: usize) *Tensor {
+    if (x == nil) { ret nil; }
+    ret T.slice(t, x, x.rank - 2, start, count);
+}
+
+fun tile_size(remaining: usize) usize {
+    if (remaining > ATTENTION_TILE) { ret ATTENTION_TILE; }
+    ret remaining;
+}
+
+# a first position beyond the keys denotes unrestricted attention
+fun visible(k: *Tensor, first: usize, rows: usize) usize {
+    val keys: usize = k.dims[k.rank - 2];
+    if (first >= keys) { ret keys; }
+    ret first + rows;
+}
+
+fun tile_scores(t: *Tape, q: *Tensor, k: *Tensor, first: usize, start: usize, mask: *f64) *Tensor {
+    val n:      usize   = k.dims[k.rank - 2];
     val factor: f64     = 1.0 / F.sqrt_f64(k.dims[k.rank - 1]::f64);
-    val mark:   T.Mark  = T.mark(t);
-    var peak:   *Tensor = nil;
-    var mass:   *Tensor = nil;
-    var total:  *Tensor = nil;
-    var start:  usize   = 0;
+    val scores: *Tensor = O.scale(t, O.matmul(t, q, swap_last(t, k)), factor);
+    if (start + n <= first + 1) { ret scores; }
+    ret O.add(t, scores, future(t, q.dims[q.rank - 2], n, first, start, mask));
+}
+
+# keep the running row maximum, exponential mass and weighted numerator across key tiles
+fun online_block(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize, mask: *f64, stats: *Statistics) *Tensor {
+    val end:   usize   = visible(k, first, q.dims[q.rank - 2]);
+    val mark:  T.Mark  = T.mark(t);
+    var peak:  *Tensor = nil;
+    var mass:  *Tensor = nil;
+    var total: *Tensor = nil;
+    var start: usize   = 0;
     for (start < end) {
-        var n: usize = end - start;
-        if (n > ATTENTION_TILE) { n = ATTENTION_TILE; }
-        val key:    *Tensor = T.slice(t, k, k.rank - 2, start, n);
-        val value:  *Tensor = T.slice(t, v, v.rank - 2, start, n);
-        val kt:     *Tensor = T.transpose(t, key, k.rank - 2, k.rank - 1);
-        var scores: *Tensor = O.scale(t, O.matmul(t, q, kt), factor);
-        if (start + n > first + 1) { scores = O.add(t, scores, future(t, rows, n, first, start, mask)); }
-        if (scores == nil)         { ret nil; }
+        val n:     usize   = tile_size(end - start);
+        val key:   *Tensor = stripe(t, k, start, n);
+        val value: *Tensor = stripe(t, v, start, n);
+        if (key == nil || value == nil) { ret nil; }
+        val scores: *Tensor = tile_scores(t, q, key, first, start, mask);
+        if (scores == nil) { ret nil; }
 
         val axis: usize   = scores.rank - 1;
         var next: *Tensor = O.detached_max(t, scores, axis);
@@ -1176,45 +1218,137 @@ fun online_block(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize, mas
         if (total == nil || mass == nil || !T.rewind(t, mark, ?keep[0], ONLINE_STATE)) { ret nil; }
         start = start + n;
     }
+    if (stats != nil) { @stats = Statistics{peak: peak, mass: mass}; }
     ret O.div(t, total, mass);
 }
 
-fun online(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize) *Tensor {
-    val rows: usize  = q.dims[q.rank - 2];
-    val mark: T.Mark = T.mark(t);
-    val mask: *f64   = T.reserve[f64](t, ATTENTION_TILE * ATTENTION_TILE);
+fun tiled_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize) *Tensor {
+    var history: *History = nil;
+    if (t.training && (T.tracked(q) || T.tracked(k) || T.tracked(v))) {
+        history = T.reserve[History](t, 1);
+        if (history == nil) { ret nil; }
+        history.first = first;
+        history.v     = v;
+        history.stats = T.reserve[Statistics](t, (q.dims[q.rank - 2] - 1) / ATTENTION_TILE + 1);
+        if (history.stats == nil) { ret nil; }
+    }
+
+    val training: u1 = t.training;
+    t.training = 0;
+    val result: *Tensor = online(t, q, k, v, first, history);
+    t.training = training;
+    if (result == nil || history == nil) { ret result; }
+    result.store.tracked = 1;
+    ret T.record(result, q, k, history, attention_pull);
+}
+
+fun online(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize, history: *History) *Tensor {
+    val rows: usize = q.dims[q.rank - 2];
+    val mask: *f64  = T.reserve[f64](t, ATTENTION_TILE * ATTENTION_TILE);
     if (mask == nil) { ret nil; }
+
     var result: *Tensor = nil;
     var at:     usize   = 0;
     for (at < rows) {
-        var n: usize = rows - at;
-        if (n > ATTENTION_TILE) { n = ATTENTION_TILE; }
-        val query: *Tensor = T.slice(t, q, q.rank - 2, at, n);
+        val mark:  T.Mark  = T.mark(t);
+        val n:     usize   = tile_size(rows - at);
+        val query: *Tensor = stripe(t, q, at, n);
         if (query == nil) { ret nil; }
-        val block: *Tensor = online_block(t, query, k, v, first + at, mask);
+
+        var stats: *Statistics = nil;
+        if (history != nil) { stats = ?history.stats[at / ATTENTION_TILE]; }
+        val block: *Tensor = online_block(t, query, k, v, first + at, mask, stats);
         if (block == nil) { ret nil; }
-        val axis: usize = block.rank - 2;
         if (result == nil) {
-            if (n == rows) {
-                if (!T.rewind(t, mark, ?block, 1)) { ret nil; }
-                ret block;
+            if (n == rows) { result = block; }
+            or {
+                var dims: [T.MAX_RANK]usize;
+                var i:    usize = 0;
+                for (i < block.rank) {
+                    dims[i] = block.dims[i];
+                    i       = i + 1;
+                }
+                dims[block.rank - 2] = rows;
+                result               = T.blank(t, ?dims[0], block.rank, 0);
             }
-            var dims: [T.MAX_RANK]usize;
-            var i:    usize = 0;
-            for (i < block.rank) {
-                dims[i] = block.dims[i];
-                i       = i + 1;
-            }
-            dims[axis] = rows;
-            result     = T.blank(t, ?dims[0], block.rank, 0);
         }
 
-        val dest: *Tensor = T.slice(t, result, axis, at, n);
-        if (dest == nil || !K.pointwise(B.Operation.copy{}, dest, block, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
-        if (!T.rewind(t, mark, ?result, 1))                                                        { ret nil; }
+        if (result != block) {
+            val dest: *Tensor = stripe(t, result, at, n);
+            if (dest == nil || !K.pointwise(B.Operation.copy{}, dest, block, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+        }
+        var keep: [ONLINE_STATE]*Tensor = [ONLINE_STATE]*Tensor{result, nil, nil};
+        if (stats != nil) {
+            keep[1] = stats.peak;
+            keep[2] = stats.mass;
+        }
+        if (!T.rewind(t, mark, ?keep[0], ONLINE_STATE)) { ret nil; }
         at = at + n;
     }
     ret result;
+}
+
+# the row contraction of dP with P equals the contraction of dY with Y
+fun attention_pull(node: *Node) {
+    val t:      *Tape    = node.output.tape;
+    val h:      *History = node.context;
+    val q:      *Tensor  = node.left;
+    val k:      *Tensor  = node.right;
+    val rows:   usize    = q.dims[q.rank - 2];
+    val factor: f64      = 1.0 / F.sqrt_f64(k.dims[k.rank - 1]::f64);
+    val leased: u1       = !t.graph && !t.leasing;
+    if (leased) { T.lease(t); }
+    fin {
+        if (leased) { T.reclaim(t); }
+    }
+
+    var width: usize = ATTENTION_TILE;
+    if (t.graph) { width = k.dims[k.rank - 2]; }
+    val mask: *f64 = T.reserve[f64](t, ATTENTION_TILE * width);
+    if (mask == nil) { ret; }
+
+    val mark: T.Mark = T.mark(t);
+    var at:   usize  = 0;
+    for (at < rows) {
+        val count: usize   = tile_size(rows - at);
+        val query: *Tensor = stripe(t, q, at, count);
+        val dy:    *Tensor = stripe(t, T.gradient(node.output), at, count);
+        if (query == nil || dy == nil) { ret; }
+        val out: *Tensor = stripe(t, node.output, at, count);
+        val dot: *Tensor = O.sum_axis(t, O.mul(t, dy, out), dy.rank - 1);
+        if (dot == nil) { ret; }
+
+        val stats: *Statistics = ?h.stats[at / ATTENTION_TILE];
+        val first: usize       = h.first + at;
+        val end:   usize       = visible(k, first, count);
+        val inner: T.Mark      = T.mark(t);
+        var start: usize       = 0;
+        for (start < end) {
+            var n: usize = tile_size(end - start);
+            if (t.graph) { n = end; }
+            val key:   *Tensor = stripe(t, k, start, n);
+            val value: *Tensor = stripe(t, h.v, start, n);
+            if (key == nil || value == nil) { ret; }
+
+            val scores: *Tensor = tile_scores(t, query, key, first, start, mask);
+            var p:      *Tensor;
+            # higher derivatives need a differentiable normalizer over the entire prefix
+            if (t.graph)          { p = softmax(t, scores); }
+            or                    { p = O.div(t, O.exp(t, O.sub(t, scores, stats.peak)), stats.mass); }
+            if (p == nil)         { ret; }
+            if (T.tracked(value)) { O.accumulate(value, O.matmul(t, swap_last(t, p), dy)); }
+            if (T.tracked(q) || T.tracked(k)) {
+                val dp: *Tensor = O.matmul(t, dy, swap_last(t, value));
+                val ds: *Tensor = O.scale(t, O.mul(t, p, O.sub(t, dp, dot)), factor);
+                if (T.tracked(q)) { O.accumulate(query, O.matmul(t, ds, key)); }
+                if (T.tracked(k)) { O.accumulate(key, O.matmul(t, swap_last(t, ds), query)); }
+            }
+            if (!t.graph && !T.rewind(t, inner, nil, 0)) { ret; }
+            start = start + n;
+        }
+        if (!t.graph && !T.rewind(t, mark, nil, 0)) { ret; }
+        at = at + count;
+    }
 }
 
 # an attention bias that hides the padding of right-padded sequences from every query: zero over the first
@@ -3363,7 +3497,7 @@ test online_suffix_matches_dense {
         T.write(v, i, (i % 7)::f64);
         i = i + 1;
     }
-    val dense: *Tensor = causal_attention(?t, q, k, v);
+    val dense: *Tensor = scaled_attention(?t, q, k, v, future(?t, n, n, 0, 0, T.reserve[f64](?t, n * n)));
     if (dense == nil) { ret 3; }
     t.training = 0;
     val suffix: *Tensor = causal_attention_offset(?t, T.slice(?t, q, 0, 2, n - 2), k, v, 2);
@@ -3389,4 +3523,66 @@ test ignored_cross_entropy_rows {
 
     T.reset(?t);
     if (cross_entropy_ignore(?t, T.matrix(?t, 1, 2, 1), ?labels[1], 1, 2) != nil || !sel t.failure.domain) { ret 5; }
+}
+
+#[testing]
+fun attention_difference(causal: u1) i32 {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    val keys:  usize    = ATTENTION_TILE + 7;
+    val first: usize    = 3;
+    val rows:  usize    = keys - first;
+    var qdims: [3]usize = [3]usize{2, rows, 2};
+    val q:     *Tensor  = T.zeros(?t, ?qdims[0], 3, 1);
+    val k:     *Tensor  = T.matrix(?t, keys, 2, 1);
+    val v:     *Tensor  = T.matrix(?t, keys, 3, 1);
+    if (v == nil) { ret 2; }
+
+    var inputs: [3]*Tensor = [3]*Tensor{q, k, v};
+    var j:      usize      = 0;
+    for (j < 3) {
+        var i: usize = 0;
+        for (i < inputs[j].count) {
+            T.write(inputs[j], i, (i % 11)::f64 * 0.25 - 1.0);
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+
+    var tiled: *Tensor;
+    var mask:  *Tensor = nil;
+    if (causal) {
+        tiled = causal_attention_offset(?t, q, k, v, first);
+    }
+    or                                                                  { tiled = attention(?t, q, k, v); }
+    if (tiled == nil || t.memory.live >= rows * keys * B.size(t.dtype)) { ret 3; }
+    if (causal)                                                         { mask = future(?t, rows, keys, first, 0, T.reserve[f64](?t, rows * keys)); }
+    val dense: *Tensor = scaled_attention(?t, q, k, v, mask);
+    val delta: *Tensor = O.sub(?t, tiled, dense);
+    if (delta == nil || !autograd.backward(?t, O.sum(?t, O.mul(?t, delta, dense)))) { ret 4; }
+
+    var i: usize = 0;
+    for (i < delta.count) {
+        if (!(F.abs_f64(T.get(delta, i)) < LOSS_TOLERANCE)) { ret 5; }
+        i = i + 1;
+    }
+    j = 0;
+    for (j < 3) {
+        val g: *Tensor = T.gradient(inputs[j]);
+        if (g == nil) { ret 6; }
+        i = 0;
+        for (i < g.count) {
+            if (!(F.abs_f64(T.get(g, i)) < LOSS_TOLERANCE)) { ret 7; }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    ret 0;
+}
+
+test tiled_training_matches_dense {
+    val result: i32 = attention_difference(1);
+    if (result != 0)                  { ret result; }
+    if (attention_difference(0) != 0) { ret 2; }
 }

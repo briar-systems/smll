@@ -127,3 +127,16 @@ Training checkpoints preserve the master weights. Standalone weight files contai
 Use `autograd.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
 
 The first reverse pass records its own backward rules as a graph, and the second differentiates the gradient along the direction. Custom unary rules supply `second` and binary rules supply `aa`, `ab` and `bb`. A missing rule on the differentiated path produces a configuration error.
+
+## Workspace during training
+
+Convolution packs at most 1,048,576 patch elements per panel, or one
+image if larger. It packs them again for the weight gradient. Unit filters
+at stride one use the input directly.
+
+With more than 128 keys, plain and causal attention save the output and
+each row's maximum and exponential sum. Backward rebuilds probabilities
+in tiles of at most 128 queries by 128 keys. This covers grouped queries
+and causal suffixes. Explicit attention biases still use dense scores.
+Higher derivatives keep the differentiable graph and recompute a full
+key prefix for each query block.
