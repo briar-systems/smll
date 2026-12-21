@@ -4,9 +4,10 @@ use B: smll.backend;
 use smll.nn.Model;
 use smll.nn.Parameter;
 use smll.optim;
-use T: smll.tensor;
-use std.collections.vector.Vector;
+use T:  smll.tensor;
+use A:  std.allocator;
 use fs: std.filesystem;
+use E:  std.io.error;
 use std.memory;
 use std.rand;
 use std.types.error.err;
@@ -36,6 +37,9 @@ val FIXED:     u64 = 8;
 val TRAINABLE: u64 = 16;
 val OPTIMIZED: u64 = 32;
 
+val PACKED_MAGIC: u64   = 0x000000024c4c4d53;
+val TYPE_SHIFT:   u64   = 32;
+val RANK_MASK:    u64   = 0xffffffff;
 val MAGIC:        u64   = 0x000000014c4c4d53;
 val HEADER_WORDS: usize = 2;
 val WORD_BYTES:   usize = 8;
@@ -50,6 +54,35 @@ val DIR_MODE:     i32   = 493;
 pub rec Bytes {
     data:   *u8;
     length: usize;
+}
+
+# read one nonempty regular file, checking its size before allocating on the tape
+# ---
+# t:     scratch tape owning the result
+# path:  source file
+# limit: largest permitted file in bytes
+# ret:   contents or an empty span on failure
+pub fun read_file(t: *T.Tape, path: Path, limit: usize) Bytes {
+    val opened: res[fs.File, E.Error] = fs.open(path);
+    if (sel opened.err) { ret Bytes{}; }
+    var file: fs.File = opened.ok;
+    fin { fs.close(?file); }
+
+    val info: res[fs.Metadata, E.Error] = fs.stat_of(file);
+    if (sel info.err)                                                              { ret Bytes{}; }
+    if (info.ok.kind != fs.KIND_FILE || info.ok.size == 0 || info.ok.size > limit) { ret Bytes{}; }
+    val n:    usize             = info.ok.size;
+    val data: res[*u8, A.Error] = A.allocate[u8](?t.alloc, n);
+    if (sel data.err) { ret Bytes{}; }
+
+    var done: usize = 0;
+    for (done < n) {
+        val read: res[usize, E.Error] = fs.read(file, ?data.ok[done], n - done);
+        if (sel read.err) { ret Bytes{}; }
+        if (read.ok == 0) { ret Bytes{}; }
+        done = done + read.ok;
+    }
+    ret Bytes{data: data.ok, length: n};
 }
 
 fun size(m: *Model) usize {
@@ -123,22 +156,31 @@ fun take_values(buf: *u8, off: *usize, x: *T.Tensor) u1 {
 # m:   initialized model
 # ret: byte span or an empty span on failure
 pub fun encode(t: *T.Tape, m: *Model) Bytes {
-    val n:   usize = size(m);
-    val buf: *u8   = T.reserve[u8](t, n);
-    if (buf == nil || !write_weights(t, buf, m, nil)) { ret Bytes{}; }
+    var n: usize      = size(m);
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        n = n - p.value.count * (WORD_BYTES - B.size(p.value.store.buffer.dtype));
+        p = p.next;
+    }
+
+    val buf: *u8 = T.reserve[u8](t, n);
+    if (buf == nil || !write_weights(t, buf, m, nil, 1)) { ret Bytes{}; }
     ret Bytes{data: buf, length: n};
 }
 
-fun write_weights(t: *T.Tape, buf: *u8, m: *Model, first: *optim.State) u1 {
+fun write_weights(t: *T.Tape, buf: *u8, m: *Model, first: *optim.State, packed: u1) u1 {
     var state: *optim.State = first;
     var off:   usize        = 0;
-    put(buf, ?off, MAGIC);
+    if (packed) { put(buf, ?off, PACKED_MAGIC); }
+    or          { put(buf, ?off, MAGIC); }
     put(buf, ?off, m.count);
 
     var p: *Parameter = m.first;
     for (p != nil) {
-        val x: *T.Tensor = p.value;
-        put(buf, ?off, x.rank);
+        val x:          *T.Tensor = p.value;
+        var descriptor: u64       = x.rank;
+        if (packed) { descriptor = descriptor | (precision(x.store.buffer.dtype) << TYPE_SHIFT); }
+        put(buf, ?off, descriptor);
         var i: usize = 0;
         for (i < x.rank) {
             put(buf, ?off, x.dims[i]);
@@ -149,7 +191,15 @@ fun write_weights(t: *T.Tape, buf: *u8, m: *Model, first: *optim.State) u1 {
             value = optim.current(state);
             state = state.next;
         }
-        if (!put_values(t, buf, ?off, value)) { ret 0; }
+        if (packed) {
+            val bytes: usize = x.count * B.size(x.store.buffer.dtype);
+            if (!B.transfer(x.store.buffer, 0, ?buf[off], bytes, 0)) {
+                T.fail(t, T.Error.backend{});
+                ret 0;
+            }
+            off = off + bytes;
+        }
+        or (!put_values(t, buf, ?off, value)) { ret 0; }
         p = p.next;
     }
     ret 1;
@@ -161,7 +211,42 @@ fun write_weights(t: *T.Tape, buf: *u8, m: *Model, first: *optim.State) u1 {
 # bytes: serialized weights readable for the duration of this call
 # ret:   one on success, zero with the model unchanged on invalid layout
 pub fun decode(m: *Model, bytes: Bytes) u1 {
-    ret read_weights(m, bytes, nil);
+    if (bytes.data == nil || bytes.length < HEADER_WORDS * WORD_BYTES) { ret 0; }
+    var off: usize = 0;
+    if (take(bytes.data, ?off) != PACKED_MAGIC) { ret read_weights(m, bytes, nil); }
+    if (take(bytes.data, ?off) != m.count)      { ret 0; }
+    ret packed_weights(m, bytes, 0) && packed_weights(m, bytes, 1);
+}
+
+# validate every dimension and payload boundary before a second pass converts the values
+fun packed_weights(m: *Model, bytes: Bytes, commit: u1) u1 {
+    var off: usize      = HEADER_WORDS * WORD_BYTES;
+    var p:   *Parameter = m.first;
+    for (p != nil) {
+        val x: *T.Tensor = p.value;
+        if (bytes.length - off < (1 + x.rank) * WORD_BYTES) { ret 0; }
+        val descriptor: u64 = take(bytes.data, ?off);
+        if ((descriptor & RANK_MASK) != x.rank) { ret 0; }
+        val code:  u64     = descriptor >> TYPE_SHIFT;
+        var dtype: B.DType = B.DType.double{};
+        if (code == F32)  { dtype = B.DType.single{}; }
+        or (code == F16)  { dtype = B.DType.half{}; }
+        or (code == BF16) { dtype = B.DType.bfloat{}; }
+        or (code == I32)  { dtype = B.DType.int32{}; }
+        or (code != F64)  { ret 0; }
+
+        var i: usize = 0;
+        for (i < x.rank) {
+            if (take(bytes.data, ?off) != x.dims[i]) { ret 0; }
+            i = i + 1;
+        }
+        val n: usize = x.count * B.size(dtype);
+        if (n > bytes.length - off || (commit && !T.unpack(x, dtype, ?bytes.data[off], x.count))) { ret 0; }
+        off = off + n;
+        p   = p.next;
+    }
+    if (commit) { optim.zero_grad(m); }
+    ret off == bytes.length;
 }
 
 fun read_weights(m: *Model, bytes: Bytes, first: *optim.State) u1 {
@@ -236,10 +321,7 @@ pub fun load(m: *Model, path: Path) u1 {
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
 
-    val r: res[Vector[u8], fs.FsError] = fs.read_bytes(?t.alloc, path);
-    if (sel r.err) { ret 0; }
-
-    ret decode(m, Bytes{data: r.ok.data, length: r.ok.len});
+    ret decode(m, read_file(?t, path, size(m)));
 }
 
 fun method_code(o: *optim.Optimizer) u64 {
@@ -341,7 +423,7 @@ pub fun checkpoint(t: *T.Tape, o: *optim.Optimizer) Bytes {
         s = s.next;
     }
 
-    if (!write_weights(t, ?buf[off], o.model, o.first)) { ret Bytes{}; }
+    if (!write_weights(t, ?buf[off], o.model, o.first, 0)) { ret Bytes{}; }
     ret Bytes{data: buf, length: n};
 }
 
@@ -436,10 +518,24 @@ pub fun load_checkpoint(o: *optim.Optimizer, path: Path) u1 {
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
 
-    val r: res[Vector[u8], fs.FsError] = fs.read_bytes(?t.alloc, path);
-    if (sel r.err) { ret 0; }
+    ret restore(o, read_file(?t, path, checkpoint_size(o)));
+}
 
-    ret restore(o, Bytes{data: r.ok.data, length: r.ok.len});
+test packed_and_legacy_weights {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.single{};
+    val p: *Parameter = nn.parameter(?m, "p", nil, 0);
+    if (p == nil) { ret 2; }
+    T.write(p.value, 0, 2.5);
+    val packed: Bytes = encode(?m.memory, ?m);
+    val legacy: Bytes = Bytes{data: T.reserve[u8](?m.memory, size(?m)), length: size(?m)};
+    if (packed.length + $size_of(f32) != legacy.length || !write_weights(?m.memory, legacy.data, ?m, nil, 0)) { ret 3; }
+    T.write(p.value, 0, 0.0);
+    if (!decode(?m, packed) || T.get(p.value, 0) != 2.5) { ret 4; }
+    T.write(p.value, 0, 0.0);
+    if (!decode(?m, legacy) || T.get(p.value, 0) != 2.5) { ret 5; }
 }
 
 test weight_roundtrip {

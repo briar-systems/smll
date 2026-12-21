@@ -14,6 +14,7 @@ Uses types from [`smll.optim`](optim.md), [`smll.tensor`](tensor.md).
 
 | Functions | |
 | :--- | :--- |
+| [`read_file`](#read_file) | read one nonempty regular file, checking its size before allocating on the tape |
 | [`encode`](#encode) | serialize weights and buffers in registration order |
 | [`decode`](#decode) | validate the full layout before restoring weights and clearing gradients |
 | [`save`](#save) | atomically replace a weight file with the current model |
@@ -44,6 +45,21 @@ borrowed byte span for serialized weights
 | `length` | `usize` | number of readable bytes |
 
 ## Functions
+
+### read_file
+
+```mach
+pub fun read_file(t: *smll.tensor.Tape, path: Path, limit: usize) Bytes
+```
+
+read one nonempty regular file, checking its size before allocating on the tape
+
+| Parameter | |
+| :--- | :--- |
+| `t` | scratch tape owning the result |
+| `path` | source file |
+| `limit` | largest permitted file in bytes |
+| **returns** | contents or an empty span on failure |
 
 ### encode
 
