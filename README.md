@@ -78,3 +78,15 @@ For training, call `io.save_checkpoint` after an optimizer step. Recreate the mo
 ## Reference
 
 [Browse the generated API reference](doc/smll/README.md). Edit the Mach docstrings in `src/` and regenerate with `mach doc .`. Check the canonical layout with `mach fmt --check .`.
+
+## Optional Vulkan products
+
+[smll_vk](backend/vulkan/doc/smll_vk/compute.md) is a separate package. Its build compiles a Mach compute shader to SPIR-V and embeds it. The [Vulkan demo](demo/vulkan/src/main.mach) shows how to provide the platform loader, choose an adapter, attach `compute.kernel(?device)` to a tape and release the device.
+
+```sh
+mach dep pull demo/vulkan
+mach build demo/vulkan
+mach run demo/vulkan
+```
+
+Use a Vulkan 1.1 compute queue with coherent host-visible storage. The kernel accepts binary32 inputs and outputs, including slices, transposes and broadcast batches. Each dispatch packs a pair of matrices into mapped memory, waits for the queue and copies the result back. It reports a backend error if the adapter cannot accommodate a product. Other operations and backward passes run on the CPU. Reuse the device across calls and serialize dispatches because mach-vk uses process-wide command tables.

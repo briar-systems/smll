@@ -1,0 +1,329 @@
+# synchronous binary32 matrix products on a dedicated Vulkan compute queue
+#
+# mach-vk uses process-wide dispatch. keep one device alive and serialize calls.
+
+use T: smll.tensor;
+use std.types.size.usize;
+use vk.lib.vk;
+
+val API_VERSION: u32   = (1u32 << 22) | (1u32 << 12);
+val GROUP:       usize = 8;
+val WORD:        usize = $size_of(f32);
+val HOST_MEMORY: u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+#[embed("{artifact.product.out}")]
+val PRODUCT: [_]u8;
+
+rec Shape {
+    rows:  u32;
+    cols:  u32;
+    inner: u32;
+}
+
+rec Workspace {
+    buffer: vk.Buffer;
+    memory: vk.DeviceMemory;
+    mapped: ptr;
+    bytes:  usize;
+}
+
+# owned Vulkan resources. keep this record at a stable address until dnit
+# ---
+# instance:    loader instance
+# physical:    adapter selected at initialization
+# device:      logical device
+# queue:       exclusive compute queue
+# limits:      adapter limits for buffer size and dispatch
+# set_layout:  single storage binding
+# layout:      compute pipeline interface
+# pipeline:    compiled product shader
+# descriptors: pool owning the descriptor set
+# set:         current workspace binding
+# pool:        pool owning the command buffer
+# cmd:         reusable command buffer
+# workspace:   mapped storage reused across calls
+pub rec Device {
+    instance:    vk.Instance;
+    physical:    vk.PhysicalDevice;
+    device:      vk.Device;
+    queue:       vk.Queue;
+    limits:      vk.PhysicalDeviceLimits;
+    set_layout:  vk.DescriptorSetLayout;
+    layout:      vk.PipelineLayout;
+    pipeline:    vk.Pipeline;
+    descriptors: vk.DescriptorPool;
+    set:         vk.DescriptorSet;
+    pool:        vk.CommandPool;
+    cmd:         vk.CommandBuffer;
+    workspace:   Workspace;
+}
+
+fun open_device(d: *Device, loader: vk.GetInstanceProcAddr, index: u32) u1 {
+    if (loader == nil || vk.load_global(loader) <= 0) { ret 0; }
+    var app:  vk.ApplicationInfo    = vk.ApplicationInfo{sType: vk.STRUCTURE_TYPE_APPLICATION_INFO, apiVersion: API_VERSION};
+    var info: vk.InstanceCreateInfo = vk.InstanceCreateInfo{sType: vk.STRUCTURE_TYPE_INSTANCE_CREATE_INFO, pApplicationInfo: ?app};
+    if (vk.vkCreateInstance(?info, nil, ?d.instance) != vk.SUCCESS) { ret 0; }
+    if (vk.load_instance(loader, d.instance) <= 0)                  { ret 0; }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret 0; }
+    fin { T.dnit(?scratch); }
+
+    var count: u32 = 0;
+    if (vk.vkEnumeratePhysicalDevices(d.instance, ?count, nil) != vk.SUCCESS || index >= count) { ret 0; }
+    val devices: *vk.PhysicalDevice = T.reserve[vk.PhysicalDevice](?scratch, count::usize);
+    if (devices == nil || vk.vkEnumeratePhysicalDevices(d.instance, ?count, devices) != vk.SUCCESS || index >= count) { ret 0; }
+    d.physical = devices[index];
+
+    var properties: vk.PhysicalDeviceProperties;
+    vk.vkGetPhysicalDeviceProperties(d.physical, ?properties);
+    if (properties.apiVersion < API_VERSION) { ret 0; }
+    d.limits = properties.limits;
+
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(d.physical, ?count, nil);
+    if (count == 0) { ret 0; }
+    val queues: *vk.QueueFamilyProperties = T.reserve[vk.QueueFamilyProperties](?scratch, count::usize);
+    if (queues == nil) { ret 0; }
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(d.physical, ?count, queues);
+
+    var family: u32 = 0;
+    for (family < count && (queues[family].queueFlags & vk.QUEUE_COMPUTE_BIT) == 0) {
+        family = family + 1;
+    }
+    if (family == count) { ret 0; }
+
+    val gdpa: vk.GetDeviceProcAddr = loader(d.instance, "vkGetDeviceProcAddr"):~vk.GetDeviceProcAddr;
+    if (gdpa == nil) { ret 0; }
+
+    var priority: f32                      = 1.0;
+    var queue:    vk.DeviceQueueCreateInfo = vk.DeviceQueueCreateInfo{
+        sType:      vk.STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex: family,
+        queueCount: 1, pQueuePriorities: ?priority
+    };
+    var device: vk.DeviceCreateInfo = vk.DeviceCreateInfo{
+        sType: vk.STRUCTURE_TYPE_DEVICE_CREATE_INFO, queueCreateInfoCount: 1, pQueueCreateInfos: ?queue
+    };
+    if (vk.vkCreateDevice(d.physical, ?device, nil, ?d.device) != vk.SUCCESS) { ret 0; }
+    if (vk.load_device(gdpa, d.device) <= 0)                                  { ret 0; }
+    vk.vkGetDeviceQueue(d.device, family, 0, ?d.queue);
+
+    var pool: vk.CommandPoolCreateInfo = vk.CommandPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, queueFamilyIndex: family
+    };
+    if (vk.vkCreateCommandPool(d.device, ?pool, nil, ?d.pool) != vk.SUCCESS) { ret 0; }
+
+    var command: vk.CommandBufferAllocateInfo = vk.CommandBufferAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, commandPool: d.pool,
+        level: vk.COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount: 1
+    };
+    ret vk.vkAllocateCommandBuffers(d.device, ?command, ?d.cmd) == vk.SUCCESS;
+}
+
+fun setup(d: *Device) u1 {
+    var binding: vk.DescriptorSetLayoutBinding = vk.DescriptorSetLayoutBinding{
+        descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1, stageFlags: vk.SHADER_STAGE_COMPUTE_BIT
+    };
+    var set_info: vk.DescriptorSetLayoutCreateInfo = vk.DescriptorSetLayoutCreateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, bindingCount: 1, pBindings: ?binding
+    };
+    if (vk.vkCreateDescriptorSetLayout(d.device, ?set_info, nil, ?d.set_layout) != vk.SUCCESS) { ret 0; }
+
+    var range:  vk.PushConstantRange        = vk.PushConstantRange{stageFlags: vk.SHADER_STAGE_COMPUTE_BIT, size: $size_of(Shape)};
+    var layout: vk.PipelineLayoutCreateInfo = vk.PipelineLayoutCreateInfo{
+        sType:                  vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, setLayoutCount: 1, pSetLayouts: ?d.set_layout,
+        pushConstantRangeCount: 1, pPushConstantRanges: ?range
+    };
+    if (vk.vkCreatePipelineLayout(d.device, ?layout, nil, ?d.layout) != vk.SUCCESS) { ret 0; }
+
+    var module: vk.ShaderModule;
+    var shader: vk.ShaderModuleCreateInfo = vk.ShaderModuleCreateInfo{
+        sType: vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, codeSize: $length_of(PRODUCT), pCode: (?PRODUCT)::*u32
+    };
+    if (vk.vkCreateShaderModule(d.device, ?shader, nil, ?module) != vk.SUCCESS) { ret 0; }
+    fin { vk.vkDestroyShaderModule(d.device, module, nil); }
+
+    var pipeline: vk.ComputePipelineCreateInfo = vk.ComputePipelineCreateInfo{
+        sType: vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, layout: d.layout,
+        stage: vk.PipelineShaderStageCreateInfo{sType: vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            stage: vk.SHADER_STAGE_COMPUTE_BIT::i32, module: module, pName: "main"}
+    };
+    if (vk.vkCreateComputePipelines(d.device, nil, 1, ?pipeline, nil, ?d.pipeline) != vk.SUCCESS) { ret 0; }
+
+    var size: vk.DescriptorPoolSize       = vk.DescriptorPoolSize{type: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1};
+    var pool: vk.DescriptorPoolCreateInfo = vk.DescriptorPoolCreateInfo{
+        sType: vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, maxSets: 1, poolSizeCount: 1, pPoolSizes: ?size
+    };
+    if (vk.vkCreateDescriptorPool(d.device, ?pool, nil, ?d.descriptors) != vk.SUCCESS) { ret 0; }
+
+    var sets: vk.DescriptorSetAllocateInfo = vk.DescriptorSetAllocateInfo{
+        sType:              vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, descriptorPool: d.descriptors,
+        descriptorSetCount: 1, pSetLayouts: ?d.set_layout
+    };
+    ret vk.vkAllocateDescriptorSets(d.device, ?sets, ?d.set) == vk.SUCCESS;
+}
+
+fun release(d: *Device) {
+    val w: *Workspace = ?d.workspace;
+    if (w.mapped != nil) { vk.vkUnmapMemory(d.device, w.memory); }
+    if (w.buffer != nil) { vk.vkDestroyBuffer(d.device, w.buffer, nil); }
+    if (w.memory != nil) { vk.vkFreeMemory(d.device, w.memory, nil); }
+    @w = Workspace{};
+}
+
+# release the device after its last dispatch
+# ---
+# d: initialized device
+pub fun dnit(d: *Device) {
+    if (d.device != nil) {
+        vk.vkDeviceWaitIdle(d.device);
+        vk.vkDestroyCommandPool(d.device, d.pool, nil);
+        vk.vkDestroyDescriptorPool(d.device, d.descriptors, nil);
+        release(d);
+        vk.vkDestroyPipeline(d.device, d.pipeline, nil);
+        vk.vkDestroyPipelineLayout(d.device, d.layout, nil);
+        vk.vkDestroyDescriptorSetLayout(d.device, d.set_layout, nil);
+        vk.vkDestroyDevice(d.device, nil);
+    }
+
+    if (d.instance != nil) { vk.vkDestroyInstance(d.instance, nil); }
+    @d = Device{};
+}
+
+# create an independent Vulkan 1.1 compute queue and pipeline
+# ---
+# d:      uninitialized destination
+# loader: platform vkGetInstanceProcAddr
+# index:  zero-based physical device index
+# ret:    one on success, zero with all partial allocations released on failure
+pub fun init(d: *Device, loader: vk.GetInstanceProcAddr, index: u32) u1 {
+    @d = Device{};
+    if (open_device(d, loader, index) && setup(d)) { ret 1; }
+
+    dnit(d);
+    ret 0;
+}
+
+fun workspace(d: *Device, bytes: usize) u1 {
+    val w: *Workspace = ?d.workspace;
+    if (bytes <= w.bytes) { ret 1; }
+    release(d);
+
+    var create: vk.BufferCreateInfo = vk.BufferCreateInfo{
+        sType: vk.STRUCTURE_TYPE_BUFFER_CREATE_INFO, size: bytes,
+        usage: vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, sharingMode: vk.SHARING_MODE_EXCLUSIVE
+    };
+    if (vk.vkCreateBuffer(d.device, ?create, nil, ?w.buffer) != vk.SUCCESS) { ret 0; }
+
+    var requirements: vk.MemoryRequirements;
+    var memory:       vk.PhysicalDeviceMemoryProperties;
+    vk.vkGetBufferMemoryRequirements(d.device, w.buffer, ?requirements);
+    vk.vkGetPhysicalDeviceMemoryProperties(d.physical, ?memory);
+
+    var i: u32 = 0;
+    for (i < memory.memoryTypeCount) {
+        if ((requirements.memoryTypeBits & (1u32 << i)) != 0 &&
+            (memory.memoryTypes[i].propertyFlags & HOST_MEMORY) == HOST_MEMORY) { brk; }
+        i = i + 1;
+    }
+    if (i == memory.memoryTypeCount) { ret 0; }
+
+    var alloc: vk.MemoryAllocateInfo = vk.MemoryAllocateInfo{
+        sType: vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, allocationSize: requirements.size, memoryTypeIndex: i
+    };
+    if (vk.vkAllocateMemory(d.device, ?alloc, nil, ?w.memory) != vk.SUCCESS)      { ret 0; }
+    if (vk.vkBindBufferMemory(d.device, w.buffer, w.memory, 0) != vk.SUCCESS)     { ret 0; }
+    if (vk.vkMapMemory(d.device, w.memory, 0, bytes, 0, ?w.mapped) != vk.SUCCESS) { ret 0; }
+
+    var info:  vk.DescriptorBufferInfo = vk.DescriptorBufferInfo{buffer: w.buffer, range: bytes};
+    var write: vk.WriteDescriptorSet   = vk.WriteDescriptorSet{
+        sType:          vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, dstSet: d.set, descriptorCount: 1,
+        descriptorType: vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: ?info
+    };
+    vk.vkUpdateDescriptorSets(d.device, 1, ?write, 0, nil);
+    w.bytes = bytes;
+    ret 1;
+}
+
+fun dispatch(d: *Device, shape: *Shape, x: u32, y: u32) u1 {
+    var begin: vk.CommandBufferBeginInfo = vk.CommandBufferBeginInfo{
+        sType: vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    if (vk.vkResetCommandPool(d.device, d.pool, 0) != vk.SUCCESS) { ret 0; }
+    if (vk.vkBeginCommandBuffer(d.cmd, ?begin) != vk.SUCCESS)     { ret 0; }
+
+    vk.vkCmdBindPipeline(d.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
+    vk.vkCmdBindDescriptorSets(d.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?d.set, 0, nil);
+    vk.vkCmdPushConstants(d.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(Shape), shape);
+    vk.vkCmdDispatch(d.cmd, x, y, 1);
+
+    # make shader writes visible to the mapped host range
+    var barrier: vk.MemoryBarrier = vk.MemoryBarrier{
+        sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER, srcAccessMask: vk.ACCESS_SHADER_WRITE_BIT,
+        dstAccessMask: vk.ACCESS_HOST_READ_BIT
+    };
+    vk.vkCmdPipelineBarrier(d.cmd, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_HOST_BIT,
+        0, 1, ?barrier, 0, nil, 0, nil);
+    if (vk.vkEndCommandBuffer(d.cmd) != vk.SUCCESS) { ret 0; }
+
+    var submit: vk.SubmitInfo = vk.SubmitInfo{
+        sType: vk.STRUCTURE_TYPE_SUBMIT_INFO, commandBufferCount: 1, pCommandBuffers: ?d.cmd
+    };
+    if (vk.vkQueueSubmit(d.queue, 1, ?submit, nil) != vk.SUCCESS) { ret 0; }
+    ret vk.vkQueueWaitIdle(d.queue) == vk.SUCCESS;
+}
+
+fun pack(out: *f32, x: *T.Tensor, start: usize) {
+    val rows: usize = x.dims[x.rank - 2];
+    val cols: usize = x.dims[x.rank - 1];
+    val data: *f32  = x.store.data;
+
+    var i: usize = 0;
+    for (i < rows) {
+        val base: usize = start + i * x.strides[x.rank - 2];
+        var j:    usize = 0;
+        for (j < cols) {
+            out[i * cols + j] = data[base + j * x.strides[x.rank - 1]];
+            j                 = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fun run(context: ptr, p: *T.Product) u1 {
+    val d: *Device = context;
+    if (!sel p.a.store.dtype.single || !sel p.b.store.dtype.single || !sel p.y.store.dtype.single) { ret 0; }
+
+    val x: usize = (p.cols + GROUP - 1) / GROUP;
+    val y: usize = (p.rows + GROUP - 1) / GROUP;
+    if (x > d.limits.maxComputeWorkGroupCount[0]::usize || y > d.limits.maxComputeWorkGroupCount[1]::usize) { ret 0; }
+
+    val right:  usize = p.rows * p.inner;
+    val result: usize = right + p.inner * p.cols;
+    val count:  usize = p.rows * p.cols;
+    if (result + count > d.limits.maxStorageBufferRange::usize / WORD) { ret 0; }
+    if (!workspace(d, (result + count) * WORD))                        { ret 0; }
+
+    val data: *f32 = d.workspace.mapped;
+    pack(data, p.a, p.left);
+    pack(?data[right], p.b, p.right);
+
+    var shape: Shape = Shape{rows: p.rows::u32, cols: p.cols::u32, inner: p.inner::u32};
+    if (!dispatch(d, ?shape, x::u32, y::u32)) { ret 0; }
+
+    val output: *f32  = p.y.store.data;
+    var i:      usize = 0;
+    for (i < count) {
+        output[p.out + i] = data[result + i];
+        i                 = i + 1;
+    }
+
+    ret 1;
+}
+
+# select synchronous GPU products on a single-precision tape
+# ---
+# d:   initialized device that outlives all calls
+# ret: kernel for the tape, reporting a backend error for unsupported products
+pub fun kernel(d: *Device) T.Kernel {
+    ret T.Kernel{context: d, run: run};
+}
