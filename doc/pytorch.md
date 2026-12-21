@@ -41,7 +41,7 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `model.eval()` with `torch.no_grad()` | a tape from `T.init(?t, 0)` |
 | `.to(device)` | `T.place(?t, ?device)` and `nn.place(?model, ?device, dtype)` |
 | `DataLoader`, `transforms` | `loader`, `data`, `transform` |
-| `safetensors.torch.save_file`, `load_file` | `safetensors.save`, `safetensors.load` |
+| `safetensors.torch.save_file`, `load_file` | `safetensors.save`, `safetensors.load` / `load_checked`, `safetensors.load_sharded` / `load_sharded_checked` |
 | `torch.autograd.functional.hvp` | `autograd.hessian_vector` |
 | `torch.utils.checkpoint` | `autograd.checkpoint` |
 | `GPT2Tokenizer` and other byte-level BPE tokenizers | `tokenizer.load`, `tokenizer.encode`, `tokenizer.decode` |
@@ -57,6 +57,6 @@ Three things work differently on purpose.
 2. A steady training loop allocates nothing after its first step, because a reset tape hands its buffers to the next pass.
 3. Parameters are registered by name on a model, and a layer is a record of those parameters with a function that applies it. Writing a new layer needs no base class.
 
-To load a PyTorch model, register the same layers under the names of its `state_dict` and call `safetensors.load`. Linear, convolution, embedding, normalization and GRU parameters load as saved. Three things differ: an LSTM keeps one bias where PyTorch adds `bias_ih` and `bias_hh`, recurrent names carry no `_l0` suffix, and `nn.multihead` keeps separate query, key and value projections where PyTorch packs them into `in_proj_weight`. [The fixture script](../fixture/torch/make.py) shows a whole export.
+To load a PyTorch model, register the same layers under the names of its `state_dict` and call `safetensors.load`. For multi-shard checkpoints, call `safetensors.load_sharded` with `model.safetensors.index.json`; see [Saving weights](models.md#saving-weights) for limits, confinement, and failure behavior. Linear, convolution, embedding, normalization and GRU parameters load as saved. Three things differ: an LSTM keeps one bias where PyTorch adds `bias_ih` and `bias_hh`, recurrent names carry no `_l0` suffix, and `nn.multihead` keeps separate query, key and value projections where PyTorch packs them into `in_proj_weight`. [The fixture script](../fixture/torch/make.py) shows a whole export.
 
 Storage comes in five precisions: `double` (the default), `single`, `half`, `bfloat` and `int32`. Set `t.dtype = backend.DType.single{}` after initializing a tape to allocate new results in single precision. Call `nn.place(?model, ?device, dtype)` before registering layers to choose where and how parameters live. `ops.cast` converts between precisions and is differentiable between real ones.
