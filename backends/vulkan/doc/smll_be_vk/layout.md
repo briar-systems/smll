@@ -39,9 +39,18 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one workgroup per square output tile of a product |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
-| `A_INTEGER` | `u32` | `1` | first input holds int32 |
-| `B_INTEGER` | `u32` | `2` | second input holds int32 |
-| `Y_INTEGER` | `u32` | `4` | output holds int32 |
+| `SINGLE` | `u32` | `0` | binary32 storage |
+| `INT32` | `u32` | `1` | two's complement 32-bit storage |
+| `HALF` | `u32` | `2` | binary16 storage, two elements per word with the first in the low half |
+| `BFLOAT` | `u32` | `3` | upper half of a binary32, packed like half |
+| `A` | `u32` | `0` | first input binding |
+| `B` | `u32` | `1` | second input binding |
+| `Y` | `u32` | `2` | output binding |
+| `TYPE_WIDTH` | `u32` | `4` | bits per binding in types, at binding times width |
+| `TYPE_MASK` | `u32` | `0x7` | storage code within a binding's bits |
+| `ALIASED` | `u32` | `0x8` | an input shares the output buffer, so its 16-bit words are read atomically |
+| `REAL` | `u32` | `0` | binary32 arithmetic, converting on load and store |
+| `INTEGER` | `u32` | `1` | exact two's complement arithmetic over int32 operands |
 
 ## Types
 
@@ -51,7 +60,8 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 pub rec Shape {
     op:     u32;
     mode:   u32;
-    flags:  u32;
+    types:  u32;
+    number: u32;
     inner:  u32;
     d0:     u32;
     d1:     u32;
@@ -59,8 +69,8 @@ pub rec Shape {
     d3:     u32;
     chunk:  u32;
     chunks: u32;
-    alpha:  f32;
-    beta:   f32;
+    alpha:  u32;
+    beta:   u32;
     a:      u32;
     a0:     u32;
     a1:     u32;
@@ -88,7 +98,8 @@ push constants in physical elements, mirroring the backend command
 | :--- | :--- | :--- |
 | `op` | `u32` | operation code |
 | `mode` | `u32` | invocation layout |
-| `flags` | `u32` | integer operand bits |
+| `types` | `u32` | storage code of each operand at its shift |
+| `number` | `u32` | arithmetic, real or integer |
 | `inner` | `u32` | contraction, reduction or plan length |
 | `d0` | `u32` | outermost extent |
 | `d1` | `u32` | second extent |
@@ -96,8 +107,8 @@ push constants in physical elements, mirroring the backend command
 | `d3` | `u32` | innermost extent, product columns |
 | `chunk` | `u32` | inner elements per workgroup in grouped mode |
 | `chunks` | `u32` | workgroups per output in grouped mode |
-| `alpha` | `f32` | result scale or fill value |
-| `beta` | `f32` | previous output scale |
+| `alpha` | `u32` | bits of the result scale or fill value, binary32 for real and two's complement for integer arithmetic |
+| `beta` | `u32` | bits of the previous output scale, encoded like alpha |
 | `a` | `u32` | first input offset |
 | `a0` | `u32` | first input stride along d0 |
 | `a1` | `u32` | first input stride along d1 |
