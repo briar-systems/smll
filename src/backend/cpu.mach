@@ -1,15 +1,15 @@
 # reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
-# and vector lanes for contiguous binary32 and binary64 rows
+# and typed rows for binary32 and binary64 elementwise work and reductions, in vector lanes where a row is contiguous
 #
 # HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 # splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
 # host callbacks of unary and binary commands may then run on several threads at once
 
-use S: math.scalar;
 use B: smll.backend;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
 use smll.backend.cpu.pool;
+use smll.backend.cpu.rule;
 use A: std.allocator;
 use std.allocator.page;
 use F: std.math.float;
@@ -105,40 +105,11 @@ fun put(c: *B.Command, p: usize, value: f64) {
 }
 
 fun pointwise(c: *B.Command, a: usize, b: usize) f64 {
-    val op: B.Operation = c.op;
-    if (sel op.fill) { ret 1.0; }
+    if (sel c.op.fill) { ret rule.value(c, 0.0, 0.0); }
 
     val x: f64 = read(?c.a, a);
-    if (sel op.copy)  { ret x; }
-    if (sel op.unary) { ret c.unary(x); }
-    if (sel op.relu) {
-        if (x > 0.0) { ret x; }
-        ret 0.0;
-    }
-    if (sel op.step) {
-        if (x > 0.0) { ret 1.0; }
-        ret 0.0;
-    }
-    if (sel op.sigmoid) { ret logistic(x); }
-    if (sel op.tanh)    { ret 2.0 * logistic(2.0 * x) - 1.0; }
-    if (sel op.exp)     { ret S.exp_f64(x); }
-    if (sel op.log)     { ret S.ln_f64(x); }
-    if (sel op.sqrt)    { ret F.sqrt_f64(x); }
-
-    val y: f64 = read(?c.b, b);
-    if (sel op.add)    { ret x + y; }
-    if (sel op.sub)    { ret x - y; }
-    if (sel op.mul)    { ret x * y; }
-    if (sel op.div)    { ret x / y; }
-    if (sel op.binary) { ret c.binary(x, y); }
-    ret 0.0;
-}
-
-fun logistic(x: f64) f64 {
-    if (x >= 0.0) { ret 1.0 / (1.0 + S.exp_f64(-x)); }
-
-    val v: f64 = S.exp_f64(x);
-    ret v / (1.0 + v);
+    if (!rule.paired(c.op)) { ret rule.value(c, x, 0.0); }
+    ret rule.value(c, x, read(?c.b, b));
 }
 
 fun inner(c: *B.Command, a: usize, b: usize) f64 {
@@ -985,6 +956,194 @@ test lanes_match_reference {
                     c.b.strides = [B.RANK]usize{0, 0, cols, 1};
                     if (!exact(?c, ?alloc, dtype, rows * cols)) { ret 7; }
                 }
+                blend = blend + 1;
+            }
+            i = i + 1;
+        }
+        d = d + 1;
+    }
+}
+
+#[testing]
+fun squared_up(x: f64) f64 {
+    ret x * x + 1.0;
+}
+
+#[testing]
+fun crossed(x: f64, y: f64) f64 {
+    ret x * y - 0.5;
+}
+
+# a stride no buffer reaches
+#[testing]
+val FAR:         usize = 0x10000000000;
+#[testing]
+val ROW_OPS:     usize = 15;
+#[testing]
+val ROW_BLENDS:  usize = 6;
+#[testing]
+val ROW_LAYOUTS: usize = 6;
+
+# one layout of rows by cols outputs over buffers of twice that many elements
+#[testing]
+fun laid(c: *B.Command, layout: usize, rows: usize, cols: usize) {
+    c.dims      = [B.RANK]usize{1, 1, rows, cols};
+    c.a.strides = [B.RANK]usize{0, 0, cols, 1};
+    c.b.strides = [B.RANK]usize{0, 0, 0, 1};
+    c.y.strides = [B.RANK]usize{0, 0, cols, 1};
+
+    # every other input, as a pooling window reads
+    if (layout == 1) { c.a.strides = [B.RANK]usize{0, 0, 2 * cols, 2}; }
+
+    # every other output, as a window's gradient writes
+    if (layout == 2) { c.y.strides = [B.RANK]usize{0, 0, 2 * cols, 2}; }
+
+    # a transposed input against a column broadcast
+    if (layout == 3) {
+        c.dims      = [B.RANK]usize{1, 1, cols, rows};
+        c.a.strides = [B.RANK]usize{0, 0, 1, cols};
+        c.b.strides = [B.RANK]usize{0, 0, 1, 0};
+        c.y.strides = [B.RANK]usize{0, 0, rows, 1};
+    }
+
+    # rows of one output
+    if (layout == 4) {
+        c.dims      = [B.RANK]usize{1, rows, cols, 1};
+        c.a.strides = [B.RANK]usize{0, cols, 1, 0};
+        c.b.strides = [B.RANK]usize{0, 0, 1, 0};
+        c.y.strides = [B.RANK]usize{0, cols, 1, 0};
+    }
+
+    # a scalar on the left
+    if (layout == 5) {
+        c.a.strides = [B.RANK]usize{0, 0, 0, 0};
+        c.b.strides = [B.RANK]usize{0, 0, cols, 1};
+    }
+}
+
+# every elementwise operation over every layout and blend, against the scalar reference bit for bit
+test typed_rows_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    # odd extents leave tails after every lane width
+    val rows: usize                = 5;
+    val cols: usize                = 37;
+    val n:    usize                = 2 * rows * cols;
+    var ops:  [ROW_OPS]B.Operation = [ROW_OPS]B.Operation{B.Operation.fill{}, B.Operation.copy{}, B.Operation.relu{},
+        B.Operation.step{}, B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.sqrt{},
+        B.Operation.sigmoid{}, B.Operation.tanh{}, B.Operation.exp{}, B.Operation.log{}, B.Operation.unary{}, B.Operation.binary{}};
+
+    # overwrite, exact and inexact scales, accumulation, negation and a full blend
+    var alphas: [ROW_BLENDS]f64 = [ROW_BLENDS]f64{1.0, 0.5, 0.3, 1.0, -1.0, -1.5};
+    var betas:  [ROW_BLENDS]f64 = [ROW_BLENDS]f64{0.0, 0.0, 0.0, 1.0, 0.0, 0.7};
+    var dtypes: [2]B.DType      = [2]B.DType{B.DType.single{}, B.DType.double{}};
+
+    var d: usize = 0;
+    for (d < 2) {
+        val dtype: B.DType  = dtypes[d];
+        var x:     B.Buffer = filled(?alloc, dtype, n, 10);
+        var w:     B.Buffer = filled(?alloc, dtype, n, 11);
+        fin {
+            release(nil, ?x);
+            release(nil, ?w);
+        }
+        B.store(dtype, x.mapped, 3, NAN);
+        B.store(dtype, x.mapped, cols + 5, NAN);
+        B.store(dtype, x.mapped, 7, 0.0);
+        B.store(dtype, x.mapped, 9, -0.0);
+        B.store(dtype, w.mapped, 2, 0.0);
+
+        var i: usize = 0;
+        for (i < ROW_OPS) {
+            var blend: usize = 0;
+            for (blend < ROW_BLENDS) {
+                var layout: usize = 0;
+                for (layout < ROW_LAYOUTS) {
+                    var c: B.Command = B.command(ops[i]);
+                    c.a      = B.View{buffer: ?x};
+                    c.b      = B.View{buffer: ?w};
+                    c.alpha  = alphas[blend];
+                    c.beta   = betas[blend];
+                    c.unary  = squared_up;
+                    c.binary = crossed;
+                    laid(?c, layout, rows, cols);
+
+                    # an operand the operation does not read is absent, whatever its view says
+                    if (!rule.paired(ops[i]))         { c.b = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
+                    if (sel ops[i].fill)              { c.a = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
+                    if (!exact(?c, ?alloc, dtype, n)) { ret (10 + 10 * d + layout)::i32; }
+                    layout = layout + 1;
+                }
+                blend = blend + 1;
+            }
+            i = i + 1;
+        }
+        d = d + 1;
+    }
+}
+
+# sums and maxima whose inputs or outputs are strided, down to one output over a whole buffer
+test strided_reductions_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val rows:   usize          = 7;
+    val cols:   usize          = 37;
+    val n:      usize          = rows * cols;
+    var ops:    [2]B.Operation = [2]B.Operation{B.Operation.sum{}, B.Operation.maximum{}};
+    var alphas: [4]f64         = [4]f64{1.0, 0.3, 1.0, -1.5};
+    var betas:  [4]f64         = [4]f64{0.0, 0.0, 1.0, 0.7};
+    var dtypes: [2]B.DType     = [2]B.DType{B.DType.single{}, B.DType.double{}};
+
+    var d: usize = 0;
+    for (d < 2) {
+        val dtype: B.DType  = dtypes[d];
+        var x:     B.Buffer = filled(?alloc, dtype, n, 10);
+        fin { release(nil, ?x); }
+        B.store(dtype, x.mapped, 3, NAN);
+        B.store(dtype, x.mapped, 4 * cols + 5, NAN);
+
+        var i: usize = 0;
+        for (i < 2) {
+            var blend: usize = 0;
+            for (blend < 4) {
+                var c: B.Command = B.command(ops[i]);
+                c.alpha = alphas[blend];
+                c.beta  = betas[blend];
+
+                # along contiguous rows, several outputs side by side and a tail
+                c.dims  = [B.RANK]usize{1, 1, 1, rows};
+                c.inner = cols;
+                c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
+                c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
+                if (!exact(?c, ?alloc, dtype, n)) { ret (2 + d)::i32; }
+
+                # the same into every fifth output
+                c.y = B.View{strides: [B.RANK]usize{0, 0, 0, 5}};
+                if (!exact(?c, ?alloc, dtype, n)) { ret (4 + d)::i32; }
+
+                # down columns into every third output
+                c.dims  = [B.RANK]usize{1, 1, 1, cols};
+                c.inner = rows;
+                c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
+                c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 3}};
+                if (!exact(?c, ?alloc, dtype, n)) { ret (6 + d)::i32; }
+
+                # down columns, one output per row of the output space
+                c.dims = [B.RANK]usize{1, 1, cols, 1};
+                c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 1, 0}, step: cols};
+                c.y    = B.View{strides: [B.RANK]usize{0, 0, 2, 0}};
+                if (!exact(?c, ?alloc, dtype, n)) { ret (8 + d)::i32; }
+
+                # one output over the whole buffer
+                c.dims  = [B.RANK]usize{1, 1, 1, 1};
+                c.inner = n;
+                c.a     = B.View{buffer: ?x, step: 1};
+                c.y     = B.View{offset: 11};
+                if (!exact(?c, ?alloc, dtype, n)) { ret (10 + d)::i32; }
                 blend = blend + 1;
             }
             i = i + 1;

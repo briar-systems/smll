@@ -1,12 +1,14 @@
-# contiguous rows of binary32 and binary64 elements, several outputs at a time
+# rows of binary32 and binary64 elements at any strides, several outputs at a time where a row is contiguous
 #
-# each lane performs the operations of the scalar reference path in its order and precision, widening binary32
-# operands and rounding once on store, so results are bitwise identical to that path. binary32 rows that need
-# no blending stay in binary32 lanes where that is exact: a single rounding of one sum, difference, product
-# or quotient of binary32 operands equals the reference's binary64 result rounded once, and comparisons
-# and selections round nothing
+# every output is computed by the operations of the scalar reference path in its order and precision, widening
+# binary32 operands and rounding once on store, so results are bitwise identical to that path. binary32 rows
+# stay in binary32 where that is exact: a single rounding of one sum, difference, product, quotient or square
+# root of binary32 operands equals the reference's binary64 result rounded once, and comparisons and selections
+# round nothing. sums and maxima keep each output's contraction order, so only neighbouring outputs share a step
 
 use B: smll.backend;
+use smll.backend.cpu.rule;
+use F: std.math.float;
 use std.types.size.usize;
 
 # outputs computed together in binary64 lanes
@@ -16,6 +18,22 @@ val LANES: usize = 4;
 val SINGLE_LANES: usize = 8;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+# how a row stores the value of its operation
+# ---
+# blend: alpha times the value plus beta times the previous output, in binary64
+# store: the value itself, in binary32
+# scale: the value times a scale binary32 holds exactly, in binary32
+# add:   the value plus the previous output, in binary32
+tag Keep: u8 {
+    blend;
+    store;
+    scale;
+    add;
+}
+
+#[intrinsic("mirl", "ir", "fsqrt")]
+fun root_single(x: f32x8) f32x8;
 
 fun real(dtype: B.DType) u1 {
     ret sel dtype.single || sel dtype.double;
@@ -27,34 +45,49 @@ fun same(a: B.DType, b: B.DType) u1 {
     ret 0;
 }
 
-fun unary(op: B.Operation) u1 {
+# whether the value of an operation is an operand or a constant, which no arithmetic has rounded
+fun selects(op: B.Operation) u1 {
     ret sel op.copy || sel op.relu || sel op.step;
 }
 
-fun binary(op: B.Operation) u1 {
-    ret sel op.add || sel op.sub || sel op.mul || sel op.div;
+# whether one binary32 operation gives the reference's binary64 value rounded once to binary32
+fun rounds_once(op: B.Operation) u1 {
+    ret sel op.fill || selects(op) || sel op.add || sel op.sub || sel op.mul || sel op.div || sel op.sqrt;
 }
 
-# a unit or broadcast stride along the output rows
-fun streams(stride: usize) u1 {
-    ret stride <= 1;
+# whether an operation has a lane form
+fun packs(op: B.Operation) u1 {
+    ret sel op.fill || selects(op) || sel op.add || sel op.sub || sel op.mul || sel op.div;
 }
 
-# whether every row of a command is a contiguous run in one real precision this module evaluates
+# the cheapest exact way to store the values of an elementwise command
+fun keeping(c: *B.Command) Keep {
+    val op: B.Operation = c.op;
+    if (!sel c.y.buffer.dtype.single || !rounds_once(op)) { ret Keep.blend{}; }
+
+    if (c.beta == 0.0) {
+        if (c.alpha == 1.0 || sel op.fill)               { ret Keep.store{}; }
+        if (selects(op) && c.alpha::f32::f64 == c.alpha) { ret Keep.scale{}; }
+    }
+    if (selects(op) && c.alpha == 1.0 && c.beta == 1.0) { ret Keep.add{}; }
+    ret Keep.blend{};
+}
+
+# whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output
+# share one real precision
 # ---
 # c:   validated command
-# ret: one for fills, copies, rectifiers, arithmetic, sums and maxima over contiguous binary32 or binary64 rows
+# ret: one when evaluate accepts the command
 pub fun covers(c: *B.Command) u1 {
     val op:    B.Operation = c.op;
     val dtype: B.DType     = c.y.buffer.dtype;
-    if (!real(dtype) || c.y.strides[3] != 1) { ret 0; }
-    if (sel op.fill)                         { ret 1; }
-    if (!same(c.a.buffer.dtype, dtype))      { ret 0; }
+    if (!real(dtype))                   { ret 0; }
+    if (sel op.fill)                    { ret 1; }
+    if (!same(c.a.buffer.dtype, dtype)) { ret 0; }
 
-    if (unary(op))                    { ret streams(c.a.strides[3]); }
-    if (binary(op))                   { ret streams(c.a.strides[3]) && same(c.b.buffer.dtype, dtype) && streams(c.b.strides[3]); }
-    if (sel op.sum || sel op.maximum) { ret c.a.strides[3] == 1 || c.a.step == 1; }
-    ret 0;
+    if (sel op.sum || sel op.maximum) { ret 1; }
+    if (!rule.elementwise(op))        { ret 0; }
+    ret !rule.paired(op) || same(c.b.buffer.dtype, dtype);
 }
 
 # binary32 widening and narrowing scalarize until the compiler maps them to vector conversions
@@ -100,21 +133,8 @@ fun apply(op: B.Operation, x: f64x4, y: f64x4) f64x4 {
     ret x / y;
 }
 
-fun apply_scalar(op: B.Operation, x: f64, y: f64) f64 {
-    if (sel op.fill) { ret 1.0; }
-    if (sel op.copy) { ret x; }
-    if (sel op.relu || sel op.step) {
-        if (!(x > 0.0))  { ret 0.0; }
-        if (sel op.relu) { ret x; }
-        ret 1.0;
-    }
-    if (sel op.add) { ret x + y; }
-    if (sel op.sub) { ret x - y; }
-    if (sel op.mul) { ret x * y; }
-    ret x / y;
-}
-
 # alpha times the result, plus beta times the previous output when beta is nonzero
+#[inline("always")]
 fun blend_scalar[T](c: *B.Command, y: *T, i: usize, value: f64) {
     var out: f64 = c.alpha * value;
     if (c.beta != 0.0) { out = out + c.beta * y[i]::f64; }
@@ -128,31 +148,23 @@ fun blend[T](c: *B.Command, y: *T, i: usize, value: f64x4) {
     keep[T](y, i, out);
 }
 
-# one row of n > 0 elements of an elementwise command, where a stride of zero repeats an operand's first element
-fun pointwise[T](c: *B.Command, a: *T, step_a: usize, b: *T, step_b: usize, y: *T, n: usize) {
+# the leading whole lanes of a contiguous row in binary64, where a stride of zero repeats an operand's first element
+# ---
+# ret: outputs written
+#[inline("always")]
+fun packed[T](c: *B.Command, a: *T, b: *T, y: *T, n: usize) usize {
     val op: B.Operation = c.op;
-    var x:  f64x4;
-    var z:  f64x4;
-    var x0: f64;
-    var z0: f64;
-    if (a != nil) { x0 = a[0]::f64; }
-    if (b != nil) { z0 = b[0]::f64; }
-    x = splat(x0);
-    z = splat(z0);
+    var x:  f64x4       = splat(a[0]::f64);
+    var z:  f64x4       = splat(b[0]::f64);
 
     var i: usize = 0;
     for (i + LANES <= n) {
-        if (step_a == 1) { x = load[T](a, i); }
-        if (step_b == 1) { z = load[T](b, i); }
+        if (c.a.strides[3] == 1) { x = load[T](a, i); }
+        if (c.b.strides[3] == 1) { z = load[T](b, i); }
         blend[T](c, y, i, apply(op, x, z));
         i = i + LANES;
     }
-    for (i < n) {
-        if (step_a == 1) { x0 = a[i]::f64; }
-        if (step_b == 1) { z0 = b[i]::f64; }
-        blend_scalar[T](c, y, i, apply_scalar(op, x0, z0));
-        i = i + 1;
-    }
+    ret i;
 }
 
 #[inline("always")]
@@ -175,41 +187,166 @@ fun apply_single(op: B.Operation, alpha: f32, x: f32x8, y: f32x8) f32x8 {
     if (sel op.add)  { ret x + y; }
     if (sel op.sub)  { ret x - y; }
     if (sel op.mul)  { ret x * y; }
-    ret x / y;
+    if (sel op.div)  { ret x / y; }
+    ret root_single(x);
 }
 
-# a binary32 row with unit scale that overwrites its output, where rounding once in binary32 is exact
-fun native(c: *B.Command) u1 {
-    ret sel c.y.buffer.dtype.single && c.beta == 0.0 && (c.alpha == 1.0 || sel c.op.fill);
+# the binary32 value of an operation that rounds once, where fill stores its scale
+#[inline("always")]
+fun value_single(op: B.Operation, alpha: f32, x: f32, y: f32) f32 {
+    if (sel op.fill) { ret alpha; }
+    if (sel op.copy) { ret x; }
+    if (sel op.relu || sel op.step) {
+        if (!(x > 0.0))  { ret 0.0; }
+        if (sel op.relu) { ret x; }
+        ret 1.0;
+    }
+    if (sel op.add) { ret x + y; }
+    if (sel op.sub) { ret x - y; }
+    if (sel op.mul) { ret x * y; }
+    if (sel op.div) { ret x / y; }
+    ret F.sqrt_f32(x);
 }
 
-fun pointwise_single(c: *B.Command, a: *f32, step_a: usize, b: *f32, step_b: usize, y: *f32, n: usize) {
+# the leading whole lanes of a contiguous binary32 row stored without a binary64 blend
+# ---
+# ret: outputs written
+#[inline("always")]
+fun packed_single(c: *B.Command, k: Keep, a: *f32, b: *f32, y: *f32, n: usize) usize {
     val op:    B.Operation = c.op;
     val alpha: f32         = c.alpha::f32;
-    var x0:    f32;
-    var z0:    f32;
-    if (a != nil) { x0 = a[0]; }
-    if (b != nil) { z0 = b[0]; }
-    var x: f32x8 = splat_single(x0);
-    var z: f32x8 = splat_single(z0);
+    var x:     f32x8       = splat_single(a[0]);
+    var z:     f32x8       = splat_single(b[0]);
 
     var i: usize = 0;
     for (i + SINGLE_LANES <= n) {
-        if (step_a == 1) { x = a[i, SINGLE_LANES]::f32x8; }
-        if (step_b == 1) { z = b[i, SINGLE_LANES]::f32x8; }
-        y[i, SINGLE_LANES] = apply_single(op, alpha, x, z)::[SINGLE_LANES]f32;
+        if (c.a.strides[3] == 1) { x = a[i, SINGLE_LANES]::f32x8; }
+        if (c.b.strides[3] == 1) { z = b[i, SINGLE_LANES]::f32x8; }
+
+        var v: f32x8 = apply_single(op, alpha, x, z);
+        if (sel k.scale) { v = splat_single(alpha) * v; }
+        or (sel k.add)   { v = v + y[i, SINGLE_LANES]::f32x8; }
+        y[i, SINGLE_LANES] = v::[SINGLE_LANES]f32;
         i                  = i + SINGLE_LANES;
     }
-    if (i < n) { pointwise[f32](c, rest(a, i * step_a), step_a, rest(b, i * step_b), step_b, ?y[i], n - i); }
+    ret i;
 }
 
-# an operand advanced by i elements, staying nil when the command has no such operand
-fun rest(p: *f32, i: usize) *f32 {
-    if (p == nil) { ret nil; }
-    ret ?p[i];
+# outputs from to n of a binary32 row at any strides, stored without a binary64 blend
+#[inline("always")]
+fun strided_single(c: *B.Command, k: Keep, a: *f32, b: *f32, y: *f32, from: usize, n: usize) {
+    val op:    B.Operation = c.op;
+    val alpha: f32         = c.alpha::f32;
+    val sa:    usize       = c.a.strides[3];
+    val sb:    usize       = c.b.strides[3];
+    val sy:    usize       = c.y.strides[3];
+
+    # the copies that move windows and accumulate gradients
+    var i: usize = from;
+    if (sel op.copy && sel k.store) {
+        for (i < n) {
+            y[i * sy] = a[i * sa];
+            i         = i + 1;
+        }
+        ret;
+    }
+    if (sel op.copy && sel k.add) {
+        for (i < n) {
+            y[i * sy] = a[i * sa] + y[i * sy];
+            i         = i + 1;
+        }
+        ret;
+    }
+
+    for (i < n) {
+        val v: f32 = value_single(op, alpha, a[i * sa], b[i * sb]);
+        if (sel k.store) { y[i * sy] = v; }
+        or (sel k.scale) { y[i * sy] = alpha * v; }
+        or               { y[i * sy] = v + y[i * sy]; }
+        i = i + 1;
+    }
 }
 
-fun maxima_single(c: *B.Command, a: *f32, y: *f32, n: usize) {
+# outputs from to n of a row at any strides, each blended in binary64
+#[inline("always")]
+fun strided[T](c: *B.Command, a: *T, b: *T, y: *T, from: usize, n: usize) {
+    val sa: usize = c.a.strides[3];
+    val sb: usize = c.b.strides[3];
+    val sy: usize = c.y.strides[3];
+
+    var i: usize = from;
+    for (i < n) {
+        blend_scalar[T](c, y, i * sy, rule.value(c, a[i * sa]::f64, b[i * sb]::f64));
+        i = i + 1;
+    }
+}
+
+# rows of a plane whose operands are contiguous or repeated, in binary32 lanes and a tail
+fun lanes_single(c: *B.Command, k: Keep, a: *f32, b: *f32, y: *f32) {
+    val n: usize = c.dims[3];
+    var r: usize = 0;
+    for (r < c.dims[2]) {
+        val p: *f32 = ?a[r * c.a.strides[2]];
+        val q: *f32 = ?b[r * c.b.strides[2]];
+        val o: *f32 = ?y[r * c.y.strides[2]];
+        strided_single(c, k, p, q, o, packed_single(c, k, p, q, o, n), n);
+        r = r + 1;
+    }
+}
+
+# rows of a plane at any strides, one binary32 output at a time
+fun each_single(c: *B.Command, k: Keep, a: *f32, b: *f32, y: *f32) {
+    var r: usize = 0;
+    for (r < c.dims[2]) {
+        strided_single(c, k, ?a[r * c.a.strides[2]], ?b[r * c.b.strides[2]], ?y[r * c.y.strides[2]], 0, c.dims[3]);
+        r = r + 1;
+    }
+}
+
+# rows of a plane whose operands are contiguous or repeated, in binary64 lanes and a tail
+fun lanes_wide[T](c: *B.Command, a: *T, b: *T, y: *T) {
+    val n: usize = c.dims[3];
+    var r: usize = 0;
+    for (r < c.dims[2]) {
+        val p: *T = ?a[r * c.a.strides[2]];
+        val q: *T = ?b[r * c.b.strides[2]];
+        val o: *T = ?y[r * c.y.strides[2]];
+        strided[T](c, p, q, o, packed[T](c, p, q, o, n), n);
+        r = r + 1;
+    }
+}
+
+# rows of a plane at any strides, one output at a time by the scalar rule
+fun each_wide[T](c: *B.Command, a: *T, b: *T, y: *T) {
+    var r: usize = 0;
+    for (r < c.dims[2]) {
+        strided[T](c, ?a[r * c.a.strides[2]], ?b[r * c.b.strides[2]], ?y[r * c.y.strides[2]], 0, c.dims[3]);
+        r = r + 1;
+    }
+}
+
+# the last two axes of an elementwise command. an absent operand arrives as one zero at strides of zero
+fun pointwise[T](c: *B.Command, k: Keep, a: *T, b: *T, y: *T) {
+    val runs: u1 = c.y.strides[3] == 1 && c.a.strides[3] <= 1 && c.b.strides[3] <= 1;
+    if (sel k.blend) {
+        if (runs && packs(c.op)) { lanes_wide[T](c, a, b, y); }
+        or                       { each_wide[T](c, a, b, y); }
+        ret;
+    }
+
+    if (runs) { lanes_single(c, k, a::ptr, b::ptr, y::ptr); }
+    or        { each_single(c, k, a::ptr, b::ptr, y::ptr); }
+}
+
+fun initial(op: B.Operation) f64 {
+    if (sel op.maximum) { ret NEG_INFINITY; }
+    ret 0.0;
+}
+
+# the leading whole lanes of binary32 maxima over neighbouring inputs, stored as they are
+# ---
+# ret: outputs written
+fun maxima_single(c: *B.Command, a: *f32, y: *f32, n: usize) usize {
     val step: usize = c.a.step;
 
     var i: usize = 0;
@@ -224,16 +361,13 @@ fun maxima_single(c: *B.Command, a: *f32, y: *f32, n: usize) {
         y[i, SINGLE_LANES] = value::[SINGLE_LANES]f32;
         i                  = i + SINGLE_LANES;
     }
-    across[f32](c, ?a[i], ?y[i], n - i);
+    ret i;
 }
 
-fun initial(op: B.Operation) f64 {
-    if (sel op.maximum) { ret NEG_INFINITY; }
-    ret 0.0;
-}
-
-# reductions of neighbouring outputs over neighbouring inputs, one output per lane, each in contraction order
-fun across[T](c: *B.Command, a: *T, y: *T, n: usize) {
+# the leading whole lanes of reductions of neighbouring outputs over neighbouring inputs, each in contraction order
+# ---
+# ret: outputs written
+fun across[T](c: *B.Command, a: *T, y: *T, n: usize) usize {
     val op:   B.Operation = c.op;
     val step: usize       = c.a.step;
 
@@ -250,62 +384,113 @@ fun across[T](c: *B.Command, a: *T, y: *T, n: usize) {
         blend[T](c, y, i, value);
         i = i + LANES;
     }
-    for (i < n) {
-        blend_scalar[T](c, y, i, along_one[T](c, ?a[i], step));
-        i = i + 1;
-    }
+    ret i;
 }
 
-fun along_one[T](c: *B.Command, a: *T, step: usize) f64 {
+#[inline("always")]
+fun fold(op: B.Operation, value: f64, x: f64) f64 {
+    if (sel op.sum)          { ret value + x; }
+    if (x > value || x != x) { ret x; }
+    ret value;
+}
+
+# four reductions at any strides side by side, each in contraction order, so their chains do not wait on each other
+fun abreast[T](c: *B.Command, a: *T, y: *T) {
+    val op:   B.Operation = c.op;
+    val sa:   usize       = c.a.strides[3];
+    val sy:   usize       = c.y.strides[3];
+    val step: usize       = c.a.step;
+    var v0:   f64         = initial(op);
+    var v1:   f64         = v0;
+    var v2:   f64         = v0;
+    var v3:   f64         = v0;
+
+    var k: usize = 0;
+    for (k < c.inner) {
+        val at: usize = k * step;
+        v0 = fold(op, v0, a[at]::f64);
+        v1 = fold(op, v1, a[at + sa]::f64);
+        v2 = fold(op, v2, a[at + 2 * sa]::f64);
+        v3 = fold(op, v3, a[at + 3 * sa]::f64);
+        k  = k + 1;
+    }
+    blend_scalar[T](c, y, 0, v0);
+    blend_scalar[T](c, y, sy, v1);
+    blend_scalar[T](c, y, 2 * sy, v2);
+    blend_scalar[T](c, y, 3 * sy, v3);
+}
+
+fun alone[T](c: *B.Command, a: *T) f64 {
     val op:    B.Operation = c.op;
+    val step:  usize       = c.a.step;
     var value: f64         = initial(op);
     var k:     usize       = 0;
     for (k < c.inner) {
-        val x: f64 = a[k * step]::f64;
-        if (sel op.sum)          { value = value + x; }
-        or (x > value || x != x) { value = x; }
-        k = k + 1;
+        value = fold(op, value, a[k * step]::f64);
+        k     = k + 1;
     }
     ret value;
 }
 
-# reductions over contiguous inputs, one output at a time
-fun along[T](c: *B.Command, a: *T, y: *T, n: usize) {
-    var i: usize = 0;
-    for (i < n) {
-        blend_scalar[T](c, y, i, along_one[T](c, ?a[i * c.a.strides[3]], 1));
-        i = i + 1;
+# the last two axes of sums or maxima
+fun reduce[T](c: *B.Command, k: Keep, a: *T, y: *T) {
+    val n:  usize = c.dims[3];
+    val sa: usize = c.a.strides[3];
+    val sy: usize = c.y.strides[3];
+
+    var r: usize = 0;
+    for (r < c.dims[2]) {
+        val p: *T = ?a[r * c.a.strides[2]];
+        val o: *T = ?y[r * c.y.strides[2]];
+
+        var i: usize = 0;
+        if (sa == 1 && sy == 1) {
+            if (sel c.op.maximum && sel k.store) { i = maxima_single(c, p::ptr, o::ptr, n); }
+            or                                   { i = across[T](c, p, o, n); }
+        }
+        for (i + LANES <= n) {
+            abreast[T](c, ?p[i * sa], ?o[i * sy]);
+            i = i + LANES;
+        }
+        for (i < n) {
+            blend_scalar[T](c, o, i * sy, alone[T](c, ?p[i * sa]));
+            i = i + 1;
+        }
+        r = r + 1;
     }
 }
 
-fun first[T](v: *B.View, index: usize) *T {
-    if (v.buffer == nil) { ret nil; }
+# the first element of an operand's plane, or the stand-in for an operand the command does not have
+fun first[T](v: *B.View, index: usize, absent: *T) *T {
+    if (v.buffer == nil) { ret absent; }
     val data: *T = v.buffer.mapped;
     ret ?data[index];
 }
 
-fun rows[T](c: *B.Command) {
-    val op: B.Operation = c.op;
+# whether maxima of a binary32 command are stored as they are, which rounds nothing
+fun plain(c: *B.Command) u1 {
+    ret sel c.y.buffer.dtype.single && c.alpha == 1.0 && c.beta == 0.0;
+}
+
+fun planes[T](c: *B.Command) {
+    val reducing: u1   = sel c.op.sum || sel c.op.maximum;
+    var k:        Keep = keeping(c);
+    if (reducing) {
+        k = Keep.blend{};
+        if (plain(c)) { k = Keep.store{}; }
+    }
+    var zero: T;
 
     var i0: usize = 0;
     for (i0 < c.dims[0]) {
         var i1: usize = 0;
         for (i1 < c.dims[1]) {
-            var i2: usize = 0;
-            for (i2 < c.dims[2]) {
-                val a: *T = first[T](?c.a, c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2]);
-                val b: *T = first[T](?c.b, c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2]);
-                val y: *T = first[T](?c.y, c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2]);
+            val a: *T = first[T](?c.a, c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1], ?zero);
+            val b: *T = first[T](?c.b, c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1], ?zero);
+            val y: *T = first[T](?c.y, c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1], ?zero);
 
-                if (sel op.sum || sel op.maximum) {
-                    if (c.a.strides[3] != 1)         { along[T](c, a, y, c.dims[3]); }
-                    or (sel op.maximum && native(c)) { maxima_single(c, a::ptr, y::ptr, c.dims[3]); }
-                    or                               { across[T](c, a, y, c.dims[3]); }
-                }
-                or (native(c)) { pointwise_single(c, a::ptr, c.a.strides[3], b::ptr, c.b.strides[3], y::ptr, c.dims[3]); }
-                or             { pointwise[T](c, a, c.a.strides[3], b, c.b.strides[3], y, c.dims[3]); }
-                i2 = i2 + 1;
-            }
+            if (reducing) { reduce[T](c, k, a, y); }
+            or            { pointwise[T](c, k, a, b, y); }
             i1 = i1 + 1;
         }
         i0 = i0 + 1;
@@ -316,6 +501,11 @@ fun rows[T](c: *B.Command) {
 # ---
 # c: validated command for which covers holds
 pub fun evaluate(c: *B.Command) {
-    if (sel c.y.buffer.dtype.single) { rows[f32](c); }
-    or                               { rows[f64](c); }
+    # an absent operand is read as one zero, whatever strides the command left on it
+    var local: B.Command = @c;
+    if (local.a.buffer == nil) { local.a.strides = [B.RANK]usize{0, 0, 0, 0}; }
+    if (local.b.buffer == nil) { local.b.strides = [B.RANK]usize{0, 0, 0, 0}; }
+
+    if (sel local.y.buffer.dtype.single) { planes[f32](?local); }
+    or                                   { planes[f64](?local); }
 }
