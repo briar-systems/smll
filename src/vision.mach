@@ -1,4 +1,4 @@
-# valid spatial windows on images shaped [batch, channels, height, width]. outputs are strided views
+# zero padding, convolution and pooling on images shaped [batch, channels, height, width]. window outputs are strided views
 
 use B: smll.backend;
 use K: smll.kernel;
@@ -10,8 +10,17 @@ use std.types.size.usize;
 
 #[testing]
 use smll.autograd;
+#[testing]
+use F: std.math.float;
 
 val IMAGE_RANK: usize = 4;
+
+#[testing]
+val CHECK_TOLERANCE: f64   = 0.000001;
+#[testing]
+val WEIGHT_PERIOD:   usize = 11;
+#[testing]
+val WEIGHT_STEP:     f64   = 0.25;
 
 # unpadded rectangular window with positive extents and steps
 # ---
@@ -24,6 +33,30 @@ pub rec Window {
     width:    usize;
     stride_y: usize;
     stride_x: usize;
+}
+
+# zero border around every image, in pixels
+# ---
+# top:    rows added above
+# bottom: rows added below
+# left:   columns added before the first
+# right:  columns added after the last
+pub rec Padding {
+    top:    usize;
+    bottom: usize;
+    left:   usize;
+    right:  usize;
+}
+
+# how a filter moves over an image
+# ---
+# stride_y: positive vertical step in pixels
+# stride_x: positive horizontal step in pixels
+# padding:  zero border the filter reads around the image
+pub rec Placement {
+    stride_y: usize;
+    stride_x: usize;
+    padding:  Padding;
 }
 
 rec Geometry {
@@ -113,29 +146,94 @@ fun channels_first(t: *Tape, y: *Tensor, g: *Geometry, batch: usize, channels: u
     ret T.transpose(t, T.transpose(t, image, 2, 3), 1, 2);
 }
 
-# apply cross-correlation without padding or bias
+# the view of a padded image batch inside its border
+fun interior(t: *Tape, y: *Tensor, p: *Padding) *Tensor {
+    var dims: [4]usize = [4]usize{y.dims[0], y.dims[1], y.dims[2] - p.top - p.bottom, y.dims[3] - p.left - p.right};
+    ret T.strided(t, y, ?dims[0], y.strides, IMAGE_RANK, p.top * y.strides[2] + p.left * y.strides[3]);
+}
+
+fun pad_pull(n: *T.Node) {
+    ops.accumulate(n.left, interior(n.output.tape, T.gradient(n.output), n.context));
+}
+
+# surround every image with zeros
 # ---
-# t:        tape owning the result and any saved gradients
-# x:        input image batch
-# kernel:   filters shaped [output channels, input channels, height, width]
-# stride_y: positive vertical step
-# stride_x: positive horizontal step
-# ret:      image batch with one channel per filter or nil on failure
-pub fun conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, stride_y: usize, stride_x: usize) *Tensor {
+# t:   tape owning the result and any saved gradients
+# x:   input image batch
+# p:   border widths
+# ret: dense image batch grown by the border, x itself when every width is zero, or nil on failure
+pub fun pad2d(t: *Tape, x: *Tensor, p: Padding) *Tensor {
+    if (!T.valid(t, x))                                             { ret nil; }
+    if (x.rank != IMAGE_RANK)                                       { ret T.fail(t, T.Error.shape{}); }
+    if (p.top == 0 && p.bottom == 0 && p.left == 0 && p.right == 0) { ret x; }
+
+    var dims: [4]usize = [4]usize{x.dims[0], x.dims[1], x.dims[2] + p.top + p.bottom, x.dims[3] + p.left + p.right};
+    val y:    *Tensor  = T.zeros(t, ?dims[0], IMAGE_RANK, T.tracked(x));
+    val ctx:  *Padding = T.reserve[Padding](t, 1);
+    if (y == nil || ctx == nil) { ret nil; }
+    @ctx = p;
+
+    val inside: *Tensor = interior(t, y, ctx);
+    if (inside == nil)                                                        { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, inside, x, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, nil, ctx, pad_pull);
+}
+
+# x itself when it is the dense layout of its storage, otherwise a dense copy
+fun compact(t: *Tape, x: *Tensor) *Tensor {
+    if (!T.valid(t, x) || T.dense(x)) { ret x; }
+    ret ops.copy(t, x);
+}
+
+# merge the channel and spatial axes into one feature axis, in channel, row, column order
+# ---
+# t:   tape owning the result and any saved gradients
+# x:   input of rank one or more whose first axis is the batch
+# ret: matrix shaped [batch, features], a view of dense inputs and a copy of other views, or nil on failure
+pub fun flatten(t: *Tape, x: *Tensor) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+    if (x.rank == 0)    { ret T.fail(t, T.Error.shape{}); }
+
+    var dims: [2]usize = [2]usize{x.dims[0], x.count / x.dims[0]};
+    ret T.reshape(t, compact(t, x), ?dims[0], 2);
+}
+
+# apply cross-correlation over zero-padded images, without bias
+# ---
+# t:      tape owning the result and any saved gradients
+# x:      input image batch
+# kernel: filters shaped [output channels, input channels, height, width]
+# p:      strides and zero padding
+# ret:    image batch with one channel per filter or nil on failure
+pub fun conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, p: Placement) *Tensor {
     if (!T.valid(t, kernel) || !T.valid(t, x)) { ret nil; }
     if (kernel.rank != IMAGE_RANK || x.rank != IMAGE_RANK || kernel.dims[1] != x.dims[1]) {
         ret T.fail(t, T.Error.shape{});
     }
 
-    val w: Window    = Window{height: kernel.dims[2], width: kernel.dims[3], stride_y: stride_y, stride_x: stride_x};
-    val g: *Geometry = geometry(t, x, w);
+    val w:      Window    = Window{height: kernel.dims[2], width: kernel.dims[3], stride_y: p.stride_y, stride_x: p.stride_x};
+    val padded: *Tensor   = pad2d(t, x, p.padding);
+    val g:      *Geometry = geometry(t, padded, w);
     if (g == nil) { ret nil; }
 
     # each patch is a row and each filter becomes a column
     var shape:   [2]usize = [2]usize{kernel.dims[0], kernel.count / kernel.dims[0]};
-    val weights: *Tensor  = T.reshape(t, ops.copy(t, kernel), ?shape[0], 2);
-    val y:       *Tensor  = ops.matmul(t, unfold(t, x, g), T.transpose(t, weights, 0, 1));
+    val weights: *Tensor  = T.reshape(t, compact(t, kernel), ?shape[0], 2);
+    val y:       *Tensor  = ops.matmul(t, unfold(t, padded, g), T.transpose(t, weights, 0, 1));
     ret channels_first(t, y, g, x.dims[0], kernel.dims[0]);
+}
+
+# reduce every complete window of every channel along its flattened pixels
+fun pool(t: *Tape, x: *Tensor, w: Window, reduce: fun(*Tape, *Tensor, usize) *Tensor) *Tensor {
+    val g: *Geometry = geometry(t, x, w);
+    if (g == nil) { ret nil; }
+
+    val patches: *Tensor = unfold(t, x, g);
+    if (patches == nil) { ret nil; }
+
+    var dims: [2]usize = [2]usize{patches.dims[0] * x.dims[1], w.height * w.width};
+    val flat: *Tensor  = T.reshape(t, patches, ?dims[0], 2);
+    ret channels_first(t, reduce(t, flat, 1), g, x.dims[0], x.dims[1]);
 }
 
 # average complete windows independently for each channel
@@ -145,15 +243,17 @@ pub fun conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, stride_y: usize, stride_x:
 # w:   window dimensions and strides
 # ret: pooled image batch or nil on failure
 pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
-    val g: *Geometry = geometry(t, x, w);
-    if (g == nil) { ret nil; }
+    ret pool(t, x, w, ops.mean_axis);
+}
 
-    val patches: *Tensor = unfold(t, x, g);
-    if (patches == nil) { ret nil; }
-
-    var dims: [2]usize = [2]usize{patches.dims[0] * x.dims[1], w.height * w.width};
-    val flat: *Tensor  = T.reshape(t, patches, ?dims[0], 2);
-    ret channels_first(t, ops.mean_axis(t, flat, 1), g, x.dims[0], x.dims[1]);
+# take the maximum of complete windows independently for each channel, splitting the gradient evenly among tied pixels
+# ---
+# t:   tape owning the result and any saved gradients
+# x:   input image batch
+# w:   window dimensions and strides
+# ret: pooled image batch or nil on failure
+pub fun max_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
+    ret pool(t, x, w, ops.max_axis);
 }
 
 test overlap_gradients {
@@ -168,7 +268,7 @@ test overlap_gradients {
     val k:      *Tensor  = T.from(?t, ?filter[0], IMAGE_RANK, ?values[0], 4, 1);
     if (k == nil) { ret 2; }
     T.write(x, 4, 8.0);
-    val y: *Tensor = conv2d(?t, x, k, 1, 1);
+    val y: *Tensor = conv2d(?t, x, k, Placement{stride_y: 1, stride_x: 1});
     val z: *Tensor = avg_pool2d(?t, y, Window{height: 2, width: 2, stride_y: 1, stride_x: 1});
     if (!autograd.backward(?t, z) || T.get(z, 0) != 8.0) { ret 3; }
 
@@ -176,4 +276,214 @@ test overlap_gradients {
     val gk: *Tensor = T.gradient(k);
     if (gx == nil || gk == nil)                                             { ret 4; }
     if (T.get(gx, 4) != 1.0 || T.get(gx, 0) != 0.25 || T.get(gk, 2) != 2.0) { ret 5; }
+}
+
+#[testing]
+rec Case {
+    x:         *Tensor;
+    kernel:    *Tensor;
+    placement: Placement;
+    window:    Window;
+}
+
+# a weighted sum, so every gradient element differs
+#[testing]
+fun weigh(t: *Tape, y: *Tensor) *Tensor {
+    if (y == nil) { ret nil; }
+
+    val w: *Tensor = T.zeros(t, y.dims, y.rank, 0);
+    if (w == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < w.count) {
+        T.write(w, i, 1.0 + (i % WEIGHT_PERIOD)::f64 * WEIGHT_STEP);
+        i = i + 1;
+    }
+    ret ops.sum(t, ops.mul(t, y, w));
+}
+
+#[testing]
+fun padded_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+
+    # the transposed input makes the interior copy and its gradient cross a view
+    ret weigh(t, pad2d(t, T.transpose(t, T.bind(t, c.x), 2, 3), c.placement.padding));
+}
+
+test pad_reference {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 1, 2, 2};
+    var values: [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    val x:      *Tensor  = T.from(?t, ?shape[0], IMAGE_RANK, ?values[0], 4, 1);
+    val y:      *Tensor  = pad2d(?t, x, Padding{top: 1, left: 2, right: 1});
+    if (y == nil || y.dims[2] != 3 || y.dims[3] != 5) { ret 2; }
+
+    # one zero row above and two zero columns before, one after
+    var want: [15]f64 = [15]f64{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 3.0, 4.0, 0.0};
+    var i:    usize   = 0;
+    for (i < 15) {
+        if (T.get(y, i) != want[i]) { ret 3; }
+        i = i + 1;
+    }
+
+    # each input pixel takes the weight of the padded position it was copied to
+    if (!autograd.backward(?t, weigh(?t, y))) { ret 4; }
+    val g: *Tensor = T.gradient(x);
+    if (g == nil)                                                                         { ret 5; }
+    if (T.get(g, 0) != 1.0 + 7.0 * WEIGHT_STEP || T.get(g, 1) != 1.0 + 8.0 * WEIGHT_STEP) { ret 6; }
+    if (T.get(g, 2) != 1.0 + WEIGHT_STEP || T.get(g, 3) != 1.0 + 2.0 * WEIGHT_STEP)       { ret 7; }
+
+    # nothing to add returns the input, and other ranks are refused
+    if (pad2d(?t, x, Padding{}) != x)                                                              { ret 8; }
+    if (pad2d(?t, T.reshape(?t, x, ?shape[2], 2), Padding{top: 1}) != nil || !sel t.failure.shape) { ret 9; }
+}
+
+test pad_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 2, 3, 2};
+    var c:    Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 0.4),
+        placement: Placement{padding: Padding{top: 2, bottom: 1, left: 1, right: 3}}};
+    if (c.x == nil)                                                         { ret 2; }
+    if (autograd.gradcheck(padded_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+test pad_curvature {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 1, 2, 2};
+    var values: [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    val x:      *Tensor  = T.from(?t, ?shape[0], IMAGE_RANK, ?values[0], 4, 1);
+    val v:      *Tensor  = T.from(?t, ?shape[0], IMAGE_RANK, ?values[0], 4, 0);
+    val y:      *Tensor  = pad2d(?t, x, Padding{top: 1, left: 2, right: 1});
+
+    # the Hessian of the weighted squares is diagonal with twice each interior weight
+    val hv: *Tensor = autograd.hessian_vector(?t, weigh(?t, ops.mul(?t, y, y)), x, v);
+    if (hv == nil)                                                                                          { ret 2; }
+    if (T.get(hv, 0) != 2.0 * (1.0 + 7.0 * WEIGHT_STEP) || T.get(hv, 3) != 8.0 * (1.0 + 2.0 * WEIGHT_STEP)) { ret 3; }
+}
+
+#[testing]
+fun pooled_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+    ret weigh(t, max_pool2d(t, T.bind(t, c.x), c.window));
+}
+
+test max_pool_reference {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 1, 3, 4};
+    var values: [12]f64  = [12]f64{1.0, 5.0, 2.0, 2.0, 5.0, 3.0, 2.0, 0.0, 4.0, 0.0, 7.0, 1.0};
+    val x:      *Tensor  = T.from(?t, ?shape[0], IMAGE_RANK, ?values[0], 12, 1);
+    val y:      *Tensor  = max_pool2d(?t, x, Window{height: 2, width: 2, stride_y: 1, stride_x: 2});
+    if (y == nil || y.dims[2] != 2 || y.dims[3] != 2)                                         { ret 2; }
+    if (T.get(y, 0) != 5.0 || T.get(y, 1) != 2.0 || T.get(y, 2) != 5.0 || T.get(y, 3) != 7.0) { ret 3; }
+    if (!autograd.backward(?t, ops.sum(?t, y)))                                               { ret 4; }
+
+    # the first window ties two fives and the second three twos, and the lower five also wins the third window
+    val g: *Tensor = T.gradient(x);
+    if (g == nil)                                                                              { ret 5; }
+    if (T.get(g, 1) != 0.5 || T.get(g, 4) != 1.5 || T.get(g, 10) != 1.0 || T.get(g, 0) != 0.0) { ret 6; }
+    if (F.abs_f64(T.get(g, 2) + T.get(g, 3) + T.get(g, 6) - 1.0) > CHECK_TOLERANCE)            { ret 7; }
+    if (T.get(g, 2) != T.get(g, 3) || T.get(g, 2) != T.get(g, 6) || T.get(g, 7) != 0.0)        { ret 8; }
+}
+
+test max_pool_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 2, 4, 5};
+    var c:    Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 1.9), window: Window{height: 2, width: 3, stride_y: 2, stride_x: 1}};
+    if (c.x == nil)                                                         { ret 2; }
+    if (autograd.gradcheck(pooled_loss, ?c, ?c.x, 1, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+#[testing]
+fun filtered_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Case = context;
+    ret weigh(t, flatten(t, conv2d(t, T.bind(t, c.x), T.bind(t, c.kernel), c.placement)));
+}
+
+test padded_strided_convolution {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{1, 1, 3, 3};
+    var filter: [4]usize = [4]usize{1, 1, 2, 2};
+    var pixels: [9]f64   = [9]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0};
+    var taps:   [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    val x:      *Tensor  = T.from(?t, ?shape[0], IMAGE_RANK, ?pixels[0], 9, 1);
+    val k:      *Tensor  = T.from(?t, ?filter[0], IMAGE_RANK, ?taps[0], 4, 1);
+
+    # a border of one makes the image five square, read at rows 0 and 2 and columns 0 and 3
+    val p: Placement = Placement{stride_y: 2, stride_x: 3, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}};
+    val y: *Tensor   = conv2d(?t, x, k, p);
+    if (y == nil || y.dims[1] != 1 || y.dims[2] != 2 || y.dims[3] != 2)                         { ret 2; }
+    if (T.get(y, 0) != 4.0 || T.get(y, 1) != 9.0 || T.get(y, 2) != 36.0 || T.get(y, 3) != 33.0) { ret 3; }
+    if (!autograd.backward(?t, ops.sum(?t, y)))                                                 { ret 4; }
+
+    # each tap sums the pixels it met, and each pixel the taps that met it
+    val gk: *Tensor = T.gradient(k);
+    val gx: *Tensor = T.gradient(x);
+    if (gk == nil || gx == nil)                                                                    { ret 5; }
+    if (T.get(gk, 0) != 6.0 || T.get(gk, 1) != 4.0 || T.get(gk, 2) != 12.0 || T.get(gk, 3) != 8.0) { ret 6; }
+    if (T.get(gx, 0) != 4.0 || T.get(gx, 2) != 3.0 || T.get(gx, 3) != 2.0 || T.get(gx, 4) != 0.0)  { ret 7; }
+
+    # a filter larger than the padded image is refused
+    if (conv2d(?t, x, T.reshape(?t, k, ?shape[0], IMAGE_RANK), Placement{stride_y: 1, stride_x: 1}) != nil) { ret 8; }
+}
+
+test convolution_gradients {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+
+    var dims:   [4]usize = [4]usize{2, 2, 3, 4};
+    var filter: [4]usize = [4]usize{3, 2, 2, 3};
+    var c:      Case     = Case{x: autograd.leaf(?leaves, ?dims[0], IMAGE_RANK, 0.2), kernel: autograd.leaf(?leaves, ?filter[0], IMAGE_RANK, 2.6),
+        placement: Placement{stride_y: 2, stride_x: 1, padding: Padding{top: 1, bottom: 2, left: 2}}};
+    if (c.kernel == nil) { ret 2; }
+
+    var list: [2]*Tensor = [2]*Tensor{c.x, c.kernel};
+    if (autograd.gradcheck(filtered_loss, ?c, ?list[0], 2, CHECK_TOLERANCE) != 0) { ret 3; }
+}
+
+test flatten_order {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var shape:  [4]usize = [4]usize{2, 3, 1, 2};
+    var values: [12]f64;
+    var i:      usize    = 0;
+    for (i < 12) {
+        values[i] = i::f64;
+        i         = i + 1;
+    }
+    val x: *Tensor = T.from(?t, ?shape[0], IMAGE_RANK, ?values[0], 12, 0);
+
+    # a dense batch flattens in place, and a view is copied in its own logical order
+    val same:  *Tensor = flatten(?t, x);
+    val view:  *Tensor = T.transpose(?t, x, 1, 3);
+    val moved: *Tensor = flatten(?t, view);
+    if (same == nil || same.store != x.store || same.rank != 2 || same.dims[0] != 2 || same.dims[1] != 6) { ret 2; }
+    if (moved == nil || moved.store == x.store || moved.dims[1] != 6)                                     { ret 3; }
+
+    i = 0;
+    for (i < 12) {
+        if (T.get(same, i) != values[i] || T.get(moved, i) != T.get(view, i)) { ret 4; }
+        i = i + 1;
+    }
+    if (T.get(moved, 1) != 2.0 || T.get(moved, 7) != 8.0) { ret 5; }
 }
