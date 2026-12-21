@@ -21,6 +21,10 @@ A `transform.Transform` derives its output layout from its input and writes each
 
 ## Text
 
+Start with `tokenizer.init_bytes(?tok)` for one id per byte, or train a vocabulary with `tokenizer.train_bpe(?tok, text, length, target)`. The target includes the 256 base bytes. Each pass counts adjacent pairs within GPT-2 word boundaries and merges the most frequent repeated pair, breaking ties by token id. This trainer scans the corpus once per merge and suits small datasets.
+
+`tokenizer.save(?tok, vocab_path, merges_path)` writes GPT-2 vocabulary JSON and ranked merges. Both files are individually replaced atomically. Save them together with the model and reapply any special tokens or digit splitting after loading. Call `tokenizer.dnit(?tok)` when finished.
+
 `tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 and chat demos' references. `tokenizer.special` makes a token such as `<|im_end|>` encode whole wherever text spells it, and `tokenizer.isolate_digits` cuts every digit into a piece of its own, as SmolLM2's tokenizer does. A vocabulary need not hold every byte: a byte without a token is dropped, as Hugging Face drops it when no unknown token is set.
 
 `wordpiece.load` reads a BERT `vocab.txt`. `wordpiece.encode` cleans text of control characters, lowercases it and strips its accents, cuts it at whitespace, punctuation and ideographs and cuts each word into the longest pieces the vocabulary holds, and `wordpiece.sentence` frames the result with `[CLS]` and `[SEP]` and cuts it to a limit. `wordpiece.keep_case` is for a cased vocabulary. The character tables are read out of the Hugging Face `tokenizers` library itself by the generator, since its own are older than current Unicode, and the result gave the same ids as that library on every line of an 8,408-line multilingual test.

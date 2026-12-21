@@ -13,7 +13,7 @@ Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 | Functions | |
 | :--- | :--- |
 | [`parse`](#parse) | build a tokenizer from the text of vocab.json and merges.txt |
-| [`load`](#load) | build a tokenizer from a vocab.json and a merges.txt on disk |
+| [`load`](#load) | read vocab.json and merges.txt from regular files of at most 256 MiB each |
 | [`dnit`](#dnit) | release every table |
 | [`count`](#count) | number of tokens in the vocabulary |
 | [`find`](#find) | look a token up by its exact bytes |
@@ -21,6 +21,9 @@ Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 | [`isolate_digits`](#isolate_digits) | make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as Hugging Face's Digits pre-tokenizer with individual digits does |
 | [`encode`](#encode) | append the token ids of text |
 | [`decode`](#decode) | append the bytes that token ids spell |
+| [`init_bytes`](#init_bytes) | initialize a lossless vocabulary with one token per byte and no merges |
+| [`train_bpe`](#train_bpe) | train byte-pair merges on the same word boundaries used during encoding |
+| [`save`](#save) | write the byte alphabet and ranked merges in GPT-2 format |
 
 ---
 
@@ -89,7 +92,7 @@ build a tokenizer from the text of vocab.json and merges.txt
 pub fun load(tok: *Tokenizer, vocab: Path, merges: Path) u1
 ```
 
-build a tokenizer from a vocab.json and a merges.txt on disk
+read vocab.json and merges.txt from regular files of at most 256 MiB each
 
 | Parameter | |
 | :--- | :--- |
@@ -108,7 +111,7 @@ release every table
 
 | Parameter | |
 | :--- | :--- |
-| `tok` | tokenizer that parse or load built |
+| `tok` | initialized tokenizer |
 
 ### count
 
@@ -198,4 +201,52 @@ append the bytes that token ids spell. a split character leaves bytes that are n
 | `count` | number of ids |
 | `out` | caller-owned vector that receives the bytes |
 | **returns** | one on success, zero with out unchanged for an id outside the vocabulary or on allocation failure |
+
+### init_bytes
+
+```mach
+pub fun init_bytes(tok: *Tokenizer) u1
+```
+
+initialize a lossless vocabulary with one token per byte and no merges
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | uninitialized destination, released with dnit |
+| **returns** | one on success |
+
+### train_bpe
+
+```mach
+pub fun train_bpe(tok: *Tokenizer, text: *u8, length: usize, target: usize) u1
+```
+
+train byte-pair merges on the same word boundaries used during encoding
+
+scans the remaining symbols once per merge. stops when no pair repeats
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | uninitialized destination, released with dnit |
+| `text` | training bytes, borrowed only for this call |
+| `length` | byte count, including any embedded zero bytes |
+| `target` | maximum vocabulary size, at least 256 |
+| **returns** | one on success, zero with nothing held on failure |
+
+### save
+
+```mach
+pub fun save(tok: *Tokenizer, vocab: Path, merges: Path) u1
+```
+
+write the byte alphabet and ranked merges in GPT-2 format
+
+each file is replaced atomically. special tokens and digit splitting are runtime options
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | trained or loaded vocabulary |
+| `vocab` | vocabulary JSON destination |
+| `merges` | merge list destination |
+| **returns** | one when both files were saved |
 
