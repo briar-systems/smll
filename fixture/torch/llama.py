@@ -1,11 +1,13 @@
-# a tiny Llama-style model from Hugging Face with its weights and the logits PyTorch computes, for the test in
-# src/models/llama.mach
+# a tiny Llama-style model from Hugging Face with its weights and the logits PyTorch computes, then the same model
+# under low-rank adapters from PEFT on every projection, for the tests in src/models/llama.mach
 #
 # usage: python fixture/torch/llama.py
 import pathlib
 
 import torch
 from safetensors.torch import save_file
+from peft import LoraConfig, get_peft_model
+from peft.utils import get_peft_model_state_dict
 from transformers import LlamaConfig, LlamaForCausalLM
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -34,3 +36,18 @@ weights = {k: v.contiguous() for k, v in model.state_dict().items() if k != "lm_
 save_file(weights, str(HERE / "llama.safetensors"))
 save_file({"logits": logits.contiguous()}, str(HERE / "llama_expect.safetensors"))
 print(sorted((k, tuple(v.shape)) for k, v in weights.items())[:6], logits.abs().max().item(), logits.std().item())
+
+# adapters as PEFT saves them, with both matrices random so a wrong scale or a swapped pair shows
+RANK, ALPHA = 3, 7
+adapted = get_peft_model(model, LoraConfig(r=RANK, lora_alpha=ALPHA, lora_dropout=0.0, target_modules=[
+    "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])).eval()
+with torch.no_grad():
+    for name, p in adapted.named_parameters():
+        if "lora_" in name:
+            p.normal_(0.0, 0.3)
+    logits = adapted(ids).logits
+
+pairs = {k: v.contiguous() for k, v in get_peft_model_state_dict(adapted).items()}
+save_file(pairs, str(HERE / "llama_lora.safetensors"))
+save_file({"logits": logits.contiguous()}, str(HERE / "llama_lora_expect.safetensors"))
+print(sorted((k, tuple(v.shape)) for k, v in pairs.items())[:4], len(pairs), logits.abs().max().item())

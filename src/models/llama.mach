@@ -29,10 +29,16 @@ use std.allocator.page;
 use std.text.string.str_free;
 #[testing]
 use std.types.error.err;
+#[testing]
+use std.types.string.str_equals;
 
 val NAME_BYTES: usize = 96;
-val DECIMAL:    usize = 10;
-val DIGITS:     usize = 20;
+
+# where a checkpoint names its blocks, and where PEFT names the adapters of the same blocks
+val LAYERS:         *u8   = "model.layers.";
+val ADAPTED_LAYERS: *u8   = "base_model.model.model.layers.";
+val DECIMAL:        usize = 10;
+val DIGITS:         usize = 20;
 
 # a tiny model Hugging Face initialized and the logits PyTorch computed from it, written by fixture/torch/llama.py
 #[testing]
@@ -42,24 +48,38 @@ val TORCH_MODEL:  [_]u8;
 #[embed("../../fixture/torch/llama_expect.safetensors")]
 val TORCH_EXPECT: [_]u8;
 
+# adapters PEFT saved for every projection of that model, both matrices random, and the logits under them
 #[testing]
-val TORCH_BATCH:     usize = 2;
+#[embed("../../fixture/torch/llama_lora.safetensors")]
+val TORCH_LORA:        [_]u8;
 #[testing]
-val TORCH_LENGTH:    usize = 7;
+#[embed("../../fixture/torch/llama_lora_expect.safetensors")]
+val TORCH_LORA_EXPECT: [_]u8;
+
 #[testing]
-val TORCH_PROMPT:    usize = 3;
+val TORCH_LORA_RANK:  usize = 3;
 #[testing]
-val TORCH_STEP:      usize = 5;
+val TORCH_LORA_ALPHA: f64   = 7.0;
 #[testing]
-val TORCH_SHIFT:     usize = 3;
+val TORCH_LORA_COUNT: usize = 28;
 #[testing]
-val TORCH_TOLERANCE: f64   = 0.0001;
+val TORCH_BATCH:      usize = 2;
 #[testing]
-val CHECK_TOLERANCE: f64   = 0.000001;
+val TORCH_LENGTH:     usize = 7;
 #[testing]
-val SMALL_TOKENS:    usize = 8;
+val TORCH_PROMPT:     usize = 3;
 #[testing]
-val CONFIG_FILE:     *u8   =
+val TORCH_STEP:       usize = 5;
+#[testing]
+val TORCH_SHIFT:      usize = 3;
+#[testing]
+val TORCH_TOLERANCE:  f64   = 0.0001;
+#[testing]
+val CHECK_TOLERANCE:  f64   = 0.000001;
+#[testing]
+val SMALL_TOKENS:     usize = 8;
+#[testing]
+val CONFIG_FILE:      *u8   =
     \\{"architectures": ["LlamaForCausalLM"], "hidden_size": 24, "intermediate_size": 40, "num_attention_heads": 6,
     \\ "num_hidden_layers": 2, "num_key_value_heads": 2, "rms_norm_eps": 1e-05, "rope_theta": 5000, "vocab_size": 23}
 ;
@@ -85,6 +105,15 @@ pub rec Config {
     theta:      f64;
 }
 
+# one bias-free projection of a block
+# ---
+# weight:  matrix shaped [outputs, inputs]
+# adapter: low-rank correction trained on it, nil for none
+pub rec Projection {
+    weight:  *nn.Parameter;
+    adapter: *nn.Lora;
+}
+
 # one transformer block
 # ---
 # input_norm: normalization before attention
@@ -98,14 +127,33 @@ pub rec Config {
 # down:       projection back to the width, [width, hidden]
 pub rec Block {
     input_norm: *nn.RmsNorm;
-    q:          *nn.Parameter;
-    k:          *nn.Parameter;
-    v:          *nn.Parameter;
-    o:          *nn.Parameter;
+    q:          Projection;
+    k:          Projection;
+    v:          Projection;
+    o:          Projection;
     post_norm:  *nn.RmsNorm;
-    gate:       *nn.Parameter;
-    up:         *nn.Parameter;
-    down:       *nn.Parameter;
+    gate:       Projection;
+    up:         Projection;
+    down:       Projection;
+}
+
+# the projections of every block that adapters are trained on
+# ---
+# q:    queries
+# k:    keys
+# v:    values
+# o:    attention output
+# gate: perceptron gate
+# up:   perceptron values
+# down: perceptron output
+pub rec Targets {
+    q:    u1;
+    k:    u1;
+    v:    u1;
+    o:    u1;
+    gate: u1;
+    up:   u1;
+    down: u1;
 }
 
 # a model registered on an nn.Model, which owns it
@@ -231,8 +279,8 @@ fun append(out: *[NAME_BYTES]u8, text: *u8) {
     out[0][at + i] = 0;
 }
 
-# write model.layers.<layer>.<suffix> into out
-fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
+# write <head><layer>.<suffix> into out
+fun named(out: *[NAME_BYTES]u8, head: *u8, layer: usize, suffix: *u8) *u8 {
     var digits: [DIGITS + 1]u8;
     var at:     usize = DIGITS;
     var left:   usize = layer;
@@ -244,7 +292,7 @@ fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
     }
 
     out[0][0] = 0;
-    append(out, "model.layers.");
+    append(out, head);
     append(out, ?digits[at]);
     append(out, ".");
     append(out, suffix);
@@ -252,12 +300,12 @@ fun named(out: *[NAME_BYTES]u8, layer: usize, suffix: *u8) *u8 {
 }
 
 # register one bias-free projection of a block, shaped [outputs, inputs] and initialized as nn.linear is
-fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) *nn.Parameter {
+fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) Projection {
     var name: [NAME_BYTES]u8;
     var dims: [2]usize      = [2]usize{outputs, inputs};
-    val p:    *nn.Parameter = nn.parameter(m, named(?name, layer, suffix), ?dims[0], 2);
-    if (p == nil || !nn.uniform(m, p.value, 1.0 / F.sqrt_f64(inputs::f64))) { ret nil; }
-    ret p;
+    val p:    *nn.Parameter = nn.parameter(m, named(?name, LAYERS, layer, suffix), ?dims[0], 2);
+    if (p == nil || !nn.uniform(m, p.value, 1.0 / F.sqrt_f64(inputs::f64))) { ret Projection{}; }
+    ret Projection{weight: p};
 }
 
 # register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight,
@@ -288,17 +336,17 @@ pub fun build(m: *nn.Model, c: Config) *Llama {
     var i:    usize = 0;
     for (i < c.layers) {
         val b: *Block = ?l.blocks[i];
-        b.input_norm = nn.rmsnorm(m, named(?name, i, "input_layernorm"), c.width, c.epsilon);
+        b.input_norm = nn.rmsnorm(m, named(?name, LAYERS, i, "input_layernorm"), c.width, c.epsilon);
         b.q          = projection(m, i, "self_attn.q_proj.weight", c.width, c.width);
         b.k          = projection(m, i, "self_attn.k_proj.weight", c.width, narrow);
         b.v          = projection(m, i, "self_attn.v_proj.weight", c.width, narrow);
         b.o          = projection(m, i, "self_attn.o_proj.weight", c.width, c.width);
-        b.post_norm  = nn.rmsnorm(m, named(?name, i, "post_attention_layernorm"), c.width, c.epsilon);
+        b.post_norm  = nn.rmsnorm(m, named(?name, LAYERS, i, "post_attention_layernorm"), c.width, c.epsilon);
         b.gate       = projection(m, i, "mlp.gate_proj.weight", c.width, c.hidden);
         b.up         = projection(m, i, "mlp.up_proj.weight", c.width, c.hidden);
         b.down       = projection(m, i, "mlp.down_proj.weight", c.hidden, c.width);
-        if (b.input_norm == nil || b.q == nil || b.k == nil || b.v == nil || b.o == nil) { ret nil; }
-        if (b.post_norm == nil || b.gate == nil || b.up == nil || b.down == nil)         { ret nil; }
+        if (b.input_norm == nil || b.q.weight == nil || b.k.weight == nil || b.v.weight == nil || b.o.weight == nil) { ret nil; }
+        if (b.post_norm == nil || b.gate.weight == nil || b.up.weight == nil || b.down.weight == nil)                { ret nil; }
         i = i + 1;
     }
 
@@ -314,9 +362,73 @@ pub fun build(m: *nn.Model, c: Config) *Llama {
     ret l;
 }
 
-# x times the transposed weight
-fun project(t: *T.Tape, weight: *nn.Parameter, x: *T.Tensor) *T.Tensor {
-    ret ops.matmul(t, x, T.transpose(t, T.bind(t, weight.value), 0, 1));
+# the query and value projections, the pair adapters are most often trained on
+# ---
+# ret: targets naming q and v
+pub fun attention() Targets {
+    ret Targets{q: 1, v: 1};
+}
+
+# every projection of a block
+# ---
+# ret: targets naming all seven
+pub fun every() Targets {
+    ret Targets{q: 1, k: 1, v: 1, o: 1, gate: 1, up: 1, down: 1};
+}
+
+# register the adapter of one projection when it is wanted
+fun adapter(m: *nn.Model, p: *Projection, wanted: u1, layer: usize, suffix: *u8, rank: usize, alpha: f64) u1 {
+    if (!wanted) { ret 1; }
+    if (p.adapter != nil) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret 0;
+    }
+
+    var name: [NAME_BYTES]u8;
+    p.adapter = nn.lora(m, named(?name, ADAPTED_LAYERS, layer, suffix), p.weight.value.dims[1], p.weight.value.dims[0], rank, alpha);
+    ret p.adapter != nil;
+}
+
+# train low-rank adapters on a model in place of its weights. each chosen projection of every block gets an
+# nn.Lora, registered on m under the names PEFT gives a LoRA adapter of a Hugging Face Llama checkpoint:
+# base_model.model.model.layers.<n>.self_attn.q_proj.lora_A.weight and so on. a fresh adapter changes nothing
+#
+# m is usually a model of its own: freeze the base with nn.freeze_all, give m's parameters to the optimizer, and
+# safetensors.save(m) writes the adapters alone, as PEFT's adapter_model.safetensors holds them
+# ---
+# m:       initialized model on the device of the base, owning the adapters
+# l:       model to adapt
+# targets: projections to adapt, at least one and none adapted already
+# rank:    positive rank of every correction
+# alpha:   positive strength, each correction is scaled by alpha / rank
+# ret:     one on success, zero with the error on m's memory tape
+pub fun adapt(m: *nn.Model, l: *Llama, targets: Targets, rank: usize, alpha: f64) u1 {
+    val any: u1 = targets.q || targets.k || targets.v || targets.o || targets.gate || targets.up || targets.down;
+    if (l == nil || !any) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret 0;
+    }
+
+    var i: usize = 0;
+    for (i < l.config.layers) {
+        val b: *Block = ?l.blocks[i];
+        if (!adapter(m, ?b.q, targets.q, i, "self_attn.q_proj", rank, alpha))    { ret 0; }
+        if (!adapter(m, ?b.k, targets.k, i, "self_attn.k_proj", rank, alpha))    { ret 0; }
+        if (!adapter(m, ?b.v, targets.v, i, "self_attn.v_proj", rank, alpha))    { ret 0; }
+        if (!adapter(m, ?b.o, targets.o, i, "self_attn.o_proj", rank, alpha))    { ret 0; }
+        if (!adapter(m, ?b.gate, targets.gate, i, "mlp.gate_proj", rank, alpha)) { ret 0; }
+        if (!adapter(m, ?b.up, targets.up, i, "mlp.up_proj", rank, alpha))       { ret 0; }
+        if (!adapter(m, ?b.down, targets.down, i, "mlp.down_proj", rank, alpha)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# x through a projection: x times the transposed weight, then the adapter's correction
+fun project(t: *T.Tape, p: *Projection, x: *T.Tensor) *T.Tensor {
+    val y: *T.Tensor = ops.matmul(t, x, T.transpose(t, T.bind(t, p.weight.value), 0, 1));
+    if (y == nil || p.adapter == nil) { ret y; }
+    ret nn.adapt(t, p.adapter, x, y);
 }
 
 # cosines and sines of the rotary angles of count positions from first, each shaped [count, 1, depth] to turn
@@ -383,9 +495,9 @@ fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tenso
 
     var wide:   [4]usize  = [4]usize{batch, fresh, c.heads, depth};
     var narrow: [4]usize  = [4]usize{batch, fresh, c.shared, depth};
-    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, b.q, h), ?wide[0], 4), cosine, sine);
-    var keys:   *T.Tensor = rotate(t, T.reshape(t, project(t, b.k, h), ?narrow[0], 4), cosine, sine);
-    var values: *T.Tensor = T.reshape(t, project(t, b.v, h), ?narrow[0], 4);
+    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, ?b.q, h), ?wide[0], 4), cosine, sine);
+    var keys:   *T.Tensor = rotate(t, T.reshape(t, project(t, ?b.k, h), ?narrow[0], 4), cosine, sine);
+    var values: *T.Tensor = T.reshape(t, project(t, ?b.v, h), ?narrow[0], 4);
     var held:   usize     = fresh;
     if (p.session != nil) {
         keys   = extend(t, p.session, p.session.keys[p.index], keys, p.first);
@@ -408,7 +520,7 @@ fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tenso
 
     var merged: [3]usize  = [3]usize{batch, fresh, c.width};
     val rows:   *T.Tensor = ops.copy(t, T.transpose(t, T.transpose(t, mixed, 2, 3), 1, 2));
-    ret project(t, b.o, T.reshape(t, rows, ?merged[0], 3));
+    ret project(t, ?b.o, T.reshape(t, rows, ?merged[0], 3));
 }
 
 # one block applied to x, shaped [batch, fresh, width], in the form autograd.checkpoint runs
@@ -423,7 +535,7 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
 
     val y: *T.Tensor = ops.add(t, x, attend(t, p, nn.rescale(t, b.input_norm, x), cosine, sine));
     val h: *T.Tensor = nn.rescale(t, b.post_norm, y);
-    ret ops.add(t, y, project(t, b.down, ops.mul(t, ops.silu(t, project(t, b.gate, h)), project(t, b.up, h))));
+    ret ops.add(t, y, project(t, ?b.down, ops.mul(t, ops.silu(t, project(t, ?b.gate, h)), project(t, ?b.up, h))));
 }
 
 # every block applied to embeddings x, shaped [batch, fresh, width], whose first position is first
@@ -749,6 +861,143 @@ test frugal_gradients_agree {
     c.model.frugal = 1;
     val again: *T.Tensor = lesson_loss(?thrifty, ?c);
     if (plain == nil || again == nil || !(F.abs_f64(T.get(plain, 0) - T.get(again, 0)) <= CHECK_TOLERANCE)) { ret 8; }
+}
+
+# whether a batched pass gives the wanted logits
+#[testing]
+fun reproduces(t: *T.Tape, l: *Llama, ids: *usize, want: *T.Tensor) u1 {
+    T.reset(t);
+    val out: *T.Tensor = logits(t, l, T.indices(t, ids, TORCH_BATCH * TORCH_LENGTH), TORCH_BATCH);
+    if (out == nil || out.count != want.count) { ret 0; }
+
+    var i: usize = 0;
+    for (i < out.count) {
+        if (!(F.abs_f64(T.get(out, i) - T.get(want, i)) <= TORCH_TOLERANCE)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test peft_adapters_reproduce {
+    var m:     nn.Model;
+    var extra: nn.Model;
+    var e:     nn.Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.init(?extra, 2)) { ret 2; }
+    fin { nn.dnit(?extra); }
+    if (!nn.init(?e, 3)) { ret 3; }
+    fin { nn.dnit(?e); }
+
+    val c:     Config        = tiny();
+    val l:     *Llama        = build(?m, c);
+    var dims:  [3]usize      = [3]usize{TORCH_BATCH, TORCH_LENGTH, c.vocabulary};
+    val plain: *nn.Parameter = nn.buffer(?e, "logits", ?dims[0], 3);
+    if (l == nil || plain == nil)                                                                 { ret 4; }
+    if (!safetensors.decode(?m, Bytes{data: ?TORCH_MODEL[0], length: $length_of(TORCH_MODEL)}))   { ret 5; }
+    if (!safetensors.decode(?e, Bytes{data: ?TORCH_EXPECT[0], length: $length_of(TORCH_EXPECT)})) { ret 6; }
+
+    var ids: [TORCH_BATCH * TORCH_LENGTH]usize;
+    var i:   usize = 0;
+    for (i < TORCH_BATCH * TORCH_LENGTH) {
+        ids[i] = (TORCH_STEP * i + TORCH_SHIFT) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 7; }
+    fin { T.dnit(?t); }
+
+    # fresh adapters on every projection, two matrices each, leave the base model's logits alone
+    if (!adapt(?extra, l, every(), TORCH_LORA_RANK, TORCH_LORA_ALPHA) || extra.count != TORCH_LORA_COUNT) { ret 8; }
+    if (!reproduces(?t, l, ?ids[0], plain.value))                                                         { ret 9; }
+
+    # PEFT's file fills them by name, and the logits are the ones PEFT computes
+    if (!safetensors.decode(?extra, Bytes{data: ?TORCH_LORA[0], length: $length_of(TORCH_LORA)}))           { ret 10; }
+    if (!safetensors.decode(?e, Bytes{data: ?TORCH_LORA_EXPECT[0], length: $length_of(TORCH_LORA_EXPECT)})) { ret 11; }
+    if (!reproduces(?t, l, ?ids[0], plain.value))                                                           { ret 12; }
+
+    # a session runs the same adapters
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, TORCH_LENGTH)) { ret 13; }
+    fin { close(?s); }
+
+    var scores: [23]f64;
+    if (!feed(?s, ?ids[0], TORCH_PROMPT, ?scores[0]) || !feed(?s, ?ids[0], TORCH_LENGTH, ?scores[0])) { ret 14; }
+    if (!agrees(?scores[0], plain.value, (TORCH_LENGTH - 1) * c.vocabulary, c.vocabulary))            { ret 15; }
+
+    # a projection takes one adapter, and no targets is not a request
+    if (adapt(?extra, l, attention(), TORCH_LORA_RANK, TORCH_LORA_ALPHA) || !sel extra.memory.failure.configuration) { ret 16; }
+
+    var other: nn.Model;
+    if (!nn.init(?other, 4)) { ret 17; }
+    fin { nn.dnit(?other); }
+    if (adapt(?other, l, Targets{}, TORCH_LORA_RANK, TORCH_LORA_ALPHA) || other.count != 0) { ret 18; }
+}
+
+# adapters on a frozen base, checked against central differences and alone in receiving gradients
+#[testing]
+fun adapted(frugal: u1) i32 {
+    var m:     nn.Model;
+    var extra: nn.Model;
+    if (!nn.init(?m, 3)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.init(?extra, 4)) { ret 2; }
+    fin { nn.dnit(?extra); }
+
+    var c: Lesson;
+    c.model = build(?m, Config{vocabulary: 5, width: 8, layers: 2, heads: 2, shared: 1, hidden: 6, epsilon: 0.00001, theta: 100.0});
+    if (c.model == nil || !adapt(?extra, c.model, attention(), 2, 4.0) || extra.count != 8) { ret 3; }
+    c.model.frugal = frugal;
+    nn.freeze_all(?m);
+
+    # queries and values alone, under PEFT's names
+    val b: *Block = ?c.model.blocks[1];
+    if (b.q.adapter == nil || b.v.adapter == nil || b.k.adapter != nil || b.o.adapter != nil || b.down.adapter != nil) { ret 10; }
+    if (!str_equals(b.v.adapter.up.name, "base_model.model.model.layers.1.self_attn.v_proj.lora_B.weight"))            { ret 11; }
+
+    # a zero matrix would leave the other one without a gradient to check
+    var p: *nn.Parameter = extra.first;
+    for (p != nil) {
+        if (!nn.uniform(?extra, p.value, 0.5)) { ret 4; }
+        p = p.next;
+    }
+
+    var i: usize = 0;
+    for (i < SMALL_TOKENS) {
+        c.tokens[i]  = (3 * i + 1) % 5;
+        c.targets[i] = (2 * i + 3) % 5;
+        i            = i + 1;
+    }
+
+    var list:  [8]*T.Tensor;
+    val count: usize = leaves(?extra, ?list[0]);
+    if (autograd.gradcheck(lesson_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 5; }
+
+    var t: T.Tape;
+    if (!T.init(?t, 1)) { ret 6; }
+    fin { T.dnit(?t); }
+    if (!autograd.backward(?t, lesson_loss(?t, ?c))) { ret 7; }
+
+    p = m.first;
+    for (p != nil) {
+        if (T.gradient(p.value) != nil) { ret 8; }
+        p = p.next;
+    }
+    p = extra.first;
+    for (p != nil) {
+        if (T.gradient(p.value) == nil) { ret 9; }
+        p = p.next;
+    }
+    ret 0;
+}
+
+test adapters_train_on_a_frozen_model {
+    ret adapted(0);
+}
+
+test frugal_adapters_train_on_a_frozen_model {
+    ret adapted(1);
 }
 
 test refuses_bad_dimensions {
