@@ -1,11 +1,19 @@
-# load MNIST through the parallel loader, report label and pixel statistics and time a full epoch
+# train a two-layer classifier on MNIST with the parallel loader, on the host or a Vulkan device, and report test accuracy
 
+use posix_threads.backend;
+use smll.autograd;
+use B: smll.backend;
 use smll.data;
 use smll.idx;
 use smll.loader;
+use smll.nn;
+use smll.ops;
+use smll.optim;
+use smll.safetensors;
 use T: smll.tensor;
 use smll.transform;
-use A: std.allocator;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
 use std.allocator.page;
 use std.chrono.duration;
 use std.chrono.time;
@@ -17,6 +25,8 @@ use std.types.path;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str_equals;
+use vk.lib.vk;
 
 val DATA:         *u8   = "demo/mnist/data";
 val TRAIN_IMAGES: *u8   = "train-images-idx3-ubyte";
@@ -28,20 +38,49 @@ val WORKERS:      usize = 4;
 val DEPTH:        usize = 8;
 val SEED:         u64   = 1;
 val CLASSES:      usize = 10;
-val PIXEL_SCALE:  f64   = 255.0;
+val PIXELS:       usize = 784;
+val HIDDEN:       usize = 256;
+val EPOCHS:       u64   = 3;
+val RATE:         f64   = 0.001;
+val REPORT:       usize = 100;
+val TARGET:       f64   = 0.97;
 val FORMAT_BYTES: usize = 32;
+val WEIGHTS:      *u8   = "out/mnist.safetensors";
 
-# running totals over one pass of a split
+# dataset mean and deviation of raw pixel values
+val PIXEL_MEAN:      f64 = 33.3285;
+val PIXEL_DEVIATION: f64 = 78.5655;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+# classifier and everything one device needs to train it
 # ---
-# pixels:  sum of scaled pixel values
-# values:  number of pixels summed
-# labels:  examples per class
-# batches: batches seen
-rec Tally {
-    pixels:  f64;
-    values:  usize;
-    labels:  [CLASSES]usize;
-    batches: usize;
+# model:  parameters on the device
+# hidden: first layer
+# output: class scores
+# opt:    optimizer state
+# tape:   graph of one step
+# a:      allocator for loaders and host buffers
+# host:   logits and one-hot targets of one batch
+rec Run {
+    model:  nn.Model;
+    hidden: *nn.Linear;
+    output: *nn.Linear;
+    opt:    optim.Optimizer;
+    tape:   T.Tape;
+    a:      *A.Allocator;
+    host:   *f64;
 }
 
 fun open(x: *idx.Idx, a: *A.Allocator, dir: Path, images: *u8, labels: *u8) u1 {
@@ -61,86 +100,139 @@ fun open(x: *idx.Idx, a: *A.Allocator, dir: Path, images: *u8, labels: *u8) u1 {
     ret 1;
 }
 
-# one epoch through the loader, tallying values when a tally is given
-fun pass(l: *loader.Loader, t: *T.Tape, epoch: u64, host: *f64, labels: *f64, tally: *Tally) u1 {
+fun fail(what: *u8) u1 {
+    print.eprintlnf("mnist: {} failed", what);
+    ret 0;
+}
+
+fun start(l: *loader.Loader, r: *Run, x: *idx.Idx, stages: *transform.Transform, shuffle: u1) u1 {
+    val options: loader.Options = loader.Options{batch: BATCH, workers: WORKERS, depth: DEPTH, seed: SEED, shuffle: shuffle,
+        partial: 1, targets: loader.Targets.real{}};
+    val started: err[loader.Error] = loader.init(l, r.a, x.dataset, stages, 2, options);
+    ret sel started.ok;
+}
+
+fun logits(r: *Run, b: loader.Batch) *T.Tensor {
+    val t:     *T.Tape   = ?r.tape;
+    var shape: [2]usize  = [2]usize{b.count, PIXELS};
+    val x:     *T.Tensor = T.reshape(t, b.features, ?shape[0], 2);
+    ret nn.forward(t, r.output, ops.relu(t, nn.forward(t, r.hidden, x)));
+}
+
+# one shuffled pass over the training split
+fun train(r: *Run, l: *loader.Loader, epoch: u64) u1 {
+    val t: *T.Tape = ?r.tape;
+    r.tape.training = 1;
     loader.begin(l, epoch);
+
+    var n:    usize = 0;
+    var last: f64   = 0.0;
     for {
         T.reset(t);
+        optim.zero_grad(?r.model);
         val step: loader.Step = loader.next(l, t);
-        if (sel step.done)   { ret 1; }
+        if (sel step.done)   { brk; }
         if (!sel step.batch) { ret 0; }
-        if (tally == nil)    { cnt; }
 
-        val b:     loader.Batch = step.batch;
-        val width: usize        = b.features.count;
-        if (!T.download(b.features, host, width) || !T.download(b.targets, labels, b.count)) { ret 0; }
+        # mean negative log likelihood of the labelled class
+        val b:    loader.Batch = step.batch;
+        val logp: *T.Tensor    = nn.log_softmax(t, logits(r, b));
+        val loss: *T.Tensor    = ops.scale(t, ops.sum(t, ops.mul(t, b.targets, logp)), -1.0 / b.count::f64);
+        if (loss == nil || !autograd.backward(t, loss) || !optim.step(?r.opt)) { ret 0; }
 
-        var i: usize = 0;
-        for (i < width) {
-            tally.pixels = tally.pixels + host[i];
-            i            = i + 1;
-        }
-        i = 0;
-        for (i < b.count) {
-            val c: usize = labels[i]::usize;
-            tally.labels[c] = tally.labels[c] + 1;
-            i               = i + 1;
-        }
-        tally.values  = tally.values + width;
-        tally.batches = tally.batches + 1;
+        # reading the loss waits for the device, so do it rarely
+        n = n + 1;
+        if (n % REPORT == 0) { last = T.get(loss, 0); }
     }
+    print.printf("epoch {}   loss {}", epoch + 1, last);
     ret 1;
 }
 
-fun report(name: *u8, count: usize, tally: *Tally) {
-    print.printlnf("{}: {} examples in {} batches, mean pixel {}", name, count, tally.batches, tally.pixels / tally.values::f64);
-    print.print("  labels");
-    var c: usize = 0;
-    for (c < CLASSES) {
-        print.printf(" {}:{}", c, tally.labels[c]);
-        c = c + 1;
+# fraction of a split whose highest score is the labelled class
+fun accuracy(r: *Run, l: *loader.Loader, total: usize) f64 {
+    val t: *T.Tape = ?r.tape;
+    r.tape.training = 0;
+    loader.begin(l, 0);
+
+    var correct: usize = 0;
+    for {
+        T.reset(t);
+        val step: loader.Step = loader.next(l, t);
+        if (sel step.done)   { brk; }
+        if (!sel step.batch) { ret -1.0; }
+
+        val b:      loader.Batch = step.batch;
+        val scores: *T.Tensor    = logits(r, b);
+        val n:      usize        = b.count * CLASSES;
+        if (scores == nil || !T.download(scores, r.host, n) || !T.download(b.targets, ?r.host[n], n)) { ret -1.0; }
+
+        var i: usize = 0;
+        for (i < b.count) {
+            var best: usize = 0;
+            var c:    usize = 1;
+            for (c < CLASSES) {
+                if (r.host[i * CLASSES + c] > r.host[i * CLASSES + best]) { best = c; }
+                c = c + 1;
+            }
+            if (r.host[n + i * CLASSES + best] == 1.0) { correct = correct + 1; }
+            i = i + 1;
+        }
     }
-    print.println("");
+    ret correct::f64 / total::f64;
 }
 
-fun split(name: *u8, x: *idx.Idx, a: *A.Allocator, shuffle: u1, timed: u1) u1 {
-    var mean:      f64                    = 0.0;
-    var deviation: f64                    = PIXEL_SCALE;
-    var scale:     transform.Normalize;
-    var stages:    [1]transform.Transform = [1]transform.Transform{transform.normalize(?scale, ?mean, ?deviation, 1)};
+fun run(r: *Run, d: *B.Device, images: *idx.Idx, held: *idx.Idx) u1 {
+    if (!nn.init(?r.model, SEED)) { ret fail("model"); }
+    fin { nn.dnit(?r.model); }
+    if (d != nil && !nn.place(?r.model, d, B.DType.single{})) { ret fail("placement"); }
+    if (d == nil)                                             { r.model.memory.dtype = B.DType.single{}; }
 
-    var l:       loader.Loader;
-    val options: loader.Options = loader.Options{batch: BATCH, workers: WORKERS, depth: DEPTH, seed: SEED, shuffle: shuffle,
-        partial: 1, targets: loader.Targets.index{}};
-    val started: err[loader.Error] = loader.init(?l, a, x.dataset, ?stages[0], 1, options);
-    if (sel started.err) { ret 0; }
-    fin { loader.dnit(?l); }
+    r.hidden = nn.linear(?r.model, "hidden", PIXELS, HIDDEN);
+    r.output = nn.linear(?r.model, "output", HIDDEN, CLASSES);
+    if (r.output == nil || !optim.init(?r.opt, ?r.model, optim.adam(), RATE)) { ret fail("optimizer"); }
+    fin { optim.dnit(?r.opt); }
 
-    var t: T.Tape;
-    if (!T.init(?t, 0)) { ret 0; }
-    fin { T.dnit(?t); }
+    if (!T.init(?r.tape, 1)) { ret 0; }
+    fin { T.dnit(?r.tape); }
+    r.tape.dtype = B.DType.single{};
+    if (d != nil && !T.place(?r.tape, d)) { ret 0; }
 
-    val pixels: usize              = BATCH * data.size(x.dataset.layout.features);
-    val host:   res[*f64, A.Error] = A.allocate[f64](a, pixels + BATCH);
+    val host: res[*f64, A.Error] = A.allocate[f64](r.a, 2 * BATCH * CLASSES);
     if (sel host.err) { ret 0; }
-    fin { A.deallocate[f64](a, host.ok, pixels + BATCH); }
+    fin { A.deallocate[f64](r.a, host.ok, 2 * BATCH * CLASSES); }
+    r.host = host.ok;
 
-    if (timed) {
+    var mean:      f64                    = PIXEL_MEAN;
+    var deviation: f64                    = PIXEL_DEVIATION;
+    var scale:     transform.Normalize;
+    var classes:   transform.OneHot;
+    var stages:    [2]transform.Transform = [2]transform.Transform{transform.normalize(?scale, ?mean, ?deviation, 1),
+        transform.one_hot(?classes, CLASSES)};
+
+    var shuffled: loader.Loader;
+    if (!start(?shuffled, r, images, ?stages[0], 1)) { ret fail("training loader"); }
+    fin { loader.dnit(?shuffled); }
+
+    var ordered: loader.Loader;
+    if (!start(?ordered, r, held, ?stages[0], 0)) { ret fail("test loader"); }
+    fin { loader.dnit(?ordered); }
+
+    var epoch: u64 = 0;
+    for (epoch < EPOCHS) {
         val clock: time.InstantClock = time.instant();
-        if (sel clock.err)                                    { ret 0; }
-        if (!pass(?l, ?t, 0, host.ok, ?host.ok[pixels], nil)) { ret 0; }
+        if (sel clock.err)               { ret 0; }
+        if (!train(r, ?shuffled, epoch)) { ret fail("training step"); }
         val took: time.Elapsed = time.elapsed(clock.ok);
         if (sel took.err) { ret 0; }
 
         var text: [FORMAT_BYTES]u8;
-        print.printlnf("{}: one epoch of {} batches of {} with {} workers in {}", name, loader.batches(?l), BATCH, WORKERS,
-            duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+        val rate: f64 = accuracy(r, ?ordered, held.dataset.count);
+        print.printlnf("   test accuracy {}   {}", rate, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+        if (rate < 0.0)                           { ret fail("evaluation"); }
+        if (epoch + 1 == EPOCHS && rate < TARGET) { ret fail("accuracy target"); }
+        epoch = epoch + 1;
     }
-
-    var tally: Tally;
-    if (!pass(?l, ?t, 1, host.ok, ?host.ok[pixels], ?tally)) { ret 0; }
-    report(name, x.dataset.count, ?tally);
-    ret 1;
+    ret safetensors.save(?r.model, WEIGHTS);
 }
 
 #[symbol("main")]
@@ -149,8 +241,9 @@ fun main(argc: i64, argv: **u8) i64 {
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) { ret 1; }
 
+    # usage: mnist [host|vulkan] [data directory]
     var dir: Path = DATA;
-    if (argc > 1) { dir = argv[1]; }
+    if (argc > 2) { dir = argv[2]; }
 
     var train: idx.Idx;
     if (!open(?train, ?a, dir, TRAIN_IMAGES, TRAIN_LABELS)) { ret 2; }
@@ -159,11 +252,23 @@ fun main(argc: i64, argv: **u8) i64 {
     var test: idx.Idx;
     if (!open(?test, ?a, dir, TEST_IMAGES, TEST_LABELS)) { ret 3; }
     fin { idx.dnit(?test); }
+    print.printlnf("train {} test {} images", train.dataset.count, test.dataset.count);
 
-    val shape: data.Shape = train.dataset.layout.features;
-    print.printlnf("train {} test {} images of {}x{}", train.dataset.count, test.dataset.count, shape.dims[0], shape.dims[1]);
+    var r: Run;
+    r.a = ?a;
+    if (argc < 2 || !str_equals(argv[1], "vulkan")) {
+        print.println("training on the host device");
+        if (!run(?r, nil, ?train, ?test)) { ret 4; }
+        ret 0;
+    }
 
-    if (!split("train", ?train, ?a, 1, 1)) { ret 4; }
-    if (!split("test", ?test, ?a, 0, 0))   { ret 5; }
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    val driver: B.Driver               = vulkan.driver(?loader);
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) { ret 5; }
+    fin { B.close(?device); }
+
+    print.println("training on the first Vulkan device");
+    if (!run(?r, ?device, ?train, ?test)) { ret 6; }
     ret 0;
 }

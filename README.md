@@ -31,7 +31,7 @@ The demos use local path dependencies. Repeat their dependency pulls after editi
 
 - [XOR](demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
 - [Regression](demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
-- [MNIST](demo/mnist/src/main.mach) loads both splits through the parallel loader. It reports the label histogram and the mean scaled pixel of each split and times one shuffled epoch of 128-example batches with four workers. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`.
+- [MNIST](demo/mnist/src/main.mach) trains a two-layer classifier with Adam through the parallel loader and checks that test accuracy passes 97% after three epochs. Run it with `mach run demo/mnist -- host` or `-- vulkan` to choose the device. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`. The demo links the Vulkan loader, so on Linux it installs std's thread backend from `mach-posix-threads`, as any program that links a C library and spawns threads must.
 
 ## One training step
 
