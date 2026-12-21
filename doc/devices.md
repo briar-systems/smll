@@ -65,7 +65,6 @@ In those runs, a full 135M training step used 6.4 GB of device memory, or 4.5 GB
 - Unit-stride 1×1 convolutions multiply directly over image channels. Other convolutions build a matrix of every patch before multiplying it, which is memory traffic the size of the input times the filter area. It is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
-- A weights file is read whole into host memory before its tensors are uploaded.
 - CPU products on `half` and `bfloat` storage are several times slower than on `single`. Vulkan computes both at full speed.
 - Dropout masks are drawn on the host and uploaded.
 - Whisper's decoder runs over every token so far for each new one, without keeping the keys and values of the earlier ones, and decodes greedily without timestamps.

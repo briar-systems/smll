@@ -92,6 +92,7 @@ pub tag Error: u8 {
     domain;
     backend;
     configuration;
+    unloaded;
 }
 ```
 
@@ -109,6 +110,7 @@ first failure recorded by a tape
 | `domain` |  | value outside the operation domain |
 | `backend` |  | a selected device kernel failed |
 | `configuration` |  | invalid operation settings |
+| `unloaded` |  | a parameter of a deferred model was used before a load filled it |
 
 ### Autocast
 
@@ -204,6 +206,7 @@ pub rec Storage {
     version:   u64;
     tracking:  u64;
     owner:     *Tensor;
+    unloaded:  u1;
     maker:     *Node;
 }
 ```
@@ -221,6 +224,7 @@ physical elements shared by all views of an allocation
 | `version` | `u64` | incremented when values change |
 | `tracking` | `u64` | incremented when gradient tracking changes, independent of value writes |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
+| `unloaded` | `u1` | whether the values are unspecified until a load fills a deferred model |
 | `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
 
 ### Tensor
