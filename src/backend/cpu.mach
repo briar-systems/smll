@@ -9,6 +9,7 @@ use S: math.scalar;
 use B: smll.backend;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
+use smll.backend.cpu.packed;
 use smll.backend.cpu.pool;
 use smll.backend.cpu.rule;
 use A: std.allocator;
@@ -159,6 +160,7 @@ fun inner(c: *B.Command, a: usize, b: usize) f64 {
 
 fun element(c: *B.Command, a: usize, b: usize) f64 {
     val op: B.Operation = c.op;
+    if (B.packed(op))                                                    { ret packed.dot(c, a, b); }
     if (sel op.product || sel op.sum || sel op.maximum || sel op.gather) { ret inner(c, a, b); }
     ret pointwise(c, a, b);
 }
@@ -436,18 +438,19 @@ fun serial(c: *B.Command, scratch: ptr) {
         windows(c, 1);
         ret;
     }
-    if (packable(c))     { product(c, scratch); }
-    or (zeroable(c))     { zero(c); }
-    or (lanes.covers(c)) { lanes.evaluate(c); }
-    or                   { evaluate(c); }
+    if (packable(c))      { product(c, scratch); }
+    or (packed.covers(c)) { packed.evaluate(c); }
+    or (zeroable(c))      { zero(c); }
+    or (lanes.covers(c))  { lanes.evaluate(c); }
+    or                    { evaluate(c); }
 }
 
 # element operations a command performs, the measure for splitting it
 fun work(c: *B.Command) usize {
     val op: B.Operation = c.op;
-    if (sel op.windows)                                                  { ret B.count(c) * c.window.height * c.window.width; }
-    if (sel op.scatter)                                                  { ret c.inner * c.dims[3]; }
-    if (B.rowwise(op) || sel op.product || sel op.sum || sel op.maximum) { ret B.count(c) * c.inner; }
+    if (sel op.windows)                                                                  { ret B.count(c) * c.window.height * c.window.width; }
+    if (sel op.scatter)                                                                  { ret c.inner * c.dims[3]; }
+    if (B.packed(op) || B.rowwise(op) || sel op.product || sel op.sum || sel op.maximum) { ret B.count(c) * c.inner; }
     ret B.count(c);
 }
 
@@ -458,6 +461,9 @@ fun blocks(c: *B.Command, axis: usize) usize {
 # the outermost axis with a coordinate for every part, else the longest
 fun axis(c: *B.Command, parts: usize) usize {
     if (sel c.op.scatter) { ret 2; }
+
+    # weights cost more to read than activations, so each part takes weight rows of its own
+    if (packed.covers(c)) { ret 3; }
 
     var best:  usize = 0;
     var k:     usize = 0;
@@ -902,6 +908,89 @@ test split_products_match {
     # mixed precision takes the scalar path, split by rows
     c.b = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
     if (!agrees(?c, ?device, ?alloc, B.DType.double{}, m * n)) { ret 9; }
+}
+
+# packed rows of arbitrary codes under the given scales
+#[testing]
+fun coded(a: *A.Allocator, blocks: usize, stride: usize) B.Buffer {
+    var b: B.Buffer = B.Buffer{dtype: B.DType.int32{}, bytes: blocks * stride * $size_of(u32)};
+    if (!allocate(nil, a, ?b)) { ret b; }
+
+    val words: *u32  = b.mapped;
+    var i:     usize = 0;
+    for (i < blocks * stride) {
+        words[i] = (i * VALUE_PRIME)::u32 * 0x01010101 & 0xeeeeeeee;
+        if (i % stride == 0) { words[i] = (0.25 + (i % 7)::f32 / 64.0):~u32; }
+        i = i + 1;
+    }
+    ret b;
+}
+
+test packed_products_match {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # rows past two passes over the weights, a partial block, and an output count no thread count divides
+    val m: usize    = 35;
+    val k: usize    = 131;
+    val n: usize    = 67;
+    var x: B.Buffer = filled(?alloc, B.DType.single{}, m * k, 2);
+    var h: B.Buffer = filled(?alloc, B.DType.half{}, m * k, 2);
+    fin {
+        release(nil, ?x);
+        release(nil, ?h);
+    }
+
+    var f: usize = 0;
+    for (f < 2) {
+        var op:     B.Operation = B.Operation.q8{};
+        var stride: usize       = 9;
+        if (f == 1) {
+            op     = B.Operation.q4{};
+            stride = 5;
+        }
+        var w: B.Buffer = coded(?alloc, n * 5, stride);
+        fin { release(nil, ?w); }
+
+        var c: B.Command = B.command(op);
+        c.dims  = [B.RANK]usize{1, 1, m, n};
+        c.inner = k;
+        c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, k, 0}};
+        c.b     = B.View{buffer: ?w, strides: [B.RANK]usize{0, 0, 0, 5 * stride}};
+        c.y     = B.View{strides: [B.RANK]usize{0, 0, n, 1}};
+        c.alpha = 0.5;
+        c.beta  = 2.0;
+        if (!agrees(?c, ?device, ?alloc, B.DType.single{}, m * n)) { ret 3; }
+
+        # the lanes against one weight at a time
+        var fast: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 1);
+        var slow: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 1);
+        fin {
+            release(nil, ?fast);
+            release(nil, ?slow);
+        }
+        c.y.buffer = ?fast;
+        if (!packed.covers(?c) || !run(nil, ?c)) { ret 4; }
+        c.y.buffer = ?slow;
+        if (!scalar(nil, ?c)) { ret 5; }
+        var i: usize = 0;
+        for (i < m * n) {
+            val got:  f64 = B.load(B.DType.single{}, fast.mapped, i);
+            val want: f64 = B.load(B.DType.single{}, slow.mapped, i);
+            if (!(F.abs_f64(got - want) <= SINGLE_PRODUCT_TOLERANCE * (1.0 + F.abs_f64(want)))) { ret 6; }
+            i = i + 1;
+        }
+
+        # activations in another precision take the reference path, split alike
+        c.a.buffer = ?h;
+        if (!agrees(?c, ?device, ?alloc, B.DType.half{}, m * n)) { ret 7; }
+        f = f + 1;
+    }
 }
 
 # contraction blocks in each round when a device splits a product along its contraction, else zero
