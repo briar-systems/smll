@@ -124,6 +124,19 @@ pub rec BatchNorm {
     frozen:   u1;
 }
 
+# cross-correlation of sequences shaped [batch, channels, length] with learned filters, in PyTorch's Conv1d layout
+# ---
+# weight:  filters shaped [outputs, inputs, width]
+# bias:    vector of length outputs
+# stride:  positive step between the positions a filter is applied at
+# padding: zeros added before and after each sequence
+pub rec Conv1d {
+    weight:  *Parameter;
+    bias:    *Parameter;
+    stride:  usize;
+    padding: usize;
+}
+
 # cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout
 # ---
 # weight:    filters shaped [outputs, inputs / groups, height, width]
@@ -458,9 +471,16 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
 
 # register filters and, unless the model registers plain layers, a bias per output, uniform within one over the square
 # root of the fan-in PyTorch counts along the weight's second axis
-fun filters(m: *Model, name: *u8, dims: *usize, outputs: usize, weight: **Parameter, bias: **Parameter) u1 {
-    val bound: f64        = 1.0 / F.sqrt_f64((dims[1] * dims[2] * dims[3])::f64);
-    val w:     *Parameter = register(m, name, "weight", dims, 4, 1);
+fun filters(m: *Model, name: *u8, dims: *usize, rank: usize, outputs: usize, weight: **Parameter, bias: **Parameter) u1 {
+    var fan: usize = 1;
+    var i:   usize = 1;
+    for (i < rank) {
+        fan = fan * dims[i];
+        i   = i + 1;
+    }
+
+    val bound: f64        = 1.0 / F.sqrt_f64(fan::f64);
+    val w:     *Parameter = register(m, name, "weight", dims, rank, 1);
     if (w == nil || !uniform(m, w.value, bound)) { ret 0; }
     @weight = w;
     @bias   = nil;
@@ -495,6 +515,60 @@ pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usiz
     ret grouped_conv2d(m, name, inputs, outputs, 1, height, width, placement);
 }
 
+# register a convolution over sequences with filters and a bias drawn as PyTorch's Conv1d draws them
+# ---
+# m:       initialized model
+# name:    prefix of the weight and bias keys
+# inputs:  positive input channel count
+# outputs: positive filter count
+# width:   positive filter length
+# stride:  positive step between the positions a filter is applied at
+# padding: zeros added before and after each sequence
+# ret:     layer or nil on failure
+pub fun conv1d(m: *Model, name: *u8, inputs: usize, outputs: usize, width: usize, stride: usize, padding: usize) *Conv1d {
+    if (stride == 0) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    var dims:  [3]usize = [3]usize{outputs, inputs, width};
+    val layer: *Conv1d  = T.reserve[Conv1d](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    layer.stride  = stride;
+    layer.padding = padding;
+    if (!filters(m, name, ?dims[0], 3, outputs, ?layer.weight, ?layer.bias)) { ret nil; }
+    ret layer;
+}
+
+# cross-correlate sequences with the filters of a layer and add its bias
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     sequences shaped [batch, inputs, length]
+# ret:   tensor shaped [batch, outputs, (length + 2 padding - width) / stride + 1] or nil on failure
+pub fun convolve1d(t: *Tape, layer: *Conv1d, x: *Tensor) *Tensor {
+    if (layer == nil)   { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x)) { ret nil; }
+    if (x.rank != 3)    { ret T.fail(t, T.Error.shape{}); }
+
+    # a sequence is an image one row high
+    val w:      *Tensor     = layer.weight.value;
+    var flat:   [4]usize    = [4]usize{x.dims[0], x.dims[1], 1, x.dims[2]};
+    var wide:   [4]usize    = [4]usize{w.dims[0], w.dims[1], 1, w.dims[2]};
+    val border: V.Padding   = V.Padding{left: layer.padding, right: layer.padding};
+    val place:  V.Placement = V.Placement{stride_y: 1, stride_x: layer.stride, padding: border};
+    val y:      *Tensor     = V.conv2d(t, T.reshape(t, x, ?flat[0], 4), T.reshape(t, T.bind(t, w), ?wide[0], 4), place);
+    if (y == nil) { ret nil; }
+
+    var dims: [3]usize = [3]usize{y.dims[0], y.dims[1], y.dims[3]};
+    val out:  *Tensor  = T.reshape(t, y, ?dims[0], 3);
+    if (layer.bias == nil) { ret out; }
+
+    var along: [2]usize = [2]usize{layer.bias.value.count, 1};
+    ret O.add(t, out, T.reshape(t, T.bind(t, layer.bias.value), ?along[0], 2));
+}
+
 # register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is
 # with the fan-in of one group. one group per input channel is a depthwise convolution
 # ---
@@ -520,7 +594,7 @@ pub fun grouped_conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, grou
 
     layer.placement = placement;
     layer.groups    = groups;
-    if (!filters(m, name, ?dims[0], outputs, ?layer.weight, ?layer.bias)) { ret nil; }
+    if (!filters(m, name, ?dims[0], 4, outputs, ?layer.weight, ?layer.bias)) { ret nil; }
     ret layer;
 }
 
@@ -561,7 +635,7 @@ pub fun conv_transpose2d(m: *Model, name: *u8, inputs: usize, outputs: usize, gr
 
     layer.spread = spread;
     layer.groups = groups;
-    if (!filters(m, name, ?dims[0], outputs, ?layer.weight, ?layer.bias)) { ret nil; }
+    if (!filters(m, name, ?dims[0], 4, outputs, ?layer.weight, ?layer.bias)) { ret nil; }
     ret layer;
 }
 
@@ -1815,6 +1889,73 @@ fun split_refused(inputs: usize, outputs: usize, groups: usize) u1 {
 }
 
 # the reference is from fixture/torch/conv.py
+#[testing]
+fun sequence_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Layers = context;
+    val y: *Tensor = convolve1d(t, c.strip, T.bind(t, c.x));
+    ret O.sum(t, O.mul(t, y, y));
+}
+
+test sequence_convolution_layer {
+    var m: Model;
+    if (!init(?m, 5)) { ret 1; }
+    fin { dnit(?m); }
+
+    # one filter 1, 2, 3 over one channel, every second position, one zero either side
+    val layer: *Conv1d = conv1d(?m, "strip", 1, 1, 3, 2, 1);
+    if (layer == nil || m.count != 2 || layer.weight.value.rank != 3)                                 { ret 2; }
+    if (!str_equals(layer.weight.name, "strip.weight") || !str_equals(layer.bias.name, "strip.bias")) { ret 3; }
+    T.write(layer.weight.value, 0, 1.0);
+    T.write(layer.weight.value, 1, 2.0);
+    T.write(layer.weight.value, 2, 3.0);
+    T.write(layer.bias.value, 0, 0.5);
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 4; }
+    fin { T.dnit(?t); }
+
+    var dims:   [3]usize = [3]usize{1, 1, 5};
+    var values: [5]f64   = [5]f64{1.0, 2.0, 3.0, 4.0, 5.0};
+    val y:      *Tensor  = convolve1d(?t, layer, T.from(?t, ?dims[0], 3, ?values[0], 5, 0));
+    if (y == nil || y.rank != 3 || y.dims[0] != 1 || y.dims[1] != 1 || y.dims[2] != 3) { ret 5; }
+    if (T.get(y, 0) != 8.5 || T.get(y, 1) != 20.5 || T.get(y, 2) != 14.5)              { ret 6; }
+
+    # several channels and filters, against central differences
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 7; }
+    fin { T.dnit(?leaves); }
+
+    var c:     Layers;
+    var shape: [3]usize = [3]usize{2, 3, 7};
+    c.strip = conv1d(?m, "wide", 3, 4, 3, 2, 1);
+    c.x     = autograd.leaf(?leaves, ?shape[0], 3, 0.3);
+    if (c.strip == nil || c.x == nil) { ret 8; }
+
+    val list: [3]*Tensor = [3]*Tensor{c.x, c.strip.weight.value, c.strip.bias.value};
+    if (autograd.gradcheck(sequence_loss, ?c, ?list[0], 3, CHECK_TOLERANCE) != 0) { ret 9; }
+
+    # each filter adds its own bias at every position
+    var j: usize = 0;
+    for (j < c.strip.weight.value.count) {
+        T.write(c.strip.weight.value, j, 0.0);
+        j = j + 1;
+    }
+    j = 0;
+    for (j < 4) {
+        T.write(c.strip.bias.value, j, j::f64);
+        j = j + 1;
+    }
+
+    val flat: *Tensor = convolve1d(?t, c.strip, T.zeros(?t, ?shape[0], 3, 0));
+    if (flat == nil || flat.dims[1] != 4 || flat.dims[2] != 4)       { ret 12; }
+    if (T.get(flat, 4 + 3) != 1.0 || T.get(flat, 16 + 3 * 4) != 3.0) { ret 13; }
+
+    # an image is not a sequence, and a stride of zero is no stride
+    var image: [4]usize = [4]usize{1, 1, 2, 5};
+    if (convolve1d(?t, layer, T.zeros(?t, ?image[0], 4, 0)) != nil || !sel t.failure.shape) { ret 10; }
+    if (conv1d(?m, "still", 1, 1, 3, 0, 1) != nil || !sel m.memory.failure.configuration)   { ret 11; }
+}
+
 test grouped_convolution_layer {
     var m: Model;
     if (!init(?m, 7)) { ret 1; }
@@ -2078,6 +2219,7 @@ rec Layers {
     heads:  *MultiHead;
     block:  *Encoder;
     codes:  *Positional;
+    strip:  *Conv1d;
     causal: u1;
 }
 
