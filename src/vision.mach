@@ -1,10 +1,15 @@
 # valid spatial windows on images shaped [batch, channels, height, width]. outputs are strided views
 
+use B: smll.backend;
+use K: smll.kernel;
 use smll.ops;
 use T: smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
 use std.types.size.usize;
+
+#[testing]
+use smll.autograd;
 
 val IMAGE_RANK: usize = 4;
 
@@ -43,37 +48,63 @@ fun geometry(t: *Tape, x: *Tensor, w: Window) *Geometry {
     ret g;
 }
 
-fun traverse(x: *Tensor, y: *Tensor, g: *Geometry, reverse: u1) {
-    val w: Window = g.window;
-    var i: usize  = 0;
-    for (i < y.count) {
-        val col:     usize = i % w.width;
-        val row:     usize = (i / w.width) % w.height;
-        val channel: usize = (i / w.width / w.height) % x.dims[1];
+# copy or accumulate every window offset between images and patch rows, one injective command per offset
+fun patches(image: *Tensor, rows: *Tensor, g: *Geometry, fold: u1) u1 {
+    val t:     *Tape  = rows.tape;
+    val w:     Window = g.window;
+    val depth: usize  = image.dims[1];
 
-        val patch: usize = i / w.width / w.height / x.dims[1];
-        val left:  usize = (patch % g.cols) * w.stride_x;
-        val top:   usize = (patch / g.cols % g.rows) * w.stride_y;
-        val batch: usize = patch / g.cols / g.rows;
+    # patch rows are [batch, rows, cols, channel, height, width] in row-major order
+    var cells:  [4]usize = [4]usize{image.dims[0], g.rows, g.cols, depth};
+    var across: [4]usize = [4]usize{g.rows * g.cols * depth * w.height * w.width, g.cols * depth * w.height * w.width,
+        depth * w.height * w.width, w.height * w.width};
+    var within: [4]usize = [4]usize{image.strides[0], w.stride_y * image.strides[2], w.stride_x * image.strides[3], image.strides[1]};
 
-        val p: usize = x.offset + batch * x.strides[0] + channel * x.strides[1]
-            + (row + top) * x.strides[2] + (col + left) * x.strides[3];
-        if (reverse) { T.edge(y, i, x, p, 1.0, 0.0); }
-        or           { T.write(y, i, T.read(x, p)); }
-        i = i + 1;
+    var r: usize = 0;
+    for (r < w.height) {
+        var c: usize = 0;
+        for (c < w.width) {
+            val patch:  *Tensor = T.strided(t, rows, ?cells[0], ?across[0], 4, r * w.width + c);
+            val pixels: *Tensor = T.strided(image.tape, image, ?cells[0], ?within[0], 4, r * image.strides[2] + c * image.strides[3]);
+            if (patch == nil || pixels == nil) { ret 0; }
+
+            var ok: u1;
+            if (fold) { ok = K.pointwise(B.Operation.copy{}, pixels, patch, nil, 1.0, 1.0, nil, nil); }
+            or        { ok = K.pointwise(B.Operation.copy{}, patch, pixels, nil, 1.0, 0.0, nil, nil); }
+            if (!ok)  { ret 0; }
+            c = c + 1;
+        }
+        r = r + 1;
     }
+    ret 1;
 }
 
 fun unfold_pull(n: *T.Node) {
-    traverse(n.left, n.output, n.context, 1);
+    val g: *Geometry = n.context;
+    ops.accumulate(n.left, fold(n.output.tape, T.gradient(n.output), n.left, g));
 }
 
 fun unfold(t: *Tape, x: *Tensor, g: *Geometry) *Tensor {
     val w: Window  = g.window;
     val y: *Tensor = T.matrix(t, x.dims[0] * g.rows * g.cols, x.dims[1] * w.height * w.width, T.tracked(x));
-    if (y == nil) { ret nil; }
-    traverse(x, y, g, 0);
-    ret T.record_edges(y, x, nil, g, unfold_pull);
+    if (y == nil)             { ret nil; }
+    if (!patches(x, y, g, 0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, nil, g, unfold_pull);
+}
+
+fun fold_pull(n: *T.Node) {
+    val g: *Geometry = n.context;
+    ops.accumulate(n.left, unfold(n.output.tape, T.gradient(n.output), g));
+}
+
+# sum patch rows back into images shaped like x, adding overlapping windows
+fun fold(t: *Tape, rows: *Tensor, x: *Tensor, g: *Geometry) *Tensor {
+    if (rows == nil) { ret nil; }
+
+    val y: *Tensor = T.zeros(t, x.dims, x.rank, T.tracked(rows));
+    if (y == nil)                { ret nil; }
+    if (!patches(y, rows, g, 1)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, rows, nil, g, fold_pull);
 }
 
 fun channels_first(t: *Tape, y: *Tensor, g: *Geometry, batch: usize, channels: usize) *Tensor {
@@ -139,6 +170,10 @@ test overlap_gradients {
     T.write(x, 4, 8.0);
     val y: *Tensor = conv2d(?t, x, k, 1, 1);
     val z: *Tensor = avg_pool2d(?t, y, Window{height: 2, width: 2, stride_y: 1, stride_x: 1});
-    if (!T.backward(?t, z) || T.get(z, 0) != 8.0)                                    { ret 3; }
-    if (x.store.grad[4] != 1.0 || x.store.grad[0] != 0.25 || k.store.grad[2] != 2.0) { ret 4; }
+    if (!autograd.backward(?t, z) || T.get(z, 0) != 8.0) { ret 3; }
+
+    val gx: *Tensor = T.gradient(x);
+    val gk: *Tensor = T.gradient(k);
+    if (gx == nil || gk == nil)                                             { ret 4; }
+    if (T.get(gx, 4) != 1.0 || T.get(gx, 0) != 0.25 || T.get(gk, 2) != 2.0) { ret 5; }
 }

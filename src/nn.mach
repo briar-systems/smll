@@ -1,12 +1,25 @@
-# model parameters, dense layers and differentiable losses. keep the model alive until all borrowing tapes finish
+# model parameters, layers and differentiable losses. keep the model alive until all borrowing tapes finish
 
+use B: smll.backend;
+use K: smll.kernel;
 use O: smll.ops;
 use T: smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
+use A: std.allocator;
+use std.allocator.page;
 use F: std.math.float;
+use std.memory;
 use std.rand;
+use std.types.error.err;
+use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str_len;
+
+#[testing]
+use smll.autograd;
+#[testing]
+use std.types.string.str_equals;
 
 val SEED_MIX:       u64 = 0x9e3779b97f4a7c15;
 val SEED_WORD_2:    u64 = 17;
@@ -14,18 +27,20 @@ val SEED_WORD_3:    u64 = 93;
 val UNIT_SCALE:     f64 = 9007199254740992.0;
 val RANDOM_SHIFT:   u64 = 11;
 val GLOROT_FACTOR:  f64 = 6.0;
+val UNIT_VARIANCE:  f64 = 3.0;
 val NEG_INFINITY:   f64 = (0xfff0000000000000u64):~f64;
 val LOSS_TOLERANCE: f64 = 0.0000001;
 val EXTREME_LOGIT:  f64 = 1000.0;
 val EXPECTED_LOSS:  f64 = 1000.69314718056;
+val NAME_SEPARATOR: u8  = '.';
 
-# persistent parameter registry in creation order. keep its address stable
+# persistent registry of parameters and buffers in creation order. keep its address stable
 # ---
-# memory: owns all layers, weights and persistent gradients
+# memory: owns all layers, weights, buffers and persistent gradients
 # rng:    initialization and sampling stream
-# first:  first registered parameter
-# last:   last registered parameter
-# count:  number of distinct registered parameters
+# first:  first registered tensor
+# last:   last registered tensor
+# count:  number of registered tensors, trainable or not
 pub rec Model {
     memory: Tape;
     rng:    rand.Rng;
@@ -34,13 +49,17 @@ pub rec Model {
     count:  usize;
 }
 
-# one trainable value shared across forward passes
+# one named persistent tensor shared across forward passes
 # ---
-# value: dense tracked tensor owned by the model
-# next:  next registered parameter or nil
+# value:     dense tensor owned by the model
+# name:      unique key used by safetensors, owned by the model
+# trainable: whether optimizers update it and backward fills its gradient
+# next:      next registered tensor or nil
 pub rec Parameter {
-    value: *Tensor;
-    next:  *Parameter;
+    value:     *Tensor;
+    name:      *u8;
+    trainable: u1;
+    next:      *Parameter;
 }
 
 # affine transform applied to the last axis
@@ -52,7 +71,33 @@ pub rec Linear {
     bias:   *Parameter;
 }
 
-# initialize a model with a reproducible random stream
+# lookup table mapping integer ids to learned vectors
+# ---
+# table: matrix shaped [vocabulary, width]
+pub rec Embedding {
+    table: *Parameter;
+}
+
+# per-feature normalization with batch statistics in training and running statistics in inference
+# ---
+# weight:   per-feature scale, initially one
+# bias:     per-feature shift, initially zero
+# mean:     running mean buffer, not trainable
+# variance: running unbiased variance buffer, not trainable
+# momentum: weight of each new batch in the running statistics
+# epsilon:  positive stabilizer added to variance
+# axis:     feature axis of the inputs
+pub rec BatchNorm {
+    weight:   *Parameter;
+    bias:     *Parameter;
+    mean:     *Parameter;
+    variance: *Parameter;
+    momentum: f64;
+    epsilon:  f64;
+    axis:     usize;
+}
+
+# initialize a model on the CPU in double precision with a reproducible random stream
 # ---
 # m:    uninitialized destination
 # seed: seed for parameter initialization
@@ -60,6 +105,19 @@ pub rec Linear {
 pub fun init(m: *Model, seed: u64) u1 {
     @m = Model{rng: rand.seed(seed, SEED_MIX, SEED_WORD_2, SEED_WORD_3)};
     ret T.init(?m.memory, 1);
+}
+
+# move an empty model to a device and precision before registering anything
+# ---
+# m:     initialized model with no registrations
+# d:     live device that outlives the model
+# dtype: representation of parameters, buffers and their gradients
+# ret:   one on success, zero if the model is not empty or the device refuses
+pub fun place(m: *Model, d: *B.Device, dtype: B.DType) u1 {
+    if (m.count != 0 || !B.real(dtype) || !T.place(?m.memory, d)) { ret 0; }
+
+    m.memory.dtype = dtype;
+    ret 1;
 }
 
 # free every layer and parameter after releasing optimizers and tapes
@@ -70,17 +128,33 @@ pub fun dnit(m: *Model) {
     @m = Model{};
 }
 
-# register a zero-filled trainable tensor
-# ---
-# m:    initialized model
-# dims: pointer to rank positive dimensions, nil for a scalar
-# rank: number of dimensions
-# ret:  parameter or nil with the error in model memory
-pub fun parameter(m: *Model, dims: *usize, rank: usize) *Parameter {
-    val x: *Tensor    = T.zeros(?m.memory, dims, rank, 1);
+fun label(m: *Model, prefix: *u8, suffix: *u8) *u8 {
+    val head: usize = str_len(prefix);
+    var tail: usize = 0;
+    if (suffix != nil) { tail = str_len(suffix) + 1; }
+
+    val name: *u8 = T.reserve[u8](?m.memory, head + tail + 1);
+    if (name == nil) { ret nil; }
+    memory.raw_copy(name, prefix, head);
+    if (suffix != nil) {
+        name[head] = NAME_SEPARATOR;
+        memory.raw_copy(?name[head + 1], suffix, tail - 1);
+    }
+    ret name;
+}
+
+fun register(m: *Model, name: *u8, suffix: *u8, dims: *usize, rank: usize, trainable: u1) *Parameter {
+    if (name == nil) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val x: *Tensor    = T.zeros(?m.memory, dims, rank, trainable);
     val p: *Parameter = T.reserve[Parameter](?m.memory, 1);
     if (p == nil) { ret nil; }
-    p.value = x;
+    @p = Parameter{value: x, name: label(m, name, suffix), trainable: trainable};
+    if (x == nil || p.name == nil) { ret nil; }
+
     if (m.first == nil) { m.first = p; }
     or                  { m.last.next = p; }
     m.last  = p;
@@ -88,31 +162,64 @@ pub fun parameter(m: *Model, dims: *usize, rank: usize) *Parameter {
     ret p;
 }
 
+# register a zero-filled trainable tensor
+# ---
+# m:    initialized model
+# name: unique key, copied
+# dims: pointer to rank positive dimensions, nil for a scalar
+# rank: number of dimensions
+# ret:  parameter or nil with the error in model memory
+pub fun parameter(m: *Model, name: *u8, dims: *usize, rank: usize) *Parameter {
+    ret register(m, name, nil, dims, rank, 1);
+}
+
+# register a zero-filled persistent tensor that optimizers leave alone
+# ---
+# m:    initialized model
+# name: unique key, copied
+# dims: pointer to rank positive dimensions, nil for a scalar
+# rank: number of dimensions
+# ret:  buffer or nil with the error in model memory
+pub fun buffer(m: *Model, name: *u8, dims: *usize, rank: usize) *Parameter {
+    ret register(m, name, nil, dims, rank, 0);
+}
+
+fun uniform(m: *Model, x: *Tensor, bound: f64) u1 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 0; }
+
+    val values: res[*f64, A.Error] = A.allocate[f64](?a, x.count);
+    if (sel values.err) { ret 0; }
+    fin { A.deallocate[f64](?a, values.ok, x.count); }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        val u: f64 = (rand.next(?m.rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
+        values.ok[i] = (2.0 * u - 1.0) * bound;
+        i            = i + 1;
+    }
+    ret T.upload(x, values.ok, x.count);
+}
+
 # register a layer with Glorot uniform weights and zero bias
 # ---
 # m:       initialized model
+# name:    prefix of the weight and bias keys
 # inputs:  positive input feature count
 # outputs: positive output feature count
 # ret:     layer or nil on failure
-pub fun linear(m: *Model, inputs: usize, outputs: usize) *Linear {
+pub fun linear(m: *Model, name: *u8, inputs: usize, outputs: usize) *Linear {
     var dims:  [2]usize = [2]usize{inputs, outputs};
     val layer: *Linear  = T.reserve[Linear](?m.memory, 1);
     if (layer == nil) { ret nil; }
 
-    layer.weight = parameter(m, ?dims[0], 2);
-    layer.bias   = parameter(m, ?outputs, 1);
+    layer.weight = register(m, name, "weight", ?dims[0], 2, 1);
+    layer.bias   = register(m, name, "bias", ?outputs, 1, 1);
     if (layer.bias == nil) { ret nil; }
 
-    val w:     *Tensor = layer.weight.value;
-    val bound: f64     = F.sqrt_f64(GLOROT_FACTOR / (inputs::f64 + outputs::f64));
-
-    var i: usize = 0;
-    for (i < w.count) {
-        val u: f64 = (rand.next(?m.rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
-        T.write(w, i, (2.0 * u - 1.0) * bound);
-        i = i + 1;
-    }
-
+    val bound: f64 = F.sqrt_f64(GLOROT_FACTOR / (inputs::f64 + outputs::f64));
+    if (!uniform(m, layer.weight.value, bound)) { ret nil; }
     ret layer;
 }
 
@@ -128,6 +235,120 @@ pub fun forward(t: *Tape, layer: *Linear, x: *Tensor) *Tensor {
     val w: *Tensor = T.bind(t, layer.weight.value);
     val b: *Tensor = T.bind(t, layer.bias.value);
     ret O.add(t, O.matmul(t, x, w), b);
+}
+
+# register a lookup table with unit-variance uniform entries
+# ---
+# m:          initialized model
+# name:       prefix of the table key
+# vocabulary: positive number of ids
+# width:      positive vector length
+# ret:        layer or nil on failure
+pub fun embedding(m: *Model, name: *u8, vocabulary: usize, width: usize) *Embedding {
+    var dims:  [2]usize   = [2]usize{vocabulary, width};
+    val layer: *Embedding = T.reserve[Embedding](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    layer.table = register(m, name, "weight", ?dims[0], 2, 1);
+    if (layer.table == nil || !uniform(m, layer.table.value, F.sqrt_f64(UNIT_VARIANCE))) { ret nil; }
+    ret layer;
+}
+
+# select the vector of each id
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# ids:   int32 vector of ids below the vocabulary size, from T.indices
+# ret:   matrix shaped [ids, width] or nil on failure
+pub fun lookup(t: *Tape, layer: *Embedding, ids: *Tensor) *Tensor {
+    if (layer == nil) { ret T.fail(t, T.Error.configuration{}); }
+
+    ret O.gather(t, T.bind(t, layer.table.value), ids);
+}
+
+# register batch normalization with unit scale, zero shift, zero running mean and unit running variance
+# ---
+# m:        initialized model
+# name:     prefix of the parameter and buffer keys
+# features: positive extent of the feature axis
+# axis:     feature axis of inputs, one for [batch, channels, ...] images
+# momentum: weight in (0, 1] of each batch in the running statistics
+# epsilon:  positive stabilizer added to variance
+# ret:      layer or nil on failure
+pub fun batch_norm(m: *Model, name: *u8, features: usize, axis: usize, momentum: f64, epsilon: f64) *BatchNorm {
+    if (!(momentum > 0.0 && momentum <= 1.0) || !(epsilon > 0.0)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val layer: *BatchNorm = T.reserve[BatchNorm](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+    layer.weight   = register(m, name, "weight", ?features, 1, 1);
+    layer.bias     = register(m, name, "bias", ?features, 1, 1);
+    layer.mean     = register(m, name, "running_mean", ?features, 1, 0);
+    layer.variance = register(m, name, "running_var", ?features, 1, 0);
+    layer.momentum = momentum;
+    layer.epsilon  = epsilon;
+    layer.axis     = axis;
+    if (layer.variance == nil) { ret nil; }
+
+    if (!K.fill(layer.weight.value, 1.0) || !K.fill(layer.variance.value, 1.0)) {
+        T.fail(?m.memory, T.Error.backend{});
+        ret nil;
+    }
+    ret layer;
+}
+
+# normalize each feature, updating running statistics on training tapes
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     input with the layer's feature axis
+# ret:   normalized tensor of the input shape or nil on failure
+pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
+    if (layer == nil || !T.valid(t, x))                                         { ret T.fail(t, T.Error.configuration{}); }
+    if (layer.axis >= x.rank || x.dims[layer.axis] != layer.weight.value.count) { ret T.fail(t, T.Error.shape{}); }
+
+    # features move to the last axis and every other axis flattens into rows
+    val last:  usize    = x.rank - 1;
+    val moved: *Tensor  = T.transpose(t, x, layer.axis, last);
+    var shape: [2]usize = [2]usize{x.count / x.dims[layer.axis], x.dims[layer.axis]};
+    var dense: *Tensor  = moved;
+    if (moved != nil && !T.dense(moved)) { dense = O.copy(t, moved); }
+    if (dense == nil)                    { ret nil; }
+    val rows: *Tensor = T.reshape(t, dense, ?shape[0], 2);
+    if (rows == nil) { ret nil; }
+
+    var center: *Tensor;
+    var spread: *Tensor;
+    if (t.training) {
+        val mean: *Tensor = O.mean_axis(t, rows, 0);
+        center = O.sub(t, rows, mean);
+        val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), 0);
+        spread = O.sqrt(t, O.add(t, variance, O.constant(t, layer.epsilon)));
+        if (spread == nil) { ret nil; }
+
+        # running variance uses the unbiased estimate, as PyTorch does
+        val keep:       f64 = 1.0 - layer.momentum;
+        var correction: f64 = 1.0;
+        if (shape[0] > 1) { correction = shape[0]::f64 / (shape[0] - 1)::f64; }
+        if (!K.pointwise(B.Operation.copy{}, layer.mean.value, mean, nil, layer.momentum, keep, nil, nil) ||
+            !K.pointwise(B.Operation.copy{}, layer.variance.value, variance, nil, layer.momentum * correction, keep, nil, nil)) {
+            ret T.fail(t, T.Error.backend{});
+        }
+        layer.mean.value.store.version     = layer.mean.value.store.version + 1;
+        layer.variance.value.store.version = layer.variance.value.store.version + 1;
+    }
+    or {
+        center = O.sub(t, rows, T.bind(t, layer.mean.value));
+        spread = O.sqrt(t, O.add(t, T.bind(t, layer.variance.value), O.constant(t, layer.epsilon)));
+    }
+
+    val scaled: *Tensor = O.add(t, O.mul(t, O.div(t, center, spread), T.bind(t, layer.weight.value)), T.bind(t, layer.bias.value));
+    if (scaled == nil) { ret nil; }
+
+    val restored: *Tensor = T.reshape(t, scaled, moved.dims, moved.rank);
+    ret T.transpose(t, restored, layer.axis, last);
 }
 
 # average the squared residuals
@@ -189,19 +410,20 @@ pub fun cross_entropy(t: *Tape, logits: *Tensor, labels: *usize, count: usize) *
         ret T.fail(t, T.Error.shape{});
     }
 
-    val width: usize   = logits.dims[1];
-    val mask:  *Tensor = T.matrix(t, count, width, 0);
-    if (mask == nil) { ret nil; }
+    val width:  usize = logits.dims[1];
+    val values: *f64  = T.reserve[f64](t, count * width);
+    if (values == nil) { ret nil; }
 
     var i: usize = 0;
     for (i < count) {
         if (labels[i] >= width) { ret T.fail(t, T.Error.bounds{}); }
-        T.write(mask, i * width + labels[i], -1.0);
-        i = i + 1;
+        values[i * width + labels[i]] = -1.0 / count::f64;
+        i                             = i + 1;
     }
 
-    val terms: *Tensor = O.mul(t, mask, log_softmax(t, logits));
-    ret O.div(t, O.sum(t, terms), T.scalar(t, count::f64));
+    var dims: [2]usize = [2]usize{count, width};
+    val mask: *Tensor  = T.from(t, ?dims[0], 2, values, count * width, 0);
+    ret O.sum(t, O.mul(t, mask, log_softmax(t, logits)));
 }
 
 # standardize the last axis using population variance
@@ -217,7 +439,7 @@ pub fun layer_norm(t: *Tape, x: *Tensor, epsilon: f64) *Tensor {
     val axis:     usize   = x.rank - 1;
     val center:   *Tensor = O.sub(t, x, O.mean_axis(t, x, axis));
     val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), axis);
-    ret O.div(t, center, O.sqrt(t, O.add(t, variance, T.scalar(t, epsilon))));
+    ret O.div(t, center, O.sqrt(t, O.add(t, variance, O.constant(t, epsilon))));
 }
 
 # randomly zero elements during training and rescale survivors
@@ -233,17 +455,17 @@ pub fun dropout(t: *Tape, x: *Tensor, probability: f64, rng: *rand.Rng) *Tensor 
     if (!t.training || probability == 0.0)          { ret x; }
     if (rng == nil)                                 { ret T.fail(t, T.Error.configuration{}); }
 
-    val mask: *Tensor = T.zeros(t, x.dims, x.rank, 0);
-    if (mask == nil) { ret nil; }
+    val values: *f64 = T.reserve[f64](t, x.count);
+    if (values == nil) { ret nil; }
 
     var i: usize = 0;
     for (i < x.count) {
         val u: f64 = (rand.next(rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
-        if (u >= probability) { T.write(mask, i, 1.0 / (1.0 - probability)); }
+        if (u >= probability) { values[i] = 1.0 / (1.0 - probability); }
         i = i + 1;
     }
 
-    ret O.mul(t, x, mask);
+    ret O.mul(t, x, T.from(t, x.dims, x.rank, values, x.count, 0));
 }
 
 # apply scaled dot-product attention with broadcast batch axes
@@ -272,27 +494,29 @@ fun scaled_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, causal: u1) *
     if (!T.valid(t, k) || k.rank < 2) { ret T.fail(t, T.Error.shape{}); }
 
     val kt:     *Tensor = T.transpose(t, k, k.rank - 2, k.rank - 1);
-    val scale:  *Tensor = T.scalar(t, F.sqrt_f64(k.dims[k.rank - 1]::f64));
-    val scores: *Tensor = O.div(t, O.matmul(t, q, kt), scale);
+    val factor: f64     = 1.0 / F.sqrt_f64(k.dims[k.rank - 1]::f64);
+    val scores: *Tensor = O.scale(t, O.matmul(t, q, kt), factor);
     if (!causal || scores == nil) { ret O.matmul(t, softmax(t, scores), v); }
 
     val width: usize = scores.dims[scores.rank - 1];
     if (scores.dims[scores.rank - 2] != width) { ret T.fail(t, T.Error.shape{}); }
 
     # future positions have zero mass after softmax
-    val mask: *Tensor = T.matrix(t, width, width, 0);
-    if (mask == nil) { ret nil; }
+    val values: *f64 = T.reserve[f64](t, width * width);
+    if (values == nil) { ret nil; }
 
     var i: usize = 0;
     for (i < width) {
         var j: usize = i + 1;
         for (j < width) {
-            T.write(mask, i * width + j, NEG_INFINITY);
-            j = j + 1;
+            values[i * width + j] = NEG_INFINITY;
+            j                     = j + 1;
         }
         i = i + 1;
     }
 
+    var dims: [2]usize = [2]usize{width, width};
+    val mask: *Tensor  = T.from(t, ?dims[0], 2, values, width * width, 0);
     ret O.matmul(t, softmax(t, O.add(t, scores, mask)), v);
 }
 
@@ -307,9 +531,11 @@ test stable_loss {
     T.write(x, 1, EXTREME_LOGIT);
     var label: usize   = 2;
     val loss:  *Tensor = cross_entropy(?t, x, ?label, 1);
-    if (!T.backward(?t, loss))                                      { ret 3; }
+    if (!autograd.backward(?t, loss))                               { ret 3; }
     if (F.abs_f64(T.get(loss, 0) - EXPECTED_LOSS) > LOSS_TOLERANCE) { ret 4; }
-    if (x.store.grad[2] != -1.0 || x.store.grad[0] != 0.5)          { ret 5; }
+
+    val g: *Tensor = T.gradient(x);
+    if (g == nil || T.get(g, 2) != -1.0 || T.get(g, 0) != 0.5) { ret 5; }
 }
 
 test causal_prefix {
@@ -324,8 +550,10 @@ test causal_prefix {
     T.write(v, 1, 6.0);
     val y: *Tensor = causal_attention(?t, x, x, v);
     if (y == nil || T.get(y, 0) != 2.0 || T.get(y, 1) != 4.0) { ret 3; }
-    if (!T.backward(?t, O.sum(?t, y)))                        { ret 4; }
-    if (v.store.grad[0] != 1.5 || v.store.grad[1] != 0.5)     { ret 5; }
+    if (!autograd.backward(?t, O.sum(?t, y)))                 { ret 4; }
+
+    val g: *Tensor = T.gradient(v);
+    if (g == nil || T.get(g, 0) != 1.5 || T.get(g, 1) != 0.5) { ret 5; }
 }
 
 test inference_dropout {
@@ -348,7 +576,7 @@ test cross_entropy_curvature {
     fin { T.dnit(?t); }
 
     var dims: [2]usize   = [2]usize{1, 2};
-    val p:    *Parameter = parameter(?m, ?dims[0], 2);
+    val p:    *Parameter = parameter(?m, "logits", ?dims[0], 2);
     if (p == nil) { ret 3; }
     val logits: *Tensor = T.bind(?t, p.value);
     val v:      *Tensor = T.matrix(?t, 1, 2, 0);
@@ -359,7 +587,57 @@ test cross_entropy_curvature {
     # at equal logits the Hessian is a quarter times [[1,-1],[-1,1]]
     var label: usize   = 0;
     val loss:  *Tensor = cross_entropy(?t, logits, ?label, 1);
-    val hv:    *Tensor = T.hessian_vector(?t, loss, logits, v);
+    val hv:    *Tensor = autograd.hessian_vector(?t, loss, logits, v);
     if (hv == nil || T.get(hv, 0) != 1.0 || T.get(hv, 1) != -1.0) { ret 5; }
-    if (p.value.store.active)                                     { ret 6; }
+    if (T.gradient(p.value) != nil)                               { ret 6; }
+}
+
+test batch_statistics {
+    var m: Model;
+    if (!init(?m, 1)) { ret 1; }
+    fin { dnit(?m); }
+
+    val layer: *BatchNorm = batch_norm(?m, "bn", 2, 1, 0.5, 0.00001);
+    if (layer == nil || !str_equals(layer.variance.name, "bn.running_var")) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    # channel zero holds 1 and 3, channel one holds 2 and 6 across a [2, 2, 1, 1] batch
+    var dims:   [4]usize = [4]usize{2, 2, 1, 1};
+    var values: [4]f64   = [4]f64{1.0, 2.0, 3.0, 6.0};
+    val x:      *Tensor  = T.from(?t, ?dims[0], 4, ?values[0], 4, 1);
+    val y:      *Tensor  = normalize(?t, layer, x);
+    if (y == nil || y.rank != 4 || F.abs_f64(T.get(y, 0) + 1.0) > 0.0001 || F.abs_f64(T.get(y, 3) - 1.0) > 0.0001) { ret 4; }
+    if (T.get(layer.mean.value, 1) != 2.0 || T.get(layer.variance.value, 0) != 1.5)                                { ret 5; }
+    if (!autograd.backward(?t, O.sum(?t, O.mul(?t, y, y))))                                                        { ret 6; }
+
+    var inference: Tape;
+    if (!T.init(?inference, 0)) { ret 7; }
+    fin { T.dnit(?inference); }
+    val z: *Tensor = normalize(?inference, layer, T.transfer(?inference, x, 0));
+    # channel one has running mean 2 and running variance 4.5 after one batch
+    if (z == nil || T.get(z, 0) != 0.0 || F.abs_f64(T.get(z, 3) - 4.0 / F.sqrt_f64(4.5 + 0.00001)) > 0.0001) { ret 8; }
+}
+
+test embedding_rows {
+    var m: Model;
+    if (!init(?m, 3)) { ret 1; }
+    fin { dnit(?m); }
+
+    val layer: *Embedding = embedding(?m, "tokens", 5, 3);
+    if (layer == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var ids: [3]usize = [3]usize{4, 1, 4};
+    val y:   *Tensor  = lookup(?t, layer, T.indices(?t, ?ids[0], 3));
+    if (y == nil || T.get(y, 0) != T.get(layer.table.value, 12)) { ret 4; }
+    if (!autograd.backward(?t, O.sum(?t, y)))                    { ret 5; }
+
+    val g: *Tensor = T.gradient(layer.table.value);
+    if (g == nil || T.get(g, 12) != 2.0 || T.get(g, 3) != 1.0 || T.get(g, 0) != 0.0) { ret 6; }
 }

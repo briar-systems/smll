@@ -1,92 +1,293 @@
-# parameter updates and gradient clearing. initialize the optimizer after registering all parameters
+# parameter updates, learning rate schedules and gradient clearing on the model's device. initialize optimizers after registering all parameters
 
+use B: smll.backend;
+use K: smll.kernel;
 use smll.nn.Model;
 use smll.nn.Parameter;
 use T: smll.tensor;
+use smll.tensor.Tensor;
 use F: std.math.float;
 use std.types.size.usize;
 
-val BETA1:         f64 = 0.9;
-val BETA2:         f64 = 0.999;
-val EPSILON:       f64 = 0.00000001;
+#[testing]
+use smll.autograd;
+#[testing]
+use smll.nn;
+#[testing]
+use smll.ops;
+
 val EXPONENT_MASK: u64 = 0x7ff0000000000000;
 val QUIET_NAN:     f64 = (0x7ff8000000000000u64):~f64;
+val TOLERANCE:     f64 = 0.00000001;
 
-# update rule selected for every parameter
+# most state tensors one parameter keeps
+pub val MAX_SLOTS: usize = 2;
+
+val ADAM_BETA1:      f64 = 0.9;
+val ADAM_BETA2:      f64 = 0.999;
+val ADAM_EPSILON:    f64 = 0.00000001;
+val ADAMW_DECAY:     f64 = 0.01;
+val RMSPROP_ALPHA:   f64 = 0.99;
+val RMSPROP_EPSILON: f64 = 0.00000001;
+
+# stochastic gradient descent with optional heavy-ball or Nesterov momentum, as in PyTorch
 # ---
-# sgd:  plain stochastic gradient descent
-# adam: bias-corrected adaptive moments
+# momentum:  velocity decay, zero for plain descent
+# dampening: fraction of each gradient withheld from the velocity
+# nesterov:  look ahead along the velocity
+# decay:     L2 penalty added to the gradient
+pub rec Sgd {
+    momentum:  f64;
+    dampening: f64;
+    nesterov:  u1;
+    decay:     f64;
+}
+
+# bias-corrected adaptive moments
+# ---
+# beta1:   first moment decay
+# beta2:   second moment decay
+# epsilon: positive stabilizer added to the root of the second moment
+# decay:   L2 penalty for adam, decoupled shrinkage for adamw
+pub rec Adam {
+    beta1:   f64;
+    beta2:   f64;
+    epsilon: f64;
+    decay:   f64;
+}
+
+# root mean square scaling with optional momentum
+# ---
+# alpha:    squared gradient decay
+# epsilon:  positive stabilizer added to the root
+# momentum: velocity decay, zero to apply the scaled gradient directly
+# decay:    L2 penalty added to the gradient
+pub rec RmsProp {
+    alpha:    f64;
+    epsilon:  f64;
+    momentum: f64;
+    decay:    f64;
+}
+
+# update rule applied to every trainable parameter
+# ---
+# sgd:     gradient descent
+# adam:    adaptive moments with an L2 penalty
+# adamw:   adaptive moments with decoupled weight decay
+# rmsprop: root mean square scaling
 pub tag Method: u8 {
-    sgd;
-    adam;
+    sgd:     Sgd;
+    adam:    Adam;
+    adamw:   Adam;
+    rmsprop: RmsProp;
+}
+
+# piecewise-constant decay
+# ---
+# every: steps between decays, positive
+# gamma: factor applied at each decay
+pub rec Steps {
+    every: u64;
+    gamma: f64;
+}
+
+# multiplier of the base rate as training advances, applied after warmup
+# ---
+# constant: the base rate throughout
+# steps:    multiply by gamma every few steps
+pub tag Schedule: u8 {
+    constant;
+    steps: Steps;
 }
 
 # optimizer state tied to a fixed parameter registry
 # ---
-# model:  borrowed model
-# rate:   positive learning rate for the next step
-# method: update rule
-# count:  parameter count at initialization
-# memory: arena for optimizer state
-# first:  head of the state list
+# model:    borrowed model
+# method:   update rule
+# rate:     positive base learning rate
+# schedule: multiplier of the base rate over time
+# warmup:   steps of linear ramp from zero before the schedule applies
+# steps:    completed steps since initialization
+# count:    registry size at initialization
+# memory:   tape on the model's device owning state, scratch and constants
+# first:    head of the state list
+# flag:     scalar that turns non-finite when any candidate is non-finite
+# zero:     scalar zero used to propagate non-finite values into flag
+# offset:   scalar holding the step's stabilizer
 pub rec Optimizer {
-    model:  *Model;
-    rate:   f64;
-    method: Method;
-    count:  usize;
-    memory: T.Tape;
-    first:  *State;
+    model:    *Model;
+    method:   Method;
+    rate:     f64;
+    schedule: Schedule;
+    warmup:   u64;
+    steps:    u64;
+    count:    usize;
+    memory:   T.Tape;
+    first:    *State;
+    flag:     *Tensor;
+    zero:     *Tensor;
+    offset:   *Tensor;
 }
 
-# optimizer state for one registered parameter
+# per-parameter state and its views of the shared scratch buffers
 # ---
-# param: borrowed model parameter
-# m:     first moment array for Adam, nil for SGD
-# v:     second moment array for Adam, nil for SGD
-# beta1: accumulated first moment decay
-# beta2: accumulated second moment decay
-# next:  next state in reverse registration order
+# param:     borrowed trainable parameter
+# slots:     method state shaped like the parameter, nil past the method's slot count
+# steps:     updates applied to this parameter
+# candidate: scratch for the proposed value
+# proposed:  scratch for the proposed slots
+# work:      scratch for intermediate terms
+# gradient:  scratch for the penalized gradient
+# next:      next state in reverse registration order
 pub rec State {
-    param: *Parameter;
-    m:     *f64;
-    v:     *f64;
-    beta1: f64;
-    beta2: f64;
-    next:  *State;
+    param:     *Parameter;
+    slots:     [MAX_SLOTS]*Tensor;
+    steps:     u64;
+    candidate: *Tensor;
+    proposed:  [MAX_SLOTS]*Tensor;
+    work:      *Tensor;
+    gradient:  *Tensor;
+    next:      *State;
+}
+
+# plain stochastic gradient descent
+# ---
+# ret: method without momentum or decay
+pub fun sgd() Method {
+    ret Method.sgd{Sgd{}};
+}
+
+# heavy-ball momentum
+# ---
+# momentum: velocity decay in [0, 1)
+# ret:      method without dampening or decay
+pub fun momentum(momentum: f64) Method {
+    ret Method.sgd{Sgd{momentum: momentum}};
+}
+
+# Adam with PyTorch's default hyperparameters
+# ---
+# ret: method with betas 0.9 and 0.999 and epsilon 1e-8
+pub fun adam() Method {
+    ret Method.adam{Adam{beta1: ADAM_BETA1, beta2: ADAM_BETA2, epsilon: ADAM_EPSILON}};
+}
+
+# AdamW with PyTorch's default hyperparameters
+# ---
+# decay: decoupled weight decay, 0.01 in PyTorch
+# ret:   method with betas 0.9 and 0.999 and epsilon 1e-8
+pub fun adamw(decay: f64) Method {
+    ret Method.adamw{Adam{beta1: ADAM_BETA1, beta2: ADAM_BETA2, epsilon: ADAM_EPSILON, decay: decay}};
+}
+
+# RMSProp with PyTorch's default hyperparameters
+# ---
+# ret: method with alpha 0.99, epsilon 1e-8 and no momentum
+pub fun rmsprop() Method {
+    ret Method.rmsprop{RmsProp{alpha: RMSPROP_ALPHA, epsilon: RMSPROP_EPSILON}};
 }
 
 fun finite(v: f64) u1 {
     ret (v:~u64 & EXPONENT_MASK) != EXPONENT_MASK;
 }
 
-# allocate optimizer state for the current parameter set
+# number of state tensors a method keeps per parameter
+# ---
+# method: update rule
+# ret:    slot count, at most MAX_SLOTS
+pub fun slots(method: Method) usize {
+    if (sel method.sgd) {
+        if (method.sgd.momentum != 0.0) { ret 1; }
+        ret 0;
+    }
+    if (sel method.rmsprop) {
+        if (method.rmsprop.momentum != 0.0) { ret 2; }
+        ret 1;
+    }
+    ret 2;
+}
+
+fun sound(method: Method) u1 {
+    if (sel method.sgd) {
+        val s: Sgd = method.sgd;
+        ret s.momentum >= 0.0 && s.momentum < 1.0 && s.dampening >= 0.0 && s.dampening <= 1.0 && s.decay >= 0.0 &&
+            (!s.nesterov || (s.momentum > 0.0 && s.dampening == 0.0));
+    }
+    if (sel method.rmsprop) {
+        val r: RmsProp = method.rmsprop;
+        ret r.alpha >= 0.0 && r.alpha < 1.0 && r.epsilon > 0.0 && r.momentum >= 0.0 && r.momentum < 1.0 && r.decay >= 0.0;
+    }
+
+    var a: Adam = Adam{};
+    if (sel method.adam)  { a = method.adam; }
+    or (sel method.adamw) { a = method.adamw; }
+    ret a.beta1 >= 0.0 && a.beta1 < 1.0 && a.beta2 >= 0.0 && a.beta2 < 1.0 && a.epsilon > 0.0 && a.decay >= 0.0;
+}
+
+fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
+    var flat: usize   = like.count;
+    val part: *Tensor = T.slice(t, scratch, 0, 0, flat);
+    ret T.reshape(t, part, like.dims, like.rank);
+}
+
+# allocate optimizer state on the model's device for the current parameters
 # ---
 # o:      uninitialized destination
 # m:      model that outlives the optimizer
-# method: update rule
-# rate:   positive finite learning rate
+# method: update rule with sound hyperparameters
+# rate:   positive finite base learning rate
 # ret:    one on success, zero on invalid configuration or allocation failure
 pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
-    if (m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate)) { ret 0; }
+    if (m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate) || !sound(method)) { ret 0; }
 
     @o = Optimizer{model: m, count: m.count, method: method, rate: rate};
-    if (!T.init(?o.memory, 0)) { ret 0; }
+    if (!T.init(?o.memory, 0) || !T.place(?o.memory, m.memory.device)) { ret 0; }
+    o.memory.dtype = m.memory.dtype;
 
-    var p: *Parameter = m.first;
+    var widest: usize      = 1;
+    var p:      *Parameter = m.first;
     for (p != nil) {
-        val s: *State = T.reserve[State](?o.memory, 1);
-        if (s == nil) {
-            dnit(o);
-            ret 0;
-        }
+        if (p.value.count > widest) { widest = p.value.count; }
+        p = p.next;
+    }
 
-        @s      = State{param: p, next: o.first, beta1: 1.0, beta2: 1.0};
-        o.first = s;
+    # scratch is shared, so each parameter holds views shaped like itself
+    val n:       usize = slots(method);
+    var scratch: [MAX_SLOTS + 3]*Tensor;
+    var i:       usize = 0;
+    for (i < n + 3) {
+        scratch[i] = T.zeros(?o.memory, ?widest, 1, 0);
+        i          = i + 1;
+    }
+    o.flag   = T.zeros(?o.memory, nil, 0, 0);
+    o.zero   = T.zeros(?o.memory, nil, 0, 0);
+    o.offset = T.zeros(?o.memory, nil, 0, 0);
+    if (o.offset == nil) {
+        dnit(o);
+        ret 0;
+    }
 
-        if (sel method.adam) {
-            s.m = T.reserve[f64](?o.memory, p.value.count);
-            s.v = T.reserve[f64](?o.memory, p.value.count);
-            if (s.v == nil) {
+    p = m.first;
+    for (p != nil) {
+        if (p.trainable) {
+            val s: *State = T.reserve[State](?o.memory, 1);
+            if (s == nil) {
+                dnit(o);
+                ret 0;
+            }
+            @s          = State{param: p, next: o.first};
+            o.first     = s;
+            s.candidate = shaped(?o.memory, scratch[0], p.value);
+            s.work      = shaped(?o.memory, scratch[1], p.value);
+            s.gradient  = shaped(?o.memory, scratch[2], p.value);
+
+            i = 0;
+            for (i < n) {
+                s.slots[i]    = T.zeros(?o.memory, p.value.dims, p.value.rank, 0);
+                s.proposed[i] = shaped(?o.memory, scratch[3 + i], p.value);
+                i             = i + 1;
+            }
+            if (!sel o.memory.failure.ok) {
                 dnit(o);
                 ret 0;
             }
@@ -109,89 +310,210 @@ pub fun dnit(o: *Optimizer) {
 # ---
 # m: model whose parameters receive gradients
 pub fun zero_grad(m: *Model) {
-    var p: *Parameter = m.first;
-    for (p != nil) {
-        var i: usize = 0;
-        for (i < p.value.count) {
-            p.value.store.grad[i] = 0.0;
-            i                     = i + 1;
-        }
-        p.value.store.active = 0;
-        p                    = p.next;
-    }
+    m.memory.pass = m.memory.pass + 1;
 }
 
-fun update_parameter(o: *Optimizer, s: *State, commit: u1) u1 {
-    val x:  *T.Tensor = s.param.value;
-    val b1: f64       = s.beta1 * BETA1;
-    val b2: f64       = s.beta2 * BETA2;
-
-    var i: usize = 0;
-    for (i < x.count) {
-        val g:     f64 = x.store.grad[i];
-        var delta: f64 = g;
-
-        if (sel o.method.adam) {
-            val m: f64 = BETA1 * s.m[i] + (1.0 - BETA1) * g;
-            val v: f64 = BETA2 * s.v[i] + (1.0 - BETA2) * g * g;
-            if (!finite(v)) { ret 0; }
-
-            delta = (m / (1.0 - b1)) / (F.sqrt_f64(v / (1.0 - b2)) + EPSILON);
-            if (commit) {
-                s.m[i] = m;
-                s.v[i] = v;
-            }
-        }
-
-        val next: f64 = T.read(x, i) - o.rate * delta;
-        if (!finite(next))                                              { ret 0; }
-        if (sel x.store.buffer.dtype.single && !finite(next::f32::f64)) { ret 0; }
-        if (commit)                                                     { T.write(x, i, next); }
-        i = i + 1;
-    }
-
-    if (commit) {
-        s.beta1         = b1;
-        s.beta2         = b2;
-        x.store.version = x.store.version + 1;
-    }
-
-    ret 1;
-}
-
-fun update(o: *Optimizer, commit: u1) u1 {
-    var s: *State = o.first;
-    for (s != nil) {
-        if (s.param.value.store.active && !update_parameter(o, s, commit)) { ret 0; }
-        s = s.next;
-    }
-
-    ret 1;
-}
-
-# preflight then apply updates to parameters that received gradients
+# learning rate the next step applies
 # ---
 # o:   initialized optimizer
-# ret: one on success, zero without changes on invalid or nonfinite updates
+# ret: base rate after warmup and schedule
+pub fun rate(o: *Optimizer) f64 {
+    val step: u64 = o.steps;
+    var r:    f64 = o.rate;
+    if (step < o.warmup) { ret r * (step + 1)::f64 / (o.warmup + 1)::f64; }
+
+    val after: u64 = step - o.warmup;
+    if (sel o.schedule.steps) {
+        val decay: Steps = o.schedule.steps;
+        var k:     u64   = 0;
+        if (decay.every != 0) { k = after / decay.every; }
+        for (k > 0) {
+            r = r * decay.gamma;
+            k = k - 1;
+        }
+    }
+    ret r;
+}
+
+fun run(op: B.Operation, y: *Tensor, a: *Tensor, b: *Tensor, alpha: f64, beta: f64) u1 {
+    ret K.pointwise(op, y, a, b, alpha, beta, nil, nil);
+}
+
+fun copy(y: *Tensor, a: *Tensor, alpha: f64, beta: f64) u1 {
+    ret run(B.Operation.copy{}, y, a, nil, alpha, beta);
+}
+
+# gradient with any L2 penalty, in scratch when a penalty applies
+fun penalized(s: *State, g: *Tensor, value: *Tensor, decay: f64) *Tensor {
+    if (decay == 0.0)                                                           { ret g; }
+    if (!copy(s.gradient, g, 1.0, 0.0) || !copy(s.gradient, value, decay, 1.0)) { ret nil; }
+    ret s.gradient;
+}
+
+# apply one update to value and slots, which are either the originals or their scratch copies
+fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, lr: f64) u1 {
+    val g:      *Tensor = T.gradient(s.param.value);
+    val step:   f64     = (s.steps + 1)::f64;
+    val method: Method  = o.method;
+    if (g == nil) { ret 1; }
+
+    if (sel method.sgd) {
+        val c: Sgd     = method.sgd;
+        val d: *Tensor = penalized(s, g, value, c.decay);
+        if (d == nil)          { ret 0; }
+        if (c.momentum == 0.0) { ret copy(value, d, -lr, 1.0); }
+
+        # the first step seeds the velocity with the gradient itself
+        val velocity: *Tensor = slots[0][0];
+        var keep:     f64     = c.momentum;
+        var take:     f64     = 1.0 - c.dampening;
+        if (s.steps == 0) {
+            keep = 0.0;
+            take = 1.0;
+        }
+        if (!copy(velocity, d, take, keep)) { ret 0; }
+        if (!c.nesterov)                    { ret copy(value, velocity, -lr, 1.0); }
+        ret copy(value, d, -lr, 1.0) && copy(value, velocity, -lr * c.momentum, 1.0);
+    }
+
+    if (sel method.rmsprop) {
+        val c:      RmsProp = method.rmsprop;
+        val d:      *Tensor = penalized(s, g, value, c.decay);
+        val square: *Tensor = slots[0][0];
+        if (d == nil || !run(B.Operation.mul{}, square, d, d, 1.0 - c.alpha, c.alpha)) { ret 0; }
+
+        # scaled gradient d / (sqrt(square) + epsilon)
+        if (!K.fill(o.offset, c.epsilon) || !run(B.Operation.sqrt{}, s.work, square, nil, 1.0, 0.0) ||
+            !run(B.Operation.add{}, s.work, s.work, o.offset, 1.0, 0.0) ||
+            !run(B.Operation.div{}, s.work, d, s.work, 1.0, 0.0)) { ret 0; }
+        if (c.momentum == 0.0) { ret copy(value, s.work, -lr, 1.0); }
+
+        val velocity: *Tensor = slots[0][1];
+        ret copy(velocity, s.work, 1.0, c.momentum) && copy(value, velocity, -lr, 1.0);
+    }
+
+    var c:         Adam = Adam{};
+    var decoupled: u1   = 0;
+    if (sel method.adam) { c = method.adam; }
+    or (sel method.adamw) {
+        c         = method.adamw;
+        decoupled = 1;
+    }
+
+    var d: *Tensor = g;
+    if (decoupled) {
+        if (c.decay != 0.0 && !copy(value, value, 1.0 - lr * c.decay, 0.0)) { ret 0; }
+    }
+    or            { d = penalized(s, g, value, c.decay); }
+    if (d == nil) { ret 0; }
+
+    val first:  *Tensor = slots[0][0];
+    val second: *Tensor = slots[0][1];
+    if (!copy(first, d, 1.0 - c.beta1, c.beta1) || !run(B.Operation.mul{}, second, d, d, 1.0 - c.beta2, c.beta2)) { ret 0; }
+
+    # bias correction folds into the step size and the stabilizer
+    val root:  f64 = F.sqrt_f64(1.0 - power(c.beta2, step));
+    val alpha: f64 = lr * root / (1.0 - power(c.beta1, step));
+    ret K.fill(o.offset, c.epsilon * root) &&
+        run(B.Operation.sqrt{}, s.work, second, nil, 1.0, 0.0) &&
+        run(B.Operation.add{}, s.work, s.work, o.offset, 1.0, 0.0) &&
+        run(B.Operation.div{}, s.work, first, s.work, 1.0, 0.0) &&
+        copy(value, s.work, -alpha, 1.0);
+}
+
+fun power(base: f64, exponent: f64) f64 {
+    var r: f64 = 1.0;
+    var n: f64 = exponent;
+    for (n >= 1.0) {
+        r = r * base;
+        n = n - 1.0;
+    }
+    ret r;
+}
+
+# fold every element of x into the flag, which becomes non-finite if any element is
+fun check(o: *Optimizer, x: *Tensor) u1 {
+    if (!run(B.Operation.mul{}, x, x, o.zero, 1.0, 0.0)) { ret 0; }
+
+    var flat: usize   = x.count;
+    val line: *Tensor = T.reshape(?o.memory, x, ?flat, 1);
+    ret line != nil && K.reduce(B.Operation.sum{}, o.flag, line, 1.0, 1.0);
+}
+
+fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
+    val n: usize = slots(o.method);
+    if (!copy(s.candidate, s.param.value, 1.0, 0.0)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        if (!copy(s.proposed[i], s.slots[i], 1.0, 0.0)) { ret 0; }
+        i = i + 1;
+    }
+    if (!apply(o, s, s.candidate, ?s.proposed, lr)) { ret 0; }
+
+    i = 0;
+    for (i < n) {
+        if (!check(o, s.proposed[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret check(o, s.candidate);
+}
+
+# apply updates to parameters that received gradients, or change nothing
+# ---
+# o:   initialized optimizer
+# ret: one on success, zero without changes on invalid configuration or non-finite proposals
 pub fun step(o: *Optimizer) u1 {
     if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate)) { ret 0; }
 
-    ret update(o, 0) && update(o, 1);
+    # every proposal is computed and checked on the device before anything changes
+    val lr: f64 = rate(o);
+    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0)) { ret 0; }
+
+    var s: *State = o.first;
+    for (s != nil) {
+        if (!propose(o, s, lr)) { ret 0; }
+        s = s.next;
+    }
+    if (!finite(T.get(o.flag, 0)) || !sel o.memory.failure.ok) { ret 0; }
+
+    s = o.first;
+    for (s != nil) {
+        if (T.gradient(s.param.value) != nil) {
+            if (!apply(o, s, s.param.value, ?s.slots, lr)) { ret 0; }
+            s.steps                     = s.steps + 1;
+            s.param.value.store.version = s.param.value.store.version + 1;
+        }
+        s = s.next;
+    }
+    o.steps = o.steps + 1;
+    ret 1;
 }
 
+# give a parameter the gradient g in every element through a separate tape
+# ---
+# p:   trainable parameter
+# g:   gradient value
+# ret: one on success
 #[testing]
-use smll.nn;
-#[testing]
-use smll.ops;
+pub fun seed(p: *Parameter, g: f64) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 1)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    val x: *Tensor = T.bind(?t, p.value);
+    if (x == nil || !autograd.backward(?t, ops.scale(?t, ops.sum(?t, x), g))) { ret 0; }
+    ret 1;
+}
 
 test shared_parameter {
     var m: Model;
     if (!nn.init(?m, 42)) { ret 1; }
     fin { nn.dnit(?m); }
 
-    val p: *Parameter = nn.parameter(?m, nil, 0);
+    val p: *Parameter = nn.parameter(?m, "p", nil, 0);
     var o: Optimizer;
-    if (!init(?o, ?m, Method.sgd{}, 0.25)) { ret 2; }
+    if (!init(?o, ?m, sgd(), 0.25)) { ret 2; }
     fin { dnit(?o); }
 
     var t: T.Tape;
@@ -201,14 +523,14 @@ test shared_parameter {
     var i: usize = 0;
     for (i < 2) {
         T.reset(?t);
-        if (!T.backward(?t, ops.add(?t, T.bind(?t, p.value), T.bind(?t, p.value)))) { ret 4; }
+        if (!autograd.backward(?t, ops.add(?t, T.bind(?t, p.value), T.bind(?t, p.value)))) { ret 4; }
         i = i + 1;
     }
     T.reset(?t);
-    val stale: *T.Tensor = T.bind(?t, p.value);
+    val stale: *Tensor = T.bind(?t, p.value);
     if (!step(?o) || T.get(p.value, 0) != -1.0) { ret 5; }
     zero_grad(?m);
-    if (T.backward(?t, stale) || !sel t.failure.stale || p.value.store.active) { ret 6; }
+    if (autograd.backward(?t, stale) || !sel t.failure.stale || T.gradient(p.value) != nil) { ret 6; }
 }
 
 test adam_rejects_nonfinite {
@@ -216,14 +538,67 @@ test adam_rejects_nonfinite {
     if (!nn.init(?m, 1)) { ret 1; }
     fin { nn.dnit(?m); }
 
-    val a: *Parameter = nn.parameter(?m, nil, 0);
-    val b: *Parameter = nn.parameter(?m, nil, 0);
+    val a: *Parameter = nn.parameter(?m, "a", nil, 0);
+    val b: *Parameter = nn.parameter(?m, "b", nil, 0);
     var o: Optimizer;
-    if (!init(?o, ?m, Method.adam{}, 0.1)) { ret 2; }
+    if (!init(?o, ?m, adam(), 0.1)) { ret 2; }
     fin { dnit(?o); }
-    T.accumulate(a.value, 0, QUIET_NAN);
-    T.accumulate(b.value, 0, 2.0);
-    if (step(?o) || T.get(b.value, 0) != 0.0) { ret 3; }
-    a.value.store.grad[0] = 0.0;
-    if (!step(?o) || F.abs_f64(T.get(b.value, 0) + 0.1) > EPSILON) { ret 4; }
+
+    if (!seed(a, QUIET_NAN) || !seed(b, 2.0)) { ret 3; }
+    if (step(?o) || T.get(b.value, 0) != 0.0) { ret 4; }
+
+    zero_grad(?m);
+    if (!seed(a, 0.0) || !seed(b, 2.0))                              { ret 5; }
+    if (!step(?o) || F.abs_f64(T.get(b.value, 0) + 0.1) > TOLERANCE) { ret 6; }
+}
+
+test methods_match_reference {
+    # one parameter at 1.0 with gradient 0.5 for three steps at rate 0.1, references computed in float64 from the update rules
+    var expected: [4]f64 = [4]f64{0.59755, 0.7000000060000005, 0.6732890059402004, -1.2891299219328594};
+    var methods:  [4]Method;
+    methods[0] = Method.sgd{Sgd{momentum: 0.9, nesterov: 1}};
+    methods[1] = adam();
+    methods[2] = adamw(0.1);
+    methods[3] = rmsprop();
+
+    var i: usize = 0;
+    for (i < 4) {
+        var m: Model;
+        if (!nn.init(?m, 1)) { ret 1; }
+        fin { nn.dnit(?m); }
+
+        val p: *Parameter = nn.parameter(?m, "p", nil, 0);
+        T.write(p.value, 0, 1.0);
+        var o: Optimizer;
+        if (!init(?o, ?m, methods[i], 0.1)) { ret 2; }
+        fin { dnit(?o); }
+
+        var k: usize = 0;
+        for (k < 3) {
+            zero_grad(?m);
+            if (!seed(p, 0.5) || !step(?o)) { ret 3; }
+            k = k + 1;
+        }
+        if (F.abs_f64(T.get(p.value, 0) - expected[i]) > TOLERANCE) { ret 4 + i::i32; }
+        i = i + 1;
+    }
+}
+
+test warmup_and_steps {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    nn.parameter(?m, "p", nil, 0);
+
+    var o: Optimizer;
+    if (!init(?o, ?m, sgd(), 1.0)) { ret 2; }
+    fin { dnit(?o); }
+    o.warmup   = 1;
+    o.schedule = Schedule.steps{Steps{every: 2, gamma: 0.5}};
+
+    if (rate(?o) != 0.5) { ret 3; }
+    o.steps = 2;
+    if (rate(?o) != 1.0) { ret 4; }
+    o.steps = 3;
+    if (rate(?o) != 0.5) { ret 5; }
 }

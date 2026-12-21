@@ -1,7 +1,9 @@
-# matrix kernels over one strided batch, with four-by-eight SIMD tiles for contiguous binary32 rows
+# reference host device. every operation runs over strided rank-four spaces, with four-by-eight SIMD tiles for contiguous binary32 products
 
+use S: math.scalar;
 use B: smll.backend;
 use A: std.allocator;
+use F: std.math.float;
 use std.memory;
 use std.types.result.res;
 use std.types.size.usize;
@@ -10,112 +12,166 @@ val LANES: usize = 4;
 val ROWS:  usize = 4;
 val COLS:  usize = 2 * LANES;
 
-fun read(b: *B.Buffer, index: usize) f64 {
-    if (sel b.dtype.single) {
-        val data: *f32 = b.mapped;
-        ret data[index]::f64;
-    }
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
 
-    val data: *f64 = b.mapped;
-    ret data[index];
+fun read(v: *B.View, index: usize) f64 {
+    ret B.load(v.buffer.dtype, v.buffer.mapped, index);
 }
 
-fun write(b: *B.Buffer, index: usize, value: f64) {
-    if (sel b.dtype.single) {
-        val data: *f32 = b.mapped;
-        data[index] = value::f32;
-        ret;
-    }
-
-    val data: *f64 = b.mapped;
-    data[index] = value;
+fun index(v: *B.View, index: usize) usize {
+    ret B.load(v.buffer.dtype, v.buffer.mapped, index)::usize;
 }
 
-fun pointwise(p: *B.Command) u1 {
-    if (p.unary == nil && p.binary == nil) { ret 0; }
+fun put(c: *B.Command, p: usize, value: f64) {
+    var out: f64 = c.alpha * value;
+    if (c.beta != 0.0) { out = out + c.beta * read(?c.y, p); }
+    B.store(c.y.buffer.dtype, c.y.buffer.mapped, p, out);
+}
 
-    var i: usize = 0;
-    for (i < p.rows) {
+fun pointwise(c: *B.Command, a: usize, b: usize) f64 {
+    val op: B.Operation = c.op;
+    if (sel op.fill) { ret 1.0; }
+
+    val x: f64 = read(?c.a, a);
+    if (sel op.copy)  { ret x; }
+    if (sel op.unary) { ret c.unary(x); }
+    if (sel op.relu) {
+        if (x > 0.0) { ret x; }
+        ret 0.0;
+    }
+    if (sel op.step) {
+        if (x > 0.0) { ret 1.0; }
+        ret 0.0;
+    }
+    if (sel op.sigmoid) { ret logistic(x); }
+    if (sel op.tanh)    { ret 2.0 * logistic(2.0 * x) - 1.0; }
+    if (sel op.exp)     { ret S.exp_f64(x); }
+    if (sel op.log)     { ret S.ln_f64(x); }
+    if (sel op.sqrt)    { ret F.sqrt_f64(x); }
+
+    val y: f64 = read(?c.b, b);
+    if (sel op.add)    { ret x + y; }
+    if (sel op.sub)    { ret x - y; }
+    if (sel op.mul)    { ret x * y; }
+    if (sel op.div)    { ret x / y; }
+    if (sel op.binary) { ret c.binary(x, y); }
+    ret 0.0;
+}
+
+fun logistic(x: f64) f64 {
+    if (x >= 0.0) { ret 1.0 / (1.0 + S.exp_f64(-x)); }
+
+    val v: f64 = S.exp_f64(x);
+    ret v / (1.0 + v);
+}
+
+fun inner(c: *B.Command, a: usize, b: usize) f64 {
+    val op: B.Operation = c.op;
+    if (sel op.gather) { ret read(?c.a, a + index(?c.b, b) * c.a.step); }
+
+    var value: f64 = 0.0;
+    if (sel op.maximum) { value = NEG_INFINITY; }
+
+    var k: usize = 0;
+    for (k < c.inner) {
+        val x: f64 = read(?c.a, a + k * c.a.step);
+        if (sel op.product)      { value = value + x * read(?c.b, b + k * c.b.step); }
+        or (sel op.sum)          { value = value + x; }
+        or (x > value || x != x) { value = x; }
+        k = k + 1;
+    }
+    ret value;
+}
+
+fun element(c: *B.Command, a: usize, b: usize) f64 {
+    val op: B.Operation = c.op;
+    if (sel op.product || sel op.sum || sel op.maximum || sel op.gather) { ret inner(c, a, b); }
+    ret pointwise(c, a, b);
+}
+
+# rows of the segment plan, then starts, then source rows
+fun scatter(c: *B.Command) u1 {
+    val segments: usize = c.dims[2];
+    val starts:   usize = c.b.offset + segments;
+    val order:    usize = starts + segments + 1;
+
+    var s: usize = 0;
+    for (s < segments) {
+        val row:   usize = index(?c.b, c.b.offset + s);
+        val first: usize = index(?c.b, starts + s);
+        val last:  usize = index(?c.b, starts + s + 1);
+
         var j: usize = 0;
-        for (j < p.cols) {
-            val a:     f64 = read(p.a.buffer, p.a.offset + i * p.a.row + j * p.a.col);
-            var value: f64;
-            if (p.unary != nil) { value = p.unary(a); }
-            or {
-                val b: f64 = read(p.b.buffer, p.b.offset + i * p.b.row + j * p.b.col);
-                value = p.binary(a, b);
+        for (j < c.dims[3]) {
+            var value: f64   = 0.0;
+            var m:     usize = first;
+            for (m < last) {
+                val src: usize = index(?c.b, order + m);
+                value = value + read(?c.a, c.a.offset + src * c.a.step + j * c.a.strides[3]);
+                m     = m + 1;
             }
-
-            write(p.y.buffer, p.y.offset + i * p.cols + j, value);
+            put(c, c.y.offset + row * c.y.step + j * c.y.strides[3], value);
             j = j + 1;
         }
-        i = i + 1;
+        s = s + 1;
     }
     ret 1;
 }
 
-fun reduce(p: *B.Command) u1 {
-    var i: usize = 0;
-    for (i < p.rows) {
-        val start: usize = p.a.offset + i * p.a.row;
-        var value: f64   = read(p.a.buffer, start);
-
-        var j: usize = 1;
-        for (j < p.inner) {
-            val x: f64 = read(p.a.buffer, start + j * p.a.col);
-            if (sel p.op.sum) { value = value + x; }
-            or (x > value)    { value = x; }
-            j = j + 1;
-        }
-
-        write(p.y.buffer, p.y.offset + i, value);
-        i = i + 1;
-    }
-    ret 1;
-}
-
-# evaluate a matrix product in storage order with explicit output rounding
+# evaluate any command in coordinate order with one rounding per output
 # ---
 # context: unused
-# p:       validated product with a zeroed output
-# ret:     one on completion
-pub fun scalar(context: ptr, p: *B.Command) u1 {
-    if (sel p.op.sum || sel p.op.maximum) { ret reduce(p); }
-    if (!sel p.op.product)                { ret pointwise(p); }
-    val a: B.View = p.a;
-    val b: B.View = p.b;
+# c:       validated command
+# ret:     one on completion, zero for a missing scalar rule
+pub fun scalar(context: ptr, c: *B.Command) u1 {
+    if (sel c.op.unary && c.unary == nil)   { ret 0; }
+    if (sel c.op.binary && c.binary == nil) { ret 0; }
+    if (sel c.op.scatter)                   { ret scatter(c); }
 
-    var i: usize = 0;
-    for (i < p.rows) {
-        var k: usize = 0;
-        for (k < p.inner) {
-            val left:  usize = p.a.offset + i * a.row + k * a.col;
-            val right: usize = p.b.offset + k * b.row;
-            val value: f64   = read(a.buffer, left);
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val a: usize = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2];
+                val b: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
+                val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
 
-            var j: usize = 0;
-            for (j < p.cols) {
-                val d: usize = p.y.offset + i * p.cols + j;
-                write(p.y.buffer, d, read(p.y.buffer, d) + value * read(b.buffer, right + j * b.col));
-                j = j + 1;
+                var i3: usize = 0;
+                for (i3 < c.dims[3]) {
+                    put(c, y + i3 * c.y.strides[3], element(c, a + i3 * c.a.strides[3], b + i3 * c.b.strides[3]));
+                    i3 = i3 + 1;
+                }
+                i2 = i2 + 1;
             }
-            k = k + 1;
+            i1 = i1 + 1;
         }
-        i = i + 1;
+        i0 = i0 + 1;
     }
-
     ret 1;
+}
+
+# one batch of a binary32 product with contiguous right and output rows
+rec Tile {
+    a:     *f32;
+    b:     *f32;
+    y:     *f32;
+    rows:  usize;
+    cols:  usize;
+    inner: usize;
+    row_a: usize;
+    col_a: usize;
+    row_b: usize;
+    row_y: usize;
 }
 
 # accumulate one full tile in registers across the entire contraction
 #[inline("always")]
-fun tile(p: *B.Command, row: usize, col: usize) {
-    val a:     *f32  = p.a.buffer.mapped;
-    val b:     *f32  = p.b.buffer.mapped;
-    val y:     *f32  = p.y.buffer.mapped;
-    val row_a: usize = p.a.row;
-    val col_a: usize = p.a.col;
-    val row_b: usize = p.b.row;
+fun tile(p: *Tile, row: usize, col: usize) {
+    val a:     *f32  = p.a;
+    val b:     *f32  = p.b;
+    val row_a: usize = p.row_a;
 
     var acc00: f32x4;
     var acc01: f32x4;
@@ -128,8 +184,8 @@ fun tile(p: *B.Command, row: usize, col: usize) {
 
     var k: usize = 0;
     for (k < p.inner) {
-        val left:  usize = p.a.offset + row * row_a + k * col_a;
-        val right: usize = p.b.offset + k * row_b + col;
+        val left:  usize = row * row_a + k * p.col_a;
+        val right: usize = k * p.row_b + col;
         val lo:    f32x4 = b[right, LANES]::f32x4;
         val hi:    f32x4 = b[right + LANES, LANES]::f32x4;
 
@@ -155,42 +211,34 @@ fun tile(p: *B.Command, row: usize, col: usize) {
         k     = k + 1;
     }
 
-    val out: usize = p.y.offset + row * p.cols + col;
-    y[out, LANES]                      = acc00::[LANES]f32;
-    y[out + LANES, LANES]              = acc01::[LANES]f32;
-    y[out + p.cols, LANES]             = acc10::[LANES]f32;
-    y[out + p.cols + LANES, LANES]     = acc11::[LANES]f32;
-    y[out + 2 * p.cols, LANES]         = acc20::[LANES]f32;
-    y[out + 2 * p.cols + LANES, LANES] = acc21::[LANES]f32;
-    y[out + 3 * p.cols, LANES]         = acc30::[LANES]f32;
-    y[out + 3 * p.cols + LANES, LANES] = acc31::[LANES]f32;
+    val y:   *f32  = p.y;
+    val out: usize = row * p.row_y + col;
+    y[out, LANES]                       = acc00::[LANES]f32;
+    y[out + LANES, LANES]               = acc01::[LANES]f32;
+    y[out + p.row_y, LANES]             = acc10::[LANES]f32;
+    y[out + p.row_y + LANES, LANES]     = acc11::[LANES]f32;
+    y[out + 2 * p.row_y, LANES]         = acc20::[LANES]f32;
+    y[out + 2 * p.row_y + LANES, LANES] = acc21::[LANES]f32;
+    y[out + 3 * p.row_y, LANES]         = acc30::[LANES]f32;
+    y[out + 3 * p.row_y + LANES, LANES] = acc31::[LANES]f32;
 }
 
 # finish a row from its first uncovered column
-fun tail(p: *B.Command, row: usize, start: usize) {
-    val a:     *f32  = p.a.buffer.mapped;
-    val b:     *f32  = p.b.buffer.mapped;
-    val y:     *f32  = p.y.buffer.mapped;
-    val row_a: usize = p.a.row;
-    val col_a: usize = p.a.col;
-    val row_b: usize = p.b.row;
-
-    val out: usize = p.y.offset + row * p.cols;
-    var k:   usize = 0;
-    for (k < p.inner) {
-        val value: f32   = a[p.a.offset + row * row_a + k * col_a];
-        val right: usize = p.b.offset + k * row_b;
-
-        var col: usize = start;
-        for (col < p.cols) {
-            y[out + col] = y[out + col] + value * b[right + col];
-            col          = col + 1;
+fun tail(p: *Tile, row: usize, start: usize) {
+    var col: usize = start;
+    for (col < p.cols) {
+        var sum: f32   = 0.0;
+        var k:   usize = 0;
+        for (k < p.inner) {
+            sum = sum + p.a[row * p.row_a + k * p.col_a] * p.b[k * p.row_b + col];
+            k   = k + 1;
         }
-        k = k + 1;
+        p.y[row * p.row_y + col] = sum;
+        col                      = col + 1;
     }
 }
 
-fun single(p: *B.Command) {
+fun tiles(p: *Tile) {
     val full_rows: usize = p.rows - p.rows % ROWS;
     val full_cols: usize = p.cols - p.cols % COLS;
 
@@ -218,19 +266,45 @@ fun single(p: *B.Command) {
     }
 }
 
+fun tileable(c: *B.Command) u1 {
+    ret sel c.op.product && sel c.a.buffer.dtype.single && sel c.b.buffer.dtype.single &&
+        sel c.y.buffer.dtype.single && c.alpha == 1.0 && c.beta == 0.0 &&
+        c.a.strides[3] == 0 && c.b.strides[2] == 0 && c.b.strides[3] == 1 && c.y.strides[3] == 1;
+}
+
+fun product(c: *B.Command) {
+    val a: *f32 = c.a.buffer.mapped;
+    val b: *f32 = c.b.buffer.mapped;
+    val y: *f32 = c.y.buffer.mapped;
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var p: Tile = Tile{rows: c.dims[2], cols: c.dims[3], inner: c.inner,
+                row_a: c.a.strides[2], col_a: c.a.step, row_b: c.b.step, row_y: c.y.strides[2]};
+            p.a = ?a[c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1]];
+            p.b = ?b[c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1]];
+            p.y = ?y[c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1]];
+            tiles(?p);
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
 # choose a kernel from the physical layout and the storage precision
 # ---
 # context: unused
-# p:       validated product with a zeroed output
+# c:       validated command
 # ret:     one on completion
-pub fun run(context: ptr, p: *B.Command) u1 {
-    if (sel p.op.product && sel p.a.buffer.dtype.single && sel p.b.buffer.dtype.single &&
-        sel p.y.buffer.dtype.single && p.b.col == 1) {
-        single(p);
+pub fun run(context: ptr, c: *B.Command) u1 {
+    if (tileable(c)) {
+        product(c);
         ret 1;
     }
 
-    ret scalar(context, p);
+    ret scalar(context, c);
 }
 
 fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
@@ -238,16 +312,9 @@ fun supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
 }
 
 fun allocate(context: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
-    if (sel b.dtype.single) {
-        val r: res[*f32, A.Error] = A.zallocate[f32](a, b.bytes / $size_of(f32));
-        if (sel r.err) { ret 0; }
-        b.mapped = r.ok;
-    }
-    or {
-        val r: res[*f64, A.Error] = A.zallocate[f64](a, b.bytes / $size_of(f64));
-        if (sel r.err) { ret 0; }
-        b.mapped = r.ok;
-    }
+    val r: res[*u64, A.Error] = A.zallocate[u64](a, (b.bytes + $size_of(u64) - 1) / $size_of(u64));
+    if (sel r.err) { ret 0; }
+    b.mapped = r.ok;
     ret 1;
 }
 

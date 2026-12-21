@@ -3,48 +3,71 @@
 use A: std.allocator;
 use std.types.size.usize;
 
+# axes in one command. kernel splits leading axes of higher-rank work into several commands
+pub val RANK: usize = 4;
+
+val BFLOAT_SHIFT:   u32 = 16;
+val BFLOAT_HALF:    u32 = 0x7fff;
+val BFLOAT_QUIET:   u32 = 0x40;
+val FLOAT_EXPONENT: u32 = 0x7f800000;
+val FLOAT_MANTISSA: u32 = 0x007fffff;
+
 # representation of tensor elements in device storage
 # ---
 # double: binary64
 # single: binary32
+# half:   binary16
+# bfloat: upper half of a binary32, rounded to nearest even
+# int32:  two's complement 32-bit integer, used for indices
 pub tag DType: u8 {
     double;
     single;
+    half;
+    bfloat;
+    int32;
 }
 
-# operations understood by the device dispatcher
+# operations understood by the device dispatcher. a and b address elements at each output coordinate
 # ---
-# product: matrix multiplication
-# add:     elementwise addition
-# sub:     elementwise subtraction
-# mul:     elementwise multiplication
-# div:     elementwise division
-# relu:    rectified linear activation
-# copy:    identity copy
-# sigmoid: logistic activation
-# tanh:    hyperbolic tangent
-# exp:     natural exponential
-# log:     natural logarithm
-# sqrt:    square root
-# sum:     row sum over inner elements
-# maximum: row maximum over inner elements
-# unary:   caller-provided scalar map
-# binary:  caller-provided scalar zip
+# fill:    every output element is alpha, no inputs are read
+# copy:    a, converting between precisions
+# add:     a + b
+# sub:     a - b
+# mul:     a * b
+# div:     a / b
+# relu:    max(a, 0)
+# step:    one where a is positive, otherwise zero
+# sigmoid: logistic function of a
+# tanh:    hyperbolic tangent of a
+# exp:     natural exponential of a
+# log:     natural logarithm of a
+# sqrt:    square root of a
+# product: sum over k of a[k] * b[k] along the inner axis
+# sum:     sum over k of a[k] along the inner axis
+# maximum: maximum over k of a[k] along the inner axis
+# gather:  a at row b, where b holds int32 row numbers and a.step is the row stride
+# scatter: segmented row sums described by an int32 plan in b, see Command
+# unary:   caller-provided scalar map of a, host backends only
+# binary:  caller-provided scalar zip of a and b, host backends only
 pub tag Operation: u8 {
-    product;
+    fill;
+    copy;
     add;
     sub;
     mul;
     div;
     relu;
-    copy;
+    step;
     sigmoid;
     tanh;
     exp;
     log;
     sqrt;
+    product;
     sum;
     maximum;
+    gather;
+    scatter;
     unary;
     binary;
 }
@@ -55,7 +78,7 @@ pub tag Operation: u8 {
 # dtype:  representation of the values
 # bytes:  size of the logical allocation in bytes
 # handle: opaque backend allocation
-# mapped: optional coherent host mapping
+# mapped: optional coherent host mapping, nil when only transfer reaches the values
 # next:   previous allocation on this tape
 pub rec Buffer {
     device: *Device;
@@ -66,28 +89,34 @@ pub rec Buffer {
     next:   *Buffer;
 }
 
-# strided matrix within one allocation, with zero strides for broadcast axes
+# strided addressing of one operand over the output coordinates
 # ---
-# buffer: borrowed allocation
-# offset: first physical element
-# row:    row stride in elements
-# col:    column stride in elements
+# buffer:  borrowed allocation
+# offset:  first physical element
+# strides: element distance per output axis, zero to broadcast
+# step:    element distance along the inner axis of products, reductions and indexed operations
 pub rec View {
-    buffer: *Buffer;
-    offset: usize;
-    row:    usize;
-    col:    usize;
+    buffer:  *Buffer;
+    offset:  usize;
+    strides: [RANK]usize;
+    step:    usize;
 }
 
-# a single matrix or elementwise dispatch. backends copy any metadata needed after return
+# one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y
+#
+# for scatter the output space is [1, 1, segments, columns] and b holds the plan
+# [rows of each segment | segment starts, one more than segments | source rows in segment order].
+# segment s adds source rows starts[s] to starts[s + 1] into row rows[s] of y, using a.step and y.step
+# as row strides and the last strides for columns. rows are distinct, so no two writers overlap
 # ---
 # op:     requested operation
 # a:      first input
-# b:      second input, unused by unary operations
-# y:      dense output
-# rows:   output rows
-# cols:   output columns
-# inner:  contraction length for products or input width for reductions
+# b:      second input or index plan, unused by unary operations
+# y:      output, addressing each element at most once
+# dims:   output extents, leading axes padded with one
+# inner:  contraction, reduction or segment-plan length
+# alpha:  scale applied to the operation result, or the value written by fill
+# beta:   scale applied to the previous output, zero to overwrite without reading
 # unary:  scalar rule for unary operations
 # binary: scalar rule for binary operations
 pub rec Command {
@@ -95,9 +124,10 @@ pub rec Command {
     a:      View;
     b:      View;
     y:      View;
-    rows:   usize;
-    cols:   usize;
+    dims:   [RANK]usize;
     inner:  usize;
+    alpha:  f64;
+    beta:   f64;
     unary:  fun(f64) f64;
     binary: fun(f64, f64) f64;
 }
@@ -105,7 +135,7 @@ pub rec Command {
 # one open device. serialize access and keep its address stable until close
 # ---
 # context:     backend-owned state
-# supports:    capability query for an operation and result precision
+# supports:    capability query for an operation and output precision
 # allocate:    create zeroed storage using the tape allocator for metadata
 # release:     destroy a previously allocated buffer after synchronization
 # transfer:    synchronous host transfer at a byte offset, upload when the last argument is one
@@ -138,6 +168,108 @@ pub rec Driver {
     open:      fun(ptr, usize, *Device) u1;
 }
 
+# bytes per element of a representation
+# ---
+# dtype: element representation
+# ret:   element size in bytes
+pub fun size(dtype: DType) usize {
+    if (sel dtype.double)                   { ret $size_of(f64); }
+    if (sel dtype.half || sel dtype.bfloat) { ret $size_of(u16); }
+    ret $size_of(f32);
+}
+
+# whether a representation holds real numbers
+# ---
+# dtype: element representation
+# ret:   zero for integer representations
+pub fun real(dtype: DType) u1 {
+    ret !sel dtype.int32;
+}
+
+# decode one element of host-visible storage
+# ---
+# dtype: element representation
+# data:  first element of the storage
+# index: element index
+# ret:   value widened to binary64
+pub fun load(dtype: DType, data: ptr, index: usize) f64 {
+    if (sel dtype.double) {
+        val v: *f64 = data;
+        ret v[index];
+    }
+    if (sel dtype.single) {
+        val v: *f32 = data;
+        ret v[index]::f64;
+    }
+    if (sel dtype.half) {
+        val v: *f16 = data;
+        ret v[index]::f64;
+    }
+    if (sel dtype.bfloat) {
+        val v: *u16 = data;
+        ret (v[index]::u32 << BFLOAT_SHIFT):~f32::f64;
+    }
+
+    val v: *i32 = data;
+    ret v[index]::f64;
+}
+
+# encode one element of host-visible storage, rounding to the representation
+# ---
+# dtype: element representation
+# data:  first element of the storage
+# index: element index
+# value: value to store, truncated toward zero for integers
+pub fun store(dtype: DType, data: ptr, index: usize, value: f64) {
+    if (sel dtype.double) {
+        val v: *f64 = data;
+        v[index] = value;
+    }
+    or (sel dtype.single) {
+        val v: *f32 = data;
+        v[index] = value::f32;
+    }
+    or (sel dtype.half) {
+        val v: *f16 = data;
+        v[index] = value::f16;
+    }
+    or (sel dtype.bfloat) {
+        val v: *u16 = data;
+        v[index] = bfloat(value::f32);
+    }
+    or {
+        val v: *i32 = data;
+        v[index] = value::i32;
+    }
+}
+
+fun bfloat(x: f32) u16 {
+    val bits: u32 = x:~u32;
+    if ((bits & FLOAT_EXPONENT) == FLOAT_EXPONENT && (bits & FLOAT_MANTISSA) != 0) {
+        ret ((bits >> BFLOAT_SHIFT) | BFLOAT_QUIET)::u16;
+    }
+
+    # round to nearest, ties to even
+    val bias: u32 = BFLOAT_HALF + ((bits >> BFLOAT_SHIFT) & 1);
+    ret ((bits + bias) >> BFLOAT_SHIFT)::u16;
+}
+
+# a command for one operation with unit scale that overwrites its output
+# ---
+# op:  requested operation
+# ret: command whose views and extents the caller fills in
+pub fun command(op: Operation) Command {
+    ret Command{op: op, dims: [RANK]usize{1, 1, 1, 1}, alpha: 1.0};
+}
+
+# number of output elements a command addresses
+# ---
+# c:   command with filled extents
+# ret: product of the extents
+pub fun count(c: *Command) usize {
+    ret c.dims[0] * c.dims[1] * c.dims[2] * c.dims[3];
+}
+
 # wait for all outstanding operations on a device
 # ---
 # d:   live device
@@ -164,13 +296,15 @@ pub fun close(d: *Device) u1 {
 
 # enqueue a command only when every operand resides on the destination device
 # ---
-# c:   operation with validated shapes and offsets
+# c:   operation with validated extents and offsets
 # ret: one on submission, zero for unavailable operations, foreign buffers or dispatch failure
 pub fun submit(c: *Command) u1 {
     val d: *Device = c.y.buffer.device;
-    if (c.a.buffer.device != d || (c.b.buffer != nil && c.b.buffer.device != d)) { ret 0; }
-    if (!d.supports(d.context, c.op, c.y.buffer.dtype))                          { ret 0; }
-    if (!d.dispatch(d.context, c))                                               { ret 0; }
+    if (c.a.buffer != nil && c.a.buffer.device != d)    { ret 0; }
+    if (c.b.buffer != nil && c.b.buffer.device != d)    { ret 0; }
+    if (!d.supports(d.context, c.op, c.y.buffer.dtype)) { ret 0; }
+    if (count(c) == 0)                                  { ret 1; }
+    if (!d.dispatch(d.context, c))                      { ret 0; }
 
     if (d.synchronize != nil) { d.pending = 1; }
     ret 1;

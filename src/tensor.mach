@@ -1,4 +1,4 @@
-# tensor storage, zero-copy views and reverse-mode differentiation. reset ends every borrow on a tape
+# tensor storage, zero-copy views, host access and operation recording. reset ends every borrow on a tape
 
 use B: smll.backend;
 use smll.backend.cpu;
@@ -10,7 +10,12 @@ use std.types.result.res;
 use std.types.size.usize;
 
 val INITIAL_CAPACITY: usize = 65536;
-val ELEMENT_BYTES:    usize = $size_of(f64);
+val WIDEST_ELEMENT:   usize = $size_of(f64);
+val INDEX_LIMIT:      usize = 0x7fffffff;
+val HALF_MAX:         f64   = 65504.0;
+
+# most axes a tensor may have, so iteration spaces fit fixed arrays
+pub val MAX_RANK: usize = 16;
 
 # first failure recorded by a tape
 # ---
@@ -39,7 +44,7 @@ pub tag Error: u8 {
 
 fwd smll.backend.DType;
 
-# owns a single forward pass and at most one backward pass. keep its address stable
+# owns a single forward pass and its backward passes. keep its address stable
 # ---
 # pool:     arena holding all temporary allocations
 # alloc:    allocator backed by pool
@@ -47,10 +52,10 @@ fwd smll.backend.DType;
 # dtype:    storage precision for newly allocated tensors
 # device:   placement selected before the first allocation
 # buffers:  list of allocations released on reset
-# training: whether new tensors can track gradients
+# training: whether new tensors can track gradients and record operations
+# graph:    whether the running backward pass records its own operations
 # consumed: whether backward has run
-# first:    first recorded operation for directional replay
-# forward:  whether edge propagates tangents
+# pass:     generation of the gradients that are currently valid
 # last:     newest operation in reverse order
 # bindings: borrowed parameters and their versions
 pub rec Tape {
@@ -61,9 +66,9 @@ pub rec Tape {
     device:   *B.Device;
     buffers:  *B.Buffer;
     training: u1;
+    graph:    u1;
     consumed: u1;
-    first:    *Node;
-    forward:  u1;
+    pass:     u64;
     last:     *Node;
     bindings: *Binding;
 }
@@ -71,25 +76,25 @@ pub rec Tape {
 # physical elements shared by all views of an allocation
 # ---
 # buffer:    borrowed device allocation shared across views
-# grad:      adjoints indexed like data, nil when untracked
+# grad:      dense adjoint shaped like root, valid only while pass matches the root tape
+# pass:      generation in which grad was last written
+# exclusive: whether grad is a private buffer that in-place accumulation may overwrite
+# tracked:   whether operations on this storage record gradients
 # root:      local dense tensor, shared by views
-# tangent:   optional forward directional derivatives
-# curvature: optional directional derivatives of the gradient
-# active:    whether a gradient reached this storage
 # version:   incremented on weight updates and loads
 # owner:     original dense tensor, nil for borrowed storage
 pub rec Storage {
     buffer:    *B.Buffer;
-    grad:      *f64;
+    grad:      *Tensor;
+    pass:      u64;
+    exclusive: u1;
+    tracked:   u1;
     root:      *Tensor;
-    tangent:   *f64;
-    curvature: *f64;
-    active:    u1;
     version:   u64;
     owner:     *Tensor;
 }
 
-# strided view of floating point elements. all pointers expire on tape reset or destruction
+# strided view of elements. all pointers expire on tape reset or destruction
 # ---
 # tape:    owning tape
 # store:   shared values and gradients
@@ -108,25 +113,28 @@ pub rec Tensor {
     count:   usize;
 }
 
-# backward callback and saved inputs for one operation
+# backward rule and saved inputs for one operation
 # ---
-# next:           next operation in creation order
-# differentiable: whether the callback supports directional replay
-# prev:           next older operation
-# output:         dense result holding upstream gradients
-# left:           first input
-# right:          optional second input
-# context:        operation state valid through backward
-# pull:           callback accumulating into input gradients
+# prev:    next older operation
+# output:  dense result whose gradient drives the rule
+# left:    first input
+# right:   optional second input
+# context: operation state valid through backward
+# pull:    rule adding input gradients with tensor operations, so it runs on any device and differentiates again
 pub rec Node {
-    next:           *Node;
-    differentiable: u1;
-    prev:           *Node;
-    output:         *Tensor;
-    left:           *Tensor;
-    right:          *Tensor;
-    context:        ptr;
-    pull:           fun(*Node);
+    prev:    *Node;
+    output:  *Tensor;
+    left:    *Tensor;
+    right:   *Tensor;
+    context: ptr;
+    pull:    fun(*Node);
+}
+
+rec Binding {
+    source:  *Tensor;
+    local:   *Tensor;
+    version: u64;
+    next:    *Binding;
 }
 
 # initialize a tape over a caller-supplied allocator
@@ -205,12 +213,12 @@ pub fun dnit(t: *Tape) {
 pub fun reset(t: *Tape) {
     val ok: u1 = release(t);
     arena.reset(?t.pool);
-    t.first    = nil;
-    t.forward  = 0;
     t.last     = nil;
     t.bindings = nil;
     t.failure  = Error.ok{};
     t.consumed = 0;
+    t.graph    = 0;
+    t.pass     = t.pass + 1;
     if (!ok) { fail(t, Error.backend{}); }
 }
 
@@ -229,15 +237,11 @@ pub fun fail(t: *Tape, e: Error) *Tensor {
 # allocate zeroed operation state until reset
 # ---
 # [T]: element type
-# t:   tape owning the result and any saved gradients
+# t:   tape owning the result
 # n:   positive element count
 # ret: storage or nil on failure
 pub fun reserve[T](t: *Tape, n: usize) *T {
     if (!sel t.failure.ok) { ret nil; }
-    if (t.consumed) {
-        fail(t, Error.consumed{});
-        ret nil;
-    }
 
     val r: res[*T, A.Error] = A.zallocate[T](?t.alloc, n);
     if (sel r.ok) { ret r.ok; }
@@ -261,6 +265,8 @@ pub fun valid(t: *Tape, x: *Tensor) u1 {
 }
 
 fun layout(t: *Tape, rank: usize) *Tensor {
+    if (rank > MAX_RANK) { ret fail(t, Error.shape{}); }
+
     val x: *Tensor = reserve[Tensor](t, 1);
     if (x == nil) { ret nil; }
 
@@ -281,7 +287,7 @@ fun contiguous(x: *Tensor, dims: *usize) u1 {
     if (i != 0 && dims == nil) { ret 0; }
     for (i > 0) {
         i = i - 1;
-        if (dims[i] == 0 || dims[i] > (~(0::usize) / ELEMENT_BYTES) / n) { ret 0; }
+        if (dims[i] == 0 || dims[i] > (~(0::usize) / WIDEST_ELEMENT) / n) { ret 0; }
         x.dims[i]    = dims[i];
         x.strides[i] = n;
         n            = n * dims[i];
@@ -291,38 +297,43 @@ fun contiguous(x: *Tensor, dims: *usize) u1 {
     ret 1;
 }
 
-# allocate dense zero-filled storage in row-major order
+# allocate dense zero-filled storage in row-major order with an explicit representation
 # ---
 # t:       tape owning the result and any saved gradients
 # dims:    pointer to rank positive dimensions, nil for a scalar
 # rank:    number of dimensions
-# tracked: request a gradient buffer when training
+# tracked: record gradients when training, ignored for integers
+# dtype:   element representation
 # ret:     new tensor or nil on failure
-pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor {
+pub fun zeros_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: B.DType) *Tensor {
     val x: *Tensor = layout(t, rank);
     if (x == nil)             { ret nil; }
     if (!contiguous(x, dims)) { ret fail(t, Error.shape{}); }
 
     x.store = reserve[Storage](t, 1);
     if (x.store == nil) { ret nil; }
-    x.store.root  = x;
-    x.store.owner = x;
-    var bytes: usize = x.count * $size_of(f64);
-    if (sel t.dtype.single) { bytes = x.count * $size_of(f32); }
+    x.store.root    = x;
+    x.store.owner   = x;
+    x.store.tracked = t.training && tracked && B.real(dtype);
 
     val buffer: *B.Buffer = reserve[B.Buffer](t, 1);
     if (buffer == nil) { ret nil; }
-    @buffer = B.Buffer{device: t.device, dtype: t.dtype, bytes: bytes, next: t.buffers};
+    @buffer = B.Buffer{device: t.device, dtype: dtype, bytes: x.count * B.size(dtype), next: t.buffers};
     if (!t.device.allocate(t.device.context, ?t.alloc, buffer)) { ret fail(t, Error.allocation{}); }
     x.store.buffer = buffer;
     t.buffers      = buffer;
-
-    if (t.training && tracked) {
-        x.store.grad = reserve[f64](t, x.count);
-    }
-    if (!sel t.failure.ok) { ret nil; }
-
     ret x;
+}
+
+# allocate dense zero-filled storage in the tape precision
+# ---
+# t:       tape owning the result and any saved gradients
+# dims:    pointer to rank positive dimensions, nil for a scalar
+# rank:    number of dimensions
+# tracked: record gradients when training
+# ret:     new tensor or nil on failure
+pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor {
+    ret zeros_as(t, dims, rank, tracked, t.dtype);
 }
 
 # allocate a dense zero-filled matrix
@@ -330,45 +341,58 @@ pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor {
 # t:       tape owning the result and any saved gradients
 # rows:    positive row count
 # cols:    positive column count
-# tracked: request a gradient buffer when training
+# tracked: record gradients when training
 # ret:     matrix or nil on failure
 pub fun matrix(t: *Tape, rows: usize, cols: usize, tracked: u1) *Tensor {
     var dims: [2]usize = [2]usize{rows, cols};
     ret zeros(t, ?dims[0], 2, tracked);
 }
 
-# copy row-major values into a dense tensor
+# copy row-major values into a dense tensor with one transfer
 # ---
 # t:       tape owning the result and any saved gradients
 # dims:    pointer to rank positive dimensions, nil for a scalar
 # rank:    number of dimensions
 # values:  pointer to n readable values
 # n:       element count, equal to the product of dimensions
-# tracked: request a gradient buffer when training
+# tracked: record gradients when training
 # ret:     new tensor or nil on failure
 pub fun from(t: *Tape, dims: *usize, rank: usize, values: *f64, n: usize, tracked: u1) *Tensor {
     val x: *Tensor = zeros(t, dims, rank, tracked);
-    if (x == nil)                      { ret nil; }
-    if (values == nil || n != x.count) { ret fail(t, Error.shape{}); }
+    if (x == nil || !upload(x, values, n)) { ret nil; }
+    ret x;
+}
+
+# copy indices into a dense int32 vector, for gathers and embeddings
+# ---
+# t:      tape owning the result
+# values: pointer to n readable indices below 2^31
+# n:      positive element count
+# ret:    untracked index vector or nil on failure
+pub fun indices(t: *Tape, values: *usize, n: usize) *Tensor {
+    val x: *Tensor = zeros_as(t, ?n, 1, 0, B.DType.int32{});
+    if (x == nil) { ret nil; }
+
+    val stage: *i32 = reserve[i32](t, n);
+    if (stage == nil) { ret nil; }
 
     var i: usize = 0;
     for (i < n) {
-        write(x, i, values[i]);
-        i = i + 1;
+        if (values[i] > INDEX_LIMIT) { ret fail(t, Error.bounds{}); }
+        stage[i] = values[i]::i32;
+        i        = i + 1;
     }
-
+    if (!B.transfer(x.store.buffer, 0, stage, x.store.buffer.bytes, 1)) { ret fail(t, Error.backend{}); }
     ret x;
 }
 
 # create a constant rank-zero tensor
 # ---
-# t:   tape owning the result and any saved gradients
+# t:   tape owning the result
 # v:   scalar value
 # ret: tensor or nil on failure
 pub fun scalar(t: *Tape, v: f64) *Tensor {
-    val x: *Tensor = zeros(t, nil, 0, 0);
-    if (x != nil) { write(x, 0, v); }
-    ret x;
+    ret from(t, nil, 0, ?v, 1, 0);
 }
 
 # map a logical index to storage without bounds checks
@@ -388,7 +412,26 @@ pub fun position(x: *Tensor, index: usize) usize {
     ret p;
 }
 
-# read a physical element for a kernel without a bounds check
+# whether the tensor is its storage's dense row-major layout
+# ---
+# x:   live tensor
+# ret: one for the root layout of the storage
+pub fun dense(x: *Tensor) u1 {
+    ret x.store.root.count == x.count && x.offset == 0 && contiguous_layout(x);
+}
+
+fun contiguous_layout(x: *Tensor) u1 {
+    var i:      usize = x.rank;
+    var stride: usize = 1;
+    for (i > 0) {
+        i = i - 1;
+        if (x.dims[i] != 1 && x.strides[i] != stride) { ret 0; }
+        stride = stride * x.dims[i];
+    }
+    ret 1;
+}
+
+# read one physical element. use download for many elements on devices without a host mapping
 # ---
 # x:   live tensor
 # p:   physical index including the view offset
@@ -399,25 +442,18 @@ pub fun read(x: *Tensor, p: usize) f64 {
         fail(x.tape, Error.backend{});
         ret 0.0;
     }
+    if (b.mapped != nil) { ret B.load(b.dtype, b.mapped, p); }
 
-    if (sel b.dtype.single) {
-        val values: *f32 = b.mapped;
-        if (values != nil) { ret values[p]::f64; }
-
-        var v: f32;
-        if (!B.transfer(b, p * $size_of(f32), ?v, $size_of(f32), 0)) { fail(x.tape, Error.backend{}); }
-        ret v::f64;
+    var word: u64;
+    val size: usize = B.size(b.dtype);
+    if (!B.transfer(b, p * size, ?word, size, 0)) {
+        fail(x.tape, Error.backend{});
+        ret 0.0;
     }
-
-    val values: *f64 = b.mapped;
-    if (values != nil) { ret values[p]; }
-
-    var v: f64;
-    if (!B.transfer(b, p * $size_of(f64), ?v, $size_of(f64), 0)) { fail(x.tape, Error.backend{}); }
-    ret v;
+    ret B.load(b.dtype, ?word, 0);
 }
 
-# initialize a physical element before exposing its tensor to a graph
+# write one physical element before exposing its tensor to a graph
 # ---
 # x:     destination tensor
 # p:     valid physical index including the view offset
@@ -428,18 +464,121 @@ pub fun write(x: *Tensor, p: usize, value: f64) {
         fail(x.tape, Error.backend{});
         ret;
     }
-
-    if (sel b.dtype.single) {
-        val values: *f32 = b.mapped;
-        var v:      f32  = value::f32;
-        if (values != nil)                                           { values[p] = v; }
-        or (!B.transfer(b, p * $size_of(f32), ?v, $size_of(f32), 1)) { fail(x.tape, Error.backend{}); }
+    if (b.mapped != nil) {
+        B.store(b.dtype, b.mapped, p, value);
         ret;
     }
 
-    val values: *f64 = b.mapped;
-    if (values != nil)                                               { values[p] = value; }
-    or (!B.transfer(b, p * $size_of(f64), ?value, $size_of(f64), 1)) { fail(x.tape, Error.backend{}); }
+    var word: u64;
+    val size: usize = B.size(b.dtype);
+    B.store(b.dtype, ?word, 0, value);
+    if (!B.transfer(b, p * size, ?word, size, 1)) { fail(x.tape, Error.backend{}); }
+}
+
+# replace every value of a dense tensor with a single transfer
+# ---
+# x:      tensor in its storage's root layout
+# values: pointer to n readable values in row-major order
+# n:      element count of x
+# ret:    one on success, zero with the error on the tensor's tape
+pub fun upload(x: *Tensor, values: *f64, n: usize) u1 {
+    val t: *Tape = x.tape;
+    if (values == nil || n != x.count || !dense(x)) {
+        fail(t, Error.shape{});
+        ret 0;
+    }
+
+    val b: *B.Buffer = x.store.buffer;
+    if (!B.sync(b.device)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
+    if (b.mapped != nil) {
+        encode(b.dtype, b.mapped, values, n);
+        ret 1;
+    }
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) {
+        fail(t, Error.allocation{});
+        ret 0;
+    }
+    val stage: res[*u64, A.Error] = A.allocate[u64](?a, (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT);
+    if (sel stage.err) {
+        fail(t, Error.allocation{});
+        ret 0;
+    }
+    fin { A.deallocate[u64](?a, stage.ok, (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT); }
+
+    encode(b.dtype, stage.ok, values, n);
+    if (!B.transfer(b, 0, stage.ok, b.bytes, 1)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
+    ret 1;
+}
+
+fun encode(dtype: B.DType, data: ptr, values: *f64, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        B.store(dtype, data, i, values[i]);
+        i = i + 1;
+    }
+}
+
+# copy every logical value to the host in row-major order with a single transfer
+# ---
+# x:   live tensor in any layout
+# out: pointer to n writable values
+# n:   element count of x
+# ret: one on success, zero with the error on the tensor's tape
+pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
+    val t: *Tape = x.tape;
+    if (out == nil || n != x.count) {
+        fail(t, Error.shape{});
+        ret 0;
+    }
+
+    val b: *B.Buffer = x.store.buffer;
+    if (!B.sync(b.device)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
+    if (b.mapped != nil) {
+        decode(x, b.mapped, out);
+        ret 1;
+    }
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) {
+        fail(t, Error.allocation{});
+        ret 0;
+    }
+    val words: usize              = (b.bytes + WIDEST_ELEMENT - 1) / WIDEST_ELEMENT;
+    val stage: res[*u64, A.Error] = A.allocate[u64](?a, words);
+    if (sel stage.err) {
+        fail(t, Error.allocation{});
+        ret 0;
+    }
+    fin { A.deallocate[u64](?a, stage.ok, words); }
+
+    if (!B.transfer(b, 0, stage.ok, b.bytes, 0)) {
+        fail(t, Error.backend{});
+        ret 0;
+    }
+    decode(x, stage.ok, out);
+    ret 1;
+}
+
+fun decode(x: *Tensor, data: ptr, out: *f64) {
+    val dtype: B.DType = x.store.buffer.dtype;
+    var i:     usize   = 0;
+    for (i < x.count) {
+        out[i] = B.load(dtype, data, position(x, i));
+        i      = i + 1;
+    }
 }
 
 # copy logical values to another tape using its device and precision, detaching the source graph
@@ -453,27 +592,11 @@ pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor {
 
     val y: *Tensor = zeros(t, x.dims, x.rank, tracked);
     if (y == nil) { ret nil; }
-    val src: *B.Buffer = x.store.buffer;
-    val dst: *B.Buffer = y.store.buffer;
-    if (!B.sync(src.device) || !B.sync(dst.device)) { ret fail(t, Error.backend{}); }
 
-    if (x.store.root == x && src.bytes == dst.bytes) {
-        if (src.mapped != nil) {
-            if (!B.transfer(dst, 0, src.mapped, dst.bytes, 1)) { ret fail(t, Error.backend{}); }
-            ret y;
-        }
-        if (dst.mapped != nil) {
-            if (!B.transfer(src, 0, dst.mapped, src.bytes, 0)) { ret fail(t, Error.backend{}); }
-            ret y;
-        }
-    }
-
-    var i: usize = 0;
-    for (i < x.count) {
-        write(y, i, get(x, i));
-        if (!sel x.tape.failure.ok || !sel t.failure.ok) { ret fail(t, Error.backend{}); }
-        i = i + 1;
-    }
+    val values: *f64 = reserve[f64](t, x.count);
+    if (values == nil)                 { ret nil; }
+    if (!download(x, values, x.count)) { ret fail(t, Error.backend{}); }
+    if (!upload(y, values, y.count))   { ret nil; }
     ret y;
 }
 
@@ -491,24 +614,27 @@ pub fun get(x: *Tensor, index: usize) f64 {
     ret read(x, position(x, index));
 }
 
-# check for gradient storage
+# check whether operations on a tensor record gradients
 # ---
 # x:   tensor or nil
-# ret: one if a gradient buffer exists
+# ret: one if the storage is tracked
 pub fun tracked(x: *Tensor) u1 {
-    ret x != nil && x.store.grad != nil;
+    ret x != nil && x.store.tracked;
 }
 
-# add a contribution to a tracked tensor during backward
+# current gradient of a tensor in its own layout
 # ---
-# x: target tensor
-# p: valid physical index from position
-# g: gradient contribution
-pub fun accumulate(x: *Tensor, p: usize, g: f64) {
-    if (tracked(x)) {
-        x.store.grad[p] = x.store.grad[p] + g;
-        x.store.active  = 1;
-    }
+# x:   live tensor
+# ret: gradient view, or nil when no gradient reached the storage in the current pass
+pub fun gradient(x: *Tensor) *Tensor {
+    val s: *Storage = x.store;
+    if (s.grad == nil || s.pass != s.root.tape.pass) { ret nil; }
+    if (x == s.root)                                 { ret s.grad; }
+
+    val y: *Tensor = view(x.tape, x);
+    if (y == nil) { ret nil; }
+    y.store = s.grad.store;
+    ret y;
 }
 
 # attach a reverse rule when the output tracks gradients
@@ -520,205 +646,26 @@ pub fun accumulate(x: *Tensor, p: usize, g: f64) {
 # pull:    reverse rule that adds input gradients
 # ret:     output or nil on failure
 pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node)) *Tensor {
+    if (y == nil)    { ret nil; }
     if (!tracked(y)) { ret y; }
 
     val t:    *Tape = y.tape;
     val node: *Node = reserve[Node](t, 1);
     if (node == nil) { ret nil; }
 
-    @node = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
-    if (t.last != nil) { t.last.next = node; }
-    or                 { t.first = node; }
+    @node  = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
     t.last = node;
     ret y;
 }
 
-# record a rule whose edges can also propagate directional derivatives
-# ---
-# y:       fresh dense output
-# a:       first input
-# b:       optional second input
-# context: saved operation state
-# rule:    callback using edge for each nonzero local partial
-# ret:     output or nil on failure
-pub fun record_edges(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, rule: fun(*Node)) *Tensor {
-    val result: *Tensor = record(y, a, b, context, rule);
-    if (tracked(result)) { y.tape.last.differentiable = 1; }
-    ret result;
-}
-
-# read a directional derivative during a differentiable rule
-# ---
-# x:   input tensor
-# p:   physical element index
-# ret: seeded or propagated tangent, zero for a constant input
-pub fun tangent(x: *Tensor, p: usize) f64 {
-    if (x.store.tangent == nil) { ret 0.0; }
-    ret x.store.tangent[p];
-}
-
-# propagate one scalar dependency in the current sweep
-# ---
-# y:       dense operation result
-# d:       output index
-# x:       input tensor
-# p:       physical input index
-# partial: derivative of output d with respect to input p
-# change:  directional derivative of that partial
-pub fun edge(y: *Tensor, d: usize, x: *Tensor, p: usize, partial: f64, change: f64) {
-    if (!tracked(x)) { ret; }
-    if (y.tape.forward) {
-        if (x.store.tangent != nil) {
-            y.store.tangent[d] = y.store.tangent[d] + partial * x.store.tangent[p];
-        }
-        ret;
-    }
-
-    val g: f64 = y.store.grad[d];
-    if (g != 0.0) { accumulate(x, p, g * partial); }
-
-    if (x.store.curvature != nil) {
-        val h: f64 = y.store.curvature[d];
-        if (h != 0.0 || g != 0.0) {
-            x.store.curvature[p] = x.store.curvature[p] + h * partial + g * change;
-            x.store.active       = 1;
-        }
-    }
-}
-
-fun prepare(x: *Tensor) u1 {
-    x.store.tangent   = reserve[f64](x.tape, x.count);
-    x.store.curvature = reserve[f64](x.tape, x.count);
-    ret x.store.curvature != nil;
-}
-
-# differentiate a scalar gradient along one direction without materializing the Hessian
-# ---
-# t:         unconsumed training tape, consumed on success
-# loss:      tracked scalar output
-# x:         dense tracked leaf or bound parameter on the tape
-# direction: same shape as x, interpreted as constant
-# ret:       Hessian times direction, or nil on failure. persistent model gradients are unchanged
-pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) *Tensor {
-    if (!valid(t, x) || !valid(t, direction) || !valid(t, loss))      { ret nil; }
-    if (t.consumed)                                                   { ret fail(t, Error.consumed{}); }
-    if (!tracked(x) || x.store.root != x || x.rank != direction.rank) { ret fail(t, Error.shape{}); }
-
-    var i: usize = 0;
-    for (i < x.rank) {
-        if (x.dims[i] != direction.dims[i]) { ret fail(t, Error.shape{}); }
-        i = i + 1;
-    }
-
-    val result: *Tensor = zeros(t, x.dims, x.rank, 0);
-    if (result == nil || !prepare(x)) { ret nil; }
-
-    i = 0;
-    for (i < x.count) {
-        x.store.tangent[i] = get(direction, i);
-        i                  = i + 1;
-    }
-
-    # replay in creation order, skipping branches independent of x
-    t.forward = 1;
-    var node: *Node = t.first;
-    for (node != nil) {
-        if (node.output == x) { ret fail(t, Error.configuration{}); }
-        if ((node.left != nil && node.left.store.tangent != nil) ||
-            (node.right != nil && node.right.store.tangent != nil)) {
-            if (!node.differentiable)  { ret fail(t, Error.configuration{}); }
-            if (!prepare(node.output)) { ret nil; }
-            node.pull(node);
-        }
-        node = node.next;
-    }
-    t.forward = 0;
-
-    if (!reverse(t, loss, 0)) { ret nil; }
-    i = 0;
-    for (i < x.count) {
-        write(result, i, x.store.curvature[i]);
-        i = i + 1;
-    }
-
-    ret result;
-}
-
-# seed a scalar with one and accumulate gradients into reachable parameters
-# ---
-# t:    unused training tape
-# loss: tracked single-element result
-# ret:  one on success, zero with the error in failure
-pub fun backward(t: *Tape, loss: *Tensor) u1 {
-    ret reverse(t, loss, 1);
-}
-
-fun reverse(t: *Tape, loss: *Tensor, merge: u1) u1 {
-    if (!valid(t, loss)) { ret 0; }
-    if (t.consumed) {
-        fail(t, Error.consumed{});
-        ret 0;
-    }
-    if (loss.count != 1 || !tracked(loss)) {
-        fail(t, Error.shape{});
-        ret 0;
-    }
-    # reject stale borrows before touching any gradient
-    var binding: *Binding = t.bindings;
-    for (binding != nil) {
-        if (binding.source.store.version != binding.version) {
-            fail(t, Error.stale{});
-            ret 0;
-        }
-        binding = binding.next;
-    }
-    if (!B.sync(t.device)) {
-        fail(t, Error.backend{});
-        ret 0;
-    }
-    t.consumed = 1;
-    accumulate(loss, loss.offset, 1.0);
-
-    var node: *Node = t.last;
-    for (node != nil) {
-        if (node.output.store.active) { node.pull(node); }
-        node = node.prev;
-    }
-
-    if (!merge) { ret 1; }
-
-    # merge shared parameters once after all reverse rules run
-    binding = t.bindings;
-    for (binding != nil) {
-        val local: *Storage = binding.local.store;
-        if (local.active) {
-            var i: usize = 0;
-            for (i < binding.local.count) {
-                accumulate(binding.source, i, local.grad[i]);
-                i = i + 1;
-            }
-        }
-        binding = binding.next;
-    }
-
-    ret 1;
-}
-
-rec Binding {
-    source:  *Tensor;
-    local:   *Tensor;
-    version: u64;
-    next:    *Binding;
-}
-
-# borrow a dense parameter once per tape and check its version before backward
+# borrow a dense persistent tensor once per tape and check its version before backward
 # ---
 # t:      tape owning the result and any saved gradients
-# source: original tracked tensor that outlives this pass
+# source: original dense tensor that outlives this pass, tracked for parameters
 # ret:    local tensor or nil on failure
 pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     if (source != nil && source.store.buffer.device != t.device) { ret fail(t, Error.foreign{}); }
-    if (source == nil || source.tape == t || !tracked(source) || source.store.owner != source) {
+    if (source == nil || source.tape == t || source.store.owner != source) {
         ret fail(t, Error.configuration{});
     }
     if (t.consumed)        { ret fail(t, Error.consumed{}); }
@@ -735,20 +682,43 @@ pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     b = reserve[Binding](t, 1);
     if (b == nil) { ret nil; }
 
-    @local         = @source;
-    local.tape     = t;
-    local.store    = storage;
-    storage.root   = local;
-    storage.buffer = source.store.buffer;
-
-    if (t.training) {
-        storage.grad = reserve[f64](t, source.count);
-        if (storage.grad == nil) { ret nil; }
-    }
+    @local          = @source;
+    local.tape      = t;
+    local.store     = storage;
+    storage.root    = local;
+    storage.buffer  = source.store.buffer;
+    storage.tracked = t.training && source.store.tracked;
 
     @b         = Binding{source: source, local: local, version: source.store.version, next: t.bindings};
     t.bindings = b;
     ret local;
+}
+
+# visit borrowed parameters in reverse binding order
+# ---
+# t:     tape whose bindings are visited
+# visit: called with the persistent source and its local tensor, stopping at the first zero
+# ret:   one when every visit succeeded
+pub fun each_binding(t: *Tape, visit: fun(*Tensor, *Tensor) u1) u1 {
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        if (!visit(b.source, b.local)) { ret 0; }
+        b = b.next;
+    }
+    ret 1;
+}
+
+# check every borrowed parameter still holds the version it was bound at
+# ---
+# t:   tape whose bindings are checked
+# ret: one when no source changed since binding
+pub fun fresh(t: *Tape) u1 {
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        if (b.source.store.version != b.version) { ret 0; }
+        b = b.next;
+    }
+    ret 1;
 }
 
 fun view(t: *Tape, x: *Tensor) *Tensor {
@@ -817,15 +787,8 @@ pub fun slice(t: *Tape, x: *Tensor, axis: usize, start: usize, length: usize) *T
 # rank: number of dimensions
 # ret:  shared view or nil on failure
 pub fun reshape(t: *Tape, x: *Tensor, dims: *usize, rank: usize) *Tensor {
-    if (!valid(t, x)) { ret nil; }
-
-    var i:      usize = x.rank;
-    var stride: usize = 1;
-    for (i > 0) {
-        i = i - 1;
-        if (x.dims[i] != 1 && x.strides[i] != stride) { ret fail(t, Error.shape{}); }
-        stride = stride * x.dims[i];
-    }
+    if (!valid(t, x))          { ret nil; }
+    if (!contiguous_layout(x)) { ret fail(t, Error.shape{}); }
 
     val y: *Tensor = layout(t, rank);
     if (y == nil)                                   { ret nil; }
@@ -833,6 +796,40 @@ pub fun reshape(t: *Tape, x: *Tensor, dims: *usize, rank: usize) *Tensor {
 
     y.store  = x.store;
     y.offset = x.offset;
+    ret y;
+}
+
+# view equal-sized axes with repeated strides, for overlapping windows. never write through the result
+# ---
+# t:       tape owning the result
+# x:       input tensor on this tape
+# dims:    pointer to rank positive extents
+# strides: pointer to rank element strides from the view offset
+# rank:    number of axes
+# offset:  element offset from the start of x's view
+# ret:     shared view or nil on failure
+pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize, offset: usize) *Tensor {
+    if (!valid(t, x)) { ret nil; }
+
+    val y: *Tensor = layout(t, rank);
+    if (y == nil) { ret nil; }
+
+    var last:  usize = x.offset + offset;
+    var count: usize = 1;
+    var i:     usize = 0;
+    for (i < rank) {
+        if (dims[i] == 0) { ret fail(t, Error.shape{}); }
+        y.dims[i]    = dims[i];
+        y.strides[i] = strides[i];
+        last         = last + (dims[i] - 1) * strides[i];
+        count        = count * dims[i];
+        i            = i + 1;
+    }
+    if (last >= x.store.buffer.bytes / B.size(x.store.buffer.dtype)) { ret fail(t, Error.bounds{}); }
+
+    y.store  = x.store;
+    y.offset = x.offset + offset;
+    y.count  = count;
     ret y;
 }
 
@@ -859,6 +856,29 @@ test invalid_size {
     fin { dnit(?t); }
 
     if (matrix(?t, ~(0::usize), 2, 0) != nil || !sel t.failure.shape) { ret 2; }
+}
+
+test representations {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    var values: [4]f64 = [4]f64{1.0, -2.5, 0.1, 65520.0};
+    var out:    [4]f64;
+    var n:      usize  = 4;
+    t.dtype = B.DType.half{};
+    val h: *Tensor = from(?t, ?n, 1, ?values[0], 4, 0);
+    if (h == nil || !download(h, ?out[0], 4))                              { ret 2; }
+    if (out[1] != -2.5 || out[2] != 0.1::f16::f64 || !(out[3] > HALF_MAX)) { ret 3; }
+
+    t.dtype = B.DType.bfloat{};
+    val f: *Tensor = from(?t, ?n, 1, ?values[0], 4, 0);
+    if (f == nil || !download(f, ?out[0], 4))                       { ret 4; }
+    if (out[0] != 1.0 || out[1] != -2.5 || out[2] != 0.10009765625) { ret 5; }
+
+    var rows: [3]usize = [3]usize{2, 0, 7};
+    val i:    *Tensor  = indices(?t, ?rows[0], 3);
+    if (i == nil || get(i, 2) != 7.0 || tracked(i)) { ret 6; }
 }
 
 test binding_requires_dense_owner {
