@@ -42,6 +42,7 @@ Source: [`src/ops.mach`](../../src/ops.mach)
 pub rec Unary {
     value:      fun(f64) f64;
     derivative: fun(f64, f64) f64;
+    second:     fun(f64, f64) f64;
 }
 ```
 
@@ -51,6 +52,7 @@ elementwise operation and local derivative
 | :--- | :--- | :--- |
 | `value` | `fun(f64) f64` | compute the output from one input |
 | `derivative` | `fun(f64, f64) f64` | compute the derivative from input and output |
+| `second` | `fun(f64, f64) f64` | second derivative from input and output, required for Hessian products |
 
 ### Binary
 
@@ -59,6 +61,9 @@ pub rec Binary {
     value: fun(f64, f64) f64;
     left:  fun(f64, f64) f64;
     right: fun(f64, f64) f64;
+    aa:    fun(f64, f64) f64;
+    ab:    fun(f64, f64) f64;
+    bb:    fun(f64, f64) f64;
 }
 ```
 
@@ -69,6 +74,9 @@ elementwise binary rule with partial derivatives
 | `value` | `fun(f64, f64) f64` | compute the output from both operands |
 | `left` | `fun(f64, f64) f64` | partial derivative for the first input |
 | `right` | `fun(f64, f64) f64` | partial derivative for the second input |
+| `aa` | `fun(f64, f64) f64` | second derivative in the left operand |
+| `ab` | `fun(f64, f64) f64` | mixed partial |
+| `bb` | `fun(f64, f64) f64` | second derivative in the right operand |
 
 ## Functions
 

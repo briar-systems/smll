@@ -85,6 +85,8 @@ pub rec Kernel {
 # kernel:   matrix product implementation retained across resets
 # training: whether new tensors can track gradients
 # consumed: whether backward has run
+# first:    first recorded operation for directional replay
+# forward:  whether edge propagates tangents
 # last:     newest operation in reverse order
 # bindings: borrowed parameters and their versions
 pub rec Tape {
@@ -95,25 +97,33 @@ pub rec Tape {
     kernel:   Kernel;
     training: u1;
     consumed: u1;
+    first:    *Node;
+    forward:  u1;
     last:     *Node;
     bindings: *Binding;
 }
 
 # physical elements shared by all views of an allocation
 # ---
-# dtype:   representation of the values
-# data:    dense values, immutable after use in a graph
-# grad:    adjoints indexed like data, nil when untracked
-# active:  whether a gradient reached this storage
-# version: incremented on weight updates and loads
-# owner:   original dense tensor, nil for borrowed storage
+# dtype:     representation of the values
+# data:      dense values, immutable after use in a graph
+# grad:      adjoints indexed like data, nil when untracked
+# root:      local dense tensor, shared by views
+# tangent:   optional forward directional derivatives
+# curvature: optional directional derivatives of the gradient
+# active:    whether a gradient reached this storage
+# version:   incremented on weight updates and loads
+# owner:     original dense tensor, nil for borrowed storage
 pub rec Storage {
-    dtype:   DType;
-    data:    ptr;
-    grad:    *f64;
-    active:  u1;
-    version: u64;
-    owner:   *Tensor;
+    dtype:     DType;
+    data:      ptr;
+    grad:      *f64;
+    root:      *Tensor;
+    tangent:   *f64;
+    curvature: *f64;
+    active:    u1;
+    version:   u64;
+    owner:     *Tensor;
 }
 
 # strided view of floating point elements. all pointers expire on tape reset or destruction
@@ -137,19 +147,23 @@ pub rec Tensor {
 
 # backward callback and saved inputs for one operation
 # ---
-# prev:    next older operation
-# output:  dense result holding upstream gradients
-# left:    first input
-# right:   optional second input
-# context: operation state valid through backward
-# pull:    callback accumulating into input gradients
+# next:           next operation in creation order
+# differentiable: whether the callback supports directional replay
+# prev:           next older operation
+# output:         dense result holding upstream gradients
+# left:           first input
+# right:          optional second input
+# context:        operation state valid through backward
+# pull:           callback accumulating into input gradients
 pub rec Node {
-    prev:    *Node;
-    output:  *Tensor;
-    left:    *Tensor;
-    right:   *Tensor;
-    context: ptr;
-    pull:    fun(*Node);
+    next:           *Node;
+    differentiable: u1;
+    prev:           *Node;
+    output:         *Tensor;
+    left:           *Tensor;
+    right:          *Tensor;
+    context:        ptr;
+    pull:           fun(*Node);
 }
 
 # initialize a tape over a caller-supplied allocator
@@ -198,6 +212,8 @@ pub fun dnit(t: *Tape) {
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
     arena.reset(?t.pool);
+    t.first    = nil;
+    t.forward  = 0;
     t.last     = nil;
     t.bindings = nil;
     t.failure  = Error.ok{};
@@ -295,6 +311,7 @@ pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor {
 
     x.store = reserve[Storage](t, 1);
     if (x.store == nil) { ret nil; }
+    x.store.root  = x;
     x.store.owner = x;
     x.store.dtype = t.dtype;
     if (sel t.dtype.single) { x.store.data = reserve[f32](t, x.count); }
@@ -451,9 +468,122 @@ pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node
     val node: *Node = reserve[Node](t, 1);
     if (node == nil) { ret nil; }
 
-    @node  = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
+    @node = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
+    if (t.last != nil) { t.last.next = node; }
+    or                 { t.first = node; }
     t.last = node;
     ret y;
+}
+
+# record a rule whose edges can also propagate directional derivatives
+# ---
+# y:       fresh dense output
+# a:       first input
+# b:       optional second input
+# context: saved operation state
+# rule:    callback using edge for each nonzero local partial
+# ret:     output or nil on failure
+pub fun record_edges(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, rule: fun(*Node)) *Tensor {
+    val result: *Tensor = record(y, a, b, context, rule);
+    if (tracked(result)) { y.tape.last.differentiable = 1; }
+    ret result;
+}
+
+# read a directional derivative during a differentiable rule
+# ---
+# x:   input tensor
+# p:   physical element index
+# ret: seeded or propagated tangent, zero for a constant input
+pub fun tangent(x: *Tensor, p: usize) f64 {
+    if (x.store.tangent == nil) { ret 0.0; }
+    ret x.store.tangent[p];
+}
+
+# propagate one scalar dependency in the current sweep
+# ---
+# y:       dense operation result
+# d:       output index
+# x:       input tensor
+# p:       physical input index
+# partial: derivative of output d with respect to input p
+# change:  directional derivative of that partial
+pub fun edge(y: *Tensor, d: usize, x: *Tensor, p: usize, partial: f64, change: f64) {
+    if (!tracked(x)) { ret; }
+    if (y.tape.forward) {
+        if (x.store.tangent != nil) {
+            y.store.tangent[d] = y.store.tangent[d] + partial * x.store.tangent[p];
+        }
+        ret;
+    }
+
+    val g: f64 = y.store.grad[d];
+    if (g != 0.0) { accumulate(x, p, g * partial); }
+
+    if (x.store.curvature != nil) {
+        val h: f64 = y.store.curvature[d];
+        if (h != 0.0 || g != 0.0) {
+            x.store.curvature[p] = x.store.curvature[p] + h * partial + g * change;
+            x.store.active       = 1;
+        }
+    }
+}
+
+fun prepare(x: *Tensor) u1 {
+    x.store.tangent   = reserve[f64](x.tape, x.count);
+    x.store.curvature = reserve[f64](x.tape, x.count);
+    ret x.store.curvature != nil;
+}
+
+# differentiate a scalar gradient along one direction without materializing the Hessian
+# ---
+# t:         unconsumed training tape, consumed on success
+# loss:      tracked scalar output
+# x:         dense tracked leaf or bound parameter on the tape
+# direction: same shape as x, interpreted as constant
+# ret:       Hessian times direction, or nil on failure. persistent model gradients are unchanged
+pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) *Tensor {
+    if (!valid(t, x) || !valid(t, direction) || !valid(t, loss))      { ret nil; }
+    if (t.consumed)                                                   { ret fail(t, Error.consumed{}); }
+    if (!tracked(x) || x.store.root != x || x.rank != direction.rank) { ret fail(t, Error.shape{}); }
+
+    var i: usize = 0;
+    for (i < x.rank) {
+        if (x.dims[i] != direction.dims[i]) { ret fail(t, Error.shape{}); }
+        i = i + 1;
+    }
+
+    val result: *Tensor = zeros(t, x.dims, x.rank, 0);
+    if (result == nil || !prepare(x)) { ret nil; }
+
+    i = 0;
+    for (i < x.count) {
+        x.store.tangent[i] = get(direction, i);
+        i                  = i + 1;
+    }
+
+    # replay in creation order, skipping branches independent of x
+    t.forward = 1;
+    var node: *Node = t.first;
+    for (node != nil) {
+        if (node.output == x) { ret fail(t, Error.configuration{}); }
+        if ((node.left != nil && node.left.store.tangent != nil) ||
+            (node.right != nil && node.right.store.tangent != nil)) {
+            if (!node.differentiable)  { ret fail(t, Error.configuration{}); }
+            if (!prepare(node.output)) { ret nil; }
+            node.pull(node);
+        }
+        node = node.next;
+    }
+    t.forward = 0;
+
+    if (!reverse(t, loss, 0)) { ret nil; }
+    i = 0;
+    for (i < x.count) {
+        write(result, i, x.store.curvature[i]);
+        i = i + 1;
+    }
+
+    ret result;
 }
 
 # seed a scalar with one and accumulate gradients into reachable parameters
@@ -462,6 +592,10 @@ pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node
 # loss: tracked single-element result
 # ret:  one on success, zero with the error in failure
 pub fun backward(t: *Tape, loss: *Tensor) u1 {
+    ret reverse(t, loss, 1);
+}
+
+fun reverse(t: *Tape, loss: *Tensor, merge: u1) u1 {
     if (!valid(t, loss)) { ret 0; }
     if (t.consumed) {
         fail(t, Error.consumed{});
@@ -488,6 +622,8 @@ pub fun backward(t: *Tape, loss: *Tensor) u1 {
         if (node.output.store.active) { node.pull(node); }
         node = node.prev;
     }
+
+    if (!merge) { ret 1; }
 
     # merge shared parameters once after all reverse rules run
     binding = t.bindings;
@@ -539,6 +675,7 @@ pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     @local        = @source;
     local.tape    = t;
     local.store   = storage;
+    storage.root  = local;
     storage.dtype = source.store.dtype;
     storage.data  = source.store.data;
 

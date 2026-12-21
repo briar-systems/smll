@@ -37,6 +37,10 @@ Source: [`src/tensor.mach`](../../src/tensor.mach)
 | [`tracked`](#tracked) | check for gradient storage |
 | [`accumulate`](#accumulate) | add a contribution to a tracked tensor during backward |
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
+| [`record_edges`](#record_edges) | record a rule whose edges can also propagate directional derivatives |
+| [`tangent`](#tangent) | read a directional derivative during a differentiable rule |
+| [`edge`](#edge) | propagate one scalar dependency in the current sweep |
+| [`hessian_vector`](#hessian_vector) | differentiate a scalar gradient along one direction without materializing the Hessian |
 | [`backward`](#backward) | seed a scalar with one and accumulate gradients into reachable parameters |
 | [`bind`](#bind) | borrow a dense parameter once per tape and check its version before backward |
 | [`transpose`](#transpose) | swap two axes without copying values |
@@ -152,6 +156,8 @@ pub rec Tape {
     kernel:   Kernel;
     training: u1;
     consumed: u1;
+    first:    *Node;
+    forward:  u1;
     last:     *Node;
     bindings: *Binding;
 }
@@ -168,6 +174,8 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 | `kernel` | `Kernel` | matrix product implementation retained across resets |
 | `training` | `u1` | whether new tensors can track gradients |
 | `consumed` | `u1` | whether backward has run |
+| `first` | `*Node` | first recorded operation for directional replay |
+| `forward` | `u1` | whether edge propagates tangents |
 | `last` | `*Node` | newest operation in reverse order |
 | `bindings` | `*Binding` | borrowed parameters and their versions |
 
@@ -175,12 +183,15 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 
 ```mach
 pub rec Storage {
-    dtype:   DType;
-    data:    ptr;
-    grad:    *f64;
-    active:  u1;
-    version: u64;
-    owner:   *Tensor;
+    dtype:     DType;
+    data:      ptr;
+    grad:      *f64;
+    root:      *Tensor;
+    tangent:   *f64;
+    curvature: *f64;
+    active:    u1;
+    version:   u64;
+    owner:     *Tensor;
 }
 ```
 
@@ -191,6 +202,9 @@ physical elements shared by all views of an allocation
 | `dtype` | `DType` | representation of the values |
 | `data` | `ptr` | dense values, immutable after use in a graph |
 | `grad` | `*f64` | adjoints indexed like data, nil when untracked |
+| `root` | `*Tensor` | local dense tensor, shared by views |
+| `tangent` | `*f64` | optional forward directional derivatives |
+| `curvature` | `*f64` | optional directional derivatives of the gradient |
 | `active` | `u1` | whether a gradient reached this storage |
 | `version` | `u64` | incremented on weight updates and loads |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
@@ -225,12 +239,14 @@ strided view of floating point elements. all pointers expire on tape reset or de
 
 ```mach
 pub rec Node {
-    prev:    *Node;
-    output:  *Tensor;
-    left:    *Tensor;
-    right:   *Tensor;
-    context: ptr;
-    pull:    fun(*Node);
+    next:           *Node;
+    differentiable: u1;
+    prev:           *Node;
+    output:         *Tensor;
+    left:           *Tensor;
+    right:          *Tensor;
+    context:        ptr;
+    pull:           fun(*Node);
 }
 ```
 
@@ -238,6 +254,8 @@ backward callback and saved inputs for one operation
 
 | Field | Type | |
 | :--- | :--- | :--- |
+| `next` | `*Node` | next operation in creation order |
+| `differentiable` | `u1` | whether the callback supports directional replay |
 | `prev` | `*Node` | next older operation |
 | `output` | `*Tensor` | dense result holding upstream gradients |
 | `left` | `*Tensor` | first input |
@@ -506,6 +524,70 @@ attach a reverse rule when the output tracks gradients
 | `context` | state valid until backward completes |
 | `pull` | reverse rule that adds input gradients |
 | **returns** | output or nil on failure |
+
+### record_edges
+
+```mach
+pub fun record_edges(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, rule: fun(*Node)) *Tensor
+```
+
+record a rule whose edges can also propagate directional derivatives
+
+| Parameter | |
+| :--- | :--- |
+| `y` | fresh dense output |
+| `a` | first input |
+| `b` | optional second input |
+| `context` | saved operation state |
+| `rule` | callback using edge for each nonzero local partial |
+| **returns** | output or nil on failure |
+
+### tangent
+
+```mach
+pub fun tangent(x: *Tensor, p: usize) f64
+```
+
+read a directional derivative during a differentiable rule
+
+| Parameter | |
+| :--- | :--- |
+| `x` | input tensor |
+| `p` | physical element index |
+| **returns** | seeded or propagated tangent, zero for a constant input |
+
+### edge
+
+```mach
+pub fun edge(y: *Tensor, d: usize, x: *Tensor, p: usize, partial: f64, change: f64)
+```
+
+propagate one scalar dependency in the current sweep
+
+| Parameter | |
+| :--- | :--- |
+| `y` | dense operation result |
+| `d` | output index |
+| `x` | input tensor |
+| `p` | physical input index |
+| `partial` | derivative of output d with respect to input p |
+| `change` | directional derivative of that partial |
+
+### hessian_vector
+
+```mach
+pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) *Tensor
+```
+
+differentiate a scalar gradient along one direction without materializing the Hessian
+
+| Parameter | |
+| :--- | :--- |
+| `t` | unconsumed training tape, consumed on success |
+| `loss` | tracked scalar output |
+| `x` | dense tracked leaf or bound parameter on the tape |
+| `direction` | same shape as x, interpreted as constant |
+| **returns** | Hessian times direction, or nil on failure. persistent model gradients are unchanged |
 
 ### backward
 

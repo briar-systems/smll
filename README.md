@@ -69,6 +69,12 @@ A scalar has rank zero. Other dimensions are positive. Flat indices follow logic
 
 For custom activations, provide an `ops.Unary` value function and derivative to `ops.map`. Binary rules use `ops.zip`, which handles broadcasting and gradient accumulation. For a custom operation with saved state, allocate that state with `T.reserve`, attach a callback with `T.record` and add contributions with `T.accumulate`.
 
+## Second derivatives
+
+Use `T.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
+
+A forward pass propagates directional derivatives through the recorded graph. A reverse pass then differentiates the gradient along that direction. Custom unary rules supply `second` and binary rules supply `aa`, `ab` and `bb`. A missing rule on the differentiated path produces a configuration error.
+
 ## Saving weights
 
 The versioned little-endian format stores registration order, shapes and values. Recreate the same architecture in the same order before loading. Equal-shaped parameters exchanged by the caller cannot be distinguished. The file omits optimizer moments, random state and model configuration. Initialize a new optimizer after loading weights.
