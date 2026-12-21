@@ -32,6 +32,7 @@ use std.types.error.err;
 use std.types.string.str_equals;
 
 # where a checkpoint names its blocks, and where PEFT names the adapters of the same blocks
+val ACTIVATION:     *u8 = "silu";
 val LAYERS:         *u8 = "model.layers.";
 val ADAPTED_LAYERS: *u8 = "base_model.model.model.layers.";
 
@@ -88,6 +89,7 @@ val CONFIG_FILE:      *u8   =
 # shared:     key and value heads, each serving heads / shared query heads, num_key_value_heads
 # hidden:     width of the gated perceptron, intermediate_size
 # epsilon:    positive stabilizer of every normalization, rms_norm_eps
+# untied:     register a separate lm_head.weight instead of sharing the embedding table
 # theta:      base of the rotary frequencies, above one, rope_theta
 pub rec Config {
     vocabulary: usize;
@@ -97,6 +99,7 @@ pub rec Config {
     shared:     usize;
     hidden:     usize;
     epsilon:    f64;
+    untied:     u1;
     theta:      f64;
 }
 
@@ -154,7 +157,8 @@ pub rec Targets {
 # a model registered on an nn.Model, which owns it
 # ---
 # config: dimensions
-# embed:  token embeddings, reused as the output projection
+# embed:  token embeddings
+# output: vocabulary projection, sharing the embedding parameter when tied
 # blocks: config.layers transformer blocks
 # norm:   final normalization
 # rates:  angle each pair of features turns per position, depth / 2 values
@@ -162,6 +166,7 @@ pub rec Targets {
 pub rec Llama {
     config: Config;
     embed:  *nn.Embedding;
+    output: nn.Linear;
     blocks: *Block;
     norm:   *nn.RmsNorm;
     rates:  *f64;
@@ -221,9 +226,14 @@ pub fun valid(c: Config) u1 {
 # a:    allocator for the file and its parse, released before returning
 # path: config.json of a Llama-style model
 # out:  receives the dimensions
-# ret:  one on success, zero when the file is unreadable, lacks a field or states dimensions valid refuses
+# ret:  one on success, zero on missing dimensions or unsupported activation, bias, head depth or rotary settings
 pub fun read(a: *A.Allocator, path: Path, out: *Config) u1 {
     ret cfg.load[Config](a, path, out, dimensions);
+}
+
+fun disabled(root: *json.Value, key: *u8) u1 {
+    val field: *json.Value = cfg.member(root, key);
+    ret field == nil || (json.value_is_bool(field) && !json.value_bool(field));
 }
 
 fun dimensions(root: *json.Value, out: *Config) u1 {
@@ -232,20 +242,34 @@ fun dimensions(root: *json.Value, out: *Config) u1 {
     if (!cfg.count(root, "num_hidden_layers", ?c.layers) || !cfg.count(root, "num_attention_heads", ?c.heads))  { ret 0; }
     if (!cfg.count(root, "num_key_value_heads", ?c.shared) || !cfg.count(root, "intermediate_size", ?c.hidden)) { ret 0; }
     if (!cfg.real(root, "rms_norm_eps", ?c.epsilon) || !cfg.real(root, "rope_theta", ?c.theta) || !valid(c))    { ret 0; }
-    @out = c;
+
+    if (!cfg.accepts(root, "hidden_act", ACTIVATION) || !disabled(root, "attention_bias") ||
+        !disabled(root, "mlp_bias") || !disabled(root, "rope_interleaved")) { ret 0; }
+
+    val scaling: *json.Value = cfg.member(root, "rope_scaling");
+    if (scaling != nil && !json.value_is_null(scaling)) { ret 0; }
+
+    val depth: *json.Value = cfg.member(root, "head_dim");
+    var width: usize;
+    if (depth != nil && !json.value_is_null(depth) && (!cfg.whole(depth, ?width) || width != c.width / c.heads)) { ret 0; }
+
+    val tied: *json.Value = cfg.member(root, "tie_word_embeddings");
+    if (tied != nil && !json.value_is_bool(tied)) { ret 0; }
+    c.untied = tied == nil || !json.value_bool(tied);
+    @out     = c;
     ret 1;
 }
 
 # register one bias-free projection of a block, shaped [outputs, inputs] and initialized as nn.linear is
 fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) Projection {
-    var dims: [2]usize      = [2]usize{outputs, inputs};
-    val p:    *nn.Parameter = nn.parameter(m, nn.key(m, "{}{}.{}", LAYERS, layer, suffix), ?dims[0], 2);
-    if (p == nil || !nn.uniform(m, p.value, 1.0 / F.sqrt_f64(inputs::f64))) { ret Projection{}; }
-    ret Projection{weight: p};
+    val layer_name: *u8        = nn.key(m, "{}{}.{}", LAYERS, layer, suffix);
+    val linear:     *nn.Linear = nn.linear(m, layer_name, inputs, outputs, 0);
+    if (linear == nil) { ret Projection{}; }
+    ret Projection{weight: linear.weight};
 }
 
 # register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight,
-# model.layers.<n>.self_attn.q_proj.weight and so on, with the output projection tied to the embeddings.
+# model.layers.<n>.self_attn.q_proj.weight and optionally lm_head.weight.
 # safetensors.load then fills it from a published model.safetensors
 # ---
 # m:   initialized model, placed where the parameters should live
@@ -272,14 +296,14 @@ pub fun build(m: *nn.Model, c: Config) *Llama {
     for (i < c.layers) {
         val b: *Block = ?l.blocks[i];
         b.input_norm = nn.rmsnorm(m, nn.key(m, "{}{}.{}", LAYERS, i, "input_layernorm"), c.width, c.epsilon);
-        b.q          = projection(m, i, "self_attn.q_proj.weight", c.width, c.width);
-        b.k          = projection(m, i, "self_attn.k_proj.weight", c.width, narrow);
-        b.v          = projection(m, i, "self_attn.v_proj.weight", c.width, narrow);
-        b.o          = projection(m, i, "self_attn.o_proj.weight", c.width, c.width);
+        b.q          = projection(m, i, "self_attn.q_proj", c.width, c.width);
+        b.k          = projection(m, i, "self_attn.k_proj", c.width, narrow);
+        b.v          = projection(m, i, "self_attn.v_proj", c.width, narrow);
+        b.o          = projection(m, i, "self_attn.o_proj", c.width, c.width);
         b.post_norm  = nn.rmsnorm(m, nn.key(m, "{}{}.{}", LAYERS, i, "post_attention_layernorm"), c.width, c.epsilon);
-        b.gate       = projection(m, i, "mlp.gate_proj.weight", c.width, c.hidden);
-        b.up         = projection(m, i, "mlp.up_proj.weight", c.width, c.hidden);
-        b.down       = projection(m, i, "mlp.down_proj.weight", c.hidden, c.width);
+        b.gate       = projection(m, i, "mlp.gate_proj", c.width, c.hidden);
+        b.up         = projection(m, i, "mlp.up_proj", c.width, c.hidden);
+        b.down       = projection(m, i, "mlp.down_proj", c.hidden, c.width);
         if (b.input_norm == nil || b.q.weight == nil || b.k.weight == nil || b.v.weight == nil || b.o.weight == nil) { ret nil; }
         if (b.post_norm == nil || b.gate.weight == nil || b.up.weight == nil || b.down.weight == nil)                { ret nil; }
         i = i + 1;
@@ -294,6 +318,13 @@ pub fun build(m: *nn.Model, c: Config) *Llama {
 
     l.norm = nn.rmsnorm(m, "model.norm", c.width, c.epsilon);
     if (l.norm == nil) { ret nil; }
+
+    if (c.untied) {
+        val output: *nn.Linear = nn.linear(m, "lm_head", c.width, c.vocabulary, 0);
+        if (output == nil) { ret nil; }
+        l.output = @output;
+    }
+    or { l.output = nn.Linear{weight: l.embed.table}; }
     ret l;
 }
 
@@ -500,9 +531,9 @@ fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, s: *Session, first: usize) *T.Te
     ret y;
 }
 
-# scores over the vocabulary for every position of x, through the final normalization and the token table
+# scores over the vocabulary for every position of x, through the final normalization and output projection
 fun head(t: *T.Tape, l: *Llama, x: *T.Tensor) *T.Tensor {
-    ret ops.matmul(t, nn.rescale(t, l.norm, x), T.transpose(t, T.bind(t, l.embed.table.value), 0, 1));
+    ret nn.forward(t, ?l.output, nn.rescale(t, l.norm, x));
 }
 
 # scores of the next token after every position of whole sequences, for training and evaluation
@@ -990,6 +1021,14 @@ test reads_config {
     if (c.vocabulary != want.vocabulary || c.width != want.width || c.layers != want.layers) { ret 4; }
     if (c.heads != want.heads || c.shared != want.shared || c.hidden != want.hidden)         { ret 5; }
     if (c.epsilon != want.epsilon || c.theta != want.theta)                                  { ret 6; }
+
+    # a separate vocabulary projection must never silently use the input embeddings
+    var m: nn.Model;
+    if (!nn.init(?m, 1)) { ret 9; }
+    fin { nn.dnit(?m); }
+    val l: *Llama = build(?m, c);
+    if (l == nil || l.output.weight == l.embed.table || !str_equals(l.output.weight.name, "lm_head.weight")) { ret 10; }
+    if (safetensors.decode(?m, Bytes{data: ?TORCH_MODEL[0], length: $length_of(TORCH_MODEL)}))               { ret 11; }
 
     # a file without one of the fields, and a missing file
     val part: err[fs.FsError] = fs.write_bytes(file.ok.path, CONFIG_FILE, str_len(CONFIG_FILE) / 2, 0o600);

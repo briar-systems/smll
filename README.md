@@ -366,7 +366,7 @@ if (h == nil || !whisper.transcribe(?work, net, h, ?rules, shape.positions, ?tok
 
 ## Language models
 
-`smll.models.llama` is the decoder that Llama, SmolLM2, TinyLlama and their relatives share: RMS normalization, rotary positions, attention whose key and value heads may be fewer than its query heads, a gated SiLU perceptron and an output projection tied to the token embedding.
+`smll.models.llama` is the decoder that Llama, SmolLM2, TinyLlama and their relatives share: RMS normalization, rotary positions, attention whose key and value heads may be fewer than its query heads, a gated SiLU perceptron and a vocabulary projection. A Hugging Face config with `tie_word_embeddings: true` reuses the embedding table. Otherwise the loader requires `lm_head.weight`. For a hand-built `llama.Config`, set `untied` to request a separate head.
 
 ```mach
 var shape: llama.Config;
@@ -376,7 +376,7 @@ val net: *llama.Llama = llama.build(?model, shape);
 if (net == nil || !safetensors.load(?model, "model/model.safetensors")) { ret 0; }
 ```
 
-`llama.read` takes the dimensions from a Hugging Face `config.json`, and `llama.build` registers every parameter under the name the published `model.safetensors` gives it, so loading needs no mapping. A `llama.Config` written by hand builds an untrained model of any size.
+`llama.read` takes the dimensions from a Hugging Face `config.json`, and `llama.build` registers every parameter under the name the published `model.safetensors` gives it, so loading needs no mapping. The reader rejects unsupported activations, projection biases, head depths and rotary scaling or interleaving.
 
 There are two ways to run it:
 

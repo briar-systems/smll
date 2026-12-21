@@ -22,7 +22,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.t
 | :--- | :--- |
 | [`valid`](#valid) | whether dimensions describe a model this module can build |
 | [`read`](#read) | read the dimensions from a Hugging Face config.json |
-| [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and so on, with the output projection tied to the embeddings |
+| [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight |
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
 | [`every`](#every) | every projection of a block |
 | [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
@@ -47,6 +47,7 @@ pub rec Config {
     shared:     usize;
     hidden:     usize;
     epsilon:    f64;
+    untied:     u1;
     theta:      f64;
 }
 ```
@@ -62,6 +63,7 @@ dimensions of a model, as a Hugging Face config.json states them
 | `shared` | `usize` | key and value heads, each serving heads / shared query heads, num_key_value_heads |
 | `hidden` | `usize` | width of the gated perceptron, intermediate_size |
 | `epsilon` | `f64` | positive stabilizer of every normalization, rms_norm_eps |
+| `untied` | `u1` | register a separate lm_head.weight instead of sharing the embedding table |
 | `theta` | `f64` | base of the rotary frequencies, above one, rope_theta |
 
 ### Projection
@@ -142,6 +144,7 @@ the projections of every block that adapters are trained on
 pub rec Llama {
     config: Config;
     embed:  *smll.nn.Embedding;
+    output: smll.nn.Linear;
     blocks: *Block;
     norm:   *smll.nn.RmsNorm;
     rates:  *f64;
@@ -154,7 +157,8 @@ a model registered on an nn.Model, which owns it
 | Field | Type | |
 | :--- | :--- | :--- |
 | `config` | `Config` | dimensions |
-| `embed` | `*smll.nn.Embedding` | token embeddings, reused as the output projection |
+| `embed` | `*smll.nn.Embedding` | token embeddings |
+| `output` | `smll.nn.Linear` | vocabulary projection, sharing the embedding parameter when tied |
 | `blocks` | `*Block` | config.layers transformer blocks |
 | `norm` | `*smll.nn.RmsNorm` | final normalization |
 | `rates` | `*f64` | angle each pair of features turns per position, depth / 2 values |
@@ -214,7 +218,7 @@ read the dimensions from a Hugging Face config.json
 | `a` | allocator for the file and its parse, released before returning |
 | `path` | config.json of a Llama-style model |
 | `out` | receives the dimensions |
-| **returns** | one on success, zero when the file is unreadable, lacks a field or states dimensions valid refuses |
+| **returns** | one on success, zero on missing dimensions or unsupported activation, bias, head depth or rotary settings |
 
 ### build
 
@@ -223,7 +227,7 @@ pub fun build(m: *smll.nn.Model, c: Config) *Llama
 ```
 
 register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight,
-model.layers.\<n>.self_attn.q_proj.weight and so on, with the output projection tied to the embeddings.
+model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight.
 safetensors.load then fills it from a published model.safetensors
 
 | Parameter | |
