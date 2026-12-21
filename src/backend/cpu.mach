@@ -43,6 +43,9 @@ val LINE: usize = 64;
 # least row and column blocks per thread when splitting a product, so uneven blocks still balance
 val BLOCKS_PER_THREAD: usize = 2;
 
+# bytes a device keeps for the block sums of products split along their contraction
+val SUMS: usize = 4194304;
+
 # packing space of HOST, which serves one caller at a time like every device
 #[align(LINE)]
 var HOST_SCRATCH: [gemm.SCRATCH]u8;
@@ -52,12 +55,16 @@ var HOST_SCRATCH: [gemm.SCRATCH]u8;
 # workers: threads sharing large commands
 # threads: threads asked for, each with its share of scratch, of which the pool may have started fewer
 # alloc:   allocator holding this record and scratch
-# scratch: gemm.SCRATCH bytes of packing space per thread, by thread index
+# scratch: gemm.SCRATCH bytes of packing space per thread, by thread index, then SUMS bytes
+# sums:    the SUMS bytes, for the block sums of a product split along its contraction
+# room:    bytes of sums one round of such a product may fill
 rec Context {
     workers: pool.Pool;
     threads: usize;
     alloc:   A.Allocator;
     scratch: *u8;
+    sums:    *u8;
+    room:    usize;
 }
 
 # a product split into batches of row and column blocks
@@ -75,6 +82,25 @@ rec Tiling {
     cols:    usize;
     across:  usize;
     down:    usize;
+}
+
+# one batch of a product split along its contraction, a round of blocks at a time
+# ---
+# c:       packable product
+# p:       the batch as a matrix product
+# scratch: packing space by thread index
+# sums:    space for the sums of every block of the round, in order
+# first:   first contraction block of the round
+# blocks:  contraction blocks in the round
+# parts:   parts sharing the round
+rec Stretch {
+    c:       *B.Command;
+    p:       gemm.Product;
+    scratch: *u8;
+    sums:    *u8;
+    first:   usize;
+    blocks:  usize;
+    parts:   usize;
 }
 
 # a command split into parts along one output axis
@@ -264,6 +290,22 @@ fun multiply(c: *B.Command, p: *gemm.Product, r: *gemm.Region, scratch: ptr) {
     or                               { gemm.double(p, r, scratch); }
 }
 
+# contraction blocks whose sums may be computed apart, zero for a product computed in place
+fun depths(c: *B.Command, p: *gemm.Product) usize {
+    if (sel c.y.buffer.dtype.single) { ret gemm.single_depths(p); }
+    ret gemm.double_depths(p);
+}
+
+fun sums(c: *B.Command, p: *gemm.Product, first: usize, count: usize, scratch: ptr, out: ptr) {
+    if (sel c.y.buffer.dtype.single) { gemm.single_sums(p, first, count, scratch, out); }
+    or                               { gemm.double_sums(p, first, count, scratch, out); }
+}
+
+fun settle(c: *B.Command, p: *gemm.Product, from: ptr, first: usize, count: usize) {
+    if (sel c.y.buffer.dtype.single) { gemm.single_settle(p, from, first, count); }
+    or                               { gemm.double_settle(p, from, first, count); }
+}
+
 fun product(c: *B.Command, scratch: ptr) {
     var i0: usize = 0;
     for (i0 < c.dims[0]) {
@@ -389,7 +431,7 @@ fun tile(context: ptr, index: usize, thread: usize) {
 }
 
 # halve the larger block until every part has a few, keeping whole register tiles
-fun tiles(x: *Context, c: *B.Command, parts: usize) {
+fun tiling(x: *Context, c: *B.Command, parts: usize) Tiling {
     val m:       usize = c.dims[rows_axis(c)];
     val n:       usize = c.dims[cols_axis(c)];
     val batches: usize = c.dims[0] * c.dims[1];
@@ -409,8 +451,67 @@ fun tiles(x: *Context, c: *B.Command, parts: usize) {
         or (rows < t.rows)                     { t.rows = rows; }
         or                                     { brk; }
     }
+    ret t;
+}
 
-    var job: pool.Job = pool.Job{context: ?t, run: tile, parts: batches * t.across * t.down};
+# the sums of one part's share of a round of contraction blocks
+fun stretch(context: ptr, index: usize, thread: usize) {
+    val s:    *Stretch = context;
+    val low:  usize    = s.blocks * index / s.parts;
+    val high: usize    = s.blocks * (index + 1) / s.parts;
+    val each: usize    = s.p.m * s.p.n * B.size(s.c.y.buffer.dtype);
+    sums(s.c, ?s.p, s.first + low, high - low, scratch_of(s.scratch, thread), ?s.sums[low * each]);
+}
+
+# contraction blocks one round of a product split along its contraction holds, zero for a product computed in place
+fun round_blocks(x: *Context, c: *B.Command) usize {
+    var p: gemm.Product = matrices(c, 0, 0);
+    ret least(depths(c, ?p), x.room / (p.m * p.n * B.size(c.y.buffer.dtype)));
+}
+
+# share the contraction blocks of each batch a round at a time, then settle each round's sums in order on this thread
+fun deep(x: *Context, c: *B.Command, parts: usize, round: usize) {
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var s:     Stretch = Stretch{c: c, p: matrices(c, i0, i1), scratch: x.scratch, sums: x.sums};
+            val total: usize   = depths(c, ?s.p);
+            for (s.first < total) {
+                s.blocks = least(round, total - s.first);
+                s.parts  = least(parts, s.blocks);
+
+                var job: pool.Job = pool.Job{context: ?s, run: stretch, parts: s.parts};
+                pool.execute(?x.workers, ?job);
+                settle(c, ?s.p, s.sums, s.first, s.blocks);
+                s.first = s.first + s.blocks;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+# blocks of every batch of a tiling
+fun tiled(t: *Tiling) usize {
+    ret t.c.dims[0] * t.c.dims[1] * t.across * t.down;
+}
+
+# whether a tiling has too few blocks to give every part its share while a round of contraction blocks has more
+fun lengthwise(t: *Tiling, parts: usize, round: usize) u1 {
+    ret tiled(t) < BLOCKS_PER_THREAD * parts && round > tiled(t);
+}
+
+# split a product over blocks of its output, or along its contraction where that shares it better
+fun multiplied(x: *Context, c: *B.Command, parts: usize) {
+    var t:     Tiling = tiling(x, c, parts);
+    val round: usize  = round_blocks(x, c);
+    if (lengthwise(?t, parts, round)) {
+        deep(x, c, parts, round);
+        ret;
+    }
+
+    var job: pool.Job = pool.Job{context: ?t, run: tile, parts: tiled(?t)};
     pool.execute(?x.workers, ?job);
 }
 
@@ -429,7 +530,7 @@ fun split(x: *Context, c: *B.Command) {
         ret;
     }
     if (packable(c)) {
-        tiles(x, c, parts);
+        multiplied(x, c, parts);
         ret;
     }
 
@@ -486,8 +587,13 @@ fun close(context: ptr) {
     pool.stop(?x.workers);
 
     var a: A.Allocator = x.alloc;
-    A.deallocate[u8](?a, x.scratch, x.threads * gemm.SCRATCH);
+    A.deallocate[u8](?a, x.scratch, space(x.threads));
     A.deallocate[Context](?a, x, 1);
+}
+
+# bytes of packing space and sums a device of some threads holds
+fun space(threads: usize) usize {
+    ret threads * gemm.SCRATCH + SUMS;
 }
 
 fun enumerate(context: ptr) usize {
@@ -514,16 +620,18 @@ fun launch(config: *Config, d: *B.Device, spawn: pool.Spawn) u1 {
     x.alloc = a;
 
     # pages are aligned beyond a cache line, and SCRATCH keeps every thread's share aligned
-    val scratch: res[*u8, A.Error] = A.allocate[u8](?a, threads * gemm.SCRATCH);
+    val scratch: res[*u8, A.Error] = A.allocate[u8](?a, space(threads));
     if (sel scratch.err) {
         A.deallocate[Context](?a, x, 1);
         ret 0;
     }
     x.scratch = scratch.ok;
     x.threads = threads;
+    x.sums    = scratch_of(x.scratch, threads);
+    x.room    = SUMS;
 
     if (!pool.start_with(?x.workers, ?a, threads - 1, spawn)) {
-        A.deallocate[u8](?a, x.scratch, threads * gemm.SCRATCH);
+        A.deallocate[u8](?a, x.scratch, space(threads));
         A.deallocate[Context](?a, x, 1);
         ret 0;
     }
@@ -700,6 +808,111 @@ test split_products_match {
     # mixed precision takes the scalar path, split by rows
     c.b = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
     if (!agrees(?c, ?device, ?alloc, B.DType.double{}, m * n)) { ret 9; }
+}
+
+# contraction blocks in each round when a device splits a product along its contraction, else zero
+#[testing]
+fun stretched(d: *B.Device, c: *B.Command, dtype: B.DType) usize {
+    var shape: B.Buffer = B.Buffer{dtype: dtype};
+    c.y.buffer = ?shape;
+    fin { c.y.buffer = nil; }
+
+    val x:     *Context = d.context;
+    val parts: usize    = portions(c, threads(d));
+    var t:     Tiling   = tiling(x, c, parts);
+    val round: usize    = round_blocks(x, c);
+    if (!lengthwise(?t, parts, round)) { ret 0; }
+    ret round;
+}
+
+# one register tile of rows and of columns, and the contraction blocks a narrowed round holds
+#[testing]
+val DEEP_ROWS:  usize = 4;
+#[testing]
+val DEEP_COLS:  usize = 24;
+#[testing]
+val DEEP_ROUND: usize = 3;
+
+# an output of few blocks under a long contraction is shared along the contraction and still matches one thread
+test deep_products_match {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # a partial register tile in each direction, and a contraction that ends inside a block of either precision
+    val m:       usize    = 14;
+    val n:       usize    = 25;
+    val k:       usize    = 32003;
+    val batches: usize    = 2;
+    var left:    B.Buffer = filled(?alloc, B.DType.single{}, batches * m * k, 2);
+    var right:   B.Buffer = filled(?alloc, B.DType.single{}, k * n, 3);
+    fin {
+        release(nil, ?left);
+        release(nil, ?right);
+    }
+
+    # both operands contiguous along the contraction, as a weight gradient reads them
+    var c: B.Command = B.command(B.Operation.product{});
+    c.dims  = [B.RANK]usize{1, 1, m, n};
+    c.inner = k;
+    c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
+    c.b     = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, k}, step: 1};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, n, 1}};
+    if (stretched(?device, ?c, B.DType.single{}) == 0)                        { ret 3; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, m * n))                { ret 4; }
+    if (!near(?c, ?alloc, B.DType.single{}, m * n, SINGLE_PRODUCT_TOLERANCE)) { ret 5; }
+
+    # batches of a transposed output one tile of rows tall, blended into what it held
+    c.dims  = [B.RANK]usize{1, batches, n, DEEP_ROWS};
+    c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, m * k, 0, k}, step: 1};
+    c.b     = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 1, 0}, step: n};
+    c.y     = B.View{strides: [B.RANK]usize{0, m * n, 1, n}};
+    c.alpha = 2.0;
+    c.beta  = 0.5;
+    if (stretched(?device, ?c, B.DType.single{}) == 0)                                  { ret 6; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, batches * m * n))                { ret 7; }
+    if (!near(?c, ?alloc, B.DType.single{}, batches * m * n, SINGLE_PRODUCT_TOLERANCE)) { ret 8; }
+
+    # double precision, every other output element
+    var wide: B.Buffer = filled(?alloc, B.DType.double{}, m * k, 4);
+    var tall: B.Buffer = filled(?alloc, B.DType.double{}, k * n, 5);
+    fin {
+        release(nil, ?wide);
+        release(nil, ?tall);
+    }
+    c.dims  = [B.RANK]usize{1, 1, m, n};
+    c.a     = B.View{buffer: ?wide, strides: [B.RANK]usize{0, 0, 1, 0}, step: m};
+    c.b     = B.View{buffer: ?tall, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, 2 * n, 2}};
+    c.alpha = -1.5;
+    c.beta  = 0.0;
+    if (stretched(?device, ?c, B.DType.double{}) == 0)                            { ret 9; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, 2 * m * n))                { ret 10; }
+    if (!near(?c, ?alloc, B.DType.double{}, 2 * m * n, DOUBLE_PRODUCT_TOLERANCE)) { ret 11; }
+
+    # a product thinner than a register tile is computed in place over contiguous rows, which has no blocks to separate
+    c.dims = [B.RANK]usize{1, 1, DEEP_ROWS - 1, n};
+    c.y    = B.View{strides: [B.RANK]usize{0, 0, n, 1}};
+    if (stretched(?device, ?c, B.DType.double{}) != 0)                       { ret 15; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.double{}, (DEEP_ROWS - 1) * n)) { ret 16; }
+
+    # room for a few blocks of two tiles, so the contraction takes several rounds, blended into what the output held
+    val rows: usize    = 2 * DEEP_ROWS;
+    val x:    *Context = device.context;
+    x.room  = DEEP_ROUND * rows * DEEP_COLS * B.size(B.DType.single{});
+    c.dims  = [B.RANK]usize{1, 1, rows, DEEP_COLS};
+    c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
+    c.b     = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, DEEP_COLS, 1}};
+    c.alpha = 1.0;
+    c.beta  = 0.5;
+    if (stretched(?device, ?c, B.DType.single{}) != DEEP_ROUND)                          { ret 12; }
+    if (!agrees(?c, ?device, ?alloc, B.DType.single{}, rows * DEEP_COLS))                { ret 13; }
+    if (!near(?c, ?alloc, B.DType.single{}, rows * DEEP_COLS, SINGLE_PRODUCT_TOLERANCE)) { ret 14; }
 }
 
 # products thinner than a register tile are read in place and still match the reference on any thread count
