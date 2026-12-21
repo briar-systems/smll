@@ -1,0 +1,757 @@
+# parity, sliding-window perplexity, and prefill/decode benchmark harness for Llama models on CPU or Vulkan
+
+use M: eval.metrics;
+use json.ndjson;
+use S: math.scalar;
+use posix_threads.backend;
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.models.llama;
+use smll.nn;
+use smll.safetensors;
+use smll.sample;
+use T: smll.tensor;
+use smll.tokenizer;
+use vulkan: smll_be_vk.device;
+use A:      std.allocator;
+use std.allocator.page;
+use std_args: std.args;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.io.writer;
+use std.io.writer.WriteError;
+use std.print;
+use std.text.parse;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use vk.lib.vk;
+
+val FIXTURE_MODEL_PATH:  *u8 = "fixture/torch/llama.safetensors";
+val FIXTURE_EXPECT_PATH: *u8 = "fixture/torch/llama_expect.safetensors";
+
+val FIXTURE_BATCH:   usize = 2;
+val FIXTURE_LENGTH:  usize = 7;
+val FIXTURE_STEP:    usize = 5;
+val FIXTURE_SHIFT:   usize = 3;
+val FIXTURE_CONTEXT: usize = 7;
+val FIXTURE_STRIDE:  usize = 4;
+
+val DEFAULT_CONTEXT: usize = 512;
+val DEFAULT_STRIDE:  usize = 256;
+val DEFAULT_DECODE:  usize = 16;
+val DEFAULT_RUNS:    usize = 3;
+
+val TOL_SINGLE: f64   = 0.001;
+val TOL_HALF:   f64   = 0.05;
+val TOL_BFLOAT: f64   = 0.15;
+val SEED:       u64   = 1;
+val NS_PER_MS:  f64   = 1000000.0;
+val MS_PER_SEC: f64   = 1000.0;
+val PATH_BYTES: usize = 512;
+val JSON_BUF:   usize = 1024;
+
+val DEFAULT_TEXT: *u8 =
+    \\The quick brown fox jumps over the lazy dog while evaluating a language model across sliding windows.
+    \\Consistent logits, stable cross-entropy loss, and repeatable latency numbers let engineers compare
+    \\CPU and Vulkan backends before deploying larger checkpoints into production workloads.
+;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+val FLAG_DEVICE: std_args.Flag = std_args.Flag{long: "device", short: 'd', value: "cpu|vulkan", repeat: false, negatable: false,
+    help: "execution device: cpu or vulkan (default cpu)"};
+val FLAG_DTYPE: std_args.Flag = std_args.Flag{long: "dtype", short: 'p', value: "single|half|bfloat", repeat: false, negatable: false,
+    help: "weight storage precision: single, half, or bfloat (default single)"};
+val FLAG_DIR: std_args.Flag = std_args.Flag{long: "dir", short: 'm', value: "path", repeat: false, negatable: false,
+    help: "optional Hugging Face Llama directory (config.json, model.safetensors, vocab.json, merges.txt)"};
+val FLAG_TEXT: std_args.Flag = std_args.Flag{long: "text", short: 't', value: "path", repeat: false, negatable: false,
+    help: "optional text file for sliding-window perplexity in --dir mode"};
+val FLAG_CONTEXT: std_args.Flag = std_args.Flag{long: "context", short: 'c', value: "n", repeat: false, negatable: false,
+    help: "sliding window context length (default 7 for fixture, 512 for --dir)"};
+val FLAG_STRIDE: std_args.Flag = std_args.Flag{long: "stride", short: 's', value: "n", repeat: false, negatable: false,
+    help: "sliding window stride (default 4 for fixture, 256 for --dir)"};
+val FLAG_DECODE: std_args.Flag = std_args.Flag{long: "decode", short: 'n', value: "n", repeat: false, negatable: false,
+    help: "number of greedy decode tokens to time (default 16)"};
+val FLAG_RUNS: std_args.Flag = std_args.Flag{long: "runs", short: 'r', value: "n", repeat: false, negatable: false,
+    help: "timed repetitions for prefill and decode after one warm-up, best is reported (default 3)"};
+val FLAG_TOL: std_args.Flag = std_args.Flag{long: "tol", short: 0, value: "f64", repeat: false, negatable: false,
+    help: "parity tolerance for fixture mode (default 0.001 single, 0.05 half, 0.15 bfloat)"};
+val FLAG_JSON: std_args.Flag = std_args.Flag{long: "json", short: 0, value: nil, repeat: false, negatable: false,
+    help: "emit a single JSON object to stdout"};
+
+val FLAG_COUNT: usize                      = 10;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{
+    ?FLAG_DEVICE, ?FLAG_DTYPE, ?FLAG_DIR, ?FLAG_TEXT, ?FLAG_CONTEXT, ?FLAG_STRIDE, ?FLAG_DECODE, ?FLAG_RUNS, ?FLAG_TOL, ?FLAG_JSON,
+};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "eval", aliases: Slice[str]{data: nil, size: 0}, help: "evaluate Llama parity, perplexity, and throughput", usage: "",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    commands:    Slice[*std_args.Command]{data: nil, size: 0},
+    operand_min: 0, operand_max: 0, passthrough: false,
+};
+
+# parsed command-line options
+rec Options {
+    device:     *u8;
+    dtype_name: *u8;
+    stored:     B.DType;
+    dir:        *u8;
+    text_path:  *u8;
+    context:    usize;
+    stride:     usize;
+    decode:     usize;
+    runs:       usize;
+    tol:        f64;
+    json:       u1;
+    fixture:    u1;
+}
+
+# collected evaluation results
+rec Report {
+    mode:                *u8;
+    device:              *u8;
+    dtype:               *u8;
+    has_parity:          u1;
+    parity:              M.Parity;
+    tol:                 f64;
+    parity_passed:       u1;
+    perplexity:          f64;
+    mean_nll:            f64;
+    scored_tokens:       usize;
+    prefill_tokens:      usize;
+    prefill_ms:          f64;
+    prefill_tok_s:       f64;
+    decode_tokens:       usize;
+    decode_ms:           f64;
+    decode_tok_s:        f64;
+    peak_live_bytes:     usize;
+    peak_reserved_bytes: usize;
+}
+
+fun fail(what: *u8) u1 {
+    print.eprintlnf("eval: {} failed", what);
+    ret 0;
+}
+
+fun refuse(msg: *u8) u1 {
+    print.eprintlnf("eval: {}", msg);
+    ret 0;
+}
+
+fun append_str(out: *u8, cap: usize, text: *u8) u1 {
+    val at: usize = str_len(out);
+    val n:  usize = str_len(text);
+    if (at + n >= cap) { ret 0; }
+
+    var i: usize = 0;
+    for (i <= n) {
+        out[at + i] = text[i];
+        i           = i + 1;
+    }
+    ret 1;
+}
+
+fun join_path(out: *[PATH_BYTES]u8, directory: *u8, name: *u8) *u8 {
+    out[0][0] = 0;
+    if (!append_str(?out[0][0], PATH_BYTES, directory)) { ret nil; }
+    if (!append_str(?out[0][0], PATH_BYTES, "/"))       { ret nil; }
+    if (!append_str(?out[0][0], PATH_BYTES, name))      { ret nil; }
+    ret ?out[0][0];
+}
+
+fun fixture_config() llama.Config {
+    ret llama.Config{
+        vocabulary: 23,
+        width:      24,
+        layers:     2,
+        heads:      6,
+        shared:     2,
+        hidden:     40,
+        epsilon:    0.00001,
+        untied:     0,
+        theta:      5000.0,
+    };
+}
+
+fun parse_dtype(name: *u8, out: *B.DType) u1 {
+    if (str_equals(name, "single")) {
+        @out = B.DType.single{};
+        ret 1;
+    }
+    if (str_equals(name, "half")) {
+        @out = B.DType.half{};
+        ret 1;
+    }
+    if (str_equals(name, "bfloat")) {
+        @out = B.DType.bfloat{};
+        ret 1;
+    }
+    ret 0;
+}
+
+fun parse_usize_flag(line: *std_args.Parsed, flag: *std_args.Flag, fallback: usize, out: *usize) u1 {
+    if (!std_args.given(line, flag)) {
+        @out = fallback;
+        ret 1;
+    }
+    val parsed: res[u64, parse.ParseError] = parse.parse_u64_exact(std_args.value(line, flag), 10);
+    if (sel parsed.err) { ret 0; }
+    @out = parsed.ok::usize;
+    ret 1;
+}
+
+fun parse_options(line: *std_args.Parsed, opts: *Options) u1 {
+    opts.device     = "cpu";
+    opts.dtype_name = "single";
+    opts.stored     = B.DType.single{};
+    opts.dir        = nil;
+    opts.text_path  = nil;
+    opts.json       = std_args.given(line, ?FLAG_JSON);
+
+    if (std_args.given(line, ?FLAG_DEVICE)) {
+        opts.device = std_args.value(line, ?FLAG_DEVICE);
+        if (!str_equals(opts.device, "cpu") && !str_equals(opts.device, "vulkan")) {
+            ret refuse("invalid --device (expected cpu or vulkan)");
+        }
+    }
+
+    if (std_args.given(line, ?FLAG_DTYPE)) {
+        opts.dtype_name = std_args.value(line, ?FLAG_DTYPE);
+        if (!parse_dtype(opts.dtype_name, ?opts.stored)) {
+            ret refuse("invalid --dtype (expected single, half, or bfloat)");
+        }
+    }
+
+    if (std_args.given(line, ?FLAG_DIR)) {
+        opts.dir     = std_args.value(line, ?FLAG_DIR);
+        opts.fixture = 0;
+    }
+    or {
+        opts.fixture = 1;
+    }
+
+    if (std_args.given(line, ?FLAG_TEXT)) {
+        if (opts.fixture) { ret refuse("--text requires --dir"); }
+        opts.text_path = std_args.value(line, ?FLAG_TEXT);
+    }
+
+    var default_ctx:    usize = DEFAULT_CONTEXT;
+    var default_stride: usize = DEFAULT_STRIDE;
+    if (opts.fixture) {
+        default_ctx    = FIXTURE_CONTEXT;
+        default_stride = FIXTURE_STRIDE;
+    }
+
+    if (!parse_usize_flag(line, ?FLAG_CONTEXT, default_ctx, ?opts.context) || opts.context < 2) {
+        ret refuse("invalid --context (must be integer >= 2)");
+    }
+    if (!parse_usize_flag(line, ?FLAG_STRIDE, default_stride, ?opts.stride) || opts.stride == 0) {
+        ret refuse("invalid --stride (must be positive integer)");
+    }
+    if (!parse_usize_flag(line, ?FLAG_DECODE, DEFAULT_DECODE, ?opts.decode)) {
+        ret refuse("invalid --decode (must be non-negative integer)");
+    }
+    if (!parse_usize_flag(line, ?FLAG_RUNS, DEFAULT_RUNS, ?opts.runs) || opts.runs == 0) {
+        ret refuse("invalid --runs (must be positive integer)");
+    }
+
+    if (std_args.given(line, ?FLAG_TOL)) {
+        val parsed_tol: res[f64, parse.ParseError] = parse.parse_f64_exact(std_args.value(line, ?FLAG_TOL));
+        if (sel parsed_tol.err) {
+            ret refuse("invalid --tol (must be finite non-negative number)");
+        }
+        val tol_val: f64 = parsed_tol.ok;
+        if (!M.is_finite(tol_val) || tol_val < 0.0) {
+            ret refuse("invalid --tol (must be finite non-negative number)");
+        }
+        opts.tol = tol_val;
+    }
+    or {
+        if (sel opts.stored.single) { opts.tol = TOL_SINGLE; }
+        or (sel opts.stored.bfloat) { opts.tol = TOL_BFLOAT; }
+        or                          { opts.tol = TOL_HALF; }
+    }
+    ret 1;
+}
+
+fun measure_perplexity(
+    alloc: *A.Allocator,
+    device: *B.Device,
+    compute: B.DType,
+    net: *llama.Llama,
+    ids: *usize,
+    total: usize,
+    context: usize,
+    stride: usize,
+    r: *Report,
+) u1 {
+    if (total < 2) { ret refuse("sequence too short for perplexity"); }
+
+    val vocab: usize = net.config.vocabulary;
+    var tape:  T.Tape;
+    if (!T.init(?tape, 0)) { ret fail("perplexity tape init"); }
+    fin { T.dnit(?tape); }
+    if (!T.place(?tape, device)) { ret fail("perplexity tape place"); }
+    tape.dtype = compute;
+
+    var max_win: usize = context;
+    if (total < max_win)                             { max_win = total; }
+    if (vocab == 0 || max_win > ~(0::usize) / vocab) { ret refuse("perplexity logits buffer overflow"); }
+    val max_logits: usize = max_win * vocab;
+
+    val buf_res: res[*f64, A.Error] = A.allocate[f64](alloc, max_logits);
+    if (sel buf_res.err) { ret fail("perplexity logits buffer"); }
+    fin { A.deallocate[f64](alloc, buf_res.ok, max_logits); }
+    val buf: *f64 = buf_res.ok;
+
+    var prev_end: usize = 0;
+    var nll_sum:  f64   = 0.0;
+    var scored:   usize = 0;
+    for {
+        val w: M.Window = M.next_window(prev_end, total, context, stride);
+        if (w.len == 0) { brk; }
+
+        T.reset(?tape);
+        val tok: *T.Tensor = T.indices(?tape, ?ids[w.start], w.len);
+        val out: *T.Tensor = llama.logits(?tape, net, tok, 1);
+        if (out == nil)                           { ret fail("perplexity forward pass"); }
+        if (!T.download(out, buf, w.len * vocab)) { ret fail("perplexity download"); }
+
+        var t: usize = w.score_from;
+        for (t < w.len) {
+            val target: usize = ids[w.start + t];
+            val row:    *f64  = ?buf[(t - 1) * vocab];
+            var ok:     u1    = 0;
+            val nll:    f64   = M.target_nll(row, vocab, target, ?ok);
+            if (!ok) { ret refuse("non-finite logits in perplexity"); }
+            nll_sum = nll_sum + nll;
+            scored  = scored + 1;
+            t       = t + 1;
+        }
+        prev_end = w.start + w.len;
+    }
+
+    if (scored == 0) { ret refuse("zero scored tokens"); }
+    r.mean_nll      = nll_sum / scored::f64;
+    r.perplexity    = S.exp_f64(r.mean_nll);
+    r.scored_tokens = scored;
+    ret 1;
+}
+
+fun run_decode_steps(session: *llama.Session, seq: *usize, prefill_len: usize, decode_n: usize, scores: *f64, vocab: usize) u1 {
+    var cur_len: usize = prefill_len;
+    var step:    usize = 0;
+    for (step < decode_n) {
+        val next_id: usize = sample.argmax(scores, vocab);
+        seq[cur_len] = next_id;
+        cur_len      = cur_len + 1;
+        if (!llama.feed(session, seq, cur_len, scores)) { ret fail("decode feed"); }
+        step = step + 1;
+    }
+    ret 1;
+}
+
+fun measure_throughput(
+    alloc: *A.Allocator,
+    compute: B.DType,
+    net: *llama.Llama,
+    prompt_ids: *usize,
+    prefill_len: usize,
+    decode_n: usize,
+    runs: usize,
+    r: *Report,
+) u1 {
+    if (prefill_len == 0) { ret refuse("empty prefill prompt"); }
+
+    val vocab: usize = net.config.vocabulary;
+    if (decode_n > ~(0::usize) - prefill_len) { ret refuse("decode capacity overflow"); }
+    val capacity: usize = prefill_len + decode_n;
+
+    var session: llama.Session;
+    if (!llama.open(?session, net, compute, capacity)) { ret fail("session open"); }
+    fin { llama.close(?session); }
+
+    val logits_res: res[*f64, A.Error] = A.allocate[f64](alloc, vocab);
+    if (sel logits_res.err) { ret fail("decode logits buffer"); }
+    fin { A.deallocate[f64](alloc, logits_res.ok, vocab); }
+    val scores: *f64 = logits_res.ok;
+
+    val seq_res: res[*usize, A.Error] = A.allocate[usize](alloc, capacity);
+    if (sel seq_res.err) { ret fail("decode sequence buffer"); }
+    fin { A.deallocate[usize](alloc, seq_res.ok, capacity); }
+    val seq: *usize = seq_res.ok;
+
+    var i: usize = 0;
+    for (i < prefill_len) {
+        seq[i] = prompt_ids[i];
+        i      = i + 1;
+    }
+
+    # one untimed warm-up pass through the session path (prefill + decode)
+    if (!llama.feed(?session, seq, prefill_len, scores)) { ret fail("warmup prefill feed"); }
+    if (decode_n > 0 && !run_decode_steps(?session, seq, prefill_len, decode_n, scores, vocab)) {
+        ret 0;
+    }
+
+    var best_prefill_ns: i64   = 0;
+    var best_decode_ns:  i64   = 0;
+    var rep:             usize = 0;
+    for (rep < runs) {
+        llama.restart(?session);
+
+        val prefill_start: time.InstantClock = time.instant();
+        if (sel prefill_start.err)                           { ret fail("prefill clock"); }
+        if (!llama.feed(?session, seq, prefill_len, scores)) { ret fail("prefill feed"); }
+        val prefill_elapsed: time.Elapsed = time.elapsed(prefill_start.ok);
+        if (sel prefill_elapsed.err) { ret fail("prefill elapsed"); }
+        if (rep == 0 || prefill_elapsed.ok < best_prefill_ns) {
+            best_prefill_ns = prefill_elapsed.ok;
+        }
+
+        if (decode_n > 0) {
+            val decode_start: time.InstantClock = time.instant();
+            if (sel decode_start.err) { ret fail("decode clock"); }
+            if (!run_decode_steps(?session, seq, prefill_len, decode_n, scores, vocab)) {
+                ret 0;
+            }
+            val decode_elapsed: time.Elapsed = time.elapsed(decode_start.ok);
+            if (sel decode_elapsed.err) { ret fail("decode elapsed"); }
+            if (rep == 0 || decode_elapsed.ok < best_decode_ns) {
+                best_decode_ns = decode_elapsed.ok;
+            }
+        }
+        rep = rep + 1;
+    }
+
+    val prefill_ms: f64 = best_prefill_ns::f64 / NS_PER_MS;
+    r.prefill_tokens = prefill_len;
+    r.prefill_ms     = prefill_ms;
+    if (prefill_ms > 0.0) {
+        r.prefill_tok_s = prefill_len::f64 / (prefill_ms / MS_PER_SEC);
+    }
+
+    if (decode_n > 0) {
+        val decode_ms: f64 = best_decode_ns::f64 / NS_PER_MS;
+        r.decode_tokens = decode_n;
+        r.decode_ms     = decode_ms;
+        if (decode_ms > 0.0) {
+            r.decode_tok_s = decode_n::f64 / (decode_ms / MS_PER_SEC);
+        }
+    }
+    ret 1;
+}
+
+fun run_fixture(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report) u1 {
+    r.mode = "fixture";
+
+    var model: nn.Model;
+    if (!nn.init(?model, SEED)) { ret fail("fixture model init"); }
+    fin { nn.dnit(?model); }
+    if (!nn.place(?model, device, opts.stored)) { ret fail("fixture model place"); }
+
+    val cfg: llama.Config = fixture_config();
+    val net: *llama.Llama = llama.build(?model, cfg);
+    if (net == nil)                                    { ret fail("fixture model build"); }
+    if (!safetensors.load(?model, FIXTURE_MODEL_PATH)) { ret fail("load fixture/torch/llama.safetensors"); }
+
+    # expected logits stay on default host device in f64
+    var expect_model: nn.Model;
+    if (!nn.init(?expect_model, SEED)) { ret fail("expect model init"); }
+    fin { nn.dnit(?expect_model); }
+    var dims: [3]usize      = [3]usize{FIXTURE_BATCH, FIXTURE_LENGTH, cfg.vocabulary};
+    val want: *nn.Parameter = nn.buffer(?expect_model, "logits", ?dims[0], 3);
+    if (want == nil)                                           { ret fail("expect buffer"); }
+    if (!safetensors.load(?expect_model, FIXTURE_EXPECT_PATH)) { ret fail("load fixture/torch/llama_expect.safetensors"); }
+
+    val total_ids: usize = FIXTURE_BATCH * FIXTURE_LENGTH;
+    var ids:       [FIXTURE_BATCH * FIXTURE_LENGTH]usize;
+    var i:         usize = 0;
+    for (i < total_ids) {
+        ids[i] = (FIXTURE_STEP * i + FIXTURE_SHIFT) % cfg.vocabulary;
+        i      = i + 1;
+    }
+
+    val compute: B.DType = B.accumulation(opts.stored);
+
+    # batched parity pass against PyTorch reference logits (also warms device kernels)
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret fail("parity tape init"); }
+    fin { T.dnit(?tape); }
+    if (!T.place(?tape, device)) { ret fail("parity tape place"); }
+    tape.dtype = compute;
+
+    val out: *T.Tensor = llama.logits(?tape, net, T.indices(?tape, ?ids[0], total_ids), FIXTURE_BATCH);
+    if (out == nil || out.count != want.value.count) { ret fail("fixture parity forward"); }
+
+    val count:   usize              = out.count;
+    val got_res: res[*f64, A.Error] = A.allocate[f64](alloc, count);
+    if (sel got_res.err) { ret fail("got buffer"); }
+    fin { A.deallocate[f64](alloc, got_res.ok, count); }
+    val exp_res: res[*f64, A.Error] = A.allocate[f64](alloc, count);
+    if (sel exp_res.err) { ret fail("expected buffer"); }
+    fin { A.deallocate[f64](alloc, exp_res.ok, count); }
+
+    if (!T.download(out, got_res.ok, count))        { ret fail("download parity logits"); }
+    if (!T.download(want.value, exp_res.ok, count)) { ret fail("download expected logits"); }
+
+    r.has_parity    = 1;
+    r.parity        = M.compare(got_res.ok, exp_res.ok, count);
+    r.tol           = opts.tol;
+    r.parity_passed = (r.parity.non_finite == 0 && r.parity.max_abs <= opts.tol)::u1;
+
+    # reset memory peaks after load and parity warmup
+    B.reset_peaks(?device.memory);
+
+    if (!measure_perplexity(alloc, device, compute, net, ?ids[0], total_ids, opts.context, opts.stride, r)) {
+        ret 0;
+    }
+
+    var prefill_len: usize = FIXTURE_LENGTH;
+    if (opts.context < prefill_len) { prefill_len = opts.context; }
+    if (!measure_throughput(alloc, compute, net, ?ids[0], prefill_len, opts.decode, opts.runs, r)) {
+        ret 0;
+    }
+
+    r.peak_live_bytes     = device.memory.peak_live;
+    r.peak_reserved_bytes = device.memory.peak_reserved;
+    ret 1;
+}
+
+fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report) u1 {
+    r.mode = "model";
+
+    var cfg_path:    [PATH_BYTES]u8;
+    var model_path:  [PATH_BYTES]u8;
+    var vocab_path:  [PATH_BYTES]u8;
+    var merges_path: [PATH_BYTES]u8;
+
+    val cfg_file:    *u8 = join_path(?cfg_path, opts.dir, "config.json");
+    val model_file:  *u8 = join_path(?model_path, opts.dir, "model.safetensors");
+    val vocab_file:  *u8 = join_path(?vocab_path, opts.dir, "vocab.json");
+    val merges_file: *u8 = join_path(?merges_path, opts.dir, "merges.txt");
+    if (cfg_file == nil || model_file == nil || vocab_file == nil || merges_file == nil) {
+        ret refuse("model path too long");
+    }
+
+    var cfg: llama.Config;
+    if (!llama.read(alloc, cfg_file, ?cfg)) { ret fail("read config.json"); }
+
+    var model: nn.Model;
+    if (!nn.init(?model, SEED)) { ret fail("model init"); }
+    fin { nn.dnit(?model); }
+    if (!nn.place(?model, device, opts.stored)) { ret fail("model place"); }
+
+    val net: *llama.Llama = llama.build(?model, cfg);
+    if (net == nil)                            { ret fail("model build"); }
+    if (!safetensors.load(?model, model_file)) { ret fail("load model.safetensors"); }
+
+    var words: tokenizer.Tokenizer;
+    if (!tokenizer.load(?words, vocab_file, merges_file)) { ret fail("load tokenizer"); }
+    fin { tokenizer.dnit(?words); }
+
+    var ids: Vector[usize] = vector.init[usize](alloc);
+    fin { vector.dnit[usize](?ids); }
+
+    if (opts.text_path != nil) {
+        val loaded: res[Vector[u8], fs.FsError] = fs.read_bytes(alloc, opts.text_path);
+        if (sel loaded.err) { ret fail("read --text file"); }
+        var text_buf: Vector[u8] = loaded.ok;
+        fin { vector.dnit[u8](?text_buf); }
+        if (!tokenizer.encode(?words, text_buf.data, text_buf.len, ?ids)) { ret fail("tokenize --text"); }
+    }
+    or {
+        if (!tokenizer.encode(?words, DEFAULT_TEXT, str_len(DEFAULT_TEXT), ?ids)) { ret fail("tokenize default text"); }
+    }
+
+    if (ids.len < 2) { ret refuse("tokenized text must have at least 2 tokens"); }
+
+    val compute: B.DType = B.accumulation(opts.stored);
+
+    # reset memory peaks after model load and tokenization
+    B.reset_peaks(?device.memory);
+
+    if (!measure_perplexity(alloc, device, compute, net, ids.data, ids.len, opts.context, opts.stride, r)) {
+        ret 0;
+    }
+
+    var prefill_len: usize = ids.len;
+    if (prefill_len > opts.context) { prefill_len = opts.context; }
+    if (!measure_throughput(alloc, compute, net, ids.data, prefill_len, opts.decode, opts.runs, r)) {
+        ret 0;
+    }
+
+    r.peak_live_bytes     = device.memory.peak_live;
+    r.peak_reserved_bytes = device.memory.peak_reserved;
+    ret 1;
+}
+
+fun json_f64(o: *ndjson.Object, key: *u8, x: f64) err[WriteError] {
+    if (!M.is_finite(x)) {
+        ret ndjson.field_null(o, key);
+    }
+    ret ndjson.field_f64(o, key, x);
+}
+
+fun write_parity_json(o: *ndjson.Object, r: *Report) err[WriteError] {
+    if (!r.has_parity) {
+        ret ndjson.field_null(o, "parity");
+    }
+
+    var passed: bool = false;
+    if (r.parity_passed != 0) { passed = true; }
+    var p:       ndjson.Object;
+    val e_begin: err[WriteError] = ndjson.field_object_begin(o, "parity", ?p);
+    if (sel e_begin.err) { ret e_begin; }
+    val e_max: err[WriteError] = json_f64(?p, "max_abs", r.parity.max_abs);
+    if (sel e_max.err) { ret e_max; }
+    val e_mean: err[WriteError] = json_f64(?p, "mean_abs", r.parity.mean_abs);
+    if (sel e_mean.err) { ret e_mean; }
+    val e_rmse: err[WriteError] = json_f64(?p, "rmse", r.parity.rmse);
+    if (sel e_rmse.err) { ret e_rmse; }
+    val e_nf: err[WriteError] = ndjson.field_i64(?p, "non_finite", r.parity.non_finite::i64);
+    if (sel e_nf.err) { ret e_nf; }
+    val e_tol: err[WriteError] = json_f64(?p, "tol", r.tol);
+    if (sel e_tol.err) { ret e_tol; }
+    val e_passed: err[WriteError] = ndjson.field_bool(?p, "passed", passed);
+    if (sel e_passed.err) { ret e_passed; }
+    ret ndjson.object_end_value(?p);
+}
+
+fun write_json_report(w: *writer.Writer, r: *Report) err[WriteError] {
+    var o:       ndjson.Object;
+    val e_begin: err[WriteError] = ndjson.object_begin(w, ?o);
+    if (sel e_begin.err) { ret e_begin; }
+    val e_mode: err[WriteError] = ndjson.field_str(?o, "mode", r.mode);
+    if (sel e_mode.err) { ret e_mode; }
+    val e_device: err[WriteError] = ndjson.field_str(?o, "device", r.device);
+    if (sel e_device.err) { ret e_device; }
+    val e_dtype: err[WriteError] = ndjson.field_str(?o, "dtype", r.dtype);
+    if (sel e_dtype.err) { ret e_dtype; }
+    val e_parity: err[WriteError] = write_parity_json(?o, r);
+    if (sel e_parity.err) { ret e_parity; }
+    val e_ppl: err[WriteError] = json_f64(?o, "perplexity", r.perplexity);
+    if (sel e_ppl.err) { ret e_ppl; }
+    val e_nll: err[WriteError] = json_f64(?o, "mean_nll", r.mean_nll);
+    if (sel e_nll.err) { ret e_nll; }
+    val e_scored: err[WriteError] = ndjson.field_i64(?o, "scored_tokens", r.scored_tokens::i64);
+    if (sel e_scored.err) { ret e_scored; }
+    val e_pf_tok: err[WriteError] = ndjson.field_i64(?o, "prefill_tokens", r.prefill_tokens::i64);
+    if (sel e_pf_tok.err) { ret e_pf_tok; }
+    val e_pf_ms: err[WriteError] = json_f64(?o, "prefill_ms", r.prefill_ms);
+    if (sel e_pf_ms.err) { ret e_pf_ms; }
+    val e_pf_tps: err[WriteError] = json_f64(?o, "prefill_tok_s", r.prefill_tok_s);
+    if (sel e_pf_tps.err) { ret e_pf_tps; }
+    val e_dec_tok: err[WriteError] = ndjson.field_i64(?o, "decode_tokens", r.decode_tokens::i64);
+    if (sel e_dec_tok.err) { ret e_dec_tok; }
+    val e_dec_ms: err[WriteError] = json_f64(?o, "decode_ms", r.decode_ms);
+    if (sel e_dec_ms.err) { ret e_dec_ms; }
+    val e_dec_tps: err[WriteError] = json_f64(?o, "decode_tok_s", r.decode_tok_s);
+    if (sel e_dec_tps.err) { ret e_dec_tps; }
+    val e_live: err[WriteError] = ndjson.field_i64(?o, "peak_live_bytes", r.peak_live_bytes::i64);
+    if (sel e_live.err) { ret e_live; }
+    val e_res: err[WriteError] = ndjson.field_i64(?o, "peak_reserved_bytes", r.peak_reserved_bytes::i64);
+    if (sel e_res.err) { ret e_res; }
+    ret ndjson.object_end(?o);
+}
+
+fun print_json(r: *Report) u1 {
+    var raw: writer.Writer = fs.writer(fs.STDOUT);
+    var buf: [JSON_BUF]u8;
+    var b:   writer.Buffered;
+    var w:   writer.Writer = writer.buffered(?b, ?raw, ?buf[0], JSON_BUF);
+
+    val err_write: err[WriteError] = write_json_report(?w, r);
+    if (sel err_write.err) { ret fail("json output write"); }
+    val err_flush: err[WriteError] = writer.flush(?b);
+    if (sel err_flush.err) { ret fail("json output flush"); }
+    ret 1;
+}
+
+fun print_human(r: *Report) {
+    print.printlnf("mode={} device={} dtype={}", r.mode, r.device, r.dtype);
+    if (r.has_parity) {
+        var status: *u8 = "FAIL";
+        if (r.parity_passed) { status = "PASS"; }
+        print.printlnf(
+            "parity: {} (max_abs={} mean_abs={} rmse={} non_finite={} tol={})",
+            status, r.parity.max_abs, r.parity.mean_abs, r.parity.rmse, r.parity.non_finite, r.tol,
+        );
+    }
+    or {
+        print.println("parity: skipped");
+    }
+    print.printlnf("perplexity: {} (mean_nll={} scored_tokens={})", r.perplexity, r.mean_nll, r.scored_tokens);
+    print.printlnf("prefill: {} tokens in {} ms ({} tok/s)", r.prefill_tokens, r.prefill_ms, r.prefill_tok_s);
+    print.printlnf("decode: {} tokens in {} ms ({} tok/s)", r.decode_tokens, r.decode_ms, r.decode_tok_s);
+    print.printlnf("memory: peak_live={} bytes, peak_reserved={} bytes", r.peak_live_bytes, r.peak_reserved_bytes);
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var alloc: A.Allocator;
+    val ready: err[A.Error] = page.make(?alloc);
+    if (sel ready.err) { ret 1; }
+
+    var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    if (sel line.refusal.some) {
+        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat] [-m model_dir] [-t text] [-c context] [-s stride] [-n decode] [-r runs] [--tol f64] [--json]");
+        ret 2;
+    }
+
+    var opts: Options;
+    if (!parse_options(?line, ?opts)) { ret 2; }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.driver();
+    if (str_equals(opts.device, "vulkan")) {
+        driver = vulkan.driver(?loader);
+    }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0 || !driver.open(driver.context, 0, ?device)) {
+        print.eprintlnf("eval: failed to open {} device", opts.device);
+        ret 3;
+    }
+    fin { B.close(?device); }
+
+    var r: Report;
+    r.device = opts.device;
+    r.dtype  = opts.dtype_name;
+
+    var ok: u1 = 0;
+    if (opts.fixture) { ok = run_fixture(?alloc, ?device, ?opts, ?r); }
+    or                { ok = run_model(?alloc, ?device, ?opts, ?r); }
+    if (!ok)          { ret 4; }
+
+    if (opts.json) {
+        if (!print_json(?r)) { ret 4; }
+    }
+    or {
+        print_human(?r);
+    }
+
+    if (r.has_parity && !r.parity_passed) { ret 5; }
+    ret 0;
+}

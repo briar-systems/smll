@@ -1,0 +1,301 @@
+# pure evaluation math for logit parity, stable target negative log-likelihood, and sliding-window perplexity
+
+use S: math.scalar;
+use F: std.math.float;
+use std.types.size.usize;
+
+val EXPONENT_MASK: u64 = 0x7ff0000000000000;
+
+#[testing]
+val QUIET_NAN:     f64 = (0x7ff8000000000000u64):~f64;
+#[testing]
+val POS_INF:       f64 = (0x7ff0000000000000u64):~f64;
+#[testing]
+val NEG_INF:       f64 = (0xfff0000000000000u64):~f64;
+#[testing]
+val EXTREME_LOGIT: f64 = 1000.0;
+#[testing]
+val STAT_TOL:      f64 = 0.000000001;
+
+# summary error statistics comparing got against expected values
+# ---
+# count:      total number of compared pairs
+# max_abs:    largest absolute difference among finite pairs
+# mean_abs:   mean absolute difference among finite pairs, 0.0 if none
+# rmse:       root mean squared error among finite pairs, 0.0 if none
+# non_finite: count of pairs where got, expected, or |got - expected| is non-finite
+pub rec Parity {
+    count:      usize;
+    max_abs:    f64;
+    mean_abs:   f64;
+    rmse:       f64;
+    non_finite: usize;
+}
+
+# one sliding evaluation window over a token sequence
+# ---
+# start:      inclusive global start index of the window in the token sequence
+# len:        number of tokens in the window; 0 marks completion or invalid input
+# score_from: window-local index of the first target token to score (always >= 1 when len > 0);
+#             scoring covers window-local targets t in [score_from, len - 1], using logits at p = t - 1
+pub rec Window {
+    start:      usize;
+    len:        usize;
+    score_from: usize;
+}
+
+# check whether an IEEE-754 binary64 value is finite (neither NaN nor infinity)
+# ---
+# x:   value to classify
+# ret: 1 if finite, 0 otherwise
+pub fun is_finite(x: f64) u1 {
+    ret (x:~u64 & EXPONENT_MASK) != EXPONENT_MASK;
+}
+
+# compare two f64 arrays element-wise without masking NaN or infinity
+# ---
+# got:      observed values of length count
+# expected: reference values of length count
+# count:    number of pairs to compare
+# ret:      parity statistics across all count pairs
+pub fun compare(got: *f64, expected: *f64, count: usize) Parity {
+    if (count == 0) {
+        ret Parity{count: 0, max_abs: 0.0, mean_abs: 0.0, rmse: 0.0, non_finite: 0};
+    }
+    if (got == nil || expected == nil) {
+        ret Parity{count: count, max_abs: 0.0, mean_abs: 0.0, rmse: 0.0, non_finite: count};
+    }
+
+    var finite_count: usize = 0;
+    var non_finite:   usize = 0;
+    var max_abs:      f64   = 0.0;
+    var sum_abs:      f64   = 0.0;
+    var sum_sq:       f64   = 0.0;
+
+    var i: usize = 0;
+    for (i < count) {
+        val g: f64 = got[i];
+        val e: f64 = expected[i];
+        i = i + 1;
+        if (!is_finite(g) || !is_finite(e)) {
+            non_finite = non_finite + 1;
+            cnt;
+        }
+        val d: f64 = F.abs_f64(g - e);
+        if (!is_finite(d)) {
+            non_finite = non_finite + 1;
+            cnt;
+        }
+        finite_count = finite_count + 1;
+        if (d > max_abs) { max_abs = d; }
+        sum_abs = sum_abs + d;
+        sum_sq  = sum_sq + d * d;
+    }
+
+    var mean_abs: f64 = 0.0;
+    var rmse:     f64 = 0.0;
+    if (finite_count > 0) {
+        val denom: f64 = finite_count::f64;
+        mean_abs = sum_abs / denom;
+        rmse     = F.sqrt_f64(sum_sq / denom);
+    }
+
+    ret Parity{
+        count:      count,
+        max_abs:    max_abs,
+        mean_abs:   mean_abs,
+        rmse:       rmse,
+        non_finite: non_finite,
+    };
+}
+
+# compute the numerically stable negative log-likelihood -log softmax(logits)[target]
+# ---
+# logits: finite scores of length vocab
+# vocab:  positive vocabulary size
+# target: target token index strictly below vocab
+# ok:     output flag set to 1 on success, 0 on invalid arguments or non-finite logits
+# ret:    target NLL in nats, or 0.0 when ok is 0
+pub fun target_nll(logits: *f64, vocab: usize, target: usize, ok: *u1) f64 {
+    if (ok == nil) { ret 0.0; }
+    @ok = 0;
+    if (logits == nil || vocab == 0 || target >= vocab) { ret 0.0; }
+
+    var top: f64   = logits[0];
+    var i:   usize = 0;
+    for (i < vocab) {
+        val x: f64 = logits[i];
+        if (!is_finite(x)) { ret 0.0; }
+        if (x > top)       { top = x; }
+        i = i + 1;
+    }
+
+    var sum: f64 = 0.0;
+    i = 0;
+    for (i < vocab) {
+        sum = sum + S.exp_f64(logits[i] - top);
+        i   = i + 1;
+    }
+    if (!(sum > 0.0) || !is_finite(sum)) { ret 0.0; }
+
+    val nll: f64 = (top - logits[target]) + S.ln_f64(sum);
+    if (!is_finite(nll)) { ret 0.0; }
+
+    @ok = 1;
+    ret nll;
+}
+
+# advance to the next causal sliding window so every target in 1..total-1 is scored exactly once
+# ---
+# prev_end: previous exclusive window end (0 on first call; stop when prev_end >= total)
+# total:    total length of the token sequence (must be >= 2)
+# context:  maximum window length (must be >= 2)
+# stride:   target advance between windows (capped to context - 1 so score_from >= 1)
+# ret:      next Window, or empty Window{0, 0, 0} when done or arguments are invalid
+pub fun next_window(prev_end: usize, total: usize, context: usize, stride: usize) Window {
+    if (prev_end >= total || total < 2 || context < 2 || stride == 0) {
+        ret Window{start: 0, len: 0, score_from: 0};
+    }
+
+    if (prev_end == 0) {
+        var end: usize = context;
+        if (end > total) { end = total; }
+        ret Window{start: 0, len: end, score_from: 1};
+    }
+
+    var step: usize = stride;
+    if (step > context - 1) { step = context - 1; }
+
+    var end: usize = total;
+    if (step < total - prev_end) { end = prev_end + step; }
+
+    var start: usize = 0;
+    if (end > context) { start = end - context; }
+
+    ret Window{start: start, len: end - start, score_from: prev_end - start};
+}
+
+#[testing]
+fun near(a: f64, b: f64, tol: f64) u1 {
+    ret is_finite(a) && is_finite(b) && F.abs_f64(a - b) <= tol;
+}
+
+test parity_detects_nan_and_exact_stats {
+    var got:  [5]f64 = [5]f64{1.0, 2.0, QUIET_NAN, 4.0, POS_INF};
+    var want: [5]f64 = [5]f64{1.0, 5.0, 0.0, 8.0, 1.0};
+
+    val p: Parity = compare(?got[0], ?want[0], 5);
+    if (p.count != 5)                    { ret 1; }
+    if (p.non_finite != 2)               { ret 2; }
+    if (!near(p.max_abs, 4.0, STAT_TOL)) { ret 3; }
+
+    # finite diffs: 0.0, 3.0, 4.0 -> mean = 7/3, rmse = sqrt(25/3)
+    if (!near(p.mean_abs, 7.0 / 3.0, STAT_TOL))          { ret 4; }
+    if (!near(p.rmse, F.sqrt_f64(25.0 / 3.0), STAT_TOL)) { ret 5; }
+
+    var bad_only: [2]f64 = [2]f64{NEG_INF, QUIET_NAN};
+    var good:     [2]f64 = [2]f64{1.0, 2.0};
+    val q:        Parity = compare(?bad_only[0], ?good[0], 2);
+    if (q.non_finite != 2 || q.max_abs != 0.0 || q.mean_abs != 0.0 || q.rmse != 0.0) { ret 6; }
+
+    val empty: Parity = compare(nil, nil, 0);
+    if (empty.count != 0 || empty.non_finite != 0) { ret 7; }
+
+    val missing: Parity = compare(nil, ?good[0], 2);
+    if (missing.non_finite != 2) { ret 8; }
+    ret 0;
+}
+
+test target_nll_stable_and_extreme {
+    var ok: u1 = 0;
+
+    # uniform 4-way distribution: NLL = ln(4)
+    var uniform: [4]f64 = [4]f64{0.0, 0.0, 0.0, 0.0};
+    val u_nll:   f64    = target_nll(?uniform[0], 4, 2, ?ok);
+    if (!ok || !near(u_nll, S.ln_f64(4.0), STAT_TOL)) { ret 1; }
+
+    # strongly peaked at target: NLL ~ 0
+    var peaked: [4]f64 = [4]f64{-100.0, 100.0, -100.0, -100.0};
+    val p_nll:  f64    = target_nll(?peaked[0], 4, 1, ?ok);
+    if (!ok || !near(p_nll, 0.0, STAT_TOL)) { ret 2; }
+
+    # extreme shift invariance: adding EXTREME_LOGIT preserves exact NLL
+    var extreme: [4]f64 = [4]f64{EXTREME_LOGIT, EXTREME_LOGIT, EXTREME_LOGIT, EXTREME_LOGIT};
+    val e_nll:   f64    = target_nll(?extreme[0], 4, 0, ?ok);
+    if (!ok || !near(e_nll, S.ln_f64(4.0), STAT_TOL)) { ret 3; }
+
+    # extreme peaked target mismatch: NLL = EXTREME_LOGIT * 2
+    var gap:   [2]f64 = [2]f64{EXTREME_LOGIT, -EXTREME_LOGIT};
+    val g_nll: f64    = target_nll(?gap[0], 2, 1, ?ok);
+    if (!ok || !near(g_nll, 2.0 * EXTREME_LOGIT, STAT_TOL)) { ret 4; }
+
+    # out-of-bounds target and empty vocab fail closed
+    val _oob: f64 = target_nll(?uniform[0], 4, 4, ?ok);
+    if (ok) { ret 5; }
+    val _zero: f64 = target_nll(?uniform[0], 0, 0, ?ok);
+    if (ok) { ret 6; }
+
+    # non-finite logit fails closed
+    var nan_row: [3]f64 = [3]f64{0.0, QUIET_NAN, 1.0};
+    val _nan:    f64    = target_nll(?nan_row[0], 3, 0, ?ok);
+    if (ok) { ret 7; }
+
+    var inf_row: [3]f64 = [3]f64{0.0, POS_INF, 1.0};
+    val _inf:    f64    = target_nll(?inf_row[0], 3, 0, ?ok);
+    if (ok) { ret 8; }
+    ret 0;
+}
+
+#[testing]
+fun check_coverage(total: usize, context: usize, stride: usize) u1 {
+    if (total > 64) { ret 0; }
+    var hits: [64]usize;
+    var i:    usize = 0;
+    for (i < 64) {
+        hits[i] = 0;
+        i       = i + 1;
+    }
+
+    var prev_end: usize = 0;
+    var windows:  usize = 0;
+    for {
+        val w: Window = next_window(prev_end, total, context, stride);
+        if (w.len == 0)                                                    { brk; }
+        if (w.len > context || w.score_from == 0 || w.score_from >= w.len) { ret 0; }
+        if (w.start + w.len > total)                                       { ret 0; }
+
+        var t: usize = w.score_from;
+        for (t < w.len) {
+            hits[w.start + t] = hits[w.start + t] + 1;
+            t                 = t + 1;
+        }
+        prev_end = w.start + w.len;
+        windows  = windows + 1;
+        if (windows > total) { ret 0; }
+    }
+
+    if (prev_end != total || hits[0] != 0) { ret 0; }
+    i = 1;
+    for (i < total) {
+        if (hits[i] != 1) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test sliding_window_exact_coverage {
+    if (!check_coverage(14, 7, 4))  { ret 1; }
+    if (!check_coverage(14, 7, 7))  { ret 2; }
+    if (!check_coverage(14, 7, 12)) { ret 3; }
+    if (!check_coverage(5, 7, 4))   { ret 4; }
+    if (!check_coverage(7, 7, 4))   { ret 5; }
+    if (!check_coverage(2, 2, 1))   { ret 6; }
+    if (!check_coverage(19, 6, 1))  { ret 7; }
+
+    val bad_total:   Window = next_window(0, 1, 7, 4);
+    val bad_context: Window = next_window(0, 10, 1, 1);
+    val bad_stride:  Window = next_window(0, 10, 7, 0);
+    val done:        Window = next_window(10, 10, 7, 4);
+    if (bad_total.len != 0 || bad_context.len != 0 || bad_stride.len != 0 || done.len != 0) { ret 8; }
+    ret 0;
+}
