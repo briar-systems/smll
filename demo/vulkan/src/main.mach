@@ -13,28 +13,31 @@ use std.chrono.time;
 use std.print;
 use std.runtime;
 use std.types.size.usize;
+use std.types.string.str_equals;
 use vk.lib.vk;
 
-val ROWS:     usize = 37;
-val INNER:    usize = 29;
-val COLS:     usize = 41;
-val BATCH:    usize = 3;
-val CHAIN:    usize = 40;
-val PERIOD:   usize = 17;
-val CENTER:   f64   = 8.0;
-val SPREAD:   f64   = 0.25;
-val LONG:     usize = 1000003;
-val WIDE:     usize = 5000;
-val VOCAB:    usize = 11;
-val WIDTH:    usize = 6;
-val FEATURES: usize = 8;
-val HIDDEN:   usize = 32;
-val EXAMPLES: usize = 64;
-val STEPS:    usize = 25;
-val RATE:     f64   = 0.01;
-val SEED:     u64   = 7;
-val SQUARE:   usize = 1024;
-val REPEATS:  usize = 10;
+val ROWS:      usize = 37;
+val INNER:     usize = 29;
+val COLS:      usize = 41;
+val BATCH:     usize = 3;
+val CHAIN:     usize = 40;
+val PERIOD:    usize = 17;
+val CENTER:    f64   = 8.0;
+val SPREAD:    f64   = 0.25;
+val LONG:      usize = 1000003;
+val WIDE:      usize = 5000;
+val VOCAB:     usize = 11;
+val WIDTH:     usize = 6;
+val FEATURES:  usize = 8;
+val HIDDEN:    usize = 32;
+val EXAMPLES:  usize = 64;
+val STEPS:     usize = 25;
+val RATE:      f64   = 0.01;
+val SEED:      u64   = 7;
+val RUNS:      usize = 5;
+val PRODUCTS:  usize = 10;
+val ADDITIONS: usize = 10000;
+val FIGURES:   f64   = 1000.0;
 
 val LARGE:     f64   = 1073741824.0;
 val MIXER:     usize = 7919;
@@ -749,41 +752,119 @@ fun training(d: *B.Device) u1 {
     ret same("trained hidden weights", ?cpu.tape, cpu.hidden.weight.value, gpu.hidden.weight.value);
 }
 
-# square binary32 products per second on each device
-fun throughput(d: *B.Device) u1 {
-    var p: Pair;
-    if (!open(?p, d)) { ret 0; }
-    fin { close(?p); }
-
-    var dims: [2]usize  = [2]usize{SQUARE, SQUARE};
-    val a:    *T.Tensor = pattern(?p.host, ?dims[0], 2, 0);
-    val ga:   *T.Tensor = T.transfer(?p.gpu, a, 0);
-    if (ga == nil) { ret 0; }
-
-    var tapes: [2]*T.Tape   = [2]*T.Tape{?p.host, ?p.gpu};
-    var xs:    [2]*T.Tensor = [2]*T.Tensor{a, ga};
-    var names: [2]*u8       = [2]*u8{"host", "vulkan"};
-    var k:     usize        = 0;
-    for (k < 2) {
+# best time of several runs of a step, each run timed through a final device synchronization
+fun best(d: *B.Device, run: fun(*Bench) u1, b: *Bench) i64 {
+    var fastest: i64   = -1;
+    var r:       usize = 0;
+    for (r < RUNS) {
         val start: time.InstantClock = time.instant();
-        if (sel start.err) { ret 0; }
-
-        var y: *T.Tensor = nil;
-        var i: usize     = 0;
-        for (i < REPEATS) {
-            y = ops.matmul(tapes[k], xs[k], xs[k]);
-            i = i + 1;
-        }
-        if (y == nil) { ret 0; }
-        T.get(y, 0);
-
+        if (sel start.err)         { ret -1; }
+        if (!run(b) || !B.sync(d)) { ret -1; }
         val stop: time.InstantClock = time.instant();
-        if (sel stop.err) { ret 0; }
+        if (sel stop.err) { ret -1; }
 
-        val ms: i64 = duration.duration_msec(time.instant_sub(stop.ok, start.ok));
-        print.printlnf("{} x {} product on {}: {} ms each", SQUARE, SQUARE, names[k], ms / REPEATS::i64);
+        val ns: i64 = duration.duration_nsec(time.instant_sub(stop.ok, start.ok));
+        if (fastest < 0 || ns < fastest) { fastest = ns; }
+        r = r + 1;
+    }
+    ret fastest;
+}
+
+# operands of one benchmark step
+rec Bench {
+    a:     *T.Tensor;
+    b:     *T.Tensor;
+    y:     *T.Tensor;
+    count: usize;
+    net:   *Net;
+    data:  *f64;
+    goal:  *f64;
+}
+
+fun multiply(b: *Bench) u1 {
+    var i: usize = 0;
+    for (i < b.count) {
+        if (!K.contract(b.y, b.a, b.b, 1.0, 0.0)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# each addition reads the previous result in place
+fun accumulate(b: *Bench) u1 {
+    var i: usize = 0;
+    for (i < b.count) {
+        if (!K.pointwise(B.Operation.add{}, b.y, b.y, b.a, 1.0, 0.0, nil, nil)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun train(b: *Bench) u1 {
+    var i: usize = 0;
+    for (i < b.count) {
+        if (step(b.net, b.data, b.goal) < 0.0) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun rounded(x: f64) f64 {
+    ret (x * FIGURES + 0.5)::i64::f64 / FIGURES;
+}
+
+# square binary32 products, a chain of small dependent additions and an MLP training step on the device
+fun throughput(d: *B.Device) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+    if (!T.place(?t, d)) { ret 0; }
+    t.dtype = B.DType.single{};
+
+    var sizes: [4]usize = [4]usize{256, 1024, 2048, 4096};
+    var k:     usize    = 0;
+    for (k < 4) {
+        val n:    usize    = sizes[k];
+        var dims: [2]usize = [2]usize{n, n};
+        var b:    Bench    = Bench{a: pattern(?t, ?dims[0], 2, 0), b: pattern(?t, ?dims[0], 2, 0), y: T.zeros(?t, ?dims[0], 2, 0), count: 1};
+        if (b.y == nil || !multiply(?b) || !B.sync(d)) { ret 0; }
+
+        b.count = PRODUCTS;
+        val ns: i64 = best(d, multiply, ?b);
+        if (ns < 0) { ret 0; }
+
+        val each:  f64 = ns::f64 / PRODUCTS::f64;
+        val flops: f64 = 2.0 * n::f64 * n::f64 * n::f64;
+        print.printlnf("{} x {} product: {} ms, {} TFLOP/s", n, n, rounded(each / 1000000.0), rounded(flops / each / 1000.0));
+        T.reset(?t);
         k = k + 1;
     }
+
+    var small: [2]usize = [2]usize{WIDTH, FEATURES};
+    var c:     Bench    = Bench{a: pattern(?t, ?small[0], 2, 0), y: pattern(?t, ?small[0], 2, 0), count: 1};
+    if (c.y == nil || !accumulate(?c) || !B.sync(d)) { ret 0; }
+    c.count = ADDITIONS;
+    val chain_ns: i64 = best(d, accumulate, ?c);
+    if (chain_ns < 0) { ret 0; }
+    print.printlnf("{} chained small additions: {} us each", ADDITIONS, rounded(chain_ns::f64 / ADDITIONS::f64 / 1000.0));
+
+    var net: Net;
+    fin { free(?net); }
+    if (!build(?net, d)) { ret 0; }
+
+    var inputs:  [EXAMPLES * FEATURES]f64;
+    var targets: [EXAMPLES]f64;
+    var i:       usize = 0;
+    for (i < EXAMPLES * FEATURES) {
+        inputs[i] = ((i % PERIOD)::f64 - CENTER) / PERIOD::f64;
+        i         = i + 1;
+    }
+    var m: Bench = Bench{net: ?net, data: ?inputs[0], goal: ?targets[0], count: 1};
+    if (!train(?m) || !B.sync(d)) { ret 0; }
+    m.count = STEPS;
+    val step_ns: i64 = best(d, train, ?m);
+    if (step_ns < 0) { ret 0; }
+    print.printlnf("MLP training step: {} ms", rounded(step_ns::f64 / STEPS::f64 / 1000000.0));
     ret 1;
 }
 
@@ -830,6 +911,12 @@ fun main(argc: i64, argv: **u8) i64 {
     var first: B.Device;
     if (!driver.open(driver.context, 0, ?first)) { ret 2; }
     fin { B.close(?first); }
+
+    # the bench argument times the device without the checks
+    if (argc > 1 && str_equals(argv[1], "bench")) {
+        if (!throughput(?first)) { ret 12; }
+        ret 0;
+    }
 
     {
         var second: B.Device;
