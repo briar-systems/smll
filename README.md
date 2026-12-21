@@ -73,6 +73,8 @@ For custom activations, provide an `ops.Unary` value function and derivative to 
 
 The versioned little-endian format stores registration order, shapes and values. Recreate the same architecture in the same order before loading. Equal-shaped parameters exchanged by the caller cannot be distinguished. The file omits optimizer moments, random state and model configuration. Initialize a new optimizer after loading weights.
 
+For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, Adam moments and decay factors, and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program.
+
 ## Reference
 
 [Browse the generated API reference](doc/smll/README.md). Edit the Mach docstrings in `src/` and regenerate with `mach doc .`. Check the canonical layout with `mach fmt --check .`.

@@ -12,6 +12,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | :--- | :--- | :--- |
 | [`Method`](#method) | `tag` | update rule selected for every parameter |
 | [`Optimizer`](#optimizer) | `rec` | optimizer state tied to a fixed parameter registry |
+| [`State`](#state) | `rec` | optimizer state for one registered parameter |
 
 | Functions | |
 | :--- | :--- |
@@ -63,6 +64,30 @@ optimizer state tied to a fixed parameter registry
 | `count` | `usize` | parameter count at initialization |
 | `memory` | `smll.tensor.Tape` | arena for optimizer state |
 | `first` | `*State` | head of the state list |
+
+### State
+
+```mach
+pub rec State {
+    param: *Parameter;
+    m:     *f64;
+    v:     *f64;
+    beta1: f64;
+    beta2: f64;
+    next:  *State;
+}
+```
+
+optimizer state for one registered parameter
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `param` | `*Parameter` | borrowed model parameter |
+| `m` | `*f64` | first moment array for Adam, nil for SGD |
+| `v` | `*f64` | second moment array for Adam, nil for SGD |
+| `beta1` | `f64` | accumulated first moment decay |
+| `beta2` | `f64` | accumulated second moment decay |
+| `next` | `*State` | next state in reverse registration order |
 
 ## Functions
 

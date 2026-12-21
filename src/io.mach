@@ -6,10 +6,19 @@ use smll.optim;
 use T: smll.tensor;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
+use std.rand;
 use std.types.error.err;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
+
+val CHECKPOINT_MAGIC:  u64   = 0x0000000154504b43;
+val CHECKPOINT_HEADER: usize = 7;
+val SGD:               u64   = 1;
+val ADAM:              u64   = 2;
+val SINGLE_BITS:       u64   = 32;
+val DOUBLE_BITS:       u64   = 64;
+val EXPONENT_MASK:     u64   = 0x7ff0000000000000;
 
 val MAGIC:        u64   = 0x000000014c4c4d53;
 val HEADER_WORDS: usize = 2;
@@ -70,6 +79,11 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
     val buf: *u8   = T.reserve[u8](t, n);
     if (buf == nil) { ret Bytes{}; }
 
+    write_weights(buf, m);
+    ret Bytes{data: buf, length: n};
+}
+
+fun write_weights(buf: *u8, m: *Model) {
     var off: usize = 0;
     put(buf, ?off, MAGIC);
     put(buf, ?off, m.count);
@@ -91,8 +105,6 @@ pub fun encode(t: *T.Tape, m: *Model) Bytes {
         }
         p = p.next;
     }
-
-    ret Bytes{data: buf, length: n};
 }
 
 # validate the full layout before restoring weights and clearing gradients
@@ -148,7 +160,10 @@ pub fun save(m: *Model, path: Path) u1 {
     if (!T.init(?t, 0)) { ret 0; }
     fin { T.dnit(?t); }
 
-    val buf: Bytes = encode(?t, m);
+    ret publish(?t, path, encode(?t, m));
+}
+
+fun publish(t: *T.Tape, path: Path, buf: Bytes) u1 {
     if (buf.data == nil) { ret 0; }
 
     val r: err[fs.FsError] = fs.replace_bytes_atomic(?t.alloc, path, buf.data, buf.length, FILE_MODE, DIR_MODE);
@@ -169,6 +184,168 @@ pub fun load(m: *Model, path: Path) u1 {
     if (sel r.err) { ret 0; }
 
     ret decode(m, Bytes{data: r.ok.data, length: r.ok.len});
+}
+
+fun method_code(o: *optim.Optimizer) u64 {
+    if (sel o.method.adam) { ret ADAM; }
+    ret SGD;
+}
+
+fun checkpoint_size(o: *optim.Optimizer) usize {
+    var words: usize        = CHECKPOINT_HEADER;
+    var s:     *optim.State = o.first;
+    for (s != nil) {
+        words = words + 1;
+        if (sel o.method.adam) { words = words + 2 + 2 * s.param.value.count; }
+        s = s.next;
+    }
+
+    ret words * WORD_BYTES + size(o.model);
+}
+
+fun precision(x: *T.Tensor) u64 {
+    if (sel x.store.dtype.single) { ret SINGLE_BITS; }
+    ret DOUBLE_BITS;
+}
+
+# capture a training boundary after stepping and before accumulating new gradients
+# ---
+# t:   scratch tape owning the result
+# o:   optimizer with a fixed parameter registry
+# ret: checkpoint or an empty span on failure
+pub fun checkpoint(t: *T.Tape, o: *optim.Optimizer) Bytes {
+    if (o.count != o.model.count) { ret Bytes{}; }
+
+    val n:   usize = checkpoint_size(o);
+    val buf: *u8   = T.reserve[u8](t, n);
+    if (buf == nil) { ret Bytes{}; }
+
+    var off: usize = 0;
+    put(buf, ?off, CHECKPOINT_MAGIC);
+    put(buf, ?off, method_code(o));
+    put(buf, ?off, o.rate:~u64);
+    put(buf, ?off, o.model.rng.s0);
+    put(buf, ?off, o.model.rng.s1);
+    put(buf, ?off, o.model.rng.s2);
+    put(buf, ?off, o.model.rng.s3);
+
+    var s: *optim.State = o.first;
+    for (s != nil) {
+        put(buf, ?off, precision(s.param.value));
+        if (sel o.method.adam) {
+            put(buf, ?off, s.beta1:~u64);
+            put(buf, ?off, s.beta2:~u64);
+
+            var i: usize = 0;
+            for (i < s.param.value.count) {
+                put(buf, ?off, s.m[i]:~u64);
+                put(buf, ?off, s.v[i]:~u64);
+                i = i + 1;
+            }
+        }
+        s = s.next;
+    }
+
+    write_weights(?buf[off], o.model);
+    ret Bytes{data: buf, length: n};
+}
+
+fun finite(v: f64) u1 {
+    ret (v:~u64 & EXPONENT_MASK) != EXPONENT_MASK;
+}
+
+fun moments(o: *optim.Optimizer, buf: *u8, commit: u1) u1 {
+    var off: usize        = CHECKPOINT_HEADER * WORD_BYTES;
+    var s:   *optim.State = o.first;
+    for (s != nil) {
+        if (take(buf, ?off) != precision(s.param.value)) { ret 0; }
+
+        if (sel o.method.adam) {
+            val b1: f64 = take(buf, ?off):~f64;
+            val b2: f64 = take(buf, ?off):~f64;
+            if (!(b1 >= 0.0 && b1 <= 1.0 && b2 >= 0.0 && b2 <= 1.0)) { ret 0; }
+            if (commit) {
+                s.beta1 = b1;
+                s.beta2 = b2;
+            }
+
+            var i: usize = 0;
+            for (i < s.param.value.count) {
+                val m: f64 = take(buf, ?off):~f64;
+                val v: f64 = take(buf, ?off):~f64;
+                if (!finite(m) || !finite(v) || v < 0.0) { ret 0; }
+                if (commit) {
+                    s.m[i] = m;
+                    s.v[i] = v;
+                }
+                i = i + 1;
+            }
+        }
+        s = s.next;
+    }
+
+    ret 1;
+}
+
+# restore parameters, learning rate, moments and model random state together
+# ---
+# o:     initialized optimizer with the original method, shapes, precision and registration order
+# bytes: immutable checkpoint data separate from the destination
+# ret:   one on success, zero without changes on incompatible state
+pub fun restore(o: *optim.Optimizer, bytes: Bytes) u1 {
+    if (o.count != o.model.count || bytes.data == nil || bytes.length != checkpoint_size(o)) { ret 0; }
+
+    var off: usize = 0;
+    val buf: *u8   = bytes.data;
+    if (take(buf, ?off) != CHECKPOINT_MAGIC || take(buf, ?off) != method_code(o)) { ret 0; }
+
+    val rate: f64 = take(buf, ?off):~f64;
+    if (!finite(rate) || rate <= 0.0) { ret 0; }
+
+    var rng: rand.Rng;
+    rng.s0 = take(buf, ?off);
+    rng.s1 = take(buf, ?off);
+    rng.s2 = take(buf, ?off);
+    rng.s3 = take(buf, ?off);
+    if ((rng.s0 | rng.s1 | rng.s2 | rng.s3) == 0) { ret 0; }
+
+    # check the moments before decode commits any model values
+    if (!moments(o, buf, 0)) { ret 0; }
+    val n: usize = size(o.model);
+    if (!decode(o.model, Bytes{data: ?buf[bytes.length - n], length: n})) { ret 0; }
+
+    o.rate      = rate;
+    o.model.rng = rng;
+    ret moments(o, buf, 1);
+}
+
+# atomically save a training checkpoint between optimizer steps
+# ---
+# o:    initialized optimizer
+# path: destination file
+# ret:  one on durable success
+pub fun save_checkpoint(o: *optim.Optimizer, path: Path) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    ret publish(?t, path, checkpoint(?t, o));
+}
+
+# restore a checkpoint before starting the next batch
+# ---
+# o:    initialized optimizer with matching model layout and method
+# path: checkpoint file
+# ret:  one on success, zero without changes on failure
+pub fun load_checkpoint(o: *optim.Optimizer, path: Path) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    val r: res[Vector[u8], fs.FsError] = fs.read_bytes(?t.alloc, path);
+    if (sel r.err) { ret 0; }
+
+    ret restore(o, Bytes{data: r.ok.data, length: r.ok.len});
 }
 
 #[testing]
@@ -192,4 +369,38 @@ test weight_roundtrip {
     bytes.data[bytes.length - 2 * WORD_BYTES] = 1;
     if (!decode(?m, bytes) || T.get(w, 0) != original)                 { ret 5; }
     if (decode(?m, Bytes{data: bytes.data, length: bytes.length - 1})) { ret 6; }
+}
+
+test adam_resume {
+    var m: Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val p: *Parameter = nn.parameter(?m, nil, 0);
+
+    var o: optim.Optimizer;
+    if (!optim.init(?o, ?m, optim.Method.adam{}, 0.01)) { ret 2; }
+    fin { optim.dnit(?o); }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    T.accumulate(p.value, 0, 1.5);
+    if (!optim.step(?o)) { ret 4; }
+    val snapshot: Bytes = checkpoint(?t, ?o);
+    if (snapshot.data == nil) { ret 5; }
+
+    val expected_draw: u64 = rand.next(?m.rng);
+    optim.zero_grad(?m);
+    T.accumulate(p.value, 0, -0.25);
+    if (!optim.step(?o)) { ret 6; }
+    val expected: f64 = T.get(p.value, 0);
+
+    o.rate = 0.5;
+    if (restore(?o, Bytes{data: snapshot.data, length: snapshot.length - 1})) { ret 7; }
+    if (T.get(p.value, 0) != expected || o.rate != 0.5)                       { ret 8; }
+
+    if (!restore(?o, snapshot) || rand.next(?m.rng) != expected_draw) { ret 9; }
+    T.accumulate(p.value, 0, -0.25);
+    if (!optim.step(?o) || T.get(p.value, 0) != expected) { ret 10; }
 }

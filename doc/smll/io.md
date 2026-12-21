@@ -6,7 +6,7 @@ versioned little-endian model weights. load into a model with identical registra
 
 Source: [`src/io.mach`](../../src/io.mach)
 
-Uses types from [`smll.tensor`](tensor.md).
+Uses types from [`smll.optim`](optim.md), [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -18,6 +18,10 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`decode`](#decode) | validate the full layout before restoring weights and clearing gradients |
 | [`save`](#save) | atomically replace a weight file with the current model |
 | [`load`](#load) | restore weights from disk before creating a fresh optimizer |
+| [`checkpoint`](#checkpoint) | capture a training boundary after stepping and before accumulating new gradients |
+| [`restore`](#restore) | restore parameters, learning rate, moments and model random state together |
+| [`save_checkpoint`](#save_checkpoint) | atomically save a training checkpoint between optimizer steps |
+| [`load_checkpoint`](#load_checkpoint) | restore a checkpoint before starting the next batch |
 
 ---
 
@@ -96,4 +100,60 @@ restore weights from disk before creating a fresh optimizer
 | `m` | initialized model |
 | `path` | filesystem path |
 | **returns** | one on success, zero on read or layout failure |
+
+### checkpoint
+
+```mach
+pub fun checkpoint(t: *smll.tensor.Tape, o: *smll.optim.Optimizer) Bytes
+```
+
+capture a training boundary after stepping and before accumulating new gradients
+
+| Parameter | |
+| :--- | :--- |
+| `t` | scratch tape owning the result |
+| `o` | optimizer with a fixed parameter registry |
+| **returns** | checkpoint or an empty span on failure |
+
+### restore
+
+```mach
+pub fun restore(o: *smll.optim.Optimizer, bytes: Bytes) u1
+```
+
+restore parameters, learning rate, moments and model random state together
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer with the original method, shapes, precision and registration order |
+| `bytes` | immutable checkpoint data separate from the destination |
+| **returns** | one on success, zero without changes on incompatible state |
+
+### save_checkpoint
+
+```mach
+pub fun save_checkpoint(o: *smll.optim.Optimizer, path: Path) u1
+```
+
+atomically save a training checkpoint between optimizer steps
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer |
+| `path` | destination file |
+| **returns** | one on durable success |
+
+### load_checkpoint
+
+```mach
+pub fun load_checkpoint(o: *smll.optim.Optimizer, path: Path) u1
+```
+
+restore a checkpoint before starting the next batch
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer with matching model layout and method |
+| `path` | checkpoint file |
+| **returns** | one on success, zero without changes on failure |
 
