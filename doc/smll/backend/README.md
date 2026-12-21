@@ -10,3 +10,7 @@ The directory's root module is [`smll.backend`](../backend.md).
 | :--- | :--- |
 | [`cpu`](cpu.md) | reference host device |
 
+| Directory | |
+| :--- | :--- |
+| [`cpu/`](cpu/README.md) | reference host device |
+

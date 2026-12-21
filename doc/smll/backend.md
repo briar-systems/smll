@@ -213,12 +213,15 @@ pub rec Device {
 
 one open device. serialize access and keep its address stable until close
 
+tapes keep buffers across reset and reuse them for requests of equal precision and size, clearing each
+with a fill command of zero first. buffers of a precision whose fill is unsupported are released on reset
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `context` | `ptr` | backend-owned state |
 | `supports` | `fun(ptr, Operation, DType) u1` | capability query for an operation and output precision |
-| `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage using the tape allocator for metadata |
-| `release` | `fun(ptr, *Buffer)` | destroy a buffer once no submitted command can still use it |
+| `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
+| `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
 | `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |

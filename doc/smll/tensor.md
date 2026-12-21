@@ -22,7 +22,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`init`](#init) | initialize a page-backed tape |
 | [`place`](#place) | select placement before creating tensors |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
-| [`reset`](#reset) | discard tensors, bindings and errors for the next pass |
+| [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
 | [`fail`](#fail) | retain the first error when an operation fails |
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
 | [`valid`](#valid) | check ownership and earlier errors before using an input |
@@ -97,31 +97,42 @@ first failure recorded by a tape
 
 ```mach
 pub rec Tape {
-    pool:     std.allocator.arena.Arena;
-    alloc:    std.allocator.Allocator;
-    failure:  Error;
-    dtype:    smll.backend.DType;
-    device:   *smll.backend.Device;
-    buffers:  *smll.backend.Buffer;
-    training: u1;
-    graph:    u1;
-    consumed: u1;
-    pass:     u64;
-    last:     *Node;
-    bindings: *Binding;
+    pool:        std.allocator.arena.Arena;
+    alloc:       std.allocator.Allocator;
+    heap:        std.allocator.heap.Heap;
+    keep:        std.allocator.Allocator;
+    failure:     Error;
+    dtype:       smll.backend.DType;
+    device:      *smll.backend.Device;
+    buffers:     *smll.backend.Buffer;
+    spares:      [SPARE_BUCKETS]*smll.backend.Buffer;
+    allocations: usize;
+    training:    u1;
+    graph:       u1;
+    consumed:    u1;
+    pass:        u64;
+    last:        *Node;
+    bindings:    *Binding;
 }
 ```
 
 owns a single forward pass and its backward passes. keep its address stable
 
+reset keeps the pass's device buffers as spares, and the next pass takes a spare of equal precision
+and size before asking the device for a new one. a spare left unused for a whole pass is released
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `pool` | `std.allocator.arena.Arena` | arena holding all temporary allocations |
 | `alloc` | `std.allocator.Allocator` | allocator backed by pool |
+| `heap` | `std.allocator.heap.Heap` | storage for buffer records and device metadata, which outlive a reset |
+| `keep` | `std.allocator.Allocator` | allocator backed by heap |
 | `failure` | `Error` | first failure, cleared by reset |
 | `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
 | `device` | `*smll.backend.Device` | placement selected before the first allocation |
-| `buffers` | `*smll.backend.Buffer` | list of allocations released on reset |
+| `buffers` | `*smll.backend.Buffer` | list of allocations recycled on reset |
+| `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by element count |
+| `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
 | `training` | `u1` | whether new tensors can track gradients and record operations |
 | `graph` | `u1` | whether the running backward pass records its own operations |
 | `consumed` | `u1` | whether backward has run |
@@ -270,7 +281,7 @@ release all tape allocations and invalidate its tensors
 pub fun reset(t: *Tape)
 ```
 
-discard tensors, bindings and errors for the next pass
+discard tensors, bindings and errors for the next pass, keeping device buffers for reuse
 
 | Parameter | |
 | :--- | :--- |
