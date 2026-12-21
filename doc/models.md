@@ -91,6 +91,7 @@ if (h == nil || !whisper.transcribe(?work, net, h, ?rules, shape.positions, ?tok
 var shape: llama.Config;
 if (!llama.read(?alloc, "model/config.json", ?shape)) { ret 0; }
 
+if (!nn.defer(?model)) { ret 0; }
 val net: *llama.Llama = llama.build(?model, shape);
 if (net == nil || !safetensors.load(?model, "model/model.safetensors")) { ret 0; }
 ```
@@ -107,6 +108,8 @@ There are two ways to run it:
 To write another architecture, register parameters with `nn.parameter` under the names of its weights file, fill fresh ones with `nn.uniform`, and compose `ops` in a forward function. [The module](../src/models/llama.mach) is 800 lines with its tests and uses nothing private to the library.
 
 ## Saving weights
+
+Call `nn.defer(?model)` before building a model whose weights come from a file. Its parameters are then neither drawn nor cleared, which saves many seconds for a large model. Using, reading or saving one fails with `T.Error.unloaded` until a load succeeds. A new head registered after that is drawn as usual. A loader of your own calls `nn.loaded(?model)` once it has written every parameter.
 
 `safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. `safetensors.load` and `safetensors.load_checked` stream regular files without holding a full copy of the archive in host memory, reading straight into equal-precision host-mapped storage and streaming bounded stretches otherwise. A loading model may register its parameters in any order, and tensors it lacks are ignored. Escaped names are decoded before matching, and the loader checks UTF-8, distinct names, matching layouts, and contiguous nonoverlapping payloads across the archive. Files must be regular files of at most 64 GiB, with headers up to 100 MB, 1,048,576 entries, and 65,536 metadata fields. Use `safetensors.load_checked(?model, path, byte_limit, 1)` to lower the file limit and reject nonfinite values or overflow during conversion (int32 destinations are always checked). Ordinary loading preserves floating-point bit patterns at equal precision.
 

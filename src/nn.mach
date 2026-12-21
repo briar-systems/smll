@@ -31,6 +31,7 @@ val SEED_WORD_2:    u64   = 17;
 val SEED_WORD_3:    u64   = 93;
 val UNIT_SCALE:     f64   = 9007199254740992.0;
 val RANDOM_SHIFT:   u64   = 11;
+val DRAWS:          usize = 1 << 16;
 val GLOROT_FACTOR:  f64   = 6.0;
 val UNIT_VARIANCE:  f64   = 3.0;
 val NEG_INFINITY:   f64   = (0xfff0000000000000u64):~f64;
@@ -46,17 +47,19 @@ val CHECK_TOLERANCE: f64 = 0.000001;
 
 # persistent registry of parameters and buffers in creation order. keep its address stable
 # ---
-# memory: owns all layers, weights, buffers and persistent gradients
-# rng:    initialization and sampling stream
-# first:  first registered tensor
-# last:   last registered tensor
-# count:  number of registered tensors, trainable or not
+# memory:   owns all layers, weights, buffers and persistent gradients
+# rng:      initialization and sampling stream
+# first:    first registered tensor
+# last:     last registered tensor
+# count:    number of registered tensors, trainable or not
+# deferred: whether registration leaves values unset for a load to fill
 pub rec Model {
-    memory: Tape;
-    rng:    rand.Rng;
-    first:  *Parameter;
-    last:   *Parameter;
-    count:  usize;
+    memory:   Tape;
+    rng:      rand.Rng;
+    first:    *Parameter;
+    last:     *Parameter;
+    count:    usize;
+    deferred: u1;
 }
 
 # one named persistent tensor shared across forward passes
@@ -185,6 +188,32 @@ pub fun place(m: *Model, d: *B.Device, dtype: B.DType) u1 {
     ret 1;
 }
 
+# leave the values of an empty model unset, for one whose weights a load fills. registering a parameter then neither
+# clears nor draws it, and using, reading or saving it fails with T.Error.unloaded until the load succeeds.
+# safetensors and io loads and checkpoint restores call loaded themselves. the random stream does not advance
+# ---
+# m:   initialized model with no registrations
+# ret: one on success, zero if the model is not empty
+pub fun defer(m: *Model) u1 {
+    if (m.count != 0) { ret 0; }
+
+    m.deferred = 1;
+    ret 1;
+}
+
+# declare every parameter and buffer filled, after which registration sets initial values again. a loader calls it
+# once it has written all of them
+# ---
+# m: model, deferred or not
+pub fun loaded(m: *Model) {
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        p.value.store.unloaded = 0;
+        p                      = p.next;
+    }
+    m.deferred = 0;
+}
+
 # free every layer and parameter after releasing optimizers and tapes
 # ---
 # m: initialized model
@@ -232,10 +261,13 @@ fun register(m: *Model, name: *u8, suffix: *u8, dims: *usize, rank: usize, train
         prior = prior.next;
     }
 
-    val x: *Tensor    = T.zeros(?m.memory, dims, rank, trainable);
+    var x: *Tensor = nil;
+    if (m.deferred) { x = T.blank(?m.memory, dims, rank, trainable); }
+    or              { x = T.zeros(?m.memory, dims, rank, trainable); }
     val p: *Parameter = T.reserve[Parameter](?m.memory, 1);
     if (x == nil || p == nil) { ret nil; }
-    @p = Parameter{value: x, name: registered, trainable: trainable, fixed: !trainable};
+    x.store.unloaded = m.deferred;
+    @p               = Parameter{value: x, name: registered, trainable: trainable, fixed: !trainable};
 
     if (m.first == nil) { m.first = p; }
     or                  { m.last.next = p; }
@@ -313,13 +345,15 @@ pub fun thaw_all(m: *Model) {
 }
 
 # fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built
-# from plain parameters
+# from plain parameters. a deferred model leaves the value and the stream as they are
 # ---
 # m:     model owning the stream
 # x:     dense value of one of its parameters
 # bound: every draw lies between minus and plus this
 # ret:   one on success, zero when memory or the upload fails
 pub fun uniform(m: *Model, x: *Tensor, bound: f64) u1 {
+    if (m.deferred) { ret 1; }
+
     var a:     A.Allocator;
     val ready: err[A.Error] = page.make(?a);
     if (sel ready.err) {
@@ -327,20 +361,28 @@ pub fun uniform(m: *Model, x: *Tensor, bound: f64) u1 {
         ret 0;
     }
 
-    val values: res[*f64, A.Error] = A.allocate[f64](?a, x.count);
+    val values: res[*f64, A.Error] = A.allocate[f64](?a, DRAWS);
     if (sel values.err) {
         T.fail(?m.memory, T.Error.allocation{});
         ret 0;
     }
-    fin { A.deallocate[f64](?a, values.ok, x.count); }
+    fin { A.deallocate[f64](?a, values.ok, DRAWS); }
 
-    var i: usize = 0;
-    for (i < x.count) {
-        val u: f64 = (rand.next(?m.rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
-        values.ok[i] = (2.0 * u - 1.0) * bound;
-        i            = i + 1;
+    var at: usize = 0;
+    for (at < x.count) {
+        var n: usize = x.count - at;
+        if (n > DRAWS) { n = DRAWS; }
+
+        var i: usize = 0;
+        for (i < n) {
+            val u: f64 = (rand.next(?m.rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
+            values.ok[i] = (2.0 * u - 1.0) * bound;
+            i            = i + 1;
+        }
+        if (!T.unpack_range(x, at, B.DType.double{}, values.ok, n)) { ret 0; }
+        at = at + n;
     }
-    ret T.upload(x, values.ok, x.count);
+    ret 1;
 }
 
 # register a layer with Glorot uniform weights and, when it takes one, a zero bias
@@ -2128,6 +2170,26 @@ pub fun encode(t: *Tape, block: *Encoder, x: *Tensor, causal: u1) *Tensor {
     val mixed:  *Tensor = O.add(t, x, attend(t, block.attention, normal, normal, normal, causal));
     val inner:  *Tensor = O.gelu(t, forward(t, block.expand, standardize(t, block.mlp_norm, mixed)));
     ret O.add(t, mixed, forward(t, block.contract, inner));
+}
+
+test uniform_draws_in_stream_order {
+    var m: Model;
+    if (!init(?m, 5)) { ret 1; }
+    fin { dnit(?m); }
+
+    # one more value than two stretches hold
+    var count: usize      = 2 * DRAWS + 1;
+    var rng:   rand.Rng   = m.rng;
+    val p:     *Parameter = buffer(?m, "p", ?count, 1);
+    if (p == nil || !uniform(?m, p.value, 0.25)) { ret 2; }
+
+    var i: usize = 0;
+    for (i < count) {
+        val u: f64 = (rand.next(?rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
+        if (T.get(p.value, i) != (2.0 * u - 1.0) * 0.25) { ret 3; }
+        i = i + 1;
+    }
+    if (rng.s0 != m.rng.s0) { ret 4; }
 }
 
 test stable_loss {

@@ -34,6 +34,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | :--- | :--- |
 | [`init`](#init) | initialize a model on the CPU in double precision with a reproducible random stream |
 | [`place`](#place) | move an empty model to a device and precision before registering anything |
+| [`defer`](#defer) | leave the values of an empty model unset, for one whose weights a load fills |
+| [`loaded`](#loaded) | declare every parameter and buffer filled, after which registration sets initial values again |
 | [`dnit`](#dnit) | free every layer and parameter after releasing optimizers and tapes |
 | [`key`](#key) | format a parameter name or layer prefix with std.format |
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
@@ -105,11 +107,12 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 
 ```mach
 pub rec Model {
-    memory: Tape;
-    rng:    std.rand.Rng;
-    first:  *Parameter;
-    last:   *Parameter;
-    count:  usize;
+    memory:   Tape;
+    rng:      std.rand.Rng;
+    first:    *Parameter;
+    last:     *Parameter;
+    count:    usize;
+    deferred: u1;
 }
 ```
 
@@ -122,6 +125,7 @@ persistent registry of parameters and buffers in creation order. keep its addres
 | `first` | `*Parameter` | first registered tensor |
 | `last` | `*Parameter` | last registered tensor |
 | `count` | `usize` | number of registered tensors, trainable or not |
+| `deferred` | `u1` | whether registration leaves values unset for a load to fill |
 
 ### Parameter
 
@@ -499,6 +503,34 @@ move an empty model to a device and precision before registering anything
 | `dtype` | representation of parameters, buffers and their gradients |
 | **returns** | one on success, zero if the model is not empty or the device refuses |
 
+### defer
+
+```mach
+pub fun defer(m: *Model) u1
+```
+
+leave the values of an empty model unset, for one whose weights a load fills. registering a parameter then neither
+clears nor draws it, and using, reading or saving it fails with T.Error.unloaded until the load succeeds.
+safetensors and io loads and checkpoint restores call loaded themselves. the random stream does not advance
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model with no registrations |
+| **returns** | one on success, zero if the model is not empty |
+
+### loaded
+
+```mach
+pub fun loaded(m: *Model)
+```
+
+declare every parameter and buffer filled, after which registration sets initial values again. a loader calls it
+once it has written all of them
+
+| Parameter | |
+| :--- | :--- |
+| `m` | model, deferred or not |
+
 ### dnit
 
 ```mach
@@ -614,7 +646,7 @@ pub fun uniform(m: *Model, x: *Tensor, bound: f64) u1
 ```
 
 fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built
-from plain parameters
+from plain parameters. a deferred model leaves the value and the stream as they are
 
 | Parameter | |
 | :--- | :--- |
