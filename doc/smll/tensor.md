@@ -11,6 +11,7 @@ Uses types from [`smll.backend`](backend.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | first failure recorded by a tape |
+| [`Autocast`](#autocast) | `tag` | precision policy for products on a single precision tape |
 | [`Tape`](#tape) | `rec` | owns a single forward pass and its backward passes |
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
 | [`Tensor`](#tensor) | `rec` | strided view of elements |
@@ -19,6 +20,7 @@ Uses types from [`smll.backend`](backend.md).
 
 | Functions | |
 | :--- | :--- |
+| [`product_dtype`](#product_dtype) | select the output precision for a matrix product |
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
 | [`init`](#init) | initialize a page-backed tape |
 | [`place`](#place) | select placement before creating tensors |
@@ -106,6 +108,24 @@ first failure recorded by a tape
 | `backend` |  | a selected device kernel failed |
 | `configuration` |  | invalid operation settings |
 
+### Autocast
+
+```mach
+pub tag Autocast: u8 {
+    native;
+    half;
+    bfloat;
+}
+```
+
+precision policy for products on a single precision tape
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `native` |  | keep the tape precision |
+| `half` |  | round product operands and results to binary16 |
+| `bfloat` |  | round product operands and results to bfloat16 |
+
 ### Tape
 
 ```mach
@@ -133,6 +153,7 @@ pub rec Tape {
     floor:       *smll.backend.Buffer;
     held:        *smll.backend.Buffer;
     memory:      smll.backend.Memory;
+    autocast:    Autocast;
 }
 ```
 
@@ -166,6 +187,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `floor` | `*smll.backend.Buffer` | newest allocation when the open lease began |
 | `held` | `*smll.backend.Buffer` | allocations made under the open lease that outlive it |
 | `memory` | `smll.backend.Memory` | device buffer usage including spares |
+| `autocast` | `Autocast` | forward product precision, preserved across reset |
 
 ### Storage
 
@@ -266,6 +288,19 @@ a point in a pass, taken by mark, that rewind returns the tape's storage to
 | `pass` | `u64` | pass the mark belongs to |
 
 ## Functions
+
+### product_dtype
+
+```mach
+pub fun product_dtype(t: *Tape) smll.backend.DType
+```
+
+select the output precision for a matrix product
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape running a forward or reverse pass |
+| **returns** | requested narrow type during single precision forward, otherwise the tape precision |
 
 ### init_with
 

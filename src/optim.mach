@@ -44,6 +44,11 @@ val HALF_MAX:         f64   = 65504.0;
 # most state tensors one parameter keeps
 pub val MAX_SLOTS: usize = 2;
 
+val INITIAL_SCALE:   f64   = 4096.0;
+val SCALE_CEILING:   f64   = 32768.0;
+val SCALE_FACTOR:    f64   = 2.0;
+val GROWTH_INTERVAL: usize = 2000;
+
 val ADAM_BETA1:      f64 = 0.9;
 val ADAM_BETA2:      f64 = 0.999;
 val ADAM_EPSILON:    f64 = 0.00000001;
@@ -647,18 +652,82 @@ fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
 # o:   initialized optimizer
 # ret: one on success, zero without changes on invalid configuration, a non-finite gradient norm or non-finite proposals
 pub fun step(o: *Optimizer) u1 {
-    if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate) || !bounded(o.clip)) { ret 0; }
+    val result: Update = attempt(o);
+    ret sel result.applied;
+}
+
+# outcome of a dynamically scaled optimizer step
+# ---
+# failed:  invalid configuration or device error
+# skipped: non-finite proposal, no parameter or optimizer update
+# applied: update committed
+pub tag Update: u8 {
+    failed;
+    skipped;
+    applied;
+}
+
+# dynamic loss scale shared across training passes
+# ---
+# scale:    seed to pass to autograd.backward_scaled for each microbatch
+# interval: successful steps required to double the scale
+# clean:    consecutive successes since the last scale adjustment
+pub rec Scaler {
+    scale:    f64;
+    interval: usize;
+    clean:    usize;
+}
+
+# start with a power of two representable in every floating point format
+# ---
+# ret: scaler with the default growth interval
+pub fun scaler() Scaler {
+    ret Scaler{scale: INITIAL_SCALE, interval: GROWTH_INTERVAL};
+}
+
+# commit a finite update or discard overflowing gradients and halve the next loss scale
+#
+# use the same scale for every backward pass contributing to this update. successful steps
+# grow the scale up to the largest power of two representable in binary16
+# ---
+# o:   initialized optimizer
+# s:   dynamic loss scale
+# ret: applied, skipped on overflow or failed without adjusting the scale
+pub fun scaled_step(o: *Optimizer, s: *Scaler) Update {
+    if (s.interval == 0 || s.clean >= s.interval || !(s.scale >= 1.0 && s.scale <= SCALE_CEILING)) { ret Update.failed{}; }
+    val result: Update = attempt(o);
+    if (sel result.skipped) {
+        zero_grad(o.model);
+        s.clean = 0;
+        s.scale = s.scale / SCALE_FACTOR;
+        if (s.scale < 1.0) { s.scale = 1.0; }
+    }
+    or (sel result.applied) {
+        s.clean = s.clean + 1;
+        if (s.clean == s.interval) {
+            s.clean = 0;
+            s.scale = s.scale * SCALE_FACTOR;
+            if (s.scale > SCALE_CEILING) { s.scale = SCALE_CEILING; }
+        }
+    }
+    ret result;
+}
+
+fun attempt(o: *Optimizer) Update {
+    if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate) || !bounded(o.clip)) { ret Update.failed{}; }
 
     # every proposal is computed and checked on the device before anything changes
     val lr: f64 = rate(o);
-    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0) || !measure(o)) { ret 0; }
+    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0) || !measure(o)) { ret Update.failed{}; }
 
     var s: *State = o.first;
     for (s != nil) {
-        if (T.gradient(s.param.value) != nil && !propose(o, s, lr)) { ret 0; }
+        if (T.gradient(s.param.value) != nil && !propose(o, s, lr)) { ret Update.failed{}; }
         s = s.next;
     }
-    if (!finite(T.get(o.flag, 0)) || !sel o.memory.failure.ok) { ret 0; }
+    val flag: f64 = T.get(o.flag, 0);
+    if (!sel o.memory.failure.ok) { ret Update.failed{}; }
+    if (!finite(flag))            { ret Update.skipped{}; }
 
     s = o.first;
     for (s != nil) {
@@ -667,11 +736,11 @@ pub fun step(o: *Optimizer) u1 {
             var value: *Tensor = x;
             if (s.master != nil) {
                 value = s.master;
-                if (current(s) == x && !copy(value, x, 1.0, 0.0)) { ret 0; }
+                if (current(s) == x && !copy(value, x, 1.0, 0.0)) { ret Update.failed{}; }
             }
 
-            if (!apply(o, s, value, ?s.slots, lr))       { ret 0; }
-            if (value != x && !copy(x, value, 1.0, 0.0)) { ret 0; }
+            if (!apply(o, s, value, ?s.slots, lr))       { ret Update.failed{}; }
+            if (value != x && !copy(x, value, 1.0, 0.0)) { ret Update.failed{}; }
             s.steps         = s.steps + 1;
             x.store.version = x.store.version + 1;
             s.version       = x.store.version;
@@ -679,7 +748,7 @@ pub fun step(o: *Optimizer) u1 {
         s = s.next;
     }
     o.steps = o.steps + 1;
-    ret 1;
+    ret Update.applied{};
 }
 
 # give a parameter the gradient g in every element through a separate tape
@@ -1187,4 +1256,45 @@ test narrow_overflow_rejects_whole_step {
     if (!seed(a, 1.0) || !seed(b, HALF_MAX) || step(?o))                      { ret 4; }
     if (o.steps != 0 || T.get(a.value, 0) != 0.0 || T.get(b.value, 0) != 0.0) { ret 5; }
     if (T.get(o.first.master, 0) != 0.0 || T.get(o.first.slots[0], 0) != 0.0) { ret 6; }
+}
+
+test autocast_overflow_and_recovery {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+    var dims: [2]usize   = [2]usize{1, 1};
+    val p:    *Parameter = nn.parameter(?m, "p", ?dims[0], 2);
+    var o:    Optimizer;
+    if (p == nil || !init(?o, ?m, adam(), SMALL_UPDATE)) { ret 3; }
+    fin { dnit(?o); }
+    var t: T.Tape;
+    if (!T.init(?t, 1)) { ret 4; }
+    fin { T.dnit(?t); }
+    t.dtype    = B.DType.single{};
+    t.autocast = T.Autocast.half{};
+    var s: Scaler = scaler();
+    s.interval = 1;
+    val input: *Tensor = T.matrix(?t, 1, 1, 0);
+    if (input == nil) { ret 5; }
+    T.write(input, 0, 16.0);
+    val product: *Tensor = ops.matmul(?t, input, T.bind(?t, p.value));
+    if (product == nil || !sel product.store.buffer.dtype.half) { ret 6; }
+    val loss: *Tensor = ops.sum(?t, product);
+    if (loss == nil || !sel loss.store.buffer.dtype.single || !autograd.backward_scaled(?t, loss, s.scale)) { ret 7; }
+    val overflow: Update = scaled_step(?o, ?s);
+    if (!sel overflow.skipped || o.steps != 0 || s.scale != INITIAL_SCALE / SCALE_FACTOR || T.gradient(p.value) != nil) { ret 8; }
+
+    T.reset(?t);
+    val next: *Tensor = T.matrix(?t, 1, 1, 0);
+    if (next == nil) { ret 9; }
+    T.write(next, 0, 16.0);
+    if (!autograd.backward_scaled(?t, ops.matmul(?t, next, T.bind(?t, p.value)), s.scale)) { ret 10; }
+    if (T.get(T.gradient(p.value), 0) != 16.0 || !sel p.value.store.buffer.dtype.single)   { ret 11; }
+    val ok: Update = scaled_step(?o, ?s);
+    if (!sel ok.applied || o.steps != 1 || s.scale != INITIAL_SCALE || T.get(p.value, 0) >= 0.0) { ret 12; }
+
+    o.rate = 0.0;
+    val invalid: Update = scaled_step(?o, ?s);
+    if (!sel invalid.failed || s.scale != INITIAL_SCALE) { ret 13; }
 }

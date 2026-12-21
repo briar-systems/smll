@@ -33,6 +33,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`sub`](#sub) | subtract the right operand from the left with broadcasting |
 | [`mul`](#mul) | multiply corresponding elements with broadcasting |
 | [`div`](#div) | divide the left operand by the right with broadcasting |
+| [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
 | [`sum`](#sum) | sum all elements |
 | [`sum_axis`](#sum_axis) | sum along one dimension and keep that dimension at size one |
@@ -339,6 +340,20 @@ divide the left operand by the right with broadcasting
 | `a` | left operand |
 | `b` | right operand |
 | **returns** | dense tensor or nil on failure |
+
+### operand
+
+```mach
+pub fun operand(t: *Tape, x: *Tensor) *Tensor
+```
+
+prepare an operand for a forward matrix product or convolution
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape selecting the product precision |
+| `x` | operand on t |
+| **returns** | x or its differentiable narrow copy, nil on failure |
 
 ### matmul
 

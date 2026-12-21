@@ -105,7 +105,36 @@ Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows
 
 Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. Each gradient is scaled by `limit / max(norm, limit)` as its rule reads it, on the device with no readback. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
 
-### Mixed-precision training
+### Automatic mixed precision
+
+Use an FP32 model and tape. Select `T.Autocast.half{}` or
+`T.Autocast.bfloat{}` before the forward pass. Matrix products and
+convolutions round operands and outputs to the selected format. Reductions,
+attention scores, loss and optimizer updates use FP32. The policy survives
+`T.reset`. Set `T.Autocast.native{}` to switch it off.
+
+```mach
+var scaler: optim.Scaler = optim.scaler();
+t.dtype = B.DType.single{};
+t.autocast = T.Autocast.half{};
+
+# repeat for each batch, keeping the same scaler
+optim.zero_grad(?model);
+val loss: *T.Tensor = objective(?t, ?model);
+if (!autograd.backward_scaled(?t, loss, scaler.scale)) { ret 0; }
+val update: optim.Update = optim.scaled_step(?opt, ?scaler);
+if (sel update.failed) { ret 0; }
+T.reset(?t);
+```
+
+A skipped update discards overflowing gradients and halves the next
+scale. The weights, optimizer moments and schedule stay put. A run of
+2,000 successful steps doubles the scale up to 32,768. For gradient
+accumulation, use one scale across all microbatches and call
+`scaled_step` once. The scaler belongs to the training loop. Save
+its fields separately to resume the same growth interval.
+
+### Explicit mixed precision
 
 Place a model in `half` or `bfloat` before registration. The optimizer keeps an FP32 master weight per trainable parameter and computes its updates, moments and clipping norm in FP32. The model sees the rounded weights. An update that would overflow the model precision rejects the entire step. Freezing and thawing retain the master weight. Loading fresh weights or writing a parameter replaces its base for the next update.
 

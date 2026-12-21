@@ -21,6 +21,8 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`Optimizer`](#optimizer) | `rec` | optimizer state tied to a fixed parameter registry |
 | [`Group`](#group) | `rec` | shared update settings copied to selected parameters |
 | [`State`](#state) | `rec` | per-parameter state and its views of the shared scratch buffers |
+| [`Update`](#update) | `tag` | outcome of a dynamically scaled optimizer step |
+| [`Scaler`](#scaler) | `rec` | dynamic loss scale shared across training passes |
 
 | Functions | |
 | :--- | :--- |
@@ -37,6 +39,8 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`rate`](#rate) | learning rate the next step applies |
 | [`current`](#current) | current unrounded parameter for an update or checkpoint |
 | [`step`](#step) | apply updates to parameters that received gradients, or change nothing |
+| [`scaler`](#scaler-1) | start with a power of two representable in every floating point format |
+| [`scaled_step`](#scaled_step) | commit a finite update or discard overflowing gradients and halve the next loss scale |
 
 ---
 
@@ -292,6 +296,42 @@ per-parameter state and its views of the shared scratch buffers
 | `group` | `Group` | optional override of method settings and scheduled rate |
 | `next` | `*State` | next state in registration order |
 
+### Update
+
+```mach
+pub tag Update: u8 {
+    failed;
+    skipped;
+    applied;
+}
+```
+
+outcome of a dynamically scaled optimizer step
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `failed` |  | invalid configuration or device error |
+| `skipped` |  | non-finite proposal, no parameter or optimizer update |
+| `applied` |  | update committed |
+
+### Scaler
+
+```mach
+pub rec Scaler {
+    scale:    f64;
+    interval: usize;
+    clean:    usize;
+}
+```
+
+dynamic loss scale shared across training passes
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scale` | `f64` | seed to pass to autograd.backward_scaled for each microbatch |
+| `interval` | `usize` | successful steps required to double the scale |
+| `clean` | `usize` | consecutive successes since the last scale adjustment |
+
 ## Functions
 
 ### assign
@@ -468,4 +508,33 @@ clip_grad_norm_ before a step would, and a non-finite norm rejects the step. the
 | :--- | :--- |
 | `o` | initialized optimizer |
 | **returns** | one on success, zero without changes on invalid configuration, a non-finite gradient norm or non-finite proposals |
+
+### scaler
+
+```mach
+pub fun scaler() Scaler
+```
+
+start with a power of two representable in every floating point format
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | scaler with the default growth interval |
+
+### scaled_step
+
+```mach
+pub fun scaled_step(o: *Optimizer, s: *Scaler) Update
+```
+
+commit a finite update or discard overflowing gradients and halve the next loss scale
+
+use the same scale for every backward pass contributing to this update. successful steps
+grow the scale up to the largest power of two representable in binary16
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer |
+| `s` | dynamic loss scale |
+| **returns** | applied, skipped on overflow or failed without adjusting the scale |
 
