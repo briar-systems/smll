@@ -32,6 +32,7 @@ Read the [XOR source](demo/xor/src/main.mach) or follow [one training step](doc/
 
 ## [Documentation](doc/README.md)
 
+- [Use SMLL in your project](doc/install.md)
 - [Training, autograd and optimizers](doc/training.md)
 - [Data, models and saving weights](doc/models.md)
 - [Coming from PyTorch](doc/pytorch.md)
