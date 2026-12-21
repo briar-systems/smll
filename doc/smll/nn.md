@@ -6,7 +6,7 @@ model parameters, layers and differentiable losses. keep the model alive until a
 
 Source: [`src/nn.mach`](../../src/nn.mach)
 
-Uses types from [`smll.backend`](backend.md).
+Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`Linear`](#linear) | `rec` | affine transform applied to the last axis |
 | [`Embedding`](#embedding) | `rec` | lookup table mapping integer ids to learned vectors |
 | [`BatchNorm`](#batchnorm) | `rec` | per-feature normalization with batch statistics in training and running statistics in inference |
+| [`Conv2d`](#conv2d) | `rec` | cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout |
 | [`LayerNorm`](#layernorm) | `rec` | learnable layer normalization over the last axis |
 | [`State`](#state) | `rec` | state carried between steps of a recurrent cell |
 | [`Cell`](#cell) | `rec` | a recurrent step over one time slice, so any cell runs through unroll |
@@ -37,6 +38,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`lookup`](#lookup) | select the vector of each id |
 | [`batch_norm`](#batch_norm) | register batch normalization with unit scale, zero shift, zero running mean and unit running variance |
 | [`normalize`](#normalize) | normalize each feature, updating running statistics on training tapes |
+| [`conv2d`](#conv2d-1) | register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default |
+| [`convolve`](#convolve) | slide the filters over zero-padded images and add each filter's bias to its channel |
 | [`mse`](#mse) | average the squared residuals |
 | [`l1`](#l1) | average the absolute residuals, with zero slope where a residual vanishes |
 | [`smooth_l1`](#smooth_l1) | average residuals that are quadratic below beta and linear above it, continuous in value and slope |
@@ -169,6 +172,24 @@ per-feature normalization with batch statistics in training and running statisti
 | `momentum` | `f64` | weight of each new batch in the running statistics |
 | `epsilon` | `f64` | positive stabilizer added to variance |
 | `axis` | `usize` | feature axis of the inputs |
+
+### Conv2d
+
+```mach
+pub rec Conv2d {
+    weight:    *Parameter;
+    bias:      *Parameter;
+    placement: smll.vision.Placement;
+}
+```
+
+cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `weight` | `*Parameter` | filters shaped [outputs, inputs, height, width] |
+| `bias` | `*Parameter` | vector of length outputs |
+| `placement` | `smll.vision.Placement` | strides and zero border of the filters |
 
 ### LayerNorm
 
@@ -489,6 +510,40 @@ normalize each feature, updating running statistics on training tapes
 | `layer` | layer owned by a live model |
 | `x` | input with the layer's feature axis |
 | **returns** | normalized tensor of the input shape or nil on failure |
+
+### conv2d
+
+```mach
+pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: smll.vision.Placement) *Conv2d
+```
+
+register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input channel count |
+| `outputs` | positive filter count |
+| `height` | positive filter rows |
+| `width` | positive filter columns |
+| `placement` | positive strides and the zero border convolve applies |
+| **returns** | layer or nil on failure |
+
+### convolve
+
+```mach
+pub fun convolve(t: *Tape, layer: *Conv2d, x: *Tensor) *Tensor
+```
+
+slide the filters over zero-padded images and add each filter's bias to its channel
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `layer` | layer owned by a live model |
+| `x` | images shaped [batch, inputs, height, width] |
+| **returns** | images shaped [batch, outputs, rows, columns] or nil on failure |
 
 ### mse
 
