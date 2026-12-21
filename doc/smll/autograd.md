@@ -57,11 +57,10 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
 
 evaluate f without keeping its intermediates, recomputing them during backward to save memory
 
-both runs happen on tapes of their own that are freed when the run ends, so only the input and the
-result stay on t. f must compute the same values each time: dropout streams and running statistics
-advance twice. parameters it binds receive gradients directly when backward reaches this node, so
-they must not change in between. a graph-recording backward pass, as in hessian_vector, rejects the
-node with a configuration error
+each run uses a temporary tape. t keeps the input, result and parameter bindings so backward
+rejects stale weights before recomputation. f must be deterministic as dropout streams and
+running statistics would advance twice. a graph-recording backward pass such as hessian_vector
+rejects the node with a configuration error
 
 | Parameter | |
 | :--- | :--- |

@@ -55,6 +55,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`gradient`](#gradient) | current gradient of a tensor in its own layout |
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
+| [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
 | [`each_binding`](#each_binding) | visit borrowed parameters in reverse binding order |
 | [`fresh`](#fresh) | check every borrowed parameter still holds the version it was bound at |
 | [`transpose`](#transpose) | swap two axes without copying values |
@@ -786,6 +787,20 @@ borrow a dense persistent tensor once per tape and check its version before back
 | `t` | tape owning the result and any saved gradients |
 | `source` | original dense tensor that outlives this pass, tracked for parameters |
 | **returns** | local tensor or nil on failure |
+
+### inherit_bindings
+
+```mach
+pub fun inherit_bindings(t: *Tape, segment: *Tape) u1
+```
+
+retain parameter dependencies before discarding a checkpoint segment
+
+| Parameter | |
+| :--- | :--- |
+| `t` | enclosing training tape |
+| `segment` | completed forward pass on a temporary tape |
+| **returns** | one if the segment is fresh and its sources are bound on t |
 
 ### each_binding
 
