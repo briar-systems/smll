@@ -35,6 +35,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`init`](#init) | initialize a model on the CPU in double precision with a reproducible random stream |
 | [`place`](#place) | move an empty model to a device and precision before registering anything |
 | [`dnit`](#dnit) | free every layer and parameter after releasing optimizers and tapes |
+| [`key`](#key) | format a parameter name or layer prefix with std.format |
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
 | [`buffer`](#buffer) | register a zero-filled persistent tensor that optimizers leave alone |
 | [`freeze`](#freeze) | discard the pending gradient and stop training a parameter |
@@ -507,6 +508,21 @@ free every layer and parameter after releasing optimizers and tapes
 | Parameter | |
 | :--- | :--- |
 | `m` | initialized model |
+
+### key
+
+```mach
+pub fun key(m: *Model, pattern: *u8, args: ...) *u8
+```
+
+format a parameter name or layer prefix with std.format
+
+| Parameter | |
+| :--- | :--- |
+| `m` | model owning the resulting string |
+| `pattern` | format string |
+| `args` | values filling the format holes |
+| **returns** | complete name or nil with the error recorded on the model |
 
 ### parameter
 
