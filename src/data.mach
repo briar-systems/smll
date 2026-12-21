@@ -1,14 +1,329 @@
-# index batches and differentiable row selection. keep the epoch tape alive while iterating batches
+# datasets as indexed example sources, their views, index batches and differentiable row selection. keep the epoch tape alive while iterating batches
 
 use O: smll.ops;
 use T: smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
+use A: std.allocator;
+use std.memory;
 use std.rand;
+use std.types.error.err;
+use std.types.result.res;
 use std.types.size.usize;
 
 #[testing]
 use smll.autograd;
+#[testing]
+use std.allocator.page;
+
+# most axes of one example's features or target, leaving one for the batch
+pub val EXAMPLE_RANK: usize = T.MAX_RANK - 1;
+
+# dimensions of one example's features or target
+# ---
+# rank: number of axes, zero for a scalar
+# dims: positive size along each of the first rank axes
+pub rec Shape {
+    rank: usize;
+    dims: [EXAMPLE_RANK]usize;
+}
+
+# shapes shared by every example of a dataset
+# ---
+# features: shape of the input values
+# target:   shape of the expected output, rank zero for a class index or scalar
+pub rec Layout {
+    features: Shape;
+    target:   Shape;
+}
+
+# caller buffers receiving one example in row-major order
+# ---
+# features: room for the feature count of the layout
+# target:   room for the target count of the layout
+pub rec Example {
+    features: *f64;
+    target:   *f64;
+}
+
+# indexed example source. fill must be safe to call from several threads at once for any indices
+# ---
+# context: state borrowed by fill, kept at a stable address by its owner
+# count:   number of examples
+# layout:  shapes of every example
+# scratch: bytes of private working memory fill needs per call, zero for none
+# fill:    write example index into the buffers using scratch, returning zero on a read or decode failure
+pub rec Dataset {
+    context: ptr;
+    count:   usize;
+    layout:  Layout;
+    scratch: usize;
+    fill:    fun(ptr, usize, Example, *u8) u1;
+}
+
+# reason a dataset could not be built
+# ---
+# layout:     invalid shape or parts with different layouts
+# bounds:     empty selection or an index outside the source
+# allocation: owned storage could not be allocated
+pub tag Error: u8 {
+    layout;
+    bounds;
+    allocation;
+}
+
+# borrowed host arrays holding every example back to back
+# ---
+# dataset:  view over these arrays
+# features: count times the feature size values
+# targets:  count times the target size values
+# width:    values per example's features
+# depth:    values per example's target
+pub rec Arrays {
+    dataset:  Dataset;
+    features: *f64;
+    targets:  *f64;
+    width:    usize;
+    depth:    usize;
+}
+
+# examples of a parent chosen by an owned index list
+# ---
+# dataset: view over the selection
+# parent:  borrowed source that outlives the subset
+# indices: owned positions in the parent
+# alloc:   allocator that owns indices
+pub rec Subset {
+    dataset: Dataset;
+    parent:  Dataset;
+    indices: *usize;
+    alloc:   A.Allocator;
+}
+
+# examples of several datasets with one layout, in part order
+# ---
+# dataset: view over every part
+# parts:   owned copies of the borrowed part views
+# ends:    owned running example totals, one per part
+# count:   number of parts
+# alloc:   allocator that owns parts and ends
+pub rec Concat {
+    dataset: Dataset;
+    parts:   *Dataset;
+    ends:    *usize;
+    count:   usize;
+    alloc:   A.Allocator;
+}
+
+# build a shape from dimensions
+# ---
+# dims: pointer to rank positive dimensions, nil for a scalar
+# rank: number of axes up to EXAMPLE_RANK
+# ret:  shape, checked by valid when used
+pub fun shape(dims: *usize, rank: usize) Shape {
+    var s: Shape = Shape{rank: rank};
+    var i: usize = 0;
+    for (i < rank && i < EXAMPLE_RANK) {
+        s.dims[i] = dims[i];
+        i         = i + 1;
+    }
+    ret s;
+}
+
+# number of values in a shape
+# ---
+# s:   valid shape
+# ret: product of dimensions, one for a scalar
+pub fun size(s: Shape) usize {
+    var n: usize = 1;
+    var i: usize = 0;
+    for (i < s.rank) {
+        n = n * s.dims[i];
+        i = i + 1;
+    }
+    ret n;
+}
+
+# whether a shape fits a batch tensor
+# ---
+# s:   shape to check
+# ret: one when rank and dimensions are positive and the size cannot overflow
+pub fun valid(s: Shape) u1 {
+    if (s.rank > EXAMPLE_RANK) { ret 0; }
+
+    var n: usize = 1;
+    var i: usize = 0;
+    for (i < s.rank) {
+        if (s.dims[i] == 0 || s.dims[i] > ~(0::usize) / n) { ret 0; }
+        n = n * s.dims[i];
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# whether two shapes have the same axes
+# ---
+# a:   first shape
+# b:   second shape
+# ret: one for equal rank and dimensions
+pub fun same(a: Shape, b: Shape) u1 {
+    if (a.rank != b.rank) { ret 0; }
+
+    var i: usize = 0;
+    for (i < a.rank) {
+        if (a.dims[i] != b.dims[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# read one example with a bounds check
+# ---
+# d:       dataset
+# index:   example position
+# example: buffers sized for the layout
+# scratch: at least d.scratch writable bytes, nil when that is zero
+# ret:     one on success, zero for an index outside the dataset or a failed read
+pub fun fill(d: *Dataset, index: usize, example: Example, scratch: *u8) u1 {
+    if (index >= d.count) { ret 0; }
+    ret d.fill(d.context, index, example, scratch);
+}
+
+# view host arrays as a dataset. keep the record and arrays alive and unchanged while it is used
+# ---
+# a:        destination at a stable address
+# features: count times the feature size values
+# targets:  count times the target size values
+# count:    number of examples
+# layout:   shapes of each example
+# ret:      layout error for an invalid shape
+pub fun arrays(a: *Arrays, features: *f64, targets: *f64, count: usize, layout: Layout) err[Error] {
+    if (!valid(layout.features) || !valid(layout.target)) { ret err[Error].err{Error.layout{}}; }
+
+    @a        = Arrays{features: features, targets: targets, width: size(layout.features), depth: size(layout.target)};
+    a.dataset = Dataset{context: a, count: count, layout: layout, fill: fill_arrays};
+    ret err[Error].ok{};
+}
+
+fun fill_arrays(context: ptr, index: usize, example: Example, scratch: *u8) u1 {
+    val a: *Arrays = context;
+    memory.copy[f64](example.features, ?a.features[index * a.width], a.width);
+    memory.copy[f64](example.target, ?a.targets[index * a.depth], a.depth);
+    ret 1;
+}
+
+# select examples of a parent by position, repeats allowed. release with subset_dnit
+# ---
+# s:       destination at a stable address
+# a:       allocator whose backing outlives the subset
+# parent:  source view that outlives the subset
+# indices: n positions below parent.count, copied
+# n:       positive number of selected examples
+# ret:     bounds or allocation error with nothing retained
+pub fun subset(s: *Subset, a: *A.Allocator, parent: Dataset, indices: *usize, n: usize) err[Error] {
+    if (n == 0) { ret err[Error].err{Error.bounds{}}; }
+
+    var i: usize = 0;
+    for (i < n) {
+        if (indices[i] >= parent.count) { ret err[Error].err{Error.bounds{}}; }
+        i = i + 1;
+    }
+
+    val owned: res[*usize, A.Error] = A.allocate[usize](a, n);
+    if (sel owned.err) { ret err[Error].err{Error.allocation{}}; }
+
+    memory.copy[usize](owned.ok, indices, n);
+    @s        = Subset{parent: parent, indices: owned.ok, alloc: @a};
+    s.dataset = Dataset{context: s, count: n, layout: parent.layout, scratch: parent.scratch, fill: fill_subset};
+    ret err[Error].ok{};
+}
+
+# release the index list of a subset
+# ---
+# s: subset built by subset
+pub fun subset_dnit(s: *Subset) {
+    A.deallocate[usize](?s.alloc, s.indices, s.dataset.count);
+    @s = Subset{};
+}
+
+fun fill_subset(context: ptr, index: usize, example: Example, scratch: *u8) u1 {
+    val s: *Subset = context;
+    ret s.parent.fill(s.parent.context, s.indices[index], example, scratch);
+}
+
+# join datasets of one layout end to end. release with concat_dnit
+# ---
+# c:     destination at a stable address
+# a:     allocator whose backing outlives the concatenation
+# parts: n views that outlive the concatenation, copied
+# n:     positive number of parts
+# ret:   layout error for differing layouts, bounds for no examples, or allocation, with nothing retained
+pub fun concat(c: *Concat, a: *A.Allocator, parts: *Dataset, n: usize) err[Error] {
+    if (n == 0) { ret err[Error].err{Error.bounds{}}; }
+
+    var total:   usize = 0;
+    var scratch: usize = 0;
+    var i:       usize = 0;
+    for (i < n) {
+        val p: *Dataset = ?parts[i];
+        if (!same(p.layout.features, parts[0].layout.features) || !same(p.layout.target, parts[0].layout.target)) {
+            ret err[Error].err{Error.layout{}};
+        }
+        if (p.count > ~(0::usize) - total) { ret err[Error].err{Error.bounds{}}; }
+        if (p.scratch > scratch)           { scratch = p.scratch; }
+        total = total + p.count;
+        i     = i + 1;
+    }
+    if (total == 0) { ret err[Error].err{Error.bounds{}}; }
+
+    val owned: res[*Dataset, A.Error] = A.allocate[Dataset](a, n);
+    if (sel owned.err) { ret err[Error].err{Error.allocation{}}; }
+
+    val ends: res[*usize, A.Error] = A.allocate[usize](a, n);
+    if (sel ends.err) {
+        A.deallocate[Dataset](a, owned.ok, n);
+        ret err[Error].err{Error.allocation{}};
+    }
+
+    var end: usize = 0;
+    i = 0;
+    for (i < n) {
+        owned.ok[i] = parts[i];
+        end         = end + parts[i].count;
+        ends.ok[i]  = end;
+        i           = i + 1;
+    }
+
+    @c        = Concat{parts: owned.ok, ends: ends.ok, count: n, alloc: @a};
+    c.dataset = Dataset{context: c, count: total, layout: parts[0].layout, scratch: scratch, fill: fill_concat};
+    ret err[Error].ok{};
+}
+
+# release the part list of a concatenation
+# ---
+# c: concatenation built by concat
+pub fun concat_dnit(c: *Concat) {
+    A.deallocate[usize](?c.alloc, c.ends, c.count);
+    A.deallocate[Dataset](?c.alloc, c.parts, c.count);
+    @c = Concat{};
+}
+
+fun fill_concat(context: ptr, index: usize, example: Example, scratch: *u8) u1 {
+    val c: *Concat = context;
+
+    # first part whose running total passes the index
+    var low:  usize = 0;
+    var high: usize = c.count - 1;
+    for (low < high) {
+        val middle: usize = low + (high - low) / 2;
+        if (c.ends[middle] > index) { high = middle; }
+        or                          { low = middle + 1; }
+    }
+
+    val start: usize    = c.ends[low] - c.parts[low].count;
+    val part:  *Dataset = ?c.parts[low];
+    ret part.fill(part.context, index - start, example, scratch);
+}
 
 # one epoch of indices drawn without replacement
 # ---
@@ -107,4 +422,67 @@ test repeated_rows {
 
     val g: *Tensor = T.gradient(x);
     if (g == nil || T.get(g, 0) != 0.0 || T.get(g, 1) != 2.0) { ret 4; }
+}
+
+#[testing]
+fun example_value(d: *Dataset, index: usize, out: *f64) u1 {
+    var target: f64;
+    if (!fill(d, index, Example{features: out, target: ?target}, nil)) { ret 0; }
+    ret out[0] * 10.0 == target;
+}
+
+test views {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 1; }
+
+    # example i holds features {i, -i} and target 10 i
+    var left_features:  [6]f64 = [6]f64{0.0, -0.0, 1.0, -1.0, 2.0, -2.0};
+    var left_targets:   [3]f64 = [3]f64{0.0, 10.0, 20.0};
+    var right_features: [4]f64 = [4]f64{3.0, -3.0, 4.0, -4.0};
+    var right_targets:  [2]f64 = [2]f64{30.0, 40.0};
+    var two:            usize  = 2;
+    val layout:         Layout = Layout{features: shape(?two, 1)};
+
+    var left:       Arrays;
+    var right:      Arrays;
+    val made_left:  err[Error] = arrays(?left, ?left_features[0], ?left_targets[0], 3, layout);
+    val made_right: err[Error] = arrays(?right, ?right_features[0], ?right_targets[0], 2, layout);
+    if (sel made_left.err || sel made_right.err) { ret 2; }
+
+    var parts:  [3]Dataset = [3]Dataset{left.dataset, right.dataset, left.dataset};
+    var c:      Concat;
+    val joined: err[Error] = concat(?c, ?a, ?parts[0], 3);
+    if (sel joined.err) { ret 3; }
+    fin { concat_dnit(?c); }
+    if (c.dataset.count != 8) { ret 4; }
+
+    var picks:  [4]usize   = [4]usize{7, 3, 3, 0};
+    var s:      Subset;
+    val chosen: err[Error] = subset(?s, ?a, c.dataset, ?picks[0], 4);
+    if (sel chosen.err) { ret 5; }
+    fin { subset_dnit(?s); }
+
+    var expected: [4]f64 = [4]f64{2.0, 3.0, 3.0, 0.0};
+    var out:      [2]f64;
+    var i:        usize  = 0;
+    for (i < 4) {
+        if (!example_value(?s.dataset, i, ?out[0]) || out[0] != expected[i] || out[1] != -expected[i]) { ret 6; }
+        i = i + 1;
+    }
+    if (fill(?s.dataset, 4, Example{features: ?out[0], target: ?out[1]}, nil)) { ret 7; }
+
+    var outside: usize      = 8;
+    var bad:     Subset;
+    val refused: err[Error] = subset(?bad, ?a, c.dataset, ?outside, 1);
+    if (!(sel refused.err && sel refused.err.bounds)) { ret 8; }
+
+    var three:      usize      = 3;
+    var other:      Arrays;
+    val made_other: err[Error] = arrays(?other, ?left_features[0], ?left_targets[0], 2, Layout{features: shape(?three, 1)});
+    if (sel made_other.err) { ret 9; }
+    var mixed: [2]Dataset = [2]Dataset{left.dataset, other.dataset};
+    var m:     Concat;
+    val clash: err[Error] = concat(?m, ?a, ?mixed[0], 2);
+    if (!(sel clash.err && sel clash.err.layout)) { ret 10; }
 }
