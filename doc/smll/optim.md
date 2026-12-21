@@ -17,6 +17,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`Steps`](#steps) | `rec` | piecewise-constant decay |
 | [`Cosine`](#cosine) | `rec` | half-cosine decay that then holds its floor |
 | [`Schedule`](#schedule) | `tag` | multiplier of the base rate as training advances, applied after warmup |
+| [`Clip`](#clip) | `tag` | bound on the gradients a step consumes, leaving the stored gradients as backward wrote them |
 | [`Optimizer`](#optimizer) | `rec` | optimizer state tied to a fixed parameter registry |
 | [`State`](#state) | `rec` | per-parameter state and its views of the shared scratch buffers |
 
@@ -174,6 +175,22 @@ multiplier of the base rate as training advances, applied after warmup
 | `steps` | `Steps` | multiply by gamma every few steps |
 | `cosine` | `Cosine` | anneal smoothly to a floor |
 
+### Clip
+
+```mach
+pub tag Clip: u8 {
+    none;
+    norm: f64;
+}
+```
+
+bound on the gradients a step consumes, leaving the stored gradients as backward wrote them
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `none` |  | every gradient as it is |
+| `norm` | `f64` | positive finite limit on the L2 norm over all gradients of the step, which scales each by limit / max(norm, limit) |
+
 ### Optimizer
 
 ```mach
@@ -183,6 +200,7 @@ pub rec Optimizer {
     rate:     f64;
     schedule: Schedule;
     warmup:   u64;
+    clip:     Clip;
     steps:    u64;
     count:    usize;
     memory:   smll.tensor.Tape;
@@ -190,6 +208,9 @@ pub rec Optimizer {
     flag:     *Tensor;
     zero:     *Tensor;
     offset:   *Tensor;
+    norm:     *Tensor;
+    limit:    *Tensor;
+    scale:    *Tensor;
 }
 ```
 
@@ -202,6 +223,7 @@ optimizer state tied to a fixed parameter registry
 | `rate` | `f64` | positive base learning rate |
 | `schedule` | `Schedule` | multiplier of the base rate over time |
 | `warmup` | `u64` | steps of linear ramp from zero before the schedule applies |
+| `clip` | `Clip` | bound on the gradients of each step |
 | `steps` | `u64` | completed steps since initialization |
 | `count` | `usize` | registry size at initialization |
 | `memory` | `smll.tensor.Tape` | tape on the model's device owning state, scratch and constants |
@@ -209,6 +231,9 @@ optimizer state tied to a fixed parameter registry
 | `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
 | `offset` | `*Tensor` | scalar holding the step's stabilizer |
+| `norm` | `*Tensor` | single element summing the squared gradients of a clipped step, then holding their norm |
+| `limit` | `*Tensor` | scalar holding the clip limit |
+| `scale` | `*Tensor` | scalar factor every gradient of a clipped step takes |
 
 ### State
 
@@ -221,6 +246,9 @@ pub rec State {
     proposed:  [MAX_SLOTS]*Tensor;
     work:      *Tensor;
     gradient:  *Tensor;
+    measured:  *Tensor;
+    row:       *Tensor;
+    column:    *Tensor;
     next:      *State;
 }
 ```
@@ -235,7 +263,10 @@ per-parameter state and its views of the shared scratch buffers
 | `candidate` | `*Tensor` | scratch for the proposed value |
 | `proposed` | `[MAX_SLOTS]*Tensor` | scratch for the proposed slots |
 | `work` | `*Tensor` | scratch for intermediate terms |
-| `gradient` | `*Tensor` | scratch for the penalized gradient |
+| `gradient` | `*Tensor` | scratch for the clipped and penalized gradient |
+| `measured` | `*Tensor` | gradient the row and column view, nil until a clipped step sees one |
+| `row` | `*Tensor` | the measured gradient as one row |
+| `column` | `*Tensor` | the measured gradient as one column |
 | `next` | `*State` | next state in reverse registration order |
 
 ## Functions
@@ -376,8 +407,11 @@ pub fun step(o: *Optimizer) u1
 
 apply updates to parameters that received gradients, or change nothing
 
+with a clip the gradients are measured and scaled on the device as the rule reads them, as PyTorch's
+clip_grad_norm_ before a step would, and a non-finite norm rejects the step. the stored gradients are not modified
+
 | Parameter | |
 | :--- | :--- |
 | `o` | initialized optimizer |
-| **returns** | one on success, zero without changes on invalid configuration or non-finite proposals |
+| **returns** | one on success, zero without changes on invalid configuration, a non-finite gradient norm or non-finite proposals |
 

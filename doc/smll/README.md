@@ -25,6 +25,7 @@ Version 0.1.0.
 | [`ops`](ops.md) | eager differentiable operations |
 | [`optim`](optim.md) | parameter updates, learning rate schedules and gradient clearing on the model's device |
 | [`safetensors`](safetensors.md) | model parameters in the safetensors format, keyed by parameter name |
+| [`sample`](sample.md) | choosing the next token from host-side scores |
 | [`tensor`](tensor.md) | tensor storage, zero-copy views, host access and operation recording |
 | [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |

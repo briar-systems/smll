@@ -45,6 +45,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`log_softmax`](#log_softmax) | compute stable log probabilities by subtracting each final-axis maximum |
 | [`softmax`](#softmax) | normalize the last axis into probabilities |
 | [`nll`](#nll) | average negative log likelihood of target classes, picked on the device |
+| [`accuracy`](#accuracy) | fraction of positions whose highest score is the target class, computed on the device and never differentiated |
 | [`cross_entropy`](#cross_entropy) | average negative log likelihood over the batch, uploading the labels once as int32 indices |
 | [`layer_norm`](#layer_norm) | standardize the last axis using population variance |
 | [`dropout`](#dropout) | randomly zero elements during training and rescale survivors |
@@ -611,6 +612,24 @@ average negative log likelihood of target classes, picked on the device
 | `logp` | log probabilities shaped [..., classes] |
 | `targets` | dense int32 class indices shaped like logp without its last axis, from T.indices |
 | **returns** | scalar loss or nil on failure |
+
+### accuracy
+
+```mach
+pub fun accuracy(t: *Tape, logits: *Tensor, targets: *Tensor) *Tensor
+```
+
+fraction of positions whose highest score is the target class, computed on the device and never differentiated
+
+a target sharing the highest score with other classes counts one over the number of classes sharing it,
+the expected result of breaking the tie at random. constant scores therefore report chance, not a perfect result
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `logits` | finite scores shaped [..., classes], raw or normalized |
+| `targets` | dense int32 class indices shaped like logits without its last axis, from T.indices |
+| **returns** | untracked scalar in [0, 1] or nil on failure |
 
 ### cross_entropy
 
