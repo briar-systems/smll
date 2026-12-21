@@ -69,7 +69,7 @@ Uses types from [`smll.backend`](backend.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_RANK` | `usize` | `16` | most axes a tensor may have, so iteration spaces fit fixed arrays |
+| `MAX_RANK` | `usize` | `S.MAX_RANK` | most axes a tensor may have, so iteration spaces fit fixed arrays |
 
 ## Types
 
@@ -709,6 +709,8 @@ pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor
 ```
 
 copy logical values to another tape using its device and precision, detaching the source graph
+
+copies on one device stay on that device, including strided views and precision changes
 
 | Parameter | |
 | :--- | :--- |

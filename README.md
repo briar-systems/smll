@@ -17,7 +17,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 198 core tests and six Vulkan backend tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 199 core tests and six Vulkan backend tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -427,7 +427,7 @@ CPU execution is built in. The shared `cpu.HOST` device runs every command on th
 1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
 2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
 3. Check `device.supports` for the operation and precision you need. A rejected kernel records a backend error. Submissions and uploads queue in order and may complete asynchronously. Downloads, host reads and buffer releases wait for the work they depend on. Call `backend.sync(?device)` to wait explicitly.
-4. Use `T.transfer(?dst, x, tracked)` to copy logical elements across tapes or devices. It uses the destination precision and starts a new leaf, so gradients do not cross this boundary. Shared views and parameter bindings stay on their original device.
+4. Use `T.transfer(?dst, x, tracked)` to copy logical elements across tapes or devices. Copies within one device stay on that device, including transposed views and precision changes. The copy uses the destination precision and starts a new leaf, so gradients do not cross this boundary. Shared views and parameter bindings stay on their original device.
 5. Release all borrowing tapes before calling `backend.close(?device)`. Closing a device with live tapes fails. Serialize calls to each device.
 
 ### Vulkan
