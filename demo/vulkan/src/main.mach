@@ -46,6 +46,18 @@ val SPAN:      usize = 45;
 val ROOTS:     usize = 46340;
 val EXPONENTS: usize = 22;
 
+# binary16 and bfloat16 results may differ from the host by one unit of the storage after rounding binary32 instead of binary64
+val HALF_TOLERANCE:   f64 = 0.002;
+val BFLOAT_TOLERANCE: f64 = 0.016;
+
+# rounding edges of binary16 and bfloat16, each exact in binary32: ties to even, subnormals, overflow and signed zero
+val EDGES: [_]f64 = [_]f64{
+    0.0, -0.0, 0.1, -3.14159, 1234.5678, 1.00048828125, 1.00146484375, 1.0004892349243164, -2.0009765625,
+    65504.0, 65519.99609375, 65520.0, 1000000.0, -70000.0, 5.960464477539063e-08, 8.940696716308594e-08,
+    -8.940696716308594e-08, 2.9802322387695312e-08, 2.9802322387695312e-08 * 1.0000001, 1.4901161193847656e-07, 6.103515625e-05,
+    6.100535392761231e-05, 1e-10, 1.00390625, 1.01171875, 3.3895313892515355e38, 3.4028234663852886e38, -1.7e38
+};
+
 # products sum in a different order and device transcendentals round independently
 val TOLERANCE: f64 = 0.0001;
 
@@ -102,18 +114,23 @@ fun pattern(t: *T.Tape, dims: *usize, rank: usize, tracked: u1) *T.Tensor {
     ret T.from(t, dims, rank, values, n, tracked);
 }
 
-fun near(expected: f64, actual: f64) u1 {
+fun near(expected: f64, actual: f64, tolerance: f64) u1 {
     var gap: f64 = expected - actual;
     if (gap < 0.0) { gap = -gap; }
 
     var scale: f64 = expected;
     if (scale < 0.0) { scale = -scale; }
     if (scale < 1.0) { scale = 1.0; }
-    ret gap <= TOLERANCE * scale;
+    ret gap <= tolerance * scale;
 }
 
 # compare every value of a host and a device tensor of one shape
 fun same(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor) u1 {
+    ret within(name, scratch, expected, actual, TOLERANCE);
+}
+
+# compare every value of a host and a device tensor within a relative tolerance
+fun within(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor, tolerance: f64) u1 {
     if (expected == nil || actual == nil || expected.count != actual.count) {
         print.printlnf("{}: missing result", name);
         ret 0;
@@ -128,7 +145,7 @@ fun same(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor) u1
 
     var i: usize = 0;
     for (i < expected.count) {
-        if (!near(e[i], a[i])) {
+        if (!near(e[i], a[i], tolerance)) {
             print.printlnf("{}: element {} expected {} found {}", name, i, e[i], a[i]);
             ret 0;
         }
@@ -352,6 +369,100 @@ fun integers(d: *B.Device) u1 {
         ops.gather(?p.gpu, T.transfer(?p.gpu, tbl, 0), T.indices(?p.gpu, ?ids[0], 8)));
 }
 
+fun edge(i: usize) f64 {
+    ret EDGES[i];
+}
+
+# binary32 rounded to a narrow storage and widened back, exactly as the host rounds
+fun rounding(p: *Pair, x: *T.Tensor, gx: *T.Tensor, dtype: B.DType, name: *u8, back: *u8) u1 {
+    val h: *T.Tape   = ?p.host;
+    val e: *T.Tensor = ops.cast(h, x, dtype);
+    val a: *T.Tensor = ops.cast(?p.gpu, gx, dtype);
+    if (!exact(name, h, e, a)) { ret 0; }
+    ret exact(back, h, ops.cast(h, e, B.DType.single{}), ops.cast(?p.gpu, a, B.DType.single{}));
+}
+
+# arithmetic, reductions, products and indexing stored in a narrow precision
+fun narrow(d: *B.Device, dtype: B.DType, tolerance: f64, label: *u8) u1 {
+    var p: Pair;
+    if (!open_as(?p, d, dtype)) { ret 0; }
+    fin { close(?p); }
+
+    val h: *T.Tape = ?p.host;
+    val g: *T.Tape = ?p.gpu;
+    print.printlnf("{} storage:", label);
+
+    # an odd element count leaves the last word half used, and neighbouring invocations share every other word
+    var dims: [2]usize  = [2]usize{ROWS, INNER};
+    val x:    *T.Tensor = pattern(h, ?dims[0], 2, 0);
+    val y:    *T.Tensor = ruled(h, ?dims[0], 2, span);
+    val gx:   *T.Tensor = T.transfer(g, x, 0);
+    val gy:   *T.Tensor = T.transfer(g, y, 0);
+    if (gy == nil)                         { ret 0; }
+    if (!exact("narrow upload", h, x, gx)) { ret 0; }
+
+    if (!within("narrow add", h, ops.add(h, x, y), ops.add(g, gx, gy), tolerance))                                                              { ret 0; }
+    if (!within("narrow mul", h, ops.mul(h, x, y), ops.mul(g, gx, gy), tolerance))                                                              { ret 0; }
+    if (!within("narrow transposed sigmoid", h, ops.sigmoid(h, T.transpose(h, x, 0, 1)), ops.sigmoid(g, T.transpose(g, gx, 0, 1)), tolerance))  { ret 0; }
+    if (!within("narrow odd slice exp", h, ops.exp(h, T.slice(h, x, 1, 1, INNER - 2)), ops.exp(g, T.slice(g, gx, 1, 1, INNER - 2)), tolerance)) { ret 0; }
+    if (!within("narrow column sums", h, ops.sum_axis(h, x, 0), ops.sum_axis(g, gx, 0), tolerance))                                             { ret 0; }
+
+    # in place, the input shares the output buffer
+    val ey: *T.Tensor = ops.copy(h, x);
+    val ay: *T.Tensor = ops.copy(g, gx);
+    if (ay == nil || !K.pointwise(B.Operation.add{}, ey, ey, ey, 1.0, 0.0, nil, nil) ||
+        !K.pointwise(B.Operation.add{}, ay, ay, ay, 1.0, 0.0, nil, nil)) { ret 0; }
+    if (!exact("narrow in place", h, ey, ay)) { ret 0; }
+
+    # a single element written between neighbours of one word
+    T.write(ey, 1, 0.5);
+    T.write(ay, 1, 0.5);
+    if (!exact("narrow element write", h, ey, ay)) { ret 0; }
+
+    var ls: [3]usize  = [3]usize{BATCH, INNER, ROWS};
+    var rs: [2]usize  = [2]usize{INNER, COLS};
+    val l:  *T.Tensor = pattern(h, ?ls[0], 3, 0);
+    val r:  *T.Tensor = pattern(h, ?rs[0], 2, 0);
+    val el: *T.Tensor = ops.matmul(h, T.transpose(h, l, 1, 2), r);
+    val al: *T.Tensor = ops.matmul(g, T.transpose(g, T.transfer(g, l, 0), 1, 2), T.transfer(g, r, 0));
+    if (!within("narrow batched product", h, el, al, tolerance)) { ret 0; }
+
+    var flat: [1]usize  = [1]usize{LONG};
+    val long: *T.Tensor = pattern(h, ?flat[0], 1, 0);
+    if (!within("narrow long sum", h, ops.sum(h, long), ops.sum(g, T.transfer(g, long, 0)), tolerance)) { ret 0; }
+
+    var shape: [2]usize  = [2]usize{VOCAB, WIDTH};
+    val table: *T.Tensor = pattern(h, ?shape[0], 2, 0);
+    val gt:    *T.Tensor = T.transfer(g, table, 0);
+    var ids:   [8]usize  = [8]usize{3, 0, 3, 10, 7, 3, 0, 9};
+    val rows:  *T.Tensor = T.indices(h, ?ids[0], 8);
+    val grows: *T.Tensor = T.indices(g, ?ids[0], 8);
+    if (!exact("narrow gather", h, ops.gather(h, table, rows), ops.gather(g, gt, grows))) { ret 0; }
+    ret within("narrow scatter", h, ops.scatter_rows(h, ops.gather(h, table, rows), rows, VOCAB),
+        ops.scatter_rows(g, ops.gather(g, gt, grows), grows, VOCAB), tolerance);
+}
+
+# binary16 and bfloat16 storage rounds like the host and computes in binary32
+fun precisions(d: *B.Device) u1 {
+    if (!d.supports(d.context, B.Operation.copy{}, B.DType.half{}) || !d.supports(d.context, B.Operation.copy{}, B.DType.bfloat{})) { ret 0; }
+
+    {
+        var p: Pair;
+        if (!open(?p, d)) { ret 0; }
+        fin { close(?p); }
+
+        var n:  usize     = $length_of(EDGES);
+        val x:  *T.Tensor = ruled(?p.host, ?n, 1, edge);
+        val gx: *T.Tensor = T.transfer(?p.gpu, x, 0);
+        if (gx == nil)                                                                    { ret 0; }
+        if (!rounding(?p, x, gx, B.DType.half{}, "half rounding", "half widening"))       { ret 0; }
+        if (!rounding(?p, x, gx, B.DType.bfloat{}, "bfloat rounding", "bfloat widening")) { ret 0; }
+    }
+
+    if (!narrow(d, B.DType.half{}, HALF_TOLERANCE, "half")) { ret 0; }
+    ret narrow(d, B.DType.bfloat{}, BFLOAT_TOLERANCE, "bfloat");
+}
+
 # batched, transposed and sliced products, tiled and split across workgroups, with gradients
 fun products(d: *B.Device) u1 {
     var p: Pair;
@@ -548,7 +659,7 @@ fun training(d: *B.Device) u1 {
     for (i < STEPS) {
         val e: f64 = step(?cpu, ?inputs[0], ?targets[0]);
         val a: f64 = step(?gpu, ?inputs[0], ?targets[0]);
-        if (e < 0.0 || a < 0.0 || !near(e, a)) {
+        if (e < 0.0 || a < 0.0 || !near(e, a, TOLERANCE)) {
             print.printlnf("training step {}: host loss {} device loss {}", i, e, a);
             ret 0;
         }
@@ -655,8 +766,9 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!kernels(?first))    { ret 6; }
     if (!indexing(?first))   { ret 7; }
     if (!integers(?first))   { ret 8; }
-    if (!callbacks(?first))  { ret 9; }
-    if (!training(?first))   { ret 10; }
-    if (!throughput(?first)) { ret 11; }
+    if (!precisions(?first)) { ret 9; }
+    if (!callbacks(?first))  { ret 10; }
+    if (!training(?first))   { ret 11; }
+    if (!throughput(?first)) { ret 12; }
     ret 0;
 }
