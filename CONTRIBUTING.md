@@ -104,3 +104,9 @@ smll follows [semantic versioning](https://semver.org/). A release bump updates
 `[project].version` in `mach.toml` and `backends/vulkan/mach.toml` in a `chore(release): X.Y.Z` pull request,
 and the tag `vX.Y.Z` is created on its merge commit on `main`. CD refuses a tag
 that is not on `main`.
+
+
+## License
+
+By contributing, you agree that your contributions will be licensed under the
+[MIT License](LICENSE).
