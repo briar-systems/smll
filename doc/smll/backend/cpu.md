@@ -27,7 +27,7 @@ Uses types from [`smll.backend`](../backend.md).
 
 ---
 
-## Constants
+## Variables
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |

@@ -13,6 +13,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
+| [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
 | [`Driver`](#driver) | `rec` | application-supplied factory, independent of the device lifetime |
 
@@ -21,6 +22,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`rowwise`](#rowwise) | whether an operation consumes complete dense rows of width inner |
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
+| [`reset_peaks`](#reset_peaks) | begin a new measurement window without changing the buffers |
 | [`size`](#size) | bytes per element of a representation |
 | [`real`](#real) | whether a representation holds real numbers |
 | [`accumulation`](#accumulation) | precision for persistent gradients, master weights and optimizer arithmetic |
@@ -233,6 +235,26 @@ row for entropy. entropy emits one scalar per row, the other row operations emit
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
 
+### Memory
+
+```mach
+pub rec Memory {
+    live:          usize;
+    reserved:      usize;
+    peak_live:     usize;
+    peak_reserved: usize;
+}
+```
+
+device buffer capacity in bytes, including size class rounding
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `live` | `usize` | capacity in use by tensors |
+| `reserved` | `usize` | live and spare capacity held by tapes |
+| `peak_live` | `usize` | greatest live capacity since the last reset of the peaks |
+| `peak_reserved` | `usize` | greatest reserved capacity over that interval |
+
 ### Device
 
 ```mach
@@ -247,6 +269,7 @@ pub rec Device {
     close:       fun(ptr);
     pending:     u1;
     users:       usize;
+    memory:      Memory;
 }
 ```
 
@@ -267,6 +290,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `close` | `fun(ptr)` | release the device context after all tapes have detached |
 | `pending` | `u1` | whether synchronization is required before host access |
 | `users` | `usize` | number of tapes attached to the device |
+| `memory` | `Memory` | aggregate buffer usage across attached tapes |
 
 ### Driver
 
@@ -326,6 +350,18 @@ whether a kernel requires floating-point storage for its output
 | :--- | :--- |
 | `op` | requested operation |
 | **returns** | true for the fused floating-point activations and row operations |
+
+### reset_peaks
+
+```mach
+pub fun reset_peaks(m: *Memory)
+```
+
+begin a new measurement window without changing the buffers
+
+| Parameter | |
+| :--- | :--- |
+| `m` | device or tape counters |
 
 ### size
 

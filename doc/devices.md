@@ -76,3 +76,13 @@ In those runs, a full 135M training step used 6.4 GB of device memory, or 4.5 GB
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Mixed precision uses explicit tape and model placement. There is no automatic per-operation precision selection or dynamic loss scaling.
 - The Vulkan backend stores no `double`, and one device runs one command stream at a time.
+
+## Measuring buffer usage
+
+Read `t.memory` for a tape or `device.memory` for all tapes on that device.
+`live` counts bytes currently assigned to tensors. `reserved` includes cached
+buffers. Views and borrowed parameters count once, on their owning tape.
+Call `backend.reset_peaks(?device.memory)` after warmup, then read
+`peak_live` and `peak_reserved` after the workload. Tape reset preserves
+both peaks. These numbers include capacity rounding and exclude the host
+arena, driver allocations and backend scratch space.

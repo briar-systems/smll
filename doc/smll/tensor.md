@@ -132,6 +132,7 @@ pub rec Tape {
     leasing:     u1;
     floor:       *smll.backend.Buffer;
     held:        *smll.backend.Buffer;
+    memory:      smll.backend.Memory;
 }
 ```
 
@@ -164,6 +165,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `leasing` | `u1` | whether a lease is open |
 | `floor` | `*smll.backend.Buffer` | newest allocation when the open lease began |
 | `held` | `*smll.backend.Buffer` | allocations made under the open lease that outlive it |
+| `memory` | `smll.backend.Memory` | device buffer usage including spares |
 
 ### Storage
 
