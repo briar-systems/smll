@@ -10,6 +10,7 @@ Version 0.1.0.
 | :--- | :--- |
 | [`backend/`](backend/README.md) | typed device interface |
 | [`lib/`](lib/README.md) |  |
+| [`tokenizer/`](tokenizer/README.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 
 | Module | |
 | :--- | :--- |
@@ -25,6 +26,7 @@ Version 0.1.0.
 | [`optim`](optim.md) | parameter updates, learning rate schedules and gradient clearing on the model's device |
 | [`safetensors`](safetensors.md) | model parameters in the safetensors format, keyed by parameter name |
 | [`tensor`](tensor.md) | tensor storage, zero-copy views, host access and operation recording |
+| [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |
 | [`vision`](vision.md) | valid spatial windows on images shaped [batch, channels, height, width] |
 
