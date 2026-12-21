@@ -44,8 +44,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`greater`](#greater) | one where a exceeds b, otherwise zero, as a constant mask with broadcasting |
 | [`sign`](#sign) | minus one, zero or one by the sign of each element, as a constant |
 | [`abs`](#abs) | take absolute values with zero derivative at the origin |
-| [`where`](#where) | blend two operands by a constant mask, a where it is one and b where it is zero |
-| [`masked_fill`](#masked_fill) | replace elements selected by a constant mask with a finite value |
+| [`where`](#where) | select a at one and b at zero, ignoring non-finite values in the unselected operand |
+| [`masked_fill`](#masked_fill) | replace elements selected by a constant mask |
 | [`maximum`](#maximum) | elementwise maximum with broadcasting, splitting the gradient evenly at ties |
 | [`minimum`](#minimum) | elementwise minimum with broadcasting, splitting the gradient evenly at ties |
 | [`clamp`](#clamp) | limit elements to a closed interval, passing the gradient through on the interval including its ends |
@@ -508,9 +508,7 @@ take absolute values with zero derivative at the origin
 pub fun where(t: *Tape, mask: *Tensor, a: *Tensor, b: *Tensor) *Tensor
 ```
 
-blend two operands by a constant mask, a where it is one and b where it is zero
-
-fractional masks interpolate. unselected operands must be finite, since infinity times zero is not a number
+select a at one and b at zero, ignoring non-finite values in the unselected operand. fractional masks interpolate
 
 | Parameter | |
 | :--- | :--- |
@@ -526,14 +524,14 @@ fractional masks interpolate. unselected operands must be finite, since infinity
 pub fun masked_fill(t: *Tape, x: *Tensor, mask: *Tensor, value: f64) *Tensor
 ```
 
-replace elements selected by a constant mask with a finite value
+replace elements selected by a constant mask
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input tensor on this tape |
 | `mask` | zero to keep and one to replace, broadcast against x |
-| `value` | finite replacement |
+| `value` | replacement, which may be infinite |
 | **returns** | dense tensor or nil on failure |
 
 ### maximum

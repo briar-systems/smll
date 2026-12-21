@@ -45,6 +45,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `MAXIMUM` | `u32` | `15` | maximum over the inner axis, propagating NaN |
 | `GATHER` | `u32` | `16` | indexed rows |
 | `SCATTER` | `u32` | `17` | segmented row sums |
+| `WEIGHT` | `u32` | `18` | product with a zero mask suppressing the first input |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |

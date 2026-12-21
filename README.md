@@ -242,7 +242,7 @@ A scalar has rank zero. Other dimensions are positive, and a tensor has at most 
 
 Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Index selections with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result. Scatters reject indices outside the target. Gathers trust their indices, since checking them would need a host round trip on every forward pass.
 
-Masks are ordinary real tensors of zeros and ones that never receive gradients. `ops.greater` and `ops.sign` build them from values, and `ops.where` and `ops.masked_fill` blend with them. Unselected operands must be finite, because the blend multiplies them by zero. `ops.maximum`, `ops.minimum`, `ops.max_axis` and `ops.min_axis` split the gradient evenly between tied operands. `ops.clamp` passes it through the closed interval, and `ops.abs` has zero slope at the origin. `ops.detach` shares values without a gradient edge, and `ops.attach` gives a value computed that way a reverse rule of its own.
+Masks are ordinary real tensors of zeros and ones that never receive gradients. `ops.greater` and `ops.sign` build them from values, and `ops.where` and `ops.masked_fill` blend with them. A zero weight suppresses even infinities and NaNs. Fractional masks interpolate between the two values. `ops.maximum`, `ops.minimum`, `ops.max_axis` and `ops.min_axis` split the gradient evenly between tied operands. `ops.clamp` passes it through the closed interval, and `ops.abs` has zero slope at the origin. `ops.detach` shares values without a gradient edge, and `ops.attach` gives a value computed that way a reverse rule of its own.
 
 ## Losses and layers
 

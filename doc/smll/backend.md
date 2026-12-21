@@ -86,6 +86,7 @@ pub tag Operation: u8 {
     scatter;
     unary;
     binary;
+    weight;
 }
 ```
 
@@ -113,6 +114,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `scatter` |  | segmented row sums described by an int32 plan in b, see Command |
 | `unary` |  | caller-provided scalar map of a, host backends only |
 | `binary` |  | caller-provided scalar zip of a and b, host backends only |
+| `weight` |  | zero when b is zero, otherwise a * b. suppresses non-finite masked values |
 
 ### Buffer
 
