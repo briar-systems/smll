@@ -62,12 +62,25 @@ pub rec Model {
 # value:     dense tensor owned by the model
 # name:      unique key used by safetensors, owned by the model
 # trainable: whether optimizers update it and backward fills its gradient
+# fixed:     registered as a buffer, which thaw leaves alone
 # next:      next registered tensor or nil
 pub rec Parameter {
     value:     *Tensor;
     name:      *u8;
     trainable: u1;
+    fixed:     u1;
     next:      *Parameter;
+}
+
+# low-rank correction to a projection, trained in place of its weight: scale * up * down added to the weight
+# ---
+# down:  matrix shaped [rank, inputs], which PEFT names lora_A
+# up:    matrix shaped [outputs, rank], which PEFT names lora_B, zero until trained
+# scale: factor on the correction, alpha / rank
+pub rec Lora {
+    down:  *Parameter;
+    up:    *Parameter;
+    scale: f64;
 }
 
 # affine transform applied to the last axis
@@ -186,7 +199,7 @@ fun register(m: *Model, name: *u8, suffix: *u8, dims: *usize, rank: usize, train
     val x: *Tensor    = T.zeros(?m.memory, dims, rank, trainable);
     val p: *Parameter = T.reserve[Parameter](?m.memory, 1);
     if (p == nil) { ret nil; }
-    @p = Parameter{value: x, name: label(m, name, suffix), trainable: trainable};
+    @p = Parameter{value: x, name: label(m, name, suffix), trainable: trainable, fixed: !trainable};
     if (x == nil || p.name == nil) { ret nil; }
 
     if (m.first == nil) { m.first = p; }
@@ -216,6 +229,46 @@ pub fun parameter(m: *Model, name: *u8, dims: *usize, rank: usize) *Parameter {
 # ret:  buffer or nil with the error in model memory
 pub fun buffer(m: *Model, name: *u8, dims: *usize, rank: usize) *Parameter {
     ret register(m, name, nil, dims, rank, 0);
+}
+
+# stop training a parameter: backward computes no gradient for it or through it alone, and an optimizer initialized
+# afterwards keeps no state for it. an optimizer that already holds it skips it once its gradient is cleared
+# ---
+# p: parameter or buffer of a model
+pub fun freeze(p: *Parameter) {
+    p.trainable           = 0;
+    p.value.store.tracked = 0;
+}
+
+# train a frozen parameter again. an optimizer initialized while it was frozen does not update it
+# ---
+# p: parameter of a model. a buffer stays as it is
+pub fun thaw(p: *Parameter) {
+    if (p.fixed || !B.real(p.value.store.buffer.dtype)) { ret; }
+    p.trainable           = 1;
+    p.value.store.tracked = 1;
+}
+
+# freeze every parameter of a model, as for a base model that adapters or a new head are trained on
+# ---
+# m: model
+pub fun freeze_all(m: *Model) {
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        freeze(p);
+        p = p.next;
+    }
+}
+
+# thaw every parameter of a model
+# ---
+# m: model
+pub fun thaw_all(m: *Model) {
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        thaw(p);
+        p = p.next;
+    }
 }
 
 # fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built
@@ -905,6 +958,61 @@ pub fun rescale(t: *Tape, layer: *RmsNorm, x: *Tensor) *Tensor {
     val square: *Tensor = O.mean_axis(t, O.mul(t, x, x), x.rank - 1);
     val level:  *Tensor = O.sqrt(t, O.add(t, square, O.constant(t, layer.epsilon)));
     ret O.mul(t, O.div(t, x, level), T.bind(t, layer.weight.value));
+}
+
+# register a low-rank adapter for a projection of inputs to outputs, under <name>.lora_A.weight and
+# <name>.lora_B.weight as PEFT saves them. it starts as no change: down is uniform within 1 / sqrt(inputs) and up zero
+# ---
+# m:       initialized model, which may be another than the one that owns the projection
+# name:    prefix of the two keys
+# inputs:  positive input feature count of the projection
+# outputs: positive output feature count
+# rank:    positive rank of the correction
+# alpha:   positive strength, the correction is scaled by alpha / rank
+# ret:     adapter or nil on failure
+pub fun lora(m: *Model, name: *u8, inputs: usize, outputs: usize, rank: usize, alpha: f64) *Lora {
+    if (inputs == 0 || outputs == 0 || rank == 0 || !(alpha > 0.0)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val layer: *Lora = T.reserve[Lora](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    var narrow: [2]usize = [2]usize{rank, inputs};
+    var wide:   [2]usize = [2]usize{outputs, rank};
+    layer.down  = register(m, name, "lora_A.weight", ?narrow[0], 2, 1);
+    layer.up    = register(m, name, "lora_B.weight", ?wide[0], 2, 1);
+    layer.scale = alpha / rank::f64;
+    if (layer.down == nil || layer.up == nil) { ret nil; }
+
+    if (!uniform(m, layer.down.value, 1.0 / F.sqrt_f64(inputs::f64))) {
+        T.fail(?m.memory, T.Error.backend{});
+        ret nil;
+    }
+    ret layer;
+}
+
+# add an adapter's correction to the output of the projection it adapts
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: adapter owned by a live model
+# x:     the projection's input shaped [..., inputs]
+# y:     the projection's output shaped [..., outputs]
+# ret:   y plus scale times x through down and up, or nil on failure
+pub fun adapt(t: *Tape, layer: *Lora, x: *Tensor, y: *Tensor) *Tensor {
+    if (layer == nil)                     { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x) || !T.valid(t, y)) { ret nil; }
+
+    val inputs:  usize = layer.down.value.dims[1];
+    val outputs: usize = layer.up.value.dims[0];
+    if (x.rank == 0 || x.dims[x.rank - 1] != inputs || y.rank != x.rank || y.dims[y.rank - 1] != outputs) {
+        ret T.fail(t, T.Error.shape{});
+    }
+
+    val low:  *Tensor = O.matmul(t, x, T.transpose(t, T.bind(t, layer.down.value), 0, 1));
+    val wide: *Tensor = O.matmul(t, low, T.transpose(t, T.bind(t, layer.up.value), 0, 1));
+    ret O.add(t, y, O.scale(t, wide, layer.scale));
 }
 
 # state carried between steps of a recurrent cell
@@ -2340,4 +2448,139 @@ test weight_layouts {
         if (F.abs_f64(T.get(b.h, j) - ((1.0 - update) * candidate + update * h[j])) > LOSS_TOLERANCE) { ret 14; }
         j = j + 1;
     }
+}
+
+#[testing]
+val LORA_INPUTS: usize = 5;
+
+#[testing]
+val LORA_OUTPUTS: usize = 3;
+
+#[testing]
+val LORA_RANK: usize = 2;
+
+#[testing]
+val LORA_ALPHA: f64 = 3.0;
+
+#[testing]
+rec Adapted {
+    base:    *Linear;
+    adapter: *Lora;
+    x:       *Tensor;
+}
+
+#[testing]
+fun adapted(t: *Tape, c: *Adapted) *Tensor {
+    val x: *Tensor = T.bind(t, c.x);
+    ret adapt(t, c.adapter, x, forward(t, c.base, x));
+}
+
+#[testing]
+fun adapted_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Adapted = context;
+    ret weigh(t, adapted(t, c));
+}
+
+test frozen_parameters_get_no_gradient {
+    var m: Model;
+    if (!init(?m, 9)) { ret 1; }
+    fin { dnit(?m); }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 2; }
+    fin { T.dnit(?leaves); }
+
+    var shape: [2]usize   = [2]usize{4, LORA_INPUTS};
+    var c:     Adapted    = Adapted{base: linear(?m, "base", LORA_INPUTS, LORA_OUTPUTS), x: autograd.leaf(?leaves, ?shape[0], 2, 0.7)};
+    var count: usize      = LORA_OUTPUTS;
+    val mean:  *Parameter = buffer(?m, "mean", ?count, 1);
+    if (c.base == nil || mean == nil || c.x == nil) { ret 3; }
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 4; }
+    fin { T.dnit(?t); }
+
+    # the weight is frozen and the bias still trains
+    freeze(c.base.weight);
+    if (c.base.weight.trainable || T.tracked(c.base.weight.value)) { ret 5; }
+
+    var loss: *Tensor = weigh(?t, forward(?t, c.base, T.bind(?t, c.x)));
+    if (loss == nil || !autograd.backward(?t, loss))                                    { ret 6; }
+    if (T.gradient(c.base.weight.value) != nil || T.gradient(c.base.bias.value) == nil) { ret 7; }
+
+    # with every parameter frozen and an untracked input nothing is left to differentiate
+    freeze_all(?m);
+    T.reset(?t);
+    loss = weigh(?t, forward(?t, c.base, T.zeros(?t, ?shape[0], 2, 0)));
+    if (loss == nil || T.tracked(loss)) { ret 8; }
+
+    # thawing restores the parameters and leaves the buffer a buffer
+    thaw_all(?m);
+    if (!c.base.weight.trainable || !T.tracked(c.base.weight.value) || mean.trainable || T.tracked(mean.value)) { ret 9; }
+    T.reset(?t);
+    loss = weigh(?t, forward(?t, c.base, T.bind(?t, c.x)));
+    if (loss == nil || !autograd.backward(?t, loss) || T.gradient(c.base.weight.value) == nil) { ret 10; }
+}
+
+test lora_adapts_a_projection {
+    var m: Model;
+    if (!init(?m, 11)) { ret 1; }
+    fin { dnit(?m); }
+
+    # the adapter lives on a model of its own, so it is saved and optimized apart from the base
+    var extra: Model;
+    if (!init(?extra, 12)) { ret 2; }
+    fin { dnit(?extra); }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 3; }
+    fin { T.dnit(?leaves); }
+
+    var shape: [3]usize = [3]usize{2, 3, LORA_INPUTS};
+    var c:     Adapted  = Adapted{
+        base:    linear(?m, "base", LORA_INPUTS, LORA_OUTPUTS),
+        adapter: lora(?extra, "base", LORA_INPUTS, LORA_OUTPUTS, LORA_RANK, LORA_ALPHA),
+        x:       autograd.leaf(?leaves, ?shape[0], 3, 0.9),
+    };
+    if (c.base == nil || c.adapter == nil || c.x == nil || extra.count != 2)                                            { ret 4; }
+    if (!str_equals(c.adapter.down.name, "base.lora_A.weight") || !str_equals(c.adapter.up.name, "base.lora_B.weight")) { ret 5; }
+    if (c.adapter.down.value.dims[0] != LORA_RANK || c.adapter.up.value.dims[0] != LORA_OUTPUTS)                        { ret 6; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 7; }
+    fin { T.dnit(?t); }
+
+    # a fresh adapter changes nothing
+    val x:     *Tensor = T.bind(?t, c.x);
+    val plain: *Tensor = forward(?t, c.base, x);
+    val fresh: *Tensor = adapt(?t, c.adapter, x, plain);
+    if (plain == nil || fresh == nil) { ret 8; }
+
+    var i: usize = 0;
+    for (i < plain.count) {
+        if (T.get(plain, i) != T.get(fresh, i)) { ret 9; }
+        i = i + 1;
+    }
+
+    # the first output of the first row moves by scale * up[0] . (down x)
+    K.fill(c.adapter.up.value, 0.5);
+    val moved: *Tensor = adapt(?t, c.adapter, x, plain);
+    if (moved == nil) { ret 10; }
+
+    var low: f64 = 0.0;
+    i = 0;
+    for (i < LORA_RANK * LORA_INPUTS) {
+        low = low + T.get(c.adapter.down.value, i) * T.get(c.x, i % LORA_INPUTS);
+        i   = i + 1;
+    }
+    val want: f64 = T.get(plain, 0) + LORA_ALPHA / LORA_RANK::f64 * 0.5 * low;
+    if (F.abs_f64(T.get(moved, 0) - want) > CHECK_TOLERANCE) { ret 11; }
+
+    # gradients agree for the adapter, the base and the input
+    var list: [5]*Tensor = [5]*Tensor{c.adapter.down.value, c.adapter.up.value, c.base.weight.value, c.base.bias.value, c.x};
+    if (autograd.gradcheck(adapted_loss, ?c, ?list[0], 5, CHECK_TOLERANCE) != 0) { ret 12; }
+
+    # mismatched widths and unsound settings are refused
+    if (adapt(?t, c.adapter, plain, plain) != nil || !sel t.failure.shape)    { ret 13; }
+    if (lora(?extra, "bad", LORA_INPUTS, LORA_OUTPUTS, 0, LORA_ALPHA) != nil) { ret 14; }
 }
