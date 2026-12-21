@@ -21,6 +21,8 @@ val SETS:        u32   = 256;
 val STAGING:     usize = 4194304;
 val FOREVER:     u64   = 0xffffffffffffffff;
 val WORD:        usize = 4;
+val TRACKED:     u32   = 32;
+val READS:       u32   = 2;  # buffers one command reads at most
 val HOST_MEMORY: u32   = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT;
 val LOCAL:       u32   = vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 val USAGE:       u32   = vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -41,6 +43,19 @@ rec Allocation {
     mapped: ptr;
 }
 
+# buffers accessed by commands recorded since the last barrier in a frame
+# ---
+# reads:   buffers read
+# writes:  buffers written
+# read:    entries of reads in use
+# written: entries of writes in use
+rec Hazards {
+    reads:   [TRACKED]vk.Buffer;
+    writes:  [TRACKED]vk.Buffer;
+    read:    u32;
+    written: u32;
+}
+
 # one command buffer recorded while earlier ones execute, with its own descriptors and staging range
 # ---
 # pool:        command memory reset when the frame is reused
@@ -49,6 +64,7 @@ rec Allocation {
 # fence:       signalled when the frame's submission completes
 # sets:        descriptor sets allocated while recording
 # staged:      bytes of the frame's staging range in use
+# hazards:     accesses not yet ordered by a barrier
 # recording:   commands are being recorded
 # pending:     submitted and not yet waited on
 rec Frame {
@@ -58,6 +74,7 @@ rec Frame {
     fence:       vk.Fence;
     sets:        u32;
     staged:      usize;
+    hazards:     Hazards;
     recording:   u1;
     pending:     u1;
 }
@@ -367,13 +384,42 @@ fun allocate(context: ptr, arena: *A.Allocator, buffer: *B.Buffer) u1 {
     # zero device memory in stream, ahead of any command that can name the buffer
     if (!begin(d)) { ret 0; }
     val f: *Frame = ?d.frames[d.current];
+    order(d, f, nil, nil, w.buffer);
     d.commands.vkCmdFillBuffer(f.cmd, w.buffer, 0, vk.WHOLE_SIZE, 0);
-    hazard(d, f.cmd);
     ret 1;
 }
 
-# make every earlier transfer and shader write visible to every later command and host read
-fun hazard(d: *Device, cmd: vk.CommandBuffer) {
+fun listed(list: *vk.Buffer, count: u32, b: vk.Buffer) u1 {
+    var i: u32 = 0;
+    for (i < count) {
+        if (list[i] == b) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun note(list: *vk.Buffer, count: *u32, b: vk.Buffer) {
+    if (b == nil || listed(list, @count, b)) { ret; }
+    list[@count] = b;
+    @count       = @count + 1;
+}
+
+# order the next command of a frame, reading a and b and writing y, after every earlier access it conflicts with.
+# a barrier precedes it when it reads or writes a buffer an unordered command wrote, or writes one it read
+fun order(d: *Device, f: *Frame, a: vk.Buffer, b: vk.Buffer, y: vk.Buffer) {
+    val h:        *Hazards   = ?f.hazards;
+    val written:  *vk.Buffer = ?h.writes[0];
+    val conflict: u1         = (a != nil && listed(written, h.written, a)) || (b != nil && listed(written, h.written, b)) ||
+        listed(written, h.written, y) || listed(?h.reads[0], h.read, y);
+    if (conflict || h.read + READS > TRACKED || h.written + 1 > TRACKED) { barrier(d, f); }
+
+    note(?h.reads[0], ?h.read, a);
+    note(?h.reads[0], ?h.read, b);
+    note(written, ?h.written, y);
+}
+
+# make every earlier transfer and shader access ordered before every later command and host read
+fun barrier(d: *Device, f: *Frame) {
     val stages: u32              = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT | vk.PIPELINE_STAGE_TRANSFER_BIT;
     var b:      vk.MemoryBarrier = vk.MemoryBarrier{
         sType:         vk.STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -381,7 +427,8 @@ fun hazard(d: *Device, cmd: vk.CommandBuffer) {
         dstAccessMask: vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT | vk.ACCESS_TRANSFER_READ_BIT |
             vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_HOST_READ_BIT
     };
-    d.commands.vkCmdPipelineBarrier(cmd, stages, stages | vk.PIPELINE_STAGE_HOST_BIT, 0, 1, ?b, 0, nil, 0, nil);
+    d.commands.vkCmdPipelineBarrier(f.cmd, stages, stages | vk.PIPELINE_STAGE_HOST_BIT, 0, 1, ?b, 0, nil, 0, nil);
+    f.hazards = Hazards{};
 }
 
 # start recording into the current frame, first waiting for its previous submission
@@ -401,6 +448,7 @@ fun begin(d: *Device) u1 {
     f.recording = 1;
     f.sets      = 0;
     f.staged    = 0;
+    f.hazards   = Hazards{};
     ret 1;
 }
 
@@ -415,6 +463,9 @@ fun wait(d: *Device, f: *Frame) u1 {
 fun flush(d: *Device) u1 {
     val f: *Frame = ?d.frames[d.current];
     if (!f.recording) { ret 1; }
+
+    # later frames and host reads find every access of this one ordered
+    if (f.hazards.read != 0 || f.hazards.written != 0) { barrier(d, f); }
 
     f.recording = 0;
     if (d.commands.vkEndCommandBuffer(f.cmd) != vk.SUCCESS) { ret 0; }
@@ -478,17 +529,17 @@ fun transfer(context: ptr, buffer: *B.Buffer, offset: usize, host: ptr, size: us
         val at: usize = stage(d, n);
         if (at == INVALID::usize) { ret 0; }
 
-        val cmd: vk.CommandBuffer = d.frames[d.current].cmd;
+        val f: *Frame = ?d.frames[d.current];
         if (upload) {
             memory.raw_copy(?staging[at], ?data[done], n);
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: at, dstOffset: offset + done, size: n};
-            d.commands.vkCmdCopyBuffer(cmd, d.staging.buffer, w.buffer, 1, ?region);
-            hazard(d, cmd);
+            order(d, f, d.staging.buffer, nil, w.buffer);
+            d.commands.vkCmdCopyBuffer(f.cmd, d.staging.buffer, w.buffer, 1, ?region);
         }
         or {
             var region: vk.BufferCopy = vk.BufferCopy{srcOffset: offset + done, dstOffset: at, size: n};
-            d.commands.vkCmdCopyBuffer(cmd, w.buffer, d.staging.buffer, 1, ?region);
-            hazard(d, cmd);
+            order(d, f, w.buffer, nil, d.staging.buffer);
+            d.commands.vkCmdCopyBuffer(f.cmd, w.buffer, d.staging.buffer, 1, ?region);
             if (!settle(d)) { ret 0; }
             memory.raw_copy(?data[done], ?staging[at], n);
         }
@@ -616,11 +667,11 @@ fun record(d: *Device, s: *L.Shape, a: *Allocation, b: *Allocation, y: *Allocati
     }
     d.commands.vkUpdateDescriptorSets(d.device, BINDINGS, ?writes[0], 0, nil);
 
+    order(d, f, a.buffer, b.buffer, y.buffer);
     d.commands.vkCmdBindPipeline(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
     d.commands.vkCmdBindDescriptorSets(f.cmd, vk.PIPELINE_BIND_POINT_COMPUTE, d.layout, 0, 1, ?set, 0, nil);
     d.commands.vkCmdPushConstants(f.cmd, d.layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, $size_of(L.Shape), s);
     d.commands.vkCmdDispatch(f.cmd, x, rows, z);
-    hazard(d, f.cmd);
     ret 1;
 }
 
