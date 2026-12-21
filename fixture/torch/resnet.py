@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from torchvision.models.resnet import BasicBlock, Bottleneck, ResNet
 
 HERE = pathlib.Path(__file__).resolve().parent
-CLASSES, BATCH, SIDE = 5, 2, 20
+CLASSES, BATCH, SIDE = 5, 2, 22
 
 
 # torchvision fixes the widths at 64 to 512, which is megabytes of weights. four to thirty-two keeps the structure
