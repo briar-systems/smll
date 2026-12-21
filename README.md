@@ -1,12 +1,77 @@
 # SMLL
 
-The simple machine learning library for Mach. Build a model from ordinary Mach records and functions, evaluate it eagerly, and differentiate a scalar loss with a reverse tape. Training runs end to end on any device: values, gradients and optimizer state stay where the tape is placed.
+The simple machine learning library for Mach. Build a model from ordinary Mach records and functions, evaluate it eagerly, and differentiate a scalar loss with a reverse tape. Training and inference run end to end on a CPU or on any Vulkan GPU: values, gradients and optimizer state stay where the tape is placed.
 
-Storage comes in five precisions: `double` (the default), `single`, `half`, `bfloat` and `int32`. Set `t.dtype = backend.DType.single{}` after initializing a tape to allocate new results in single precision. Call `nn.place(?model, ?device, dtype)` before registering layers to choose where and how parameters live. `ops.cast` converts between precisions and is differentiable between real ones. SMLL uses `mach-std` for allocation, randomness and files, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+## What it does today
+
+- **Runs published models.** [The GPT-2 demo](demo/gpt2) loads the released 124M weights and tokenizer files, reproduces PyTorch's logits within 0.0001 and its greedy continuations token for token, and writes text at about 90 tokens a second on an RTX 2080 SUPER or 36 on a desktop CPU. The program is a 480 KB executable that links only libc and the Vulkan loader.
+- **Trains real networks on either device.** A convolutional network reaches 98.8% on MNIST in three epochs, and a character transformer learns Tiny Shakespeare in 40 seconds on the GPU. Host and GPU losses agree to six digits.
+- **Uses any GPU.** The Vulkan backend needs Vulkan 1.1 and no optional feature, so it is tied to no vendor's toolkit. It has only been run on an NVIDIA card so far.
+- **Reads and writes PyTorch's weights.** Linear, convolution, embedding, normalization and recurrent layers store their parameters in PyTorch's layouts and gate order, and `safetensors` files move between the two by parameter name. A test loads weights PyTorch initialized and requires the outputs PyTorch computed.
+- **Covers the working set.** Linear, convolution, pooling, embedding, batch and layer normalization, dropout, LSTM, GRU, multi-head attention and transformer blocks. SGD, momentum, RMSProp, Adam and AdamW with warmup, step and cosine schedules and gradient clipping. A parallel data loader with reproducible augmentation, a byte-level BPE tokenizer, token sampling, checkpoints, and double, single, half, bfloat and int32 storage.
+- **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
+- **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
+
+It is about 15,000 lines of Mach plus 2,200 for the Vulkan backend, with over 110 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+
+## Performance
+
+Measured on one idle machine: a Ryzen 7 5800X3D (16 threads) and an RTX 2080 SUPER, against PyTorch 2.16 running the same models with the same sizes. The demos and the two bench programs print the SMLL figures.
+
+| Workload | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
+| --- | --- | --- | --- | --- |
+| 1024 by 1024 product, single precision | 6.1 ms | 3.1 ms | 0.56 ms | 0.28 ms |
+| 2048 by 2048 product, single precision | 47 ms | 23 ms | 2.8 ms | 2.0 ms |
+| MNIST perceptron, one epoch | 3.1 s | 0.74 s | 0.77 s | 0.35 s |
+| MNIST convolutional network, one epoch | 26 s | 4.9 s | 3.8 s | 0.54 s |
+| Character transformer, one training step | 187 ms | 52 ms | 26 ms | 7.9 ms |
+| GPT-2 generation, one token | 27 ms | 35 ms | 11 ms | 6.2 ms |
+
+Generating text from GPT-2 on a CPU is faster than PyTorch, GPU inference and large products are within a factor of two, and training is two to seven times slower. The MNIST figures favour PyTorch slightly, since its data sat preloaded on the device while SMLL's epoch reads, normalizes and uploads every batch through the loader. The training gap is mostly elementwise work: each activation, normalization and gradient is its own pass over memory, where PyTorch fuses or hand-writes them. Features came first, and fusing those passes is the next performance step.
+
+## Coming from PyTorch
+
+A tape plays the part of PyTorch's implicit graph. It owns every intermediate value of one forward and backward pass, and `T.reset` releases them all at once.
+
+| PyTorch | SMLL |
+| --- | --- |
+| `torch.tensor(values)` | `T.from(?t, dims, rank, values, count, tracked)` |
+| `a @ b`, `a + b`, `torch.relu(a)` | `ops.matmul(?t, a, b)`, `ops.add(?t, a, b)`, `ops.relu(?t, a)` |
+| `x.transpose`, `x.view`, `x[a:b]` | `T.transpose`, `T.reshape`, `T.slice`, all views without a copy |
+| `torch.cat`, `torch.stack`, `x[index]` | `ops.concat`, `ops.stack`, `ops.index_select` |
+| `nn.Linear(i, o)` and `layer(x)` | `nn.linear(?m, "name", i, o)` and `nn.forward(?t, layer, x)` |
+| `nn.Conv2d`, `nn.MaxPool2d`, `nn.Flatten` | `nn.conv2d` with `nn.convolve`, `vision.max_pool2d`, `vision.flatten` |
+| `nn.Embedding` | `nn.embedding` with `nn.lookup` |
+| `nn.LayerNorm`, `nn.BatchNorm1d` | `nn.layernorm` with `nn.standardize`, `nn.batch_norm` with `nn.normalize` |
+| `nn.LSTM`, `nn.GRU` | `nn.lstm`, `nn.gru` with `nn.unroll` |
+| `nn.MultiheadAttention`, `nn.TransformerEncoderLayer` | `nn.multihead` with `nn.attend`, `nn.encoder` with `nn.encode` |
+| `F.cross_entropy(logits, targets)` | `nn.nll(?t, nn.log_softmax(?t, logits), targets)` |
+| `loss.backward()` | `autograd.backward(?t, loss)` |
+| `torch.optim.AdamW(...)`, `opt.step()` | `optim.init(?opt, ?model, optim.adamw(0.01), rate)`, `optim.step(?opt)` |
+| `clip_grad_norm_(params, 1.0)` | `opt.clip = optim.Clip.norm{1.0}` |
+| Learning rate schedulers | `opt.warmup` and `opt.schedule` |
+| `model.eval()` with `torch.no_grad()` | a tape from `T.init(?t, 0)` |
+| `.to(device)` | `T.place(?t, ?device)` and `nn.place(?model, ?device, dtype)` |
+| `DataLoader`, `transforms` | `loader`, `data`, `transform` |
+| `safetensors.torch.save_file`, `load_file` | `safetensors.save`, `safetensors.load` |
+| `torch.autograd.functional.hvp` | `autograd.hessian_vector` |
+| `torch.utils.checkpoint` | `autograd.checkpoint` |
+| `GPT2Tokenizer` | `tokenizer.load`, `tokenizer.encode`, `tokenizer.decode` |
+| `torch.multinomial` after top-k and top-p | `sample.pick` |
+
+Three things work differently on purpose.
+
+1. Nothing is hidden. There is no global graph, no garbage collector and no implicit device. A failed operation returns `nil` and leaves the reason on the tape.
+2. A steady training loop allocates nothing after its first step, because a reset tape hands its buffers to the next pass.
+3. Parameters are registered by name on a model, and a layer is a record of those parameters with a function that applies it. Writing a new layer needs no base class.
+
+To load a PyTorch model, register the same layers under the names of its `state_dict` and call `safetensors.load`. Linear, convolution, embedding, normalization and GRU parameters load as saved. Three things differ: an LSTM keeps one bias where PyTorch adds `bias_ih` and `bias_hh`, recurrent names carry no `_l0` suffix, and `nn.multihead` keeps separate query, key and value projections where PyTorch packs them into `in_proj_weight`. [The fixture script](fixture/torch/make.py) shows a whole export.
+
+Storage comes in five precisions: `double` (the default), `single`, `half`, `bfloat` and `int32`. Set `t.dtype = backend.DType.single{}` after initializing a tape to allocate new results in single precision. Call `nn.place(?model, ?device, dtype)` before registering layers to choose where and how parameters live. `ops.cast` converts between precisions and is differentiable between real ones.
 
 ## Try it
 
-Run from the checkout root with Mach 8.19.2 and the dependencies pinned in each manifest.
+Run from the checkout root with Mach 8.20.0 and the dependencies pinned in each manifest.
 
 ```sh
 mach dep pull .
@@ -23,17 +88,22 @@ mach run demo/regression
 
 demo/mnist/fetch.sh
 mach dep pull demo/mnist
-mach build demo/mnist
-mach run demo/mnist
+mach build demo/mnist --profile release
+mach run demo/mnist --profile release -- vulkan cnn
+
+demo/gpt2/fetch.sh
+mach dep pull demo/gpt2
+mach build demo/gpt2 --profile release
+mach run demo/gpt2 --profile release -- vulkan "The meaning of life is"
 ```
 
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
 
 - [XOR](demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
 - [Regression](demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
-- [MNIST](demo/mnist/src/main.mach) trains a two-layer classifier with Adam through the parallel loader and checks that test accuracy passes 97% after three epochs. Run it with `mach run demo/mnist --profile release -- host` or `-- vulkan` to choose the device. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`. The demo links the Vulkan loader, so on Linux it installs std's thread backend from `mach-posix-threads`, as any program that links a C library and spawns threads must.
-- [Shakespeare](demo/shakespeare/src/main.mach) trains a three-block character-level transformer on Tiny Shakespeare with AdamW, warmup and a cosine schedule, checks that the loss falls below 2.0, then samples 500 characters from it. It takes the same `host` or `vulkan` argument, and `fetch.sh` downloads the corpus.
-- [GPT-2](demo/gpt2/src/main.mach) runs the published GPT-2 (124M) weights. `fetch.sh` downloads `model.safetensors` and the tokenizer files, the model is declared under the tensor names of that file and filled by `safetensors.load`, and text goes through the byte-level BPE [tokenizer](src/tokenizer.mach). `mach run demo/gpt2 --profile release -- vulkan` checks three prompts against [values recorded from PyTorch](demo/gpt2/reference.json): identical token ids, next-token logits within 0.01 and an identical 30-token greedy continuation. A third argument is continued as a prompt instead, as in `-- vulkan "The meaning of life is"`.
+- [MNIST](demo/mnist/src/main.mach) trains a two-layer perceptron or a LeNet-style convolutional network (two 5 by 5 convolutions with 16 and 32 filters, each rectified and max-pooled, then a linear layer) with Adam through the parallel loader. It checks that test accuracy passes 97% for the perceptron and 98% for the network after three epochs. The arguments are `mnist [host|vulkan] [mlp|cnn] [data directory]`. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`. The demo links the Vulkan loader, so on Linux it installs std's thread backend from `mach-posix-threads`, as any program that links a C library and spawns threads must.
+- [Shakespeare](demo/shakespeare/src/main.mach) trains a three-block character-level transformer on Tiny Shakespeare with AdamW, warmup, a cosine schedule and gradients clipped to a global norm of one. It checks that the loss falls below 2.0, then samples 500 characters. It takes the same `host` or `vulkan` argument, and `fetch.sh` downloads the corpus.
+- [GPT-2](demo/gpt2/src/main.mach) runs the published GPT-2 (124M) weights. `fetch.sh` downloads `model.safetensors` and the tokenizer files, the model is declared under the tensor names of that file and filled by `safetensors.load`, and text goes through the byte-level BPE [tokenizer](src/tokenizer.mach). `mach run demo/gpt2 --profile release -- vulkan` checks three prompts against [values recorded from PyTorch](demo/gpt2/reference.json): identical token ids, next-token logits within 0.01 and an identical 30-token greedy continuation. A third argument is continued as a prompt instead, drawing 120 tokens from the 40 most likely at temperature 0.8. The program caches attention keys and values, so each new token costs one position.
 - [Bench](demo/bench/src/main.mach) times products, elementwise chains, axis reductions and a two-layer MLP training step on one CPU thread and on many, in single and double precision. It is a local tool: build it with `mach build demo/bench --profile release` and run `out/linux-x86_64/release/bin/bench` from `demo/bench`, with `--threads n`, `--runs n` and `--large` for 2048 products.
 
 ## One training step
@@ -58,16 +128,16 @@ Pass raw scores to cross-entropy. Apply softmax separately when you need class p
 ## Ownership and failure
 
 1. Initialize an `nn.Model`, then register layers and parameters. Create the optimizer after the final registration. Keep the model, optimizer and tapes at stable addresses. Release them in reverse order with `fin`.
-2. Use one training tape per forward and backward pass. Its arena owns intermediate values, gradients and operation state. `T.reset` invalidates every tensor and view on that tape but keeps its device buffers, handing them back zeroed to requests of the same precision and size in the next pass, so a steady training loop stops allocating after its first step (`t.allocations` counts requests that reached the device). Buffers left unused for a whole pass are released. Keep epoch-level data on a separate tape.
+2. Use one training tape per forward and backward pass. Its arena owns intermediate values, gradients and operation state. `T.reset` invalidates every tensor and view on that tape but keeps its device buffers, handing them back to requests of the same precision and size class in the next pass, so a steady training loop stops allocating after its first step even when its shapes drift (`t.allocations` counts requests that reached the device). `T.zeros` clears a reused buffer and `T.blank` does not, for a result the caller overwrites completely. Buffers left unused for a whole pass are released. Keep epoch-level data on a separate tape.
 3. Fill fresh inputs before using them. Treat shared values as immutable during a pass. Parameter binding borrows storage and keeps gradients local until backward. Updates and loads advance parameter versions. Backward rejects stale bindings.
 4. Tensor operations return `nil` on failure. The first reason stays in `t.failure` until reset. Check a result before reading its fields. After a failed pass, reset the tape and rebuild its inputs.
 5. Backward seeds a tracked single-element result with one. Gradients are tensors on the tape's device, read with `T.gradient(x)`, and accumulate across passes until `optim.zero_grad`. To accumulate across mini-batches, clear once and step only after the last backward pass.
-6. An optimizer step proposes every update on the device and checks the proposals for non-finite values before changing anything. A rejected step changes no parameter or optimizer state.
+6. An optimizer step proposes every update on the device and checks the proposals for non-finite values before changing anything. A rejected step changes no parameter or optimizer state. With `opt.clip` set the gradient norm is measured and applied in the same pass, and a non-finite norm rejects the step.
 7. For inference initialize a tape with `T.init(?t, 0)`. No backward nodes are recorded, dropout returns its input and batch normalization uses its running statistics. Reset the tape between predictions.
 
 ## Shapes and operators
 
-A scalar has rank zero. Other dimensions are positive, and a tensor has at most 16 axes. Flat indices follow logical row-major order, including transposed and sliced inputs. Views share both values and gradient storage. Use `ops.copy` before reshaping a noncontiguous view.
+A scalar has rank zero. Other dimensions are positive, and a tensor has at most 16 axes. Flat indices follow logical row-major order, including transposed and sliced inputs. Views share both values and gradient storage. `T.reshape` works on any view whose layout allows it: axes split freely, and axes that merge must lie back to back in memory. Use `ops.copy` first when they do not.
 
 | Operation | Input | Output |
 | --- | --- | --- |
@@ -84,7 +154,10 @@ A scalar has rank zero. Other dimensions are positive, and a tensor has at most 
 | Embedding lookup | int32 ids of length `n` | `[n, width]` |
 | Batch normalization | Features along a chosen axis | Same shape |
 | Attention | Queries and keys of equal depth, one value per key | One weighted value per query |
-| Convolution | `[N, C, H, W]` and `[F, C, KH, KW]` | `[N, F, OH, OW]` using complete windows |
+| Convolution | `[N, C, H, W]`, `[F, C, KH, KW]` and a `vision.Placement` of strides and zero border | `[N, F, OH, OW]` |
+| Padding | `[N, C, H, W]` and a `vision.Padding` | A zero border on each side |
+| Pooling | `[N, C, H, W]` and a `vision.Window` | `[N, C, OH, OW]` from complete windows, as a maximum or a mean |
+| Flatten | `[N, ...]` | `[N, features]` |
 
 Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Index selections with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result. Scatters reject indices outside the target. Gathers trust their indices, since checking them would need a host round trip on every forward pass.
 
@@ -100,7 +173,9 @@ Masks are ordinary real tensors of zeros and ones that never receive gradients. 
 | `nn.nll` | Log probabilities and int32 targets, picked on the device |
 | `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
 
-`nn.lstm` and `nn.gru` register recurrent cells. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
+`nn.linear` registers `<name>.weight` as `[outputs, inputs]` and `<name>.bias`, and `nn.conv2d` registers `[outputs, inputs, height, width]` filters with a bias, both in PyTorch's names and layouts. `nn.accuracy(?t, logits, targets)` takes the int32 targets of `nn.nll` and returns one untracked scalar, counting a target tied for the top with k others as 1/k.
+
+`nn.lstm` and `nn.gru` register recurrent cells with weights shaped `[gates * hidden, inputs]` in PyTorch's gate order. `nn.unroll` runs any `nn.Cell` over a sequence shaped `[time, batch, features]` and records every step. The LSTM forget gate starts open. `nn.multihead` projects queries, keys and values, splits heads through views and accepts a causal flag. `nn.positional` computes sinusoidal codes once and keeps them out of saved weights. `nn.layernorm` is layer normalization with a learned scale and shift. `nn.encoder` is a pre-norm transformer block with a GELU perceptron.
 
 ## Gradient checkpointing
 
@@ -120,6 +195,8 @@ For custom activations, provide an `ops.Unary` value function and derivative to 
 | `rmsprop` | `optim.rmsprop()` | Root mean square scaling with optional momentum |
 
 Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows: `constant`, `steps` (multiply by `gamma` every `every` steps) or `cosine` (a half cosine to `floor` of the base rate over `period` steps, then held at the floor). `optim.rate(?opt)` reports the rate the next step applies.
+
+Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. Each gradient is scaled by `limit / max(norm, limit)` as its rule reads it, on the device with no readback. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
 
 ## Second derivatives
 
@@ -144,13 +221,19 @@ A `transform.Transform` derives its output layout from its input and writes each
 
 `loader.init(?l, ?alloc, dataset, stages, n, options)` starts `options.workers` threads that fill a ring of `options.depth` host staging batches ahead of the consumer. With no workers each batch is prepared on the consumer. Call `loader.begin(?l, epoch)` and then `loader.next(?l, ?t)` until it reports `done`. Each batch is uploaded to the tape's device as dense `[count, features...]` values in the tape precision, with targets as real values or int32 indices. The epoch order and every example's stream depend only on the seed, the epoch and the example's position, so batches are identical for any worker count. A tape failure keeps the batch for a retry after `T.reset`. A dataset failure ends the epoch. `loader.dnit` stops the workers after their current batch, joins them and frees every buffer, at any point of an epoch.
 
+## Text
+
+`tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 demo's reference.
+
+`sample.pick(how, scores, count, ?rng, scratch)` chooses the next token from host scores. A `sample.Settings{temperature, top_k, top_p}` applies its fields in that order, and each reaches greedy choice at its own limit, so the zero record is greedy and a zero `top_p` is too. Start from `sample.tempered(t)` to sample the whole distribution and narrow it from there, or `sample.greedy()`. The caller provides `count` indices of scratch and nothing allocates.
+
 ## Saving weights
 
 `safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
 
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Recreate the same architecture in the same order before loading.
 
-For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program.
+For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program. The schedule, warmup and clipping are configuration, set again after `optim.init`.
 
 ## Reference
 
@@ -158,7 +241,7 @@ For training, call `io.save_checkpoint` after an optimizer step. Recreate the mo
 
 ## Devices
 
-CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. Every output sums its contraction in fixed blocks, so products also match across thread counts. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous single and double precision rows run in vector lanes that reproduce the scalar reference bit for bit. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](doc/smll/backend.md) is shared by the [CPU implementation](src/backend/cpu.mach) and the [Vulkan package](backends/vulkan). The latter is a separate Mach project in this checkout. Only its consumers pull Vulkan bindings and compile shaders.
+CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. Every output sums its contraction in fixed blocks, so products also match across thread counts. A product with fewer than four rows or columns, such as one token through a layer, skips the packing and reads its operands in place. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous single and double precision rows run in vector lanes that reproduce the scalar reference bit for bit. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](doc/smll/backend.md) is shared by the [CPU implementation](src/backend/cpu.mach) and the [Vulkan package](backends/vulkan). The latter is a separate Mach project in this checkout. Only its consumers pull Vulkan bindings and compile shaders.
 
 1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
 2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
@@ -178,8 +261,19 @@ mach build demo/vulkan
 mach run demo/vulkan
 ```
 
-The Vulkan package requires Vulkan 1.1 and no optional device feature. It stores `single`, `half`, `bfloat` and `int32` tensors. Commands whose operands are all `int32` compute in exact 32-bit integers, and the 16-bit precisions pack two elements per word and compute in `single`. Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back. Each frame tracks the buffers it has read and written and places a barrier only where a command depends on an earlier one. Released buffers are kept for reuse up to a fixed budget.
+The Vulkan package requires Vulkan 1.1 and no optional device feature. It stores `single`, `half`, `bfloat` and `int32` tensors. Commands whose operands are all `int32` compute in exact 32-bit integers, and the 16-bit precisions pack two elements per word and compute in `single`. Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back. Each frame tracks the buffers it has read and written and places a barrier only where a command depends on an earlier one. Buffers are bound to regions of shared 64 MiB memory blocks, so allocating a tensor rarely reaches the driver, and emptied blocks are kept up to a fixed budget.
 
 Elementwise operations, gathers and scatters use one invocation per output. Products run in a register-blocked kernel that keeps each invocation's outputs in registers and streams operand slabs through shared memory. Reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer. The demo checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the host device. `mach run demo/vulkan --profile release -- bench` times products, small commands and a training step.
 
-To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](src/backend/cpu.mach) shows for every operation. Each allocation belongs to a tape, which recycles it across resets after clearing it with a `fill` command, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. Copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
+To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](src/backend/cpu.mach) shows for every operation. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. Copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
+
+## Limits
+
+- Elementwise passes are not fused, which is most of the training gap in the performance table.
+- A tape keeps every intermediate value until it is reset, so a long inference pass holds more memory than it needs.
+- Convolutions have no groups, dilation or transposed form, and pooling uses complete windows only.
+- Dropout masks are drawn on the host and uploaded.
+- A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
+- Optimizer state lives in the parameter precision, so Adam on half precision parameters rejects small-gradient steps at its default epsilon. An epsilon of `1e-4` works.
+- The Vulkan backend stores no `double`, and one device runs one command stream at a time.
+
