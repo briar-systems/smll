@@ -37,7 +37,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`dnit`](#dnit) | free every layer and parameter after releasing optimizers and tapes |
 | [`parameter`](#parameter-1) | register a zero-filled trainable tensor |
 | [`buffer`](#buffer) | register a zero-filled persistent tensor that optimizers leave alone |
-| [`freeze`](#freeze) | stop training a parameter: backward computes no gradient for it or through it alone, and an optimizer initialized afterwards keeps no state for it |
+| [`freeze`](#freeze) | discard the pending gradient and stop training a parameter |
 | [`thaw`](#thaw) | train a frozen parameter again |
 | [`freeze_all`](#freeze_all) | freeze every parameter of a model, as for a base model that adapters or a new head are trained on |
 | [`thaw_all`](#thaw_all) | thaw every parameter of a model |
@@ -546,8 +546,8 @@ register a zero-filled persistent tensor that optimizers leave alone
 pub fun freeze(p: *Parameter)
 ```
 
-stop training a parameter: backward computes no gradient for it or through it alone, and an optimizer initialized
-afterwards keeps no state for it. an optimizer that already holds it skips it once its gradient is cleared
+discard the pending gradient and stop training a parameter. an existing optimizer keeps its state but skips
+the parameter. optimizers created later omit it. changing tracking invalidates outstanding bindings
 
 | Parameter | |
 | :--- | :--- |

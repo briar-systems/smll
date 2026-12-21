@@ -187,7 +187,7 @@ physical elements shared by all views of an allocation
 | `exclusive` | `u1` | whether grad is a private buffer that in-place accumulation may overwrite |
 | `tracked` | `u1` | whether operations on this storage record gradients |
 | `root` | `*Tensor` | local dense tensor, shared by views |
-| `version` | `u64` | incremented on weight updates and loads |
+| `version` | `u64` | incremented on writes, weight updates and changes to tracking |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
 | `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
 
