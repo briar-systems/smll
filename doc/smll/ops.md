@@ -56,8 +56,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`elu`](#elu) | apply the exponential linear unit: x where it is positive and alpha (exp(x) - 1) elsewhere |
 | [`softplus`](#softplus) | apply the smooth rectifier ln(1 + exp(x)), which is x itself past SOFTPLUS_LINEAR as in PyTorch's Softplus |
 | [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
-| [`erf`](#erf) | apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x |
-| [`gelu_erf`](#gelu_erf) | apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does by default and BERT-family models are trained with |
+| [`erf`](#erf) | approximate the error function and differentiate with its analytic Gaussian derivative |
+| [`gelu_erf`](#gelu_erf) | apply x times the normal distribution function at x, the GELU used by BERT and Whisper |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
 | [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
@@ -689,11 +689,7 @@ apply the Gaussian error linear unit in its tanh approximation
 pub fun erf(t: *Tape, x: *Tensor) *Tensor
 ```
 
-apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x
-
-composed of the operations above from a rational approximation, so it runs on every device and differentiates
-any number of times. its error is below 1.5e-7 everywhere, the resolution of single precision, whatever the
-storage is
+approximate the error function and differentiate with its analytic Gaussian derivative
 
 | Parameter | |
 | :--- | :--- |
@@ -707,14 +703,13 @@ storage is
 pub fun gelu_erf(t: *Tape, x: *Tensor) *Tensor
 ```
 
-apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does
-by default and BERT-family models are trained with. gelu is its tanh approximation, which GPT-2 uses
+apply x times the normal distribution function at x, the GELU used by BERT and Whisper
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input tensor on this tape |
-| **returns** | dense tensor or nil on failure, within 1e-7 times the magnitude of x of the exact value |
+| **returns** | dense tensor or nil on failure |
 
 ### sum_to
 

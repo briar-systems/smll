@@ -17,7 +17,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 196 core tests and six Vulkan backend tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 197 core tests and six Vulkan backend tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -450,7 +450,7 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 
 ## Limits
 
-- Elementwise passes are not fused, which is most of the training gap in the performance table.
+- SiLU, both GELU variants and erf each take one forward dispatch. Backward still uses multiple operations, and there is no general elementwise fusion.
 - Convolution builds a matrix of every patch before multiplying it, which is memory traffic the size of the input times the filter area. It is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
@@ -459,7 +459,7 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 - Dropout masks are drawn on the host and uploaded.
 - Whisper's decoder runs over every token so far for each new one, without keeping the keys and values of the earlier ones, and decodes greedily without timestamps.
 - Sound is read from WAV files only.
-- `ops.erf`, and the exact GELU on it, is two dozen elementwise passes around a rational approximation accurate to 1.5e-7, whatever the storage precision. It should be one backend operation.
+- `ops.erf` and `ops.gelu_erf` use an erf approximation with absolute error up to 1.5e-7 before rounding, even for double precision. Their gradients use the analytic derivatives.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Mixed precision uses explicit tape and model placement. There is no automatic per-operation precision selection or dynamic loss scaling.
 - The Vulkan backend stores no `double`, and one device runs one command stream at a time.

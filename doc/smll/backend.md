@@ -18,6 +18,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`size`](#size) | bytes per element of a representation |
 | [`real`](#real) | whether a representation holds real numbers |
 | [`accumulation`](#accumulation) | precision for persistent gradients, master weights and optimizer arithmetic |
@@ -88,6 +89,10 @@ pub tag Operation: u8 {
     unary;
     binary;
     weight;
+    silu;
+    gelu;
+    erf;
+    gelu_erf;
 }
 ```
 
@@ -116,6 +121,10 @@ operations understood by the device dispatcher. a and b address elements at each
 | `unary` |  | caller-provided scalar map of a, host backends only |
 | `binary` |  | caller-provided scalar zip of a and b, host backends only |
 | `weight` |  | zero when b is zero, otherwise a * b. suppresses non-finite masked values |
+| `silu` |  | sigmoid linear unit |
+| `gelu` |  | Gaussian error linear unit with the tanh approximation |
+| `erf` |  | Gaussian error function |
+| `gelu_erf` |  | Gaussian error linear unit with the error function |
 
 ### Buffer
 
@@ -254,6 +263,19 @@ application-supplied factory, independent of the device lifetime
 | `open` | `fun(ptr, usize, *Device) u1` | initialize one device by zero-based index and clean up partial failure |
 
 ## Functions
+
+### floating_only
+
+```mach
+pub fun floating_only(op: Operation) u1
+```
+
+whether a kernel requires floating-point storage for its output
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | true for the fused floating-point activations |
 
 ### size
 

@@ -4,6 +4,7 @@
 # differentiates again when a backward pass records its own graph
 
 use B: smll.backend;
+use A: smll.backend.activation;
 use K: smll.kernel;
 use T: smll.tensor;
 use smll.tensor.Node;
@@ -11,18 +12,10 @@ use smll.tensor.Tape;
 use smll.tensor.Tensor;
 use std.types.size.usize;
 
-# sqrt(2 / pi) and the cubic coefficient of the tanh approximation to GELU
-val GELU_SCALE: f64 = 0.7978845608028654;
-val GELU_CUBIC: f64 = 0.044715;
-
-# Abramowitz and Stegun's formula 7.1.26 for the error function: the reach of its rational variable and the
-# coefficients of its polynomial, lowest power first
-# the input past which the smooth rectifier is its input, where the difference is below double precision
+# the input past which the smooth rectifier is its input
 val SOFTPLUS_LINEAR: f64 = 20.0;
-
-val ERF_REACH: f64    = 0.3275911;
-val ERF_TERMS: [5]f64 = [5]f64{0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429};
-val ROOT_HALF: f64    = 0.7071067811865476;
+val ERF_SLOPE:       f64 = 1.1283791670955126;
+val NORMAL_PEAK:     f64 = 0.3989422804014327;
 
 # elementwise rule for host callbacks with its derivatives
 # ---
@@ -661,13 +654,20 @@ pub fun min_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor {
     ret scale(t, max_axis(t, scale(t, x, -1.0), axis), -1.0);
 }
 
+fun silu_pull(n: *Node) {
+    val t:     *Tape   = n.output.tape;
+    val gate:  *Tensor = sigmoid(t, n.left);
+    val slope: *Tensor = add(t, gate, mul(t, n.output, sub(t, constant(t, 1.0), gate)));
+    accumulate(n.left, mul(t, T.gradient(n.output), slope));
+}
+
 # apply the sigmoid linear unit, x times the logistic function of x
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input tensor on this tape
 # ret: dense tensor or nil on failure
 pub fun silu(t: *Tape, x: *Tensor) *Tensor {
-    ret mul(t, x, sigmoid(t, x));
+    ret unary(t, x, B.Operation.silu{}, silu_pull);
 }
 
 # apply the leaky rectifier: x where it is positive and slope times x elsewhere, zero included
@@ -704,50 +704,58 @@ pub fun softplus(t: *Tape, x: *Tensor) *Tensor {
     ret where(t, greater(t, x, edge), x, curved);
 }
 
+# recompute the gate only when a backward pass needs its derivative
+fun gelu_pull(n: *Node) {
+    val t:      *Tape   = n.output.tape;
+    val x:      *Tensor = n.left;
+    val square: *Tensor = mul(t, x, x);
+    val cubic:  *Tensor = scale(t, square, A.GELU_CUBIC);
+    val one:    *Tensor = constant(t, 1.0);
+    val gate:   *Tensor = sigmoid(t, scale(t, mul(t, x, add(t, one, cubic)), 2.0 * A.GELU_SCALE));
+    val inner:  *Tensor = scale(t, add(t, one, scale(t, cubic, 3.0)), 2.0 * A.GELU_SCALE);
+    val slope:  *Tensor = add(t, gate, mul(t, mul(t, n.output, sub(t, one, gate)), inner));
+    accumulate(x, mul(t, T.gradient(n.output), slope));
+}
+
 # apply the Gaussian error linear unit in its tanh approximation
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input tensor on this tape
 # ret: dense tensor or nil on failure
 pub fun gelu(t: *Tape, x: *Tensor) *Tensor {
-    val cube:  *Tensor = mul(t, mul(t, x, x), x);
-    val inner: *Tensor = scale(t, add(t, x, scale(t, cube, GELU_CUBIC)), GELU_SCALE);
-    ret mul(t, scale(t, x, 0.5), add(t, constant(t, 1.0), tanh(t, inner)));
+    ret unary(t, x, B.Operation.gelu{}, gelu_pull);
 }
 
-# apply the error function, erf(x) = 2 / sqrt(pi) times the integral of exp(-u^2) from zero to x
-#
-# composed of the operations above from a rational approximation, so it runs on every device and differentiates
-# any number of times. its error is below 1.5e-7 everywhere, the resolution of single precision, whatever the
-# storage is
+fun erf_pull(n: *Node) {
+    val t:     *Tape   = n.output.tape;
+    val decay: *Tensor = exp(t, scale(t, mul(t, n.left, n.left), -1.0));
+    accumulate(n.left, mul(t, T.gradient(n.output), scale(t, decay, ERF_SLOPE)));
+}
+
+# approximate the error function and differentiate with its analytic Gaussian derivative
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input tensor on this tape
 # ret: dense tensor or nil on failure
 pub fun erf(t: *Tape, x: *Tensor) *Tensor {
-    # the formula holds for a magnitude, and the function is odd. a side that is never zero keeps the slope at zero
-    val side: *Tensor = sub(t, scale(t, positive(t, detach(t, x)), 2.0), constant(t, 1.0));
-    val u:    *Tensor = div(t, constant(t, 1.0), add(t, constant(t, 1.0), scale(t, mul(t, x, side), ERF_REACH)));
-
-    var sum: *Tensor = scale(t, u, ERF_TERMS[4]);
-    var i:   usize   = 4;
-    for (i > 0) {
-        i   = i - 1;
-        sum = mul(t, u, add(t, sum, constant(t, ERF_TERMS[i])));
-    }
-
-    val tail: *Tensor = mul(t, sum, exp(t, scale(t, mul(t, x, x), -1.0)));
-    ret mul(t, side, sub(t, constant(t, 1.0), tail));
+    ret unary(t, x, B.Operation.erf{}, erf_pull);
 }
 
-# apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does
-# by default and BERT-family models are trained with. gelu is its tanh approximation, which GPT-2 uses
+fun gelu_erf_pull(n: *Node) {
+    val t:       *Tape   = n.output.tape;
+    val x:       *Tensor = n.left;
+    val cdf:     *Tensor = scale(t, add(t, constant(t, 1.0), erf(t, scale(t, x, A.ROOT_HALF))), 0.5);
+    val density: *Tensor = scale(t, exp(t, scale(t, mul(t, x, x), -0.5)), NORMAL_PEAK);
+    accumulate(x, mul(t, T.gradient(n.output), add(t, cdf, mul(t, x, density))));
+}
+
+# apply x times the normal distribution function at x, the GELU used by BERT and Whisper
 # ---
 # t:   tape owning the result and any saved gradients
 # x:   input tensor on this tape
-# ret: dense tensor or nil on failure, within 1e-7 times the magnitude of x of the exact value
+# ret: dense tensor or nil on failure
 pub fun gelu_erf(t: *Tape, x: *Tensor) *Tensor {
-    ret mul(t, scale(t, x, 0.5), add(t, constant(t, 1.0), erf(t, scale(t, x, ROOT_HALF))));
+    ret unary(t, x, B.Operation.gelu_erf{}, gelu_erf_pull);
 }
 
 # reduce a broadcast contribution to the shape of x by summing expanded axes

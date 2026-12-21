@@ -8,6 +8,7 @@ The directory's root module is [`smll.backend`](../backend.md).
 
 | Module | |
 | :--- | :--- |
+| [`activation`](activation.md) | scalar factors shared by the host and shader implementations of transformer activations |
 | [`cpu`](cpu.md) | reference host device |
 
 | Directory | |

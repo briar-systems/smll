@@ -46,6 +46,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `GATHER` | `u32` | `16` | indexed rows |
 | `SCATTER` | `u32` | `17` | segmented row sums |
 | `WEIGHT` | `u32` | `18` | product with a zero mask suppressing the first input |
+| `SILU` | `u32` | `19` | sigmoid linear unit |
+| `GELU` | `u32` | `20` | tanh GELU |
+| `ERF` | `u32` | `21` | error function |
+| `GELU_ERF` | `u32` | `22` | Gaussian GELU |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
