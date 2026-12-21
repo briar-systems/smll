@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
 | [`Tensor`](#tensor) | `rec` | strided view of elements |
 | [`Node`](#node) | `rec` | backward rule and saved inputs for one operation |
+| [`Mark`](#mark) | `rec` | a point in a pass, taken by mark, that rewind returns the tape's storage to |
 
 | Functions | |
 | :--- | :--- |
@@ -23,6 +24,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`place`](#place) | select placement before creating tensors |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
+| [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
+| [`rewind`](#rewind) | hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept |
 | [`fail`](#fail) | retain the first error when an operation fails |
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
 | [`valid`](#valid) | check ownership and earlier errors before using an input |
@@ -222,6 +225,22 @@ backward rule and saved inputs for one operation
 | `context` | `ptr` | operation state valid through backward |
 | `pull` | `fun(*Node)` | rule adding input gradients with tensor operations, so it runs on any device and differentiates again |
 
+### Mark
+
+```mach
+pub rec Mark {
+    buffers: *smll.backend.Buffer;
+    pass:    u64;
+}
+```
+
+a point in a pass, taken by mark, that rewind returns the tape's storage to
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `buffers` | `*smll.backend.Buffer` | newest allocation of the tape when the mark was taken |
+| `pass` | `u64` | pass the mark belongs to |
+
 ## Functions
 
 ### init_with
@@ -290,6 +309,39 @@ discard tensors, bindings and errors for the next pass, keeping device buffers f
 | Parameter | |
 | :--- | :--- |
 | `t` | initialized tape whose values are no longer needed |
+
+### mark
+
+```mach
+pub fun mark(t: *Tape) Mark
+```
+
+remember the storage a tape holds, so rewind can hand back what later tensors take
+
+| Parameter | |
+| :--- | :--- |
+| `t` | initialized tape |
+| **returns** | mark valid until the tape is reset or rewound to an earlier mark |
+
+### rewind
+
+```mach
+pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1
+```
+
+hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept
+
+a pass that records no graph needs each intermediate only until the next one exists, so rewinding to one mark
+after every layer, keeping that layer's result, bounds its memory by the largest layer. tensors made since the
+mark, other than the kept ones and views of their storage, are invalid afterwards as they are after reset
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape that records no graph |
+| `m` | mark taken on this tape during the current pass |
+| `keep` | pointer to count tensors whose storage survives, nil entries skipped, nil when count is zero |
+| `count` | number of kept tensors |
+| **returns** | one on success, zero with nothing released and the tape failed when it trains or the mark no longer stands |
 
 ### fail
 

@@ -123,6 +123,7 @@ pub rec Buffer {
     handle: ptr;
     mapped: ptr;
     next:   *Buffer;
+    pass:   u64;
 }
 ```
 
@@ -136,6 +137,7 @@ storage shared by every view and parameter binding
 | `handle` | `ptr` | opaque backend allocation |
 | `mapped` | `ptr` | optional coherent host mapping, nil when only transfer reaches the values |
 | `next` | `*Buffer` | previous allocation on this tape |
+| `pass` | `u64` | pass of the owning tape that last handed the allocation out |
 
 ### View
 

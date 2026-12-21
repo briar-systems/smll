@@ -219,7 +219,7 @@ pub fun place(t: *Tape, d: *B.Device) u1 {
     if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
 
     # spares belong to the previous device, which may close once the tape detaches
-    if (d != t.device && !drain(t)) { ret 0; }
+    if (d != t.device && !drain(t, 1)) { ret 0; }
 
     if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     t.device = d;
@@ -256,34 +256,43 @@ fun same(a: B.DType, b: B.DType) u1 {
     ret sel b.int32;
 }
 
-# release every spare once the device has finished with it
-fun drain(t: *Tape) u1 {
+# release the spares no tensor took during the current pass, or every spare, once the device has finished with them
+fun drain(t: *Tape, every: u1) u1 {
     val ok: u1    = B.sync(t.device);
     var i:  usize = 0;
     for (i < SPARE_BUCKETS) {
-        var b: *B.Buffer = t.spares[i];
-        for (b != nil) {
-            val next: *B.Buffer = b.next;
-            discard(t, b);
-            b = next;
+        var link: **B.Buffer = ?t.spares[i];
+        for (@link != nil) {
+            val b: *B.Buffer = @link;
+            if (every || b.pass != t.pass) {
+                @link = b.next;
+                discard(t, b);
+            }
+            or { link = ?b.next; }
         }
-        t.spares[i] = nil;
-        i           = i + 1;
+        i = i + 1;
     }
     ret ok;
 }
 
-# keep the pass's buffers as spares when the device can clear them for reuse
+# keep a buffer as a spare when the device can clear it for reuse, and release it otherwise
+fun shelve(t: *Tape, b: *B.Buffer) {
+    if (!b.device.supports(b.device.context, B.Operation.fill{}, b.dtype)) {
+        discard(t, b);
+        ret;
+    }
+
+    val i: usize = bucket(b.dtype, b.bytes);
+    b.next      = t.spares[i];
+    t.spares[i] = b;
+}
+
+# shelve the pass's buffers
 fun recycle(t: *Tape) {
     var b: *B.Buffer = t.buffers;
     for (b != nil) {
         val next: *B.Buffer = b.next;
-        if (b.device.supports(b.device.context, B.Operation.fill{}, b.dtype)) {
-            val i: usize = bucket(b.dtype, b.bytes);
-            b.next      = t.spares[i];
-            t.spares[i] = b;
-        }
-        or { discard(t, b); }
+        shelve(t, b);
         b = next;
     }
     t.buffers = nil;
@@ -317,6 +326,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
     var b: *B.Buffer = take(t, dtype, bytes);
     if (b != nil) {
         b.next    = t.buffers;
+        b.pass    = t.pass;
         t.buffers = b;
         if (zeroed && !clear(b)) {
             fail(t, Error.backend{});
@@ -332,7 +342,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
     }
     # a tape that resets asks for whole classes, so a pass whose shapes drift still finds its buffers
     b  = r.ok;
-    @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes};
+    @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes, pass: t.pass};
     if (t.reusing) { b.bytes = capacity(dtype, bytes); }
     if (!t.device.allocate(t.device.context, ?t.keep, b)) {
         A.deallocate[B.Buffer](?t.keep, b, 1);
@@ -351,7 +361,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
 # t: initialized tape
 pub fun dnit(t: *Tape) {
     recycle(t);
-    drain(t);
+    drain(t, 1);
     if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     heap.dnit(?t.heap);
     arena.dnit(?t.pool);
@@ -362,7 +372,7 @@ pub fun dnit(t: *Tape) {
 # ---
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
-    val ok: u1 = drain(t);
+    val ok: u1 = drain(t, 0);
     recycle(t);
     arena.reset(?t.pool);
     t.reusing  = 1;
@@ -373,6 +383,75 @@ pub fun reset(t: *Tape) {
     t.graph    = 0;
     t.pass     = t.pass + 1;
     if (!ok) { fail(t, Error.backend{}); }
+}
+
+# a point in a pass, taken by mark, that rewind returns the tape's storage to
+# ---
+# buffers: newest allocation of the tape when the mark was taken
+# pass:    pass the mark belongs to
+pub rec Mark {
+    buffers: *B.Buffer;
+    pass:    u64;
+}
+
+# remember the storage a tape holds, so rewind can hand back what later tensors take
+# ---
+# t:   initialized tape
+# ret: mark valid until the tape is reset or rewound to an earlier mark
+pub fun mark(t: *Tape) Mark {
+    ret Mark{buffers: t.buffers, pass: t.pass};
+}
+
+# whether a buffer stores one of count tensors
+fun held(b: *B.Buffer, keep: **Tensor, count: usize) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        if (keep[i] != nil && keep[i].store.buffer == b) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# whether a mark still names a point of the tape's current pass
+fun standing(t: *Tape, m: Mark) u1 {
+    if (m.pass != t.pass) { ret 0; }
+
+    var b: *B.Buffer = t.buffers;
+    for (b != nil && b != m.buffers) { b = b.next; }
+    ret b == m.buffers;
+}
+
+# hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept
+#
+# a pass that records no graph needs each intermediate only until the next one exists, so rewinding to one mark
+# after every layer, keeping that layer's result, bounds its memory by the largest layer. tensors made since the
+# mark, other than the kept ones and views of their storage, are invalid afterwards as they are after reset
+# ---
+# t:     tape that records no graph
+# m:     mark taken on this tape during the current pass
+# keep:  pointer to count tensors whose storage survives, nil entries skipped, nil when count is zero
+# count: number of kept tensors
+# ret:   one on success, zero with nothing released and the tape failed when it trains or the mark no longer stands
+pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1 {
+    if (t.training || !standing(t, m)) {
+        fail(t, Error.configuration{});
+        ret 0;
+    }
+
+    var kept: *B.Buffer = m.buffers;
+    var b:    *B.Buffer = t.buffers;
+    for (b != m.buffers) {
+        val next: *B.Buffer = b.next;
+        if (held(b, keep, count)) {
+            b.next = kept;
+            kept   = b;
+        }
+        or { shelve(t, b); }
+        b = next;
+    }
+    t.buffers = kept;
+    t.reusing = 1;
+    ret 1;
 }
 
 # retain the first error when an operation fails
@@ -1291,6 +1370,70 @@ test blank_skips_the_clear {
     reset(?t);
     val w: *Tensor = zeros(?t, ?n, 1, 0);
     if (w == nil || t.allocations != 1 || get(w, 3) != 0.0) { ret 5; }
+}
+
+#[testing]
+val REWIND_ROUNDS:  usize = 12;
+#[testing]
+val REWIND_SETTLED: usize = 3;
+#[testing]
+val REWIND_BOUND:   usize = 5;
+
+test rewind_returns_storage {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    # each round makes two intermediates and keeps one result, so storage stops growing after the first rounds
+    var n:    usize   = 64;
+    var x:    *Tensor = zeros(?t, ?n, 1, 0);
+    var most: usize   = 0;
+    var i:    usize   = 0;
+    if (x == nil) { ret 2; }
+    write(x, 0, 1.0);
+
+    val m: Mark = mark(?t);
+    for (i < REWIND_ROUNDS) {
+        val first:  *Tensor = zeros(?t, ?n, 1, 0);
+        val second: *Tensor = zeros(?t, ?n, 1, 0);
+        if (first == nil || second == nil) { ret 3; }
+        write(second, 0, get(x, 0) + 1.0);
+
+        x = second;
+        if (!rewind(?t, m, ?x, 1)) { ret 4; }
+        if (i == REWIND_SETTLED)   { most = t.allocations; }
+        i = i + 1;
+    }
+    if (get(x, 0) != 1.0 + REWIND_ROUNDS::f64)        { ret 5; }
+    if (t.allocations != most || most > REWIND_BOUND) { ret 6; }
+
+    # a reused buffer comes back zeroed, and the kept one was never handed out again
+    val again: *Tensor = zeros(?t, ?n, 1, 0);
+    if (again == nil || get(again, 0) != 0.0 || get(x, 0) != 1.0 + REWIND_ROUNDS::f64) { ret 7; }
+
+    # spares a pass used survive its reset, so the next pass finds every buffer of the last one
+    reset(?t);
+    i = 0;
+    for (i < most) {
+        if (zeros(?t, ?n, 1, 0) == nil || t.allocations != most) { ret 8; }
+        i = i + 1;
+    }
+
+    # a mark from an earlier pass, or one an outer rewind passed, no longer stands
+    val outer: Mark    = mark(?t);
+    val y:     *Tensor = zeros(?t, ?n, 1, 0);
+    val inner: Mark    = mark(?t);
+    if (y == nil || !rewind(?t, outer, nil, 0)) { ret 9; }
+    if (rewind(?t, inner, nil, 0))              { ret 10; }
+    reset(?t);
+    if (rewind(?t, outer, nil, 0)) { ret 11; }
+    reset(?t);
+
+    # a training tape keeps what its graph needs
+    var g: Tape;
+    if (!init(?g, 1)) { ret 12; }
+    fin { dnit(?g); }
+    if (rewind(?g, mark(?g), nil, 0)) { ret 13; }
 }
 
 test reuse_follows_drifting_shapes {
