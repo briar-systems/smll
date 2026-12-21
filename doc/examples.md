@@ -17,6 +17,10 @@ mach dep pull demo/xor
 mach build demo/xor
 mach run demo/xor
 
+mach dep pull demo/llm
+mach build demo/llm -p release
+mach run demo/llm -p release
+
 mach dep pull demo/regression
 mach build demo/regression
 mach run demo/regression
@@ -67,6 +71,7 @@ mach run demo/finetune --profile release -- vulkan --adapt
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
 
 - [XOR](../demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
+- [Tiny Llama](../demo/llm) learns a byte-pair vocabulary, trains a two-layer model on a short verse, compares predictions after both weight reloads, then generates with a KV cache.
 - [Regression](../demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
 - [Diffusion](../demo/diffusion/src/main.mach) trains a diffusion model on the MNIST images and draws digits with it. A U-Net of 294,000 parameters, built from strided convolutions, group normalization, upsampling and concatenation, learns to see the image in a noised one, and `--draw 3 1 4` draws those digits from noise with the saved model. [Details and a picture](../demo/diffusion/README.md).
 - [MNIST](../demo/mnist/src/main.mach) trains a two-layer perceptron, a LeNet-style convolutional network (two 5 by 5 convolutions with 16 and 32 filters, each rectified and max-pooled, then a linear layer) or a small residual network from `smll.models.resnet` (four stages of one block each, 16 to 128 filters, batch normalization throughout) with Adam through the parallel loader. It checks that test accuracy passes 97% for the perceptron and 98% for the other two after three epochs. The arguments are `mnist [host|vulkan] [mlp|cnn|resnet] [data directory]`. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/out/data`. The demo links the Vulkan loader, so on Linux it installs std's thread backend from `mach-posix-threads`, as any program that links a C library and spawns threads must.

@@ -11,6 +11,7 @@ With Mach 8.20.0 installed, run the XOR classifier from the repository root. It 
 ```sh
 mach dep pull .
 mach dep pull demo/xor
+mach build demo/xor
 mach run demo/xor
 ```
 
@@ -21,6 +22,7 @@ Read the [XOR source](demo/xor/src/main.mach) or follow [one training step](doc/
 | Goal | Start here |
 | --- | --- |
 | Train and save a model | [Regression](demo/regression) · [MNIST](demo/mnist) |
+| Train a tokenizer and language model from scratch | [Tiny Llama](demo/llm) |
 | Generate and fine-tune text | [Shakespeare](demo/shakespeare) · [SmolLM2](demo/chat) · [LoRA](demo/finetune) |
 | Work with images | [ResNet](demo/resnet) · [Diffusion](demo/diffusion) |
 | Search text or transcribe speech | [Sentence embeddings](demo/embed) · [Whisper](demo/whisper) |
