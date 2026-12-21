@@ -20,12 +20,18 @@ mach run demo/xor
 mach dep pull demo/regression
 mach build demo/regression
 mach run demo/regression
+
+demo/mnist/fetch.sh
+mach dep pull demo/mnist
+mach build demo/mnist
+mach run demo/mnist
 ```
 
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
 
 - [XOR](demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
 - [Regression](demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
+- [MNIST](demo/mnist/src/main.mach) loads both splits through the parallel loader. It reports the label histogram and the mean scaled pixel of each split and times one shuffled epoch of 128-example batches with four workers. `fetch.sh` downloads the IDX archives, verifies their SHA-256 sums and decompresses them into `demo/mnist/data`.
 
 ## One training step
 
@@ -95,6 +101,23 @@ Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows
 Use `autograd.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
 
 The first reverse pass records its own backward rules as a graph, and the second differentiates the gradient along the direction. Custom unary rules supply `second` and binary rules supply `aa`, `ab` and `bb`. A missing rule on the differentiated path produces a configuration error.
+
+## Data
+
+A `data.Dataset` is a context and a `fill` callback that writes example `i` as f64 host values into caller buffers, together with the example count, the feature and target shapes and the scratch bytes each call needs. `fill` must be safe to call from several threads at once. Owners keep their record at a stable address and expose the view in its `dataset` field.
+
+| Source | Build | Release |
+| --- | --- | --- |
+| Host arrays, borrowed | `data.arrays(?a, features, targets, count, layout)` | nothing |
+| Index selection over a parent, repeats allowed | `data.subset(?s, ?alloc, parent, indices, n)` | `data.subset_dnit(?s)` |
+| Parts of one layout, end to end | `data.concat(?c, ?alloc, parts, n)` | `data.concat_dnit(?c)` |
+| IDX features and targets files | `idx.open(?x, images, labels)` | `idx.dnit(?x)` |
+
+IDX files are validated completely before use: the magic prefix, the element type, the rank, every dimension, a file length exactly matching the header and equal example counts. Examples are then read on demand with positioned reads.
+
+A `transform.Transform` derives its output layout from its input and writes each example to a separate buffer. `transform.normalize`, `crop`, `flip` and `one_hot` cover per-channel scaling, padded random crops, horizontal mirroring and one-hot targets. A stage draws randomness only from the stream it receives, and `transform.stream(seed, epoch, position)` derives that stream, so augmentation is reproducible.
+
+`loader.init(?l, ?alloc, dataset, stages, n, options)` starts `options.workers` threads that fill a ring of `options.depth` host staging batches ahead of the consumer. With no workers each batch is prepared on the consumer. Call `loader.begin(?l, epoch)` and then `loader.next(?l, ?t)` until it reports `done`. Each batch is uploaded to the tape's device as dense `[count, features...]` values in the tape precision, with targets as real values or int32 indices. The epoch order and every example's stream depend only on the seed, the epoch and the example's position, so batches are identical for any worker count. A tape failure keeps the batch for a retry after `T.reset`. A dataset failure ends the epoch. `loader.dnit` stops the workers after their current batch, joins them and frees every buffer, at any point of an epoch.
 
 ## Saving weights
 
