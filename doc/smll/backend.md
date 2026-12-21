@@ -18,6 +18,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`size`](#size) | bytes per element of a representation |
 | [`real`](#real) | whether a representation holds real numbers |
@@ -93,6 +94,10 @@ pub tag Operation: u8 {
     gelu;
     erf;
     gelu_erf;
+    silu_grad;
+    gelu_grad;
+    erf_grad;
+    gelu_erf_grad;
 }
 ```
 
@@ -125,6 +130,10 @@ operations understood by the device dispatcher. a and b address elements at each
 | `gelu` |  | Gaussian error linear unit with the tanh approximation |
 | `erf` |  | Gaussian error function |
 | `gelu_erf` |  | Gaussian error linear unit with the error function |
+| `silu_grad` |  | incoming gradient times the slope of silu at the first operand |
+| `gelu_grad` |  | incoming gradient times the slope of gelu at the first operand |
+| `erf_grad` |  | incoming gradient times the slope of erf at the first operand |
+| `gelu_erf_grad` |  | incoming gradient times the slope of gelu_erf at the first operand |
 
 ### Buffer
 
@@ -263,6 +272,19 @@ application-supplied factory, independent of the device lifetime
 | `open` | `fun(ptr, usize, *Device) u1` | initialize one device by zero-based index and clean up partial failure |
 
 ## Functions
+
+### activation_gradient
+
+```mach
+pub fun activation_gradient(op: Operation) u1
+```
+
+identify activation kernels that read an incoming gradient as their second operand
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | one for a fused activation backward pass |
 
 ### floating_only
 

@@ -42,7 +42,7 @@ whether an elementwise operation reads its second operand
 | Parameter | |
 | :--- | :--- |
 | `op` | elementwise operation |
-| **returns** | one for arithmetic and caller-provided zips |
+| **returns** | one for arithmetic, activation gradients and caller-provided zips |
 
 ### value
 

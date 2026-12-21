@@ -13,6 +13,9 @@ Source: [`src/backend/activation.mach`](../../../src/backend/activation.mach)
 | Functions | |
 | :--- | :--- |
 | [`gate`](#gate) | argument to the logistic form of the tanh GELU gate |
+| [`silu_slope`](#silu_slope) | derivative of x times its logistic gate |
+| [`gelu_slope`](#gelu_slope) | derivative of the tanh GELU approximation |
+| [`normal_slope`](#normal_slope) | derivative of GELU using the same exponential in the distribution and its density |
 | [`gaussian`](#gaussian) | odd error function for the Gaussian activation, with the exponential supplied by the device |
 
 ---
@@ -24,6 +27,8 @@ Source: [`src/backend/activation.mach`](../../../src/backend/activation.mach)
 | `GELU_SCALE` | `Real` | `0.7978845608028654` | sqrt(2 / pi) in the tanh approximation to GELU |
 | `GELU_CUBIC` | `Real` | `0.044715` | cubic coefficient in the tanh approximation to GELU |
 | `ROOT_HALF` | `Real` | `0.7071067811865476` | normal distribution argument scale |
+| `ERF_SLOPE` | `Real` | `1.1283791670955126` | derivative of erf at zero |
+| `NORMAL_PEAK` | `Real` | `0.3989422804014327` | standard normal density at zero |
 
 ## Types
 
@@ -59,6 +64,48 @@ argument to the logistic form of the tanh GELU gate
 | :--- | :--- |
 | `x` | activation input |
 | **returns** | twice the argument of tanh |
+
+### silu_slope
+
+```mach
+pub fun silu_slope(x: Real, g: Real) Real
+```
+
+derivative of x times its logistic gate
+
+| Parameter | |
+| :--- | :--- |
+| `x` | activation input |
+| `g` | sigmoid of x |
+| **returns** | SiLU slope |
+
+### gelu_slope
+
+```mach
+pub fun gelu_slope(x: Real, g: Real) Real
+```
+
+derivative of the tanh GELU approximation
+
+| Parameter | |
+| :--- | :--- |
+| `x` | activation input |
+| `g` | sigmoid of gate(x) |
+| **returns** | GELU slope |
+
+### normal_slope
+
+```mach
+pub fun normal_slope(x: Real, decay: Real) Real
+```
+
+derivative of GELU using the same exponential in the distribution and its density
+
+| Parameter | |
+| :--- | :--- |
+| `x` | activation input |
+| `decay` | exp(-x*x/2) |
+| **returns** | Gaussian GELU slope |
 
 ### gaussian
 

@@ -50,6 +50,10 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 | `GELU` | `u32` | `20` | tanh GELU |
 | `ERF` | `u32` | `21` | error function |
 | `GELU_ERF` | `u32` | `22` | Gaussian GELU |
+| `SILU_GRAD` | `u32` | `23` | silu backward |
+| `GELU_GRAD` | `u32` | `24` | gelu backward |
+| `ERF_GRAD` | `u32` | `25` | erf backward |
+| `GELU_ERF_GRAD` | `u32` | `26` | gelu_erf backward |
 | `ELEMENT` | `u32` | `0` | one invocation per output element |
 | `TILED` | `u32` | `1` | one product workgroup per output block, through the product entry point |
 | `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
