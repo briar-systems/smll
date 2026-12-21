@@ -2,7 +2,7 @@
 
 # smll.io
 
-versioned little-endian model weights. load into a model with identical registration order and shapes
+versioned little-endian model weights and training checkpoints. load into a model with identical registration order and shapes
 
 Source: [`src/io.mach`](../../src/io.mach)
 
@@ -14,12 +14,12 @@ Uses types from [`smll.optim`](optim.md), [`smll.tensor`](tensor.md).
 
 | Functions | |
 | :--- | :--- |
-| [`encode`](#encode) | serialize weights in registration order |
+| [`encode`](#encode) | serialize weights and buffers in registration order |
 | [`decode`](#decode) | validate the full layout before restoring weights and clearing gradients |
 | [`save`](#save) | atomically replace a weight file with the current model |
 | [`load`](#load) | restore weights from disk before creating a fresh optimizer |
 | [`checkpoint`](#checkpoint) | capture a training boundary after stepping and before accumulating new gradients |
-| [`restore`](#restore) | restore parameters, learning rate, moments and model random state together |
+| [`restore`](#restore) | restore parameters, learning rate, step counts, optimizer state and model random state together |
 | [`save_checkpoint`](#save_checkpoint) | atomically save a training checkpoint between optimizer steps |
 | [`load_checkpoint`](#load_checkpoint) | restore a checkpoint before starting the next batch |
 
@@ -51,7 +51,7 @@ borrowed byte span for serialized weights
 pub fun encode(t: *smll.tensor.Tape, m: *Model) Bytes
 ```
 
-serialize weights in registration order
+serialize weights and buffers in registration order
 
 | Parameter | |
 | :--- | :--- |
@@ -121,7 +121,7 @@ capture a training boundary after stepping and before accumulating new gradients
 pub fun restore(o: *smll.optim.Optimizer, bytes: Bytes) u1
 ```
 
-restore parameters, learning rate, moments and model random state together
+restore parameters, learning rate, step counts, optimizer state and model random state together
 
 | Parameter | |
 | :--- | :--- |

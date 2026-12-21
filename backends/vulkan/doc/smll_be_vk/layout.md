@@ -8,7 +8,7 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Shape`](#shape) | `rec` | push constants in physical elements, including the batch offsets |
+| [`Shape`](#shape) | `rec` | push constants in physical elements, mirroring the backend command |
 
 ---
 
@@ -16,13 +16,32 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `TILE` | `u32` | `8` | workgroup width and height |
-| `PRODUCT` | `u32` | `0` | matrix multiplication |
-| `ADD` | `u32` | `1` | elementwise addition |
-| `SUB` | `u32` | `2` | elementwise subtraction |
-| `MUL` | `u32` | `3` | elementwise multiplication |
-| `DIV` | `u32` | `4` | elementwise division |
-| `RELU` | `u32` | `5` | rectification |
+| `TILE` | `u32` | `8` | product tile width and height |
+| `GROUP` | `u32` | `TILE * TILE` | invocations per workgroup |
+| `FILL` | `u32` | `0` | alpha everywhere |
+| `COPY` | `u32` | `1` | identity |
+| `ADD` | `u32` | `2` | addition |
+| `SUB` | `u32` | `3` | subtraction |
+| `MUL` | `u32` | `4` | multiplication |
+| `DIV` | `u32` | `5` | division |
+| `RELU` | `u32` | `6` | rectification |
+| `STEP` | `u32` | `7` | one where positive |
+| `SIGMOID` | `u32` | `8` | logistic activation |
+| `TANH` | `u32` | `9` | hyperbolic tangent |
+| `EXP` | `u32` | `10` | natural exponential |
+| `LOG` | `u32` | `11` | natural logarithm |
+| `SQRT` | `u32` | `12` | square root |
+| `PRODUCT` | `u32` | `13` | contraction over the inner axis |
+| `SUM` | `u32` | `14` | sum over the inner axis |
+| `MAXIMUM` | `u32` | `15` | maximum over the inner axis, propagating NaN |
+| `GATHER` | `u32` | `16` | indexed rows |
+| `SCATTER` | `u32` | `17` | segmented row sums |
+| `ELEMENT` | `u32` | `0` | one invocation per output element |
+| `TILED` | `u32` | `1` | one workgroup per square output tile of a product |
+| `GROUPED` | `u32` | `2` | one workgroup per output and inner chunk |
+| `A_INTEGER` | `u32` | `1` | first input holds int32 |
+| `B_INTEGER` | `u32` | `2` | second input holds int32 |
+| `Y_INTEGER` | `u32` | `4` | output holds int32 |
 
 ## Types
 
@@ -30,33 +49,71 @@ Source: [`src/layout.mach`](../../src/layout.mach)
 
 ```mach
 pub rec Shape {
-    op:    u32;
-    rows:  u32;
-    cols:  u32;
-    inner: u32;
-    a:     u32;
-    ar:    u32;
-    ac:    u32;
-    b:     u32;
-    br:    u32;
-    bc:    u32;
-    y:     u32;
+    op:     u32;
+    mode:   u32;
+    flags:  u32;
+    inner:  u32;
+    d0:     u32;
+    d1:     u32;
+    d2:     u32;
+    d3:     u32;
+    chunk:  u32;
+    chunks: u32;
+    alpha:  f32;
+    beta:   f32;
+    a:      u32;
+    a0:     u32;
+    a1:     u32;
+    a2:     u32;
+    a3:     u32;
+    astep:  u32;
+    b:      u32;
+    b0:     u32;
+    b1:     u32;
+    b2:     u32;
+    b3:     u32;
+    bstep:  u32;
+    y:      u32;
+    y0:     u32;
+    y1:     u32;
+    y2:     u32;
+    y3:     u32;
+    ystep:  u32;
 }
 ```
 
-push constants in physical elements, including the batch offsets
+push constants in physical elements, mirroring the backend command
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `u32` | operation code |
-| `rows` | `u32` | destination height |
-| `cols` | `u32` | destination width |
-| `inner` | `u32` | contraction length |
+| `mode` | `u32` | invocation layout |
+| `flags` | `u32` | integer operand bits |
+| `inner` | `u32` | contraction, reduction or plan length |
+| `d0` | `u32` | outermost extent |
+| `d1` | `u32` | second extent |
+| `d2` | `u32` | third extent, product rows |
+| `d3` | `u32` | innermost extent, product columns |
+| `chunk` | `u32` | inner elements per workgroup in grouped mode |
+| `chunks` | `u32` | workgroups per output in grouped mode |
+| `alpha` | `f32` | result scale or fill value |
+| `beta` | `f32` | previous output scale |
 | `a` | `u32` | first input offset |
-| `ar` | `u32` | first input row stride |
-| `ac` | `u32` | first input column stride |
+| `a0` | `u32` | first input stride along d0 |
+| `a1` | `u32` | first input stride along d1 |
+| `a2` | `u32` | first input stride along d2 |
+| `a3` | `u32` | first input stride along d3 |
+| `astep` | `u32` | first input stride along the inner axis |
 | `b` | `u32` | second input offset |
-| `br` | `u32` | second input row stride |
-| `bc` | `u32` | second input column stride |
-| `y` | `u32` | destination offset |
+| `b0` | `u32` | second input stride along d0 |
+| `b1` | `u32` | second input stride along d1 |
+| `b2` | `u32` | second input stride along d2 |
+| `b3` | `u32` | second input stride along d3 |
+| `bstep` | `u32` | second input stride along the inner axis |
+| `y` | `u32` | output offset |
+| `y0` | `u32` | output stride along d0 |
+| `y1` | `u32` | output stride along d1 |
+| `y2` | `u32` | output stride along d2 |
+| `y3` | `u32` | output stride along d3 |
+| `ystep` | `u32` | output stride per inner chunk, or per row for scatter |
 

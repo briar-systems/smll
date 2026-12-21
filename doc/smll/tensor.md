@@ -2,7 +2,7 @@
 
 # smll.tensor
 
-tensor storage, zero-copy views and reverse-mode differentiation. reset ends every borrow on a tape
+tensor storage, zero-copy views, host access and operation recording. reset ends every borrow on a tape
 
 Source: [`src/tensor.mach`](../../src/tensor.mach)
 
@@ -11,10 +11,10 @@ Uses types from [`smll.backend`](backend.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`Error`](#error) | `tag` | first failure recorded by a tape |
-| [`Tape`](#tape) | `rec` | owns a single forward pass and at most one backward pass |
+| [`Tape`](#tape) | `rec` | owns a single forward pass and its backward passes |
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
-| [`Tensor`](#tensor) | `rec` | strided view of floating point elements |
-| [`Node`](#node) | `rec` | backward callback and saved inputs for one operation |
+| [`Tensor`](#tensor) | `rec` | strided view of elements |
+| [`Node`](#node) | `rec` | backward rule and saved inputs for one operation |
 
 | Functions | |
 | :--- | :--- |
@@ -26,29 +26,38 @@ Uses types from [`smll.backend`](backend.md).
 | [`fail`](#fail) | retain the first error when an operation fails |
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
 | [`valid`](#valid) | check ownership and earlier errors before using an input |
-| [`zeros`](#zeros) | allocate dense zero-filled storage in row-major order |
+| [`zeros_as`](#zeros_as) | allocate dense zero-filled storage in row-major order with an explicit representation |
+| [`zeros`](#zeros) | allocate dense zero-filled storage in the tape precision |
 | [`matrix`](#matrix) | allocate a dense zero-filled matrix |
-| [`from`](#from) | copy row-major values into a dense tensor |
+| [`from`](#from) | copy row-major values into a dense tensor with one transfer |
+| [`indices`](#indices) | copy indices into a dense int32 vector, for gathers and embeddings |
 | [`scalar`](#scalar) | create a constant rank-zero tensor |
 | [`position`](#position) | map a logical index to storage without bounds checks |
-| [`read`](#read) | read a physical element for a kernel without a bounds check |
-| [`write`](#write) | initialize a physical element before exposing its tensor to a graph |
+| [`dense`](#dense) | whether the tensor is its storage's dense row-major layout |
+| [`read`](#read) | read one physical element |
+| [`write`](#write) | write one physical element before exposing its tensor to a graph |
+| [`upload`](#upload) | replace every value of a dense tensor with a single transfer |
+| [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
 | [`get`](#get) | read a logical element in row-major order |
-| [`tracked`](#tracked) | check for gradient storage |
-| [`accumulate`](#accumulate) | add a contribution to a tracked tensor during backward |
+| [`tracked`](#tracked) | check whether operations on a tensor record gradients |
+| [`gradient`](#gradient) | current gradient of a tensor in its own layout |
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
-| [`record_edges`](#record_edges) | record a rule whose edges can also propagate directional derivatives |
-| [`tangent`](#tangent) | read a directional derivative during a differentiable rule |
-| [`edge`](#edge) | propagate one scalar dependency in the current sweep |
-| [`hessian_vector`](#hessian_vector) | differentiate a scalar gradient along one direction without materializing the Hessian |
-| [`backward`](#backward) | seed a scalar with one and accumulate gradients into reachable parameters |
-| [`bind`](#bind) | borrow a dense parameter once per tape and check its version before backward |
+| [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
+| [`each_binding`](#each_binding) | visit borrowed parameters in reverse binding order |
+| [`fresh`](#fresh) | check every borrowed parameter still holds the version it was bound at |
 | [`transpose`](#transpose) | swap two axes without copying values |
 | [`slice`](#slice) | take a contiguous range along one axis |
 | [`reshape`](#reshape) | reinterpret contiguous elements without copying |
+| [`strided`](#strided) | view equal-sized axes with repeated strides, for overlapping windows |
 
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_RANK` | `usize` | `16` | most axes a tensor may have, so iteration spaces fit fixed arrays |
 
 ## Types
 
@@ -95,15 +104,15 @@ pub rec Tape {
     device:   *smll.backend.Device;
     buffers:  *smll.backend.Buffer;
     training: u1;
+    graph:    u1;
     consumed: u1;
-    first:    *Node;
-    forward:  u1;
+    pass:     u64;
     last:     *Node;
     bindings: *Binding;
 }
 ```
 
-owns a single forward pass and at most one backward pass. keep its address stable
+owns a single forward pass and its backward passes. keep its address stable
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -113,10 +122,10 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 | `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
 | `device` | `*smll.backend.Device` | placement selected before the first allocation |
 | `buffers` | `*smll.backend.Buffer` | list of allocations released on reset |
-| `training` | `u1` | whether new tensors can track gradients |
+| `training` | `u1` | whether new tensors can track gradients and record operations |
+| `graph` | `u1` | whether the running backward pass records its own operations |
 | `consumed` | `u1` | whether backward has run |
-| `first` | `*Node` | first recorded operation for directional replay |
-| `forward` | `u1` | whether edge propagates tangents |
+| `pass` | `u64` | generation of the gradients that are currently valid |
 | `last` | `*Node` | newest operation in reverse order |
 | `bindings` | `*Binding` | borrowed parameters and their versions |
 
@@ -125,11 +134,11 @@ owns a single forward pass and at most one backward pass. keep its address stabl
 ```mach
 pub rec Storage {
     buffer:    *smll.backend.Buffer;
-    grad:      *f64;
+    grad:      *Tensor;
+    pass:      u64;
+    exclusive: u1;
+    tracked:   u1;
     root:      *Tensor;
-    tangent:   *f64;
-    curvature: *f64;
-    active:    u1;
     version:   u64;
     owner:     *Tensor;
 }
@@ -140,11 +149,11 @@ physical elements shared by all views of an allocation
 | Field | Type | |
 | :--- | :--- | :--- |
 | `buffer` | `*smll.backend.Buffer` | borrowed device allocation shared across views |
-| `grad` | `*f64` | adjoints indexed like data, nil when untracked |
+| `grad` | `*Tensor` | dense adjoint shaped like root, valid only while pass matches the root tape |
+| `pass` | `u64` | generation in which grad was last written |
+| `exclusive` | `u1` | whether grad is a private buffer that in-place accumulation may overwrite |
+| `tracked` | `u1` | whether operations on this storage record gradients |
 | `root` | `*Tensor` | local dense tensor, shared by views |
-| `tangent` | `*f64` | optional forward directional derivatives |
-| `curvature` | `*f64` | optional directional derivatives of the gradient |
-| `active` | `u1` | whether a gradient reached this storage |
 | `version` | `u64` | incremented on weight updates and loads |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
 
@@ -162,7 +171,7 @@ pub rec Tensor {
 }
 ```
 
-strided view of floating point elements. all pointers expire on tape reset or destruction
+strided view of elements. all pointers expire on tape reset or destruction
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -178,29 +187,25 @@ strided view of floating point elements. all pointers expire on tape reset or de
 
 ```mach
 pub rec Node {
-    next:           *Node;
-    differentiable: u1;
-    prev:           *Node;
-    output:         *Tensor;
-    left:           *Tensor;
-    right:          *Tensor;
-    context:        ptr;
-    pull:           fun(*Node);
+    prev:    *Node;
+    output:  *Tensor;
+    left:    *Tensor;
+    right:   *Tensor;
+    context: ptr;
+    pull:    fun(*Node);
 }
 ```
 
-backward callback and saved inputs for one operation
+backward rule and saved inputs for one operation
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `next` | `*Node` | next operation in creation order |
-| `differentiable` | `u1` | whether the callback supports directional replay |
 | `prev` | `*Node` | next older operation |
-| `output` | `*Tensor` | dense result holding upstream gradients |
+| `output` | `*Tensor` | dense result whose gradient drives the rule |
 | `left` | `*Tensor` | first input |
 | `right` | `*Tensor` | optional second input |
 | `context` | `ptr` | operation state valid through backward |
-| `pull` | `fun(*Node)` | callback accumulating into input gradients |
+| `pull` | `fun(*Node)` | rule adding input gradients with tensor operations, so it runs on any device and differentiates again |
 
 ## Functions
 
@@ -296,7 +301,7 @@ allocate zeroed operation state until reset
 | Parameter | |
 | :--- | :--- |
 | `[T]` | element type |
-| `t` | tape owning the result and any saved gradients |
+| `t` | tape owning the result |
 | `n` | positive element count |
 | **returns** | storage or nil on failure |
 
@@ -314,20 +319,37 @@ check ownership and earlier errors before using an input
 | `x` | input tensor on this tape |
 | **returns** | one if the tensor is usable on this tape |
 
-### zeros
+### zeros_as
 
 ```mach
-pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor
+pub fun zeros_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: smll.backend.DType) *Tensor
 ```
 
-allocate dense zero-filled storage in row-major order
+allocate dense zero-filled storage in row-major order with an explicit representation
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `dims` | pointer to rank positive dimensions, nil for a scalar |
 | `rank` | number of dimensions |
-| `tracked` | request a gradient buffer when training |
+| `tracked` | record gradients when training, ignored for integers |
+| `dtype` | element representation |
+| **returns** | new tensor or nil on failure |
+
+### zeros
+
+```mach
+pub fun zeros(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor
+```
+
+allocate dense zero-filled storage in the tape precision
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `dims` | pointer to rank positive dimensions, nil for a scalar |
+| `rank` | number of dimensions |
+| `tracked` | record gradients when training |
 | **returns** | new tensor or nil on failure |
 
 ### matrix
@@ -343,7 +365,7 @@ allocate a dense zero-filled matrix
 | `t` | tape owning the result and any saved gradients |
 | `rows` | positive row count |
 | `cols` | positive column count |
-| `tracked` | request a gradient buffer when training |
+| `tracked` | record gradients when training |
 | **returns** | matrix or nil on failure |
 
 ### from
@@ -352,7 +374,7 @@ allocate a dense zero-filled matrix
 pub fun from(t: *Tape, dims: *usize, rank: usize, values: *f64, n: usize, tracked: u1) *Tensor
 ```
 
-copy row-major values into a dense tensor
+copy row-major values into a dense tensor with one transfer
 
 | Parameter | |
 | :--- | :--- |
@@ -361,8 +383,23 @@ copy row-major values into a dense tensor
 | `rank` | number of dimensions |
 | `values` | pointer to n readable values |
 | `n` | element count, equal to the product of dimensions |
-| `tracked` | request a gradient buffer when training |
+| `tracked` | record gradients when training |
 | **returns** | new tensor or nil on failure |
+
+### indices
+
+```mach
+pub fun indices(t: *Tape, values: *usize, n: usize) *Tensor
+```
+
+copy indices into a dense int32 vector, for gathers and embeddings
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `values` | pointer to n readable indices below 2^31 |
+| `n` | positive element count |
+| **returns** | untracked index vector or nil on failure |
 
 ### scalar
 
@@ -374,7 +411,7 @@ create a constant rank-zero tensor
 
 | Parameter | |
 | :--- | :--- |
-| `t` | tape owning the result and any saved gradients |
+| `t` | tape owning the result |
 | `v` | scalar value |
 | **returns** | tensor or nil on failure |
 
@@ -392,13 +429,26 @@ map a logical index to storage without bounds checks
 | `index` | row-major index below count |
 | **returns** | physical element index including offset |
 
+### dense
+
+```mach
+pub fun dense(x: *Tensor) u1
+```
+
+whether the tensor is its storage's dense row-major layout
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor |
+| **returns** | one for the root layout of the storage |
+
 ### read
 
 ```mach
 pub fun read(x: *Tensor, p: usize) f64
 ```
 
-read a physical element for a kernel without a bounds check
+read one physical element. use download for many elements on devices without a host mapping
 
 | Parameter | |
 | :--- | :--- |
@@ -412,13 +462,43 @@ read a physical element for a kernel without a bounds check
 pub fun write(x: *Tensor, p: usize, value: f64)
 ```
 
-initialize a physical element before exposing its tensor to a graph
+write one physical element before exposing its tensor to a graph
 
 | Parameter | |
 | :--- | :--- |
 | `x` | destination tensor |
 | `p` | valid physical index including the view offset |
 | `value` | value rounded to the storage precision |
+
+### upload
+
+```mach
+pub fun upload(x: *Tensor, values: *f64, n: usize) u1
+```
+
+replace every value of a dense tensor with a single transfer
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor in its storage's root layout |
+| `values` | pointer to n readable values in row-major order |
+| `n` | element count of x |
+| **returns** | one on success, zero with the error on the tensor's tape |
+
+### download
+
+```mach
+pub fun download(x: *Tensor, out: *f64, n: usize) u1
+```
+
+copy every logical value to the host in row-major order with a single transfer
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor in any layout |
+| `out` | pointer to n writable values |
+| `n` | element count of x |
+| **returns** | one on success, zero with the error on the tensor's tape |
 
 ### transfer
 
@@ -455,26 +535,25 @@ read a logical element in row-major order
 pub fun tracked(x: *Tensor) u1
 ```
 
-check for gradient storage
+check whether operations on a tensor record gradients
 
 | Parameter | |
 | :--- | :--- |
 | `x` | tensor or nil |
-| **returns** | one if a gradient buffer exists |
+| **returns** | one if the storage is tracked |
 
-### accumulate
+### gradient
 
 ```mach
-pub fun accumulate(x: *Tensor, p: usize, g: f64)
+pub fun gradient(x: *Tensor) *Tensor
 ```
 
-add a contribution to a tracked tensor during backward
+current gradient of a tensor in its own layout
 
 | Parameter | |
 | :--- | :--- |
-| `x` | target tensor |
-| `p` | valid physical index from position |
-| `g` | gradient contribution |
+| `x` | live tensor |
+| **returns** | gradient view, or nil when no gradient reached the storage in the current pass |
 
 ### record
 
@@ -493,97 +572,46 @@ attach a reverse rule when the output tracks gradients
 | `pull` | reverse rule that adds input gradients |
 | **returns** | output or nil on failure |
 
-### record_edges
-
-```mach
-pub fun record_edges(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, rule: fun(*Node)) *Tensor
-```
-
-record a rule whose edges can also propagate directional derivatives
-
-| Parameter | |
-| :--- | :--- |
-| `y` | fresh dense output |
-| `a` | first input |
-| `b` | optional second input |
-| `context` | saved operation state |
-| `rule` | callback using edge for each nonzero local partial |
-| **returns** | output or nil on failure |
-
-### tangent
-
-```mach
-pub fun tangent(x: *Tensor, p: usize) f64
-```
-
-read a directional derivative during a differentiable rule
-
-| Parameter | |
-| :--- | :--- |
-| `x` | input tensor |
-| `p` | physical element index |
-| **returns** | seeded or propagated tangent, zero for a constant input |
-
-### edge
-
-```mach
-pub fun edge(y: *Tensor, d: usize, x: *Tensor, p: usize, partial: f64, change: f64)
-```
-
-propagate one scalar dependency in the current sweep
-
-| Parameter | |
-| :--- | :--- |
-| `y` | dense operation result |
-| `d` | output index |
-| `x` | input tensor |
-| `p` | physical input index |
-| `partial` | derivative of output d with respect to input p |
-| `change` | directional derivative of that partial |
-
-### hessian_vector
-
-```mach
-pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) *Tensor
-```
-
-differentiate a scalar gradient along one direction without materializing the Hessian
-
-| Parameter | |
-| :--- | :--- |
-| `t` | unconsumed training tape, consumed on success |
-| `loss` | tracked scalar output |
-| `x` | dense tracked leaf or bound parameter on the tape |
-| `direction` | same shape as x, interpreted as constant |
-| **returns** | Hessian times direction, or nil on failure. persistent model gradients are unchanged |
-
-### backward
-
-```mach
-pub fun backward(t: *Tape, loss: *Tensor) u1
-```
-
-seed a scalar with one and accumulate gradients into reachable parameters
-
-| Parameter | |
-| :--- | :--- |
-| `t` | unused training tape |
-| `loss` | tracked single-element result |
-| **returns** | one on success, zero with the error in failure |
-
 ### bind
 
 ```mach
 pub fun bind(t: *Tape, source: *Tensor) *Tensor
 ```
 
-borrow a dense parameter once per tape and check its version before backward
+borrow a dense persistent tensor once per tape and check its version before backward
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
-| `source` | original tracked tensor that outlives this pass |
+| `source` | original dense tensor that outlives this pass, tracked for parameters |
 | **returns** | local tensor or nil on failure |
+
+### each_binding
+
+```mach
+pub fun each_binding(t: *Tape, visit: fun(*Tensor, *Tensor) u1) u1
+```
+
+visit borrowed parameters in reverse binding order
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape whose bindings are visited |
+| `visit` | called with the persistent source and its local tensor, stopping at the first zero |
+| **returns** | one when every visit succeeded |
+
+### fresh
+
+```mach
+pub fun fresh(t: *Tape) u1
+```
+
+check every borrowed parameter still holds the version it was bound at
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape whose bindings are checked |
+| **returns** | one when no source changed since binding |
 
 ### transpose
 
@@ -632,6 +660,24 @@ reinterpret contiguous elements without copying. use ops.copy for strided inputs
 | `x` | input tensor on this tape |
 | `dims` | pointer to rank positive dimensions, nil for a scalar |
 | `rank` | number of dimensions |
+| **returns** | shared view or nil on failure |
+
+### strided
+
+```mach
+pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize, offset: usize) *Tensor
+```
+
+view equal-sized axes with repeated strides, for overlapping windows. never write through the result
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | input tensor on this tape |
+| `dims` | pointer to rank positive extents |
+| `strides` | pointer to rank element strides from the view offset |
+| `rank` | number of axes |
+| `offset` | element offset from the start of x's view |
 | **returns** | shared view or nil on failure |
 
 ## Forwards

@@ -15,7 +15,7 @@ Source: [`src/data.mach`](../../src/data.mach)
 | :--- | :--- |
 | [`batches`](#batches-1) | create an epoch with optional shuffling |
 | [`next`](#next) | advance to the next batch including a partial final batch |
-| [`gather`](#gather) | copy matrix rows and sum gradients for repeated indices |
+| [`gather`](#gather) | copy matrix rows for a batch and sum gradients of repeated indices on the tape's device |
 
 ---
 
@@ -94,12 +94,12 @@ advance to the next batch including a partial final batch
 pub fun gather(t: *Tape, x: *Tensor, batch: Batch) *Tensor
 ```
 
-copy matrix rows and sum gradients for repeated indices
+copy matrix rows for a batch and sum gradients of repeated indices on the tape's device
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | source matrix |
-| `batch` | indices copied when needed for backward |
+| `batch` | indices, copied to the device before returning |
 | **returns** | matrix of selected rows or nil on failure |
 

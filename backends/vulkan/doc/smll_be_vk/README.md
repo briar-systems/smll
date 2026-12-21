@@ -9,8 +9,8 @@ Version 0.1.0.
 
 | Module | |
 | :--- | :--- |
-| [`compute`](compute.md) | strided device kernels sharing one descriptor layout |
+| [`compute`](compute.md) | strided device kernels over rank-four output spaces sharing one descriptor layout |
 | [`device`](device.md) | independent Vulkan compute devices |
 | [`layout`](layout.md) | shared host and SPIR-V command encoding |
 
-Depends on `std`, `smll`, `vk`.
+Depends on `std`, `smll`, `vk`, `shader`.

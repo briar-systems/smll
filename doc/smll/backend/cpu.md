@@ -2,7 +2,7 @@
 
 # smll.backend.cpu
 
-matrix kernels over one strided batch, with four-by-eight SIMD tiles for contiguous binary32 rows
+reference host device. every operation runs over strided rank-four spaces, with four-by-eight SIMD tiles for contiguous binary32 products
 
 Source: [`src/backend/cpu.mach`](../../../src/backend/cpu.mach)
 
@@ -10,7 +10,7 @@ Uses types from [`smll.backend`](../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`scalar`](#scalar) | evaluate a matrix product in storage order with explicit output rounding |
+| [`scalar`](#scalar) | evaluate any command in coordinate order with one rounding per output |
 | [`run`](#run) | choose a kernel from the physical layout and the storage precision |
 | [`driver`](#driver) | built-in CPU adapter factory |
 
@@ -27,21 +27,21 @@ Uses types from [`smll.backend`](../backend.md).
 ### scalar
 
 ```mach
-pub fun scalar(context: ptr, p: *smll.backend.Command) u1
+pub fun scalar(context: ptr, c: *smll.backend.Command) u1
 ```
 
-evaluate a matrix product in storage order with explicit output rounding
+evaluate any command in coordinate order with one rounding per output
 
 | Parameter | |
 | :--- | :--- |
 | `context` | unused |
-| `p` | validated product with a zeroed output |
-| **returns** | one on completion |
+| `c` | validated command |
+| **returns** | one on completion, zero for a missing scalar rule |
 
 ### run
 
 ```mach
-pub fun run(context: ptr, p: *smll.backend.Command) u1
+pub fun run(context: ptr, c: *smll.backend.Command) u1
 ```
 
 choose a kernel from the physical layout and the storage precision
@@ -49,7 +49,7 @@ choose a kernel from the physical layout and the storage precision
 | Parameter | |
 | :--- | :--- |
 | `context` | unused |
-| `p` | validated product with a zeroed output |
+| `c` | validated command |
 | **returns** | one on completion |
 
 ### driver

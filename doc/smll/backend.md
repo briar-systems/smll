@@ -11,19 +11,31 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`DType`](#dtype) | `tag` | representation of tensor elements in device storage |
 | [`Operation`](#operation) | `tag` | operations understood by the device dispatcher |
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
-| [`View`](#view) | `rec` | strided matrix within one allocation, with zero strides for broadcast axes |
-| [`Command`](#command) | `rec` | a single matrix or elementwise dispatch |
+| [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
+| [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
 | [`Device`](#device) | `rec` | one open device |
 | [`Driver`](#driver) | `rec` | application-supplied factory, independent of the device lifetime |
 
 | Functions | |
 | :--- | :--- |
+| [`size`](#size) | bytes per element of a representation |
+| [`real`](#real) | whether a representation holds real numbers |
+| [`load`](#load) | decode one element of host-visible storage |
+| [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
+| [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
+| [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
-| [`transfer`](#transfer) | copy a byte range between host memory and a device allocation |
+| [`transfer`](#transfer) | copy a byte range between host memory and a device allocation in submission order |
 
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `RANK` | `usize` | `4` | axes in one command |
 
 ## Types
 
@@ -33,6 +45,9 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 pub tag DType: u8 {
     double;
     single;
+    half;
+    bfloat;
+    int32;
 }
 ```
 
@@ -42,34 +57,61 @@ representation of tensor elements in device storage
 | :--- | :--- | :--- |
 | `double` |  | binary64 |
 | `single` |  | binary32 |
+| `half` |  | binary16 |
+| `bfloat` |  | upper half of a binary32, rounded to nearest even |
+| `int32` |  | two's complement 32-bit integer, used for indices |
 
 ### Operation
 
 ```mach
 pub tag Operation: u8 {
-    product;
+    fill;
+    copy;
     add;
     sub;
     mul;
     div;
     relu;
+    step;
+    sigmoid;
+    tanh;
+    exp;
+    log;
+    sqrt;
+    product;
+    sum;
+    maximum;
+    gather;
+    scatter;
     unary;
     binary;
 }
 ```
 
-operations understood by the device dispatcher
+operations understood by the device dispatcher. a and b address elements at each output coordinate
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `product` |  | matrix multiplication |
-| `add` |  | elementwise addition |
-| `sub` |  | elementwise subtraction |
-| `mul` |  | elementwise multiplication |
-| `div` |  | elementwise division |
-| `relu` |  | rectified linear activation |
-| `unary` |  | caller-provided scalar map |
-| `binary` |  | caller-provided scalar zip |
+| `fill` |  | every output element is alpha, no inputs are read |
+| `copy` |  | a, converting between precisions |
+| `add` |  | a + b |
+| `sub` |  | a - b |
+| `mul` |  | a * b |
+| `div` |  | a / b |
+| `relu` |  | max(a, 0) |
+| `step` |  | one where a is positive, otherwise zero |
+| `sigmoid` |  | logistic function of a |
+| `tanh` |  | hyperbolic tangent of a |
+| `exp` |  | natural exponential of a |
+| `log` |  | natural logarithm of a |
+| `sqrt` |  | square root of a |
+| `product` |  | sum over k of a[k] * b[k] along the inner axis |
+| `sum` |  | sum over k of a[k] along the inner axis |
+| `maximum` |  | maximum over k of a[k] along the inner axis |
+| `gather` |  | a at row b, where b holds int32 row numbers and a.step is the row stride |
+| `scatter` |  | segmented row sums described by an int32 plan in b, see Command |
+| `unary` |  | caller-provided scalar map of a, host backends only |
+| `binary` |  | caller-provided scalar zip of a and b, host backends only |
 
 ### Buffer
 
@@ -92,28 +134,28 @@ storage shared by every view and parameter binding
 | `dtype` | `DType` | representation of the values |
 | `bytes` | `usize` | size of the logical allocation in bytes |
 | `handle` | `ptr` | opaque backend allocation |
-| `mapped` | `ptr` | optional coherent host mapping |
+| `mapped` | `ptr` | optional coherent host mapping, nil when only transfer reaches the values |
 | `next` | `*Buffer` | previous allocation on this tape |
 
 ### View
 
 ```mach
 pub rec View {
-    buffer: *Buffer;
-    offset: usize;
-    row:    usize;
-    col:    usize;
+    buffer:  *Buffer;
+    offset:  usize;
+    strides: [RANK]usize;
+    step:    usize;
 }
 ```
 
-strided matrix within one allocation, with zero strides for broadcast axes
+strided addressing of one operand over the output coordinates
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `buffer` | `*Buffer` | borrowed allocation |
 | `offset` | `usize` | first physical element |
-| `row` | `usize` | row stride in elements |
-| `col` | `usize` | column stride in elements |
+| `strides` | `[RANK]usize` | element distance per output axis, zero to broadcast |
+| `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations |
 
 ### Command
 
@@ -123,25 +165,32 @@ pub rec Command {
     a:      View;
     b:      View;
     y:      View;
-    rows:   usize;
-    cols:   usize;
+    dims:   [RANK]usize;
     inner:  usize;
+    alpha:  f64;
+    beta:   f64;
     unary:  fun(f64) f64;
     binary: fun(f64, f64) f64;
 }
 ```
 
-a single matrix or elementwise dispatch. backends copy any metadata needed after return
+one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y
+
+for scatter the output space is [1, 1, segments, columns] and b holds the plan
+[rows of each segment | segment starts, one more than segments | source rows in segment order].
+segment s adds source rows starts[s] to starts[s + 1] into row rows[s] of y, using a.step and y.step
+as row strides and the last strides for columns. rows are distinct, so no two writers overlap
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `Operation` | requested operation |
 | `a` | `View` | first input |
-| `b` | `View` | second input, unused by unary operations |
-| `y` | `View` | dense output |
-| `rows` | `usize` | output rows |
-| `cols` | `usize` | output columns |
-| `inner` | `usize` | contraction length for products |
+| `b` | `View` | second input or index plan, unused by unary operations |
+| `y` | `View` | output, addressing each element at most once |
+| `dims` | `[RANK]usize` | output extents, leading axes padded with one |
+| `inner` | `usize` | contraction, reduction or segment-plan length |
+| `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
+| `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
 
@@ -167,10 +216,10 @@ one open device. serialize access and keep its address stable until close
 | Field | Type | |
 | :--- | :--- | :--- |
 | `context` | `ptr` | backend-owned state |
-| `supports` | `fun(ptr, Operation, DType) u1` | capability query for an operation and result precision |
+| `supports` | `fun(ptr, Operation, DType) u1` | capability query for an operation and output precision |
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage using the tape allocator for metadata |
-| `release` | `fun(ptr, *Buffer)` | destroy a previously allocated buffer after synchronization |
-| `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | synchronous host transfer at a byte offset, upload when the last argument is one |
+| `release` | `fun(ptr, *Buffer)` | destroy a buffer once no submitted command can still use it |
+| `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
 | `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |
 | `close` | `fun(ptr)` | release the device context after all tapes have detached |
@@ -196,6 +245,88 @@ application-supplied factory, independent of the device lifetime
 | `open` | `fun(ptr, usize, *Device) u1` | initialize one device by zero-based index and clean up partial failure |
 
 ## Functions
+
+### size
+
+```mach
+pub fun size(dtype: DType) usize
+```
+
+bytes per element of a representation
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | element representation |
+| **returns** | element size in bytes |
+
+### real
+
+```mach
+pub fun real(dtype: DType) u1
+```
+
+whether a representation holds real numbers
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | element representation |
+| **returns** | zero for integer representations |
+
+### load
+
+```mach
+pub fun load(dtype: DType, data: ptr, index: usize) f64
+```
+
+decode one element of host-visible storage
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | element representation |
+| `data` | first element of the storage |
+| `index` | element index |
+| **returns** | value widened to binary64 |
+
+### store
+
+```mach
+pub fun store(dtype: DType, data: ptr, index: usize, value: f64)
+```
+
+encode one element of host-visible storage, rounding to the representation
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | element representation |
+| `data` | first element of the storage |
+| `index` | element index |
+| `value` | value to store, truncated toward zero for integers |
+
+### command
+
+```mach
+pub fun command(op: Operation) Command
+```
+
+a command for one operation with unit scale that overwrites its output
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | command whose views and extents the caller fills in |
+
+### count
+
+```mach
+pub fun count(c: *Command) usize
+```
+
+number of output elements a command addresses
+
+| Parameter | |
+| :--- | :--- |
+| `c` | command with filled extents |
+| **returns** | product of the extents |
 
 ### sync
 
@@ -233,7 +364,7 @@ enqueue a command only when every operand resides on the destination device
 
 | Parameter | |
 | :--- | :--- |
-| `c` | operation with validated shapes and offsets |
+| `c` | operation with validated extents and offsets |
 | **returns** | one on submission, zero for unavailable operations, foreign buffers or dispatch failure |
 
 ### transfer
@@ -242,14 +373,14 @@ enqueue a command only when every operand resides on the destination device
 pub fun transfer(buffer: *Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1
 ```
 
-copy a byte range between host memory and a device allocation
+copy a byte range between host memory and a device allocation in submission order
 
 | Parameter | |
 | :--- | :--- |
 | `buffer` | live allocation |
 | `offset` | first byte of the device range |
-| `host` | readable source or writable destination |
+| `host` | readable source, free to reuse on return, or writable destination |
 | `size` | byte count |
-| `upload` | one for host to device, zero for device to host |
-| **returns** | one on completion, zero on invalid range or transfer failure |
+| `upload` | one for host to device after every submitted command, zero to read once they complete |
+| **returns** | one on success, zero on invalid range or transfer failure |
 

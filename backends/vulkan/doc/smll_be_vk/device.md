@@ -25,5 +25,5 @@ expose the Vulkan adapters accessible through the supplied loader
 | Parameter | |
 | :--- | :--- |
 | `loader` | pointer to the platform vkGetInstanceProcAddr function value, valid through open |
-| **returns** | driver producing independently owned binary32 compute devices |
+| **returns** | driver producing independently owned binary32 and int32 compute devices |
 

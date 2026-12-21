@@ -1,8 +1,8 @@
 # SMLL
 
-The simple machine learning library for Mach. Build a model from ordinary Mach records and functions, evaluate it eagerly, and differentiate a scalar loss with a reverse tape.
+The simple machine learning library for Mach. Build a model from ordinary Mach records and functions, evaluate it eagerly, and differentiate a scalar loss with a reverse tape. Training runs end to end on any device: values, gradients and optimizer state stay where the tape is placed.
 
-The CPU implementation supports dense `f32` and `f64` storage and strided views. Set `t.dtype = T.DType.single{}` after initialization to allocate new results in single precision. Set `model.memory.dtype` before registering layers to store their parameters in single precision. Double precision is the default. Gradients and optimizer moments use `f64` in both modes. It uses `mach-std` for allocation, randomness and files, and `mach-math` for exponentials and logarithms.
+Storage comes in five precisions: `double` (the default), `single`, `half`, `bfloat` and `int32`. Set `t.dtype = backend.DType.single{}` after initializing a tape to allocate new results in single precision. Call `nn.place(?model, ?device, dtype)` before registering layers to choose where and how parameters live. `ops.cast` converts between precisions and is differentiable between real ones. SMLL uses `mach-std` for allocation, randomness and files, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Try it
 
@@ -25,13 +25,14 @@ mach run demo/regression
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
 
 - [XOR](demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
-- [Regression](demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves weights to `out/regression.smll`, reloads them into a newly initialized model and checks the prediction at 4.
+- [Regression](demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
 
 ## One training step
 
 This fragment uses the model, layers, inputs and labels from the XOR demo. The model and optimizer persist across batches. Create the inputs on the training tape after each reset.
 
 ```mach
+T.reset(?t);
 optim.zero_grad(?model);
 
 val h:      *T.Tensor = ops.tanh(?t, nn.forward(?t, hidden, x));
@@ -39,7 +40,7 @@ val logits: *T.Tensor = nn.forward(?t, output, h);
 val loss:   *T.Tensor = nn.cross_entropy(?t, logits, ?labels[0], ROWS);
 if (loss == nil) { ret 4; }
 
-if (!T.backward(?t, loss)) { ret 5; }
+if (!autograd.backward(?t, loss)) { ret 5; }
 if (!optim.step(?opt)) { ret 6; }
 ```
 
@@ -49,14 +50,15 @@ Pass raw scores to cross-entropy. Apply softmax separately when you need class p
 
 1. Initialize an `nn.Model`, then register layers and parameters. Create the optimizer after the final registration. Keep the model, optimizer and tapes at stable addresses. Release them in reverse order with `fin`.
 2. Use one training tape per forward and backward pass. Its arena owns intermediate values, gradients and operation state. `T.reset` invalidates every tensor and view on that tape. Keep epoch-level data on a separate tape.
-3. Fill fresh inputs before using them. Treat shared values as immutable during a pass. Parameter binding borrows storage and keeps gradients local until backward. Updates and loads advance parameter versions. Backward rejects stale bindings. Direct writes through raw pointers bypass this check.
+3. Fill fresh inputs before using them. Treat shared values as immutable during a pass. Parameter binding borrows storage and keeps gradients local until backward. Updates and loads advance parameter versions. Backward rejects stale bindings.
 4. Tensor operations return `nil` on failure. The first reason stays in `t.failure` until reset. Check a result before reading its fields. After a failed pass, reset the tape and rebuild its inputs.
-5. Backward seeds a tracked single-element result with one. Gradients accumulate across passes until `optim.zero_grad`. An optimizer step checks every proposed update before changing any parameter. To accumulate across mini-batches, clear once and step only after the last backward pass.
-6. For inference initialize a tape with `T.init(?t, 0)`. No backward nodes are recorded and dropout returns its input. Reset the tape between predictions.
+5. Backward seeds a tracked single-element result with one. Gradients are tensors on the tape's device, read with `T.gradient(x)`, and accumulate across passes until `optim.zero_grad`. To accumulate across mini-batches, clear once and step only after the last backward pass.
+6. An optimizer step proposes every update on the device and checks the proposals for non-finite values before changing anything. A rejected step changes no parameter or optimizer state.
+7. For inference initialize a tape with `T.init(?t, 0)`. No backward nodes are recorded, dropout returns its input and batch normalization uses its running statistics. Reset the tape between predictions.
 
 ## Shapes and operators
 
-A scalar has rank zero. Other dimensions are positive. Flat indices follow logical row-major order, including transposed and sliced inputs. Views share both values and gradient storage. Use `ops.copy` before reshaping a noncontiguous view.
+A scalar has rank zero. Other dimensions are positive, and a tensor has at most 16 axes. Flat indices follow logical row-major order, including transposed and sliced inputs. Views share both values and gradient storage. Use `ops.copy` before reshaping a noncontiguous view.
 
 | Operation | Input | Output |
 | --- | --- | --- |
@@ -64,22 +66,43 @@ A scalar has rank zero. Other dimensions are positive. Flat indices follow logic
 | Matrix product | `[..., M, K]` and `[..., K, N]` | `[..., M, N]` with broadcast batches |
 | Linear layer | `[..., rows, inputs]` | `[..., rows, outputs]` |
 | Axis reduction | Any valid axis | Same rank, reduced axis of length one |
+| Gather | `[rows, width]` and an int32 index vector of length `n` | `[n, width]` |
+| Concatenation | Equal shapes except along one axis | Joined along that axis |
+| Embedding lookup | int32 ids of length `n` | `[n, width]` |
+| Batch normalization | Features along a chosen axis | Same shape |
 | Attention | Queries and keys of equal depth, one value per key | One weighted value per query |
 | Convolution | `[N, C, H, W]` and `[F, C, KH, KW]` | `[N, F, OH, OW]` using complete windows |
 
-For custom activations, provide an `ops.Unary` value function and derivative to `ops.map`. Binary rules use `ops.zip`, which handles broadcasting and gradient accumulation. For a custom operation with saved state, allocate that state with `T.reserve`, attach a callback with `T.record` and add contributions with `T.accumulate`.
+Every backward rule is written in differentiable operations, so gradients run on the same device as the forward pass and can themselves be differentiated. Gathers with repeated indices sum their gradients through a segmented scatter, with no atomics and a deterministic result.
+
+For custom activations, provide an `ops.Unary` value function and derivative to `ops.map`. Binary rules use `ops.zip`, which handles broadcasting and gradient accumulation. These callbacks run on the host. On a device that cannot call host code, SMLL copies the operands to the host, applies the rule and copies the result back. For a custom operation with saved state, allocate that state with `T.reserve`, attach a pull rule with `T.record` and add contributions with `ops.accumulate`.
+
+## Optimizers and schedules
+
+`optim.init(?opt, ?model, method, rate)` takes one of these methods. The helpers use the conventional defaults.
+
+| Method | Helper | Rule |
+| --- | --- | --- |
+| `sgd` | `optim.sgd()`, `optim.momentum(m)` | Gradient descent with optional heavy-ball or Nesterov momentum, dampening and L2 penalty |
+| `adam` | `optim.adam()` | Bias-corrected moments with an optional L2 penalty |
+| `adamw` | `optim.adamw(decay)` | Adam with decoupled weight decay |
+| `rmsprop` | `optim.rmsprop()` | Root mean square scaling with optional momentum |
+
+Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows: `constant`, `steps` (multiply by `gamma` every `every` steps) or `cosine` (a half cosine to `floor` of the base rate over `period` steps, then held at the floor). `optim.rate(?opt)` reports the rate the next step applies.
 
 ## Second derivatives
 
-Use `T.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
+Use `autograd.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
 
-A forward pass propagates directional derivatives through the recorded graph. A reverse pass then differentiates the gradient along that direction. Custom unary rules supply `second` and binary rules supply `aa`, `ab` and `bb`. A missing rule on the differentiated path produces a configuration error.
+The first reverse pass records its own backward rules as a graph, and the second differentiates the gradient along the direction. Custom unary rules supply `second` and binary rules supply `aa`, `ab` and `bb`. A missing rule on the differentiated path produces a configuration error.
 
 ## Saving weights
 
-The versioned little-endian format stores registration order, shapes and values. Recreate the same architecture in the same order before loading. Equal-shaped parameters exchanged by the caller cannot be distinguished. The file omits optimizer moments, random state and model configuration. Initialize a new optimizer after loading weights.
+`safetensors.save` and `safetensors.load` exchange weights by parameter name with other tools. Each tensor keeps its storage precision on save and converts to the parameter's precision on load. A loading model may register its parameters in any order, and tensors it lacks are ignored. The whole file is checked before any parameter changes. Parameter names must need no JSON escaping.
 
-For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, Adam moments and decay factors, and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program.
+`io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Recreate the same architecture in the same order before loading.
+
+For training, call `io.save_checkpoint` after an optimizer step. Recreate the model with the same parameter order and precisions, initialize the same optimizer method and call `io.load_checkpoint`. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program.
 
 ## Reference
 
@@ -87,17 +110,17 @@ For training, call `io.save_checkpoint` after an optimizer step. Recreate the mo
 
 ## Devices
 
-CPU execution is built in. Applications choose any number of devices explicitly. The [device interface](doc/smll/backend.md) is shared by the [CPU implementation](src/backend/cpu.mach) and [Vulkan package](backends/vulkan). The latter is a separate Mach project in this checkout. Only its consumers pull Vulkan bindings and compile shaders.
+CPU execution is built in. Applications choose any number of devices explicitly. The [device interface](doc/smll/backend.md) is shared by the [CPU implementation](src/backend/cpu.mach) and the [Vulkan package](backends/vulkan). The latter is a separate Mach project in this checkout. Only its consumers pull Vulkan bindings and compile shaders.
 
 1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
-2. Call `T.place(?t, ?device)` before allocating on a tape. Place `model.memory` on the same device before registering parameters. The default is the shared CPU device. Reset preserves placement.
-3. Check `device.supports` for the operation and dtype you need. A rejected kernel records a backend error. Device submissions may complete asynchronously. Host reads and reset synchronize outstanding work. Call `backend.sync(?device)` to wait explicitly.
+2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
+3. Check `device.supports` for the operation and precision you need. A rejected kernel records a backend error. Submissions and uploads queue in order and may complete asynchronously. Downloads, host reads and buffer releases wait for the work they depend on. Call `backend.sync(?device)` to wait explicitly.
 4. Use `T.transfer(?dst, x, tracked)` to copy logical elements across tapes or devices. It uses the destination precision and starts a new leaf, so gradients do not cross this boundary. Shared views and parameter bindings stay on their original device.
 5. Release all borrowing tapes before calling `backend.close(?device)`. Closing a device with live tapes fails. Serialize calls to each device.
 
 ### Vulkan
 
-[Device implementation](backends/vulkan/src/device.mach) · [Reference](backends/vulkan/doc/smll_be_vk/README.md) · [Demo](demo/vulkan/src/main.mach)
+[Device implementation](backends/vulkan/src/device.mach) · [Shader](backends/vulkan/src/compute.mach) · [Reference](backends/vulkan/doc/smll_be_vk/README.md) · [Demo](demo/vulkan/src/main.mach)
 
 ```sh
 mach dep pull backends/vulkan
@@ -107,6 +130,8 @@ mach build demo/vulkan
 mach run demo/vulkan
 ```
 
-The Vulkan package uses one command table per instance and device. It requires Vulkan 1.1 and coherent host-visible storage. Binary32 tensors live in mapped Vulkan buffers. Matrix products use shared-memory tiles. Addition, subtraction, multiplication, division and ReLU dispatch directly on strided views. Reductions, reverse rules and optimizer updates currently execute on the host. The Vulkan demo tests two logical devices, queue reuse, explicit transfers, strided products and gradients.
+The Vulkan package requires Vulkan 1.1 and supports `single` and `int32` storage. Tensors live in device-local memory, or in mapped memory on devices that share it with the host. Commands, zero fills and uploads are recorded into a ring of frames, each with its own command buffer, descriptor pool, staging range and fence, so a training step queues without host round trips until something is read back.
 
-To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. Each allocation belongs to a tape, so operation metadata can be temporary while buffers remain live until reset or destruction. Copy any command metadata needed after dispatch. Complete all queued accesses before returning from synchronization. The application imports the implementation alongside SMLL.
+One compute shader evaluates every command over a strided rank-four space. Elementwise operations, gathers and scatters use one invocation per output. Products use shared-memory tiles with batches across workgroups. Reductions and long contractions use one workgroup per output with a shared-memory tree, and split very long inner axes into two passes through a device scratch buffer. The demo checks every mode, their gradients, host callbacks and a full AdamW training run against the host device, then times a 1024 by 1024 product on both.
+
+To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](src/backend/cpu.mach) shows for every operation. Each allocation belongs to a tape, so operation metadata can be temporary while buffers remain live until reset or destruction. Copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.

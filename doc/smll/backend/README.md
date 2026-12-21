@@ -8,5 +8,5 @@ The directory's root module is [`smll.backend`](../backend.md).
 
 | Module | |
 | :--- | :--- |
-| [`cpu`](cpu.md) | matrix kernels over one strided batch, with four-by-eight SIMD tiles for contiguous binary32 rows |
+| [`cpu`](cpu.md) | reference host device |
 

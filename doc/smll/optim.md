@@ -2,7 +2,7 @@
 
 # smll.optim
 
-parameter updates and gradient clearing. initialize the optimizer after registering all parameters
+parameter updates, learning rate schedules and gradient clearing on the model's device. initialize optimizers after registering all parameters
 
 Source: [`src/optim.mach`](../../src/optim.mach)
 
@@ -10,47 +10,186 @@ Uses types from [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Method`](#method) | `tag` | update rule selected for every parameter |
+| [`Sgd`](#sgd) | `rec` | stochastic gradient descent with optional heavy-ball or Nesterov momentum, as in PyTorch |
+| [`Adam`](#adam) | `rec` | bias-corrected adaptive moments |
+| [`RmsProp`](#rmsprop) | `rec` | root mean square scaling with optional momentum |
+| [`Method`](#method) | `tag` | update rule applied to every trainable parameter |
+| [`Steps`](#steps) | `rec` | piecewise-constant decay |
+| [`Cosine`](#cosine) | `rec` | half-cosine decay that then holds its floor |
+| [`Schedule`](#schedule) | `tag` | multiplier of the base rate as training advances, applied after warmup |
 | [`Optimizer`](#optimizer) | `rec` | optimizer state tied to a fixed parameter registry |
-| [`State`](#state) | `rec` | optimizer state for one registered parameter |
+| [`State`](#state) | `rec` | per-parameter state and its views of the shared scratch buffers |
 
 | Functions | |
 | :--- | :--- |
-| [`init`](#init) | allocate optimizer state for the current parameter set |
+| [`sgd`](#sgd-1) | plain stochastic gradient descent |
+| [`momentum`](#momentum) | heavy-ball momentum |
+| [`adam`](#adam-1) | Adam with PyTorch's default hyperparameters |
+| [`adamw`](#adamw) | AdamW with PyTorch's default hyperparameters |
+| [`rmsprop`](#rmsprop-1) | RMSProp with PyTorch's default hyperparameters |
+| [`slots`](#slots) | number of state tensors a method keeps per parameter |
+| [`init`](#init) | allocate optimizer state on the model's device for the current parameters |
 | [`dnit`](#dnit) | release optimizer state while preserving the model |
 | [`zero_grad`](#zero_grad) | clear accumulated gradients before a new training step |
-| [`step`](#step) | preflight then apply updates to parameters that received gradients |
+| [`rate`](#rate) | learning rate the next step applies |
+| [`step`](#step) | apply updates to parameters that received gradients, or change nothing |
 
 ---
 
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_SLOTS` | `usize` | `2` | most state tensors one parameter keeps |
+
 ## Types
+
+### Sgd
+
+```mach
+pub rec Sgd {
+    momentum:  f64;
+    dampening: f64;
+    nesterov:  u1;
+    decay:     f64;
+}
+```
+
+stochastic gradient descent with optional heavy-ball or Nesterov momentum, as in PyTorch
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `momentum` | `f64` | velocity decay, zero for plain descent |
+| `dampening` | `f64` | fraction of each gradient withheld from the velocity |
+| `nesterov` | `u1` | look ahead along the velocity |
+| `decay` | `f64` | L2 penalty added to the gradient |
+
+### Adam
+
+```mach
+pub rec Adam {
+    beta1:   f64;
+    beta2:   f64;
+    epsilon: f64;
+    decay:   f64;
+}
+```
+
+bias-corrected adaptive moments
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `beta1` | `f64` | first moment decay |
+| `beta2` | `f64` | second moment decay |
+| `epsilon` | `f64` | positive stabilizer added to the root of the second moment |
+| `decay` | `f64` | L2 penalty for adam, decoupled shrinkage for adamw |
+
+### RmsProp
+
+```mach
+pub rec RmsProp {
+    alpha:    f64;
+    epsilon:  f64;
+    momentum: f64;
+    decay:    f64;
+}
+```
+
+root mean square scaling with optional momentum
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `alpha` | `f64` | squared gradient decay |
+| `epsilon` | `f64` | positive stabilizer added to the root |
+| `momentum` | `f64` | velocity decay, zero to apply the scaled gradient directly |
+| `decay` | `f64` | L2 penalty added to the gradient |
 
 ### Method
 
 ```mach
 pub tag Method: u8 {
-    sgd;
-    adam;
+    sgd:     Sgd;
+    adam:    Adam;
+    adamw:   Adam;
+    rmsprop: RmsProp;
 }
 ```
 
-update rule selected for every parameter
+update rule applied to every trainable parameter
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `sgd` |  | plain stochastic gradient descent |
-| `adam` |  | bias-corrected adaptive moments |
+| `sgd` | `Sgd` | gradient descent |
+| `adam` | `Adam` | adaptive moments with an L2 penalty |
+| `adamw` | `Adam` | adaptive moments with decoupled weight decay |
+| `rmsprop` | `RmsProp` | root mean square scaling |
+
+### Steps
+
+```mach
+pub rec Steps {
+    every: u64;
+    gamma: f64;
+}
+```
+
+piecewise-constant decay
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `every` | `u64` | steps between decays, positive |
+| `gamma` | `f64` | factor applied at each decay |
+
+### Cosine
+
+```mach
+pub rec Cosine {
+    period: u64;
+    floor:  f64;
+}
+```
+
+half-cosine decay that then holds its floor
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `period` | `u64` | steps from the base rate to the floor, positive |
+| `floor` | `f64` | final fraction of the base rate |
+
+### Schedule
+
+```mach
+pub tag Schedule: u8 {
+    constant;
+    steps:  Steps;
+    cosine: Cosine;
+}
+```
+
+multiplier of the base rate as training advances, applied after warmup
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `constant` |  | the base rate throughout |
+| `steps` | `Steps` | multiply by gamma every few steps |
+| `cosine` | `Cosine` | anneal smoothly to a floor |
 
 ### Optimizer
 
 ```mach
 pub rec Optimizer {
-    model:  *Model;
-    rate:   f64;
-    method: Method;
-    count:  usize;
-    memory: smll.tensor.Tape;
-    first:  *State;
+    model:    *Model;
+    method:   Method;
+    rate:     f64;
+    schedule: Schedule;
+    warmup:   u64;
+    steps:    u64;
+    count:    usize;
+    memory:   smll.tensor.Tape;
+    first:    *State;
+    flag:     *Tensor;
+    zero:     *Tensor;
+    offset:   *Tensor;
 }
 ```
 
@@ -59,37 +198,122 @@ optimizer state tied to a fixed parameter registry
 | Field | Type | |
 | :--- | :--- | :--- |
 | `model` | `*Model` | borrowed model |
-| `rate` | `f64` | positive learning rate for the next step |
 | `method` | `Method` | update rule |
-| `count` | `usize` | parameter count at initialization |
-| `memory` | `smll.tensor.Tape` | arena for optimizer state |
+| `rate` | `f64` | positive base learning rate |
+| `schedule` | `Schedule` | multiplier of the base rate over time |
+| `warmup` | `u64` | steps of linear ramp from zero before the schedule applies |
+| `steps` | `u64` | completed steps since initialization |
+| `count` | `usize` | registry size at initialization |
+| `memory` | `smll.tensor.Tape` | tape on the model's device owning state, scratch and constants |
 | `first` | `*State` | head of the state list |
+| `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
+| `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
+| `offset` | `*Tensor` | scalar holding the step's stabilizer |
 
 ### State
 
 ```mach
 pub rec State {
-    param: *Parameter;
-    m:     *f64;
-    v:     *f64;
-    beta1: f64;
-    beta2: f64;
-    next:  *State;
+    param:     *Parameter;
+    slots:     [MAX_SLOTS]*Tensor;
+    steps:     u64;
+    candidate: *Tensor;
+    proposed:  [MAX_SLOTS]*Tensor;
+    work:      *Tensor;
+    gradient:  *Tensor;
+    next:      *State;
 }
 ```
 
-optimizer state for one registered parameter
+per-parameter state and its views of the shared scratch buffers
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `param` | `*Parameter` | borrowed model parameter |
-| `m` | `*f64` | first moment array for Adam, nil for SGD |
-| `v` | `*f64` | second moment array for Adam, nil for SGD |
-| `beta1` | `f64` | accumulated first moment decay |
-| `beta2` | `f64` | accumulated second moment decay |
+| `param` | `*Parameter` | borrowed trainable parameter |
+| `slots` | `[MAX_SLOTS]*Tensor` | method state shaped like the parameter, nil past the method's slot count |
+| `steps` | `u64` | updates applied to this parameter |
+| `candidate` | `*Tensor` | scratch for the proposed value |
+| `proposed` | `[MAX_SLOTS]*Tensor` | scratch for the proposed slots |
+| `work` | `*Tensor` | scratch for intermediate terms |
+| `gradient` | `*Tensor` | scratch for the penalized gradient |
 | `next` | `*State` | next state in reverse registration order |
 
 ## Functions
+
+### sgd
+
+```mach
+pub fun sgd() Method
+```
+
+plain stochastic gradient descent
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | method without momentum or decay |
+
+### momentum
+
+```mach
+pub fun momentum(momentum: f64) Method
+```
+
+heavy-ball momentum
+
+| Parameter | |
+| :--- | :--- |
+| `momentum` | velocity decay in [0, 1) |
+| **returns** | method without dampening or decay |
+
+### adam
+
+```mach
+pub fun adam() Method
+```
+
+Adam with PyTorch's default hyperparameters
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | method with betas 0.9 and 0.999 and epsilon 1e-8 |
+
+### adamw
+
+```mach
+pub fun adamw(decay: f64) Method
+```
+
+AdamW with PyTorch's default hyperparameters
+
+| Parameter | |
+| :--- | :--- |
+| `decay` | decoupled weight decay, 0.01 in PyTorch |
+| **returns** | method with betas 0.9 and 0.999 and epsilon 1e-8 |
+
+### rmsprop
+
+```mach
+pub fun rmsprop() Method
+```
+
+RMSProp with PyTorch's default hyperparameters
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | method with alpha 0.99, epsilon 1e-8 and no momentum |
+
+### slots
+
+```mach
+pub fun slots(method: Method) usize
+```
+
+number of state tensors a method keeps per parameter
+
+| Parameter | |
+| :--- | :--- |
+| `method` | update rule |
+| **returns** | slot count, at most MAX_SLOTS |
 
 ### init
 
@@ -97,14 +321,14 @@ optimizer state for one registered parameter
 pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1
 ```
 
-allocate optimizer state for the current parameter set
+allocate optimizer state on the model's device for the current parameters
 
 | Parameter | |
 | :--- | :--- |
 | `o` | uninitialized destination |
 | `m` | model that outlives the optimizer |
-| `method` | update rule |
-| `rate` | positive finite learning rate |
+| `method` | update rule with sound hyperparameters |
+| `rate` | positive finite base learning rate |
 | **returns** | one on success, zero on invalid configuration or allocation failure |
 
 ### dnit
@@ -131,16 +355,29 @@ clear accumulated gradients before a new training step
 | :--- | :--- |
 | `m` | model whose parameters receive gradients |
 
+### rate
+
+```mach
+pub fun rate(o: *Optimizer) f64
+```
+
+learning rate the next step applies
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer |
+| **returns** | base rate after warmup and schedule |
+
 ### step
 
 ```mach
 pub fun step(o: *Optimizer) u1
 ```
 
-preflight then apply updates to parameters that received gradients
+apply updates to parameters that received gradients, or change nothing
 
 | Parameter | |
 | :--- | :--- |
 | `o` | initialized optimizer |
-| **returns** | one on success, zero without changes on invalid or nonfinite updates |
+| **returns** | one on success, zero without changes on invalid configuration or non-finite proposals |
 
