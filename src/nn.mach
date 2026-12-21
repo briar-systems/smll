@@ -107,13 +107,28 @@ pub rec BatchNorm {
 
 # cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout
 # ---
-# weight:    filters shaped [outputs, inputs, height, width]
+# weight:    filters shaped [outputs, inputs / groups, height, width]
 # bias:      vector of length outputs
-# placement: strides and zero border of the filters
+# placement: strides, zero border and gaps of the filters
+# groups:    positive number of channel groups, each read by its own run of filters
 pub rec Conv2d {
     weight:    *Parameter;
     bias:      *Parameter;
     placement: V.Placement;
+    groups:    usize;
+}
+
+# transposed cross-correlation spreading every pixel through learned filters, in PyTorch's ConvTranspose2d layout
+# ---
+# weight: filters shaped [inputs, outputs / groups, height, width]
+# bias:   vector of length outputs
+# spread: placement of the reversed convolution and the rows and columns added beyond it
+# groups: positive number of channel groups, each spread by its own run of filters
+pub rec ConvTranspose2d {
+    weight: *Parameter;
+    bias:   *Parameter;
+    spread: V.Transposition;
+    groups: usize;
 }
 
 # initialize a model on the CPU in double precision with a reproducible random stream
@@ -373,6 +388,25 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
     ret T.transpose(t, restored, layer.axis, last);
 }
 
+# register filters and a bias per output, uniform within one over the square root of the fan-in PyTorch counts along the weight's second axis
+fun filters(m: *Model, name: *u8, dims: *usize, outputs: usize, weight: **Parameter, bias: **Parameter) u1 {
+    val w: *Parameter = register(m, name, "weight", dims, 4, 1);
+    val b: *Parameter = register(m, name, "bias", ?outputs, 1, 1);
+    if (w == nil || b == nil) { ret 0; }
+    @weight = w;
+    @bias   = b;
+
+    val bound: f64 = 1.0 / F.sqrt_f64((dims[1] * dims[2] * dims[3])::f64);
+    ret uniform(m, w.value, bound) && uniform(m, b.value, bound);
+}
+
+# add each channel's bias to its channel of an image batch
+fun biased(t: *Tape, y: *Tensor, bias: *Parameter) *Tensor {
+    # the bias lies along the channel axis and expands over rows and columns
+    var dims: [3]usize = [3]usize{bias.value.count, 1, 1};
+    ret O.add(t, y, T.reshape(t, T.bind(t, bias.value), ?dims[0], 3));
+}
+
 # register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default
 # ---
 # m:         initialized model
@@ -381,25 +415,38 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
 # outputs:   positive filter count
 # height:    positive filter rows
 # width:     positive filter columns
-# placement: positive strides and the zero border convolve applies
+# placement: positive strides, the zero border convolve applies and the gaps between filter taps
 # ret:       layer or nil on failure
 pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: V.Placement) *Conv2d {
-    if (placement.stride_y == 0 || placement.stride_x == 0) {
+    ret grouped_conv2d(m, name, inputs, outputs, 1, height, width, placement);
+}
+
+# register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is
+# with the fan-in of one group. one group per input channel is a depthwise convolution
+# ---
+# m:         initialized model
+# name:      prefix of the weight and bias keys
+# inputs:    positive input channel count
+# outputs:   positive filter count
+# groups:    positive number of groups, dividing inputs and outputs
+# height:    positive filter rows
+# width:     positive filter columns
+# placement: positive strides, the zero border convolve applies and the gaps between filter taps
+# ret:       layer or nil on failure
+pub fun grouped_conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
+    placement: V.Placement) *Conv2d {
+    if (placement.stride_y == 0 || placement.stride_x == 0 || groups == 0 || inputs % groups != 0 || outputs % groups != 0) {
         T.fail(?m.memory, T.Error.configuration{});
         ret nil;
     }
 
-    var dims:  [4]usize = [4]usize{outputs, inputs, height, width};
+    var dims:  [4]usize = [4]usize{outputs, inputs / groups, height, width};
     val layer: *Conv2d  = T.reserve[Conv2d](?m.memory, 1);
     if (layer == nil) { ret nil; }
 
-    layer.weight    = register(m, name, "weight", ?dims[0], 4, 1);
-    layer.bias      = register(m, name, "bias", ?outputs, 1, 1);
     layer.placement = placement;
-    if (layer.bias == nil) { ret nil; }
-
-    val bound: f64 = 1.0 / F.sqrt_f64((inputs * height * width)::f64);
-    if (!uniform(m, layer.weight.value, bound) || !uniform(m, layer.bias.value, bound)) { ret nil; }
+    layer.groups    = groups;
+    if (!filters(m, name, ?dims[0], outputs, ?layer.weight, ?layer.bias)) { ret nil; }
     ret layer;
 }
 
@@ -412,11 +459,48 @@ pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usiz
 pub fun convolve(t: *Tape, layer: *Conv2d, x: *Tensor) *Tensor {
     if (layer == nil) { ret T.fail(t, T.Error.configuration{}); }
 
-    # the bias lies along the channel axis and expands over rows and columns
-    var dims: [3]usize = [3]usize{layer.bias.value.count, 1, 1};
-    val w:    *Tensor  = T.bind(t, layer.weight.value);
-    val b:    *Tensor  = T.reshape(t, T.bind(t, layer.bias.value), ?dims[0], 3);
-    ret O.add(t, V.conv2d(t, x, w, layer.placement), b);
+    ret biased(t, V.grouped_conv2d(t, x, T.bind(t, layer.weight.value), layer.groups, layer.placement), layer.bias);
+}
+
+# register a transposed convolution with weights and bias uniform within one over the square root of the fan-in
+# PyTorch gives it, the outputs of one group times the filter area
+# ---
+# m:       initialized model
+# name:    prefix of the weight and bias keys
+# inputs:  positive input channel count
+# outputs: positive output channel count
+# groups:  positive number of groups, dividing inputs and outputs
+# height:  positive filter rows
+# width:   positive filter columns
+# spread:  placement of the reversed convolution and the rows and columns added beyond it, as vision.reversible accepts
+# ret:     layer or nil on failure
+pub fun conv_transpose2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
+    spread: V.Transposition) *ConvTranspose2d {
+    if (!V.reversible(spread) || groups == 0 || inputs % groups != 0 || outputs % groups != 0) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    var dims:  [4]usize         = [4]usize{inputs, outputs / groups, height, width};
+    val layer: *ConvTranspose2d = T.reserve[ConvTranspose2d](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    layer.spread = spread;
+    layer.groups = groups;
+    if (!filters(m, name, ?dims[0], outputs, ?layer.weight, ?layer.bias)) { ret nil; }
+    ret layer;
+}
+
+# spread every pixel through the filters, crop the border and add each output channel's bias
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     images shaped [batch, inputs, height, width]
+# ret:   images shaped [batch, outputs, rows, columns] or nil on failure
+pub fun convolve_transposed(t: *Tape, layer: *ConvTranspose2d, x: *Tensor) *Tensor {
+    if (layer == nil) { ret T.fail(t, T.Error.configuration{}); }
+
+    ret biased(t, V.conv_transpose2d(t, x, T.bind(t, layer.weight.value), layer.groups, layer.spread), layer.bias);
 }
 
 # whether two tensors on t have exactly the same shape, recording a shape error otherwise
@@ -1414,6 +1498,7 @@ test embedding_rows {
 rec Images {
     x:     *Tensor;
     layer: *Conv2d;
+    up:    *ConvTranspose2d;
 }
 
 #[testing]
@@ -1494,6 +1579,173 @@ test convolution_bias_reference {
     if (!autograd.backward(?t, O.sum(?t, y))) { ret 6; }
     val g: *Tensor = T.gradient(layer.bias.value);
     if (g == nil || T.get(g, 0) != 4.0 || T.get(g, 1) != 4.0) { ret 7; }
+}
+
+#[testing]
+val RAMP_STEP: usize = 7;
+
+# integers cycling with a period coprime to the step, as fixture/torch/conv.py fills the same tensors
+#[testing]
+fun fill_ramp(x: *Tensor, period: usize, shift: f64) {
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, ((i * RAMP_STEP) % period)::f64 - shift);
+        i = i + 1;
+    }
+}
+
+# the largest magnitude among the elements
+#[testing]
+fun widest(x: *Tensor) f64 {
+    var most: f64   = 0.0;
+    var i:    usize = 0;
+    for (i < x.count) {
+        val v: f64 = F.abs_f64(T.get(x, i));
+        if (v > most) { most = v; }
+        i = i + 1;
+    }
+    ret most;
+}
+
+# whether both grouped constructors refuse a split of the channels as a configuration error
+#[testing]
+fun split_refused(inputs: usize, outputs: usize, groups: usize) u1 {
+    var m: Model;
+    if (!init(?m, 7)) { ret 0; }
+    fin { dnit(?m); }
+
+    val unit: V.Placement = V.Placement{stride_y: 1, stride_x: 1};
+    if (grouped_conv2d(?m, "conv", inputs, outputs, groups, 1, 1, unit) != nil || !sel m.memory.failure.configuration) { ret 0; }
+
+    var n: Model;
+    if (!init(?n, 7)) { ret 0; }
+    fin { dnit(?n); }
+    ret conv_transpose2d(?n, "up", inputs, outputs, groups, 1, 1, V.Transposition{placement: unit}) == nil && sel n.memory.failure.configuration;
+}
+
+# the reference is from fixture/torch/conv.py
+test grouped_convolution_layer {
+    var m: Model;
+    if (!init(?m, 7)) { ret 1; }
+    fin { dnit(?m); }
+
+    # four inputs in two groups under two by two filters have a fan-in of eight
+    val layer: *Conv2d = grouped_conv2d(?m, "conv", 4, 6, 2, 2, 2, V.Placement{stride_y: 1, stride_x: 1});
+    if (layer == nil || m.count != 2 || layer.groups != 2)                                          { ret 2; }
+    if (!str_equals(layer.weight.name, "conv.weight") || !str_equals(layer.bias.name, "conv.bias")) { ret 3; }
+
+    val w: *Tensor = layer.weight.value;
+    val b: *Tensor = layer.bias.value;
+    if (w.rank != 4 || w.dims[0] != 6 || w.dims[1] != 2 || w.dims[2] != 2 || w.dims[3] != 2 || b.rank != 1 || b.dims[0] != 6) { ret 4; }
+
+    # some weight lies beyond the bound of the ungrouped fan-in of sixteen
+    val bound: f64 = 1.0 / F.sqrt_f64(8.0);
+    val most:  f64 = widest(w);
+    if (most > bound || most <= 1.0 / F.sqrt_f64(16.0) || widest(b) > bound || T.get(b, 0) == 0.0) { ret 5; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 6; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 4, 2, 3};
+    var c:    Images   = Images{x: autograd.leaf(?leaves, ?dims[0], 4, 0.9), layer: layer};
+    if (c.x == nil) { ret 7; }
+
+    var list:  [3]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 3 || autograd.gradcheck(convolved_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 8; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 9; }
+    fin { T.dnit(?t); }
+
+    var shape: [4]usize = [4]usize{1, 4, 2, 3};
+    var want:  [12]f64  = [12]f64{20.0, -2.0, 10.0, 7.0, 0.0, -4.0, -3.0, 12.0, 1.0, -7.0, 0.0, -11.0};
+    val x:     *Tensor  = T.zeros(?t, ?shape[0], 4, 0);
+    if (x == nil) { ret 10; }
+    fill_ramp(x, 11, 5.0);
+    fill_ramp(w, 5, 2.0);
+    fill_ramp(b, 3, 1.0);
+
+    val y: *Tensor = convolve(?t, layer, x);
+    if (y == nil || y.dims[1] != 6 || y.dims[2] != 1 || y.dims[3] != 2) { ret 11; }
+
+    var i: usize = 0;
+    for (i < 12) {
+        if (T.get(y, i) != want[i]) { ret 12; }
+        i = i + 1;
+    }
+
+    # groups must be positive and divide both channel counts
+    if (!split_refused(4, 6, 0) || !split_refused(4, 6, 4) || !split_refused(6, 4, 4)) { ret 13; }
+}
+
+#[testing]
+fun spread_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Images = context;
+    ret weigh(t, convolve_transposed(t, c.up, T.bind(t, c.x)));
+}
+
+# the reference is from fixture/torch/conv.py
+test transposed_convolution_layer {
+    var m: Model;
+    if (!init(?m, 7)) { ret 1; }
+    fin { dnit(?m); }
+
+    # three by three filters at stride two under a border of one and one extra row and column double an image
+    val doubling: V.Transposition = V.Transposition{placement: V.Placement{stride_y: 2, stride_x: 2,
+        padding: V.Padding{top: 1, bottom: 1, left: 1, right: 1}}, extra_y: 1, extra_x: 1};
+    val layer: *ConvTranspose2d = conv_transpose2d(?m, "up", 4, 2, 2, 3, 3, doubling);
+    if (layer == nil || m.count != 2 || layer.groups != 2)                                      { ret 2; }
+    if (!str_equals(layer.weight.name, "up.weight") || !str_equals(layer.bias.name, "up.bias")) { ret 3; }
+
+    val w: *Tensor = layer.weight.value;
+    val b: *Tensor = layer.bias.value;
+    if (w.rank != 4 || w.dims[0] != 4 || w.dims[1] != 1 || w.dims[2] != 3 || w.dims[3] != 3 || b.rank != 1 || b.dims[0] != 2) { ret 4; }
+
+    # the fan-in is the nine taps of one output per group, where the inputs of a group would make it eighteen
+    val bound: f64 = 1.0 / F.sqrt_f64(9.0);
+    val most:  f64 = widest(w);
+    if (most > bound || most <= 1.0 / F.sqrt_f64(18.0) || widest(b) > bound || T.get(b, 0) == 0.0) { ret 5; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 6; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 4, 2, 3};
+    var c:    Images   = Images{x: autograd.leaf(?leaves, ?dims[0], 4, 0.9), up: layer};
+    if (c.x == nil) { ret 7; }
+
+    var list:  [3]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 3 || autograd.gradcheck(spread_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 8; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 9; }
+    fin { T.dnit(?t); }
+
+    var shape: [4]usize = [4]usize{1, 4, 2, 2};
+    var want:  [32]f64  = [32]f64{-7.0, 2.0, 4.0, -8.0, -19.0, -2.0, 3.0, 1.0, -7.0, 2.0, 4.0, -11.0,
+        -5.0, 9.0, 9.0, -6.0, -8.0, 12.0, 6.0, -7.0, 4.0, 15.0, -14.0, 15.0,
+        -2.0, 9.0, -10.0, 7.0, 7.0, -16.0, 11.0, -2.0};
+    val x: *Tensor = T.zeros(?t, ?shape[0], 4, 0);
+    if (x == nil) { ret 10; }
+    fill_ramp(x, 11, 5.0);
+    fill_ramp(w, 5, 2.0);
+    fill_ramp(b, 3, 1.0);
+
+    val y: *Tensor = convolve_transposed(?t, layer, x);
+    if (y == nil || y.dims[1] != 2 || y.dims[2] != 4 || y.dims[3] != 4) { ret 11; }
+
+    var i: usize = 0;
+    for (i < 32) {
+        if (T.get(y, i) != want[i]) { ret 12; }
+        i = i + 1;
+    }
+
+    # an extra row the unit stride would have reached is refused when the layer is registered
+    val reached: V.Transposition = V.Transposition{placement: V.Placement{stride_y: 1, stride_x: 1}, extra_y: 1};
+    if (conv_transpose2d(?m, "bad", 4, 2, 2, 3, 3, reached) != nil || !sel m.memory.failure.configuration) { ret 13; }
 }
 
 #[testing]
