@@ -28,6 +28,19 @@ val REUSE_PASSES:  usize = 4;
 #[testing]
 val HUGE:          f64   = 1.0e200;
 
+#[testing]
+val TINY_GRADIENT:    f64   = 1.0 / 67108864.0;
+#[testing]
+val LOSS_SCALE:       f64   = 8192.0;
+#[testing]
+val SMALL_UPDATE:     f64   = 1.0 / 4096.0;
+#[testing]
+val MIXED_STEPS:      usize = 24;
+#[testing]
+val MASTER_TOLERANCE: f64   = 0.000002;
+#[testing]
+val HALF_MAX:         f64   = 65504.0;
+
 # most state tensors one parameter keeps
 pub val MAX_SLOTS: usize = 2;
 
@@ -168,6 +181,9 @@ pub rec Optimizer {
 # per-parameter state and its views of the shared scratch buffers
 # ---
 # param:     borrowed trainable parameter
+# master:    full precision weight for 16-bit parameters, otherwise nil
+# version:   parameter value version represented by master
+# rounded:   shared scratch for checking the proposed value in model precision
 # slots:     method state shaped like the parameter, nil past the method's slot count
 # steps:     updates applied to this parameter
 # candidate: scratch for the proposed value
@@ -180,6 +196,9 @@ pub rec Optimizer {
 # next:      next state in registration order
 pub rec State {
     param:     *Parameter;
+    master:    *Tensor;
+    version:   u64;
+    rounded:   *Tensor;
     slots:     [MAX_SLOTS]*Tensor;
     steps:     u64;
     candidate: *Tensor;
@@ -271,12 +290,6 @@ fun bounded(clip: Clip) u1 {
     ret 1;
 }
 
-# precision that holds a sum over many elements, which a 16-bit representation overflows
-fun wide(dtype: B.DType) B.DType {
-    if (sel dtype.half || sel dtype.bfloat) { ret B.DType.single{}; }
-    ret dtype;
-}
-
 fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
     var flat: usize   = like.count;
     val part: *Tensor = T.slice(t, scratch, 0, 0, flat);
@@ -284,6 +297,9 @@ fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
 }
 
 # allocate optimizer state on the model's device for the current parameters
+#
+# half and bfloat weights use single precision masters and slots. only the accepted update is rounded
+# into the model. single and double parameters serve as their own masters
 # ---
 # o:      uninitialized destination
 # m:      model that outlives the optimizer
@@ -294,8 +310,15 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     if (m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate) || !sound(method)) { ret 0; }
 
     @o = Optimizer{model: m, count: m.count, method: method, rate: rate};
-    if (!T.init(?o.memory, 0) || !T.place(?o.memory, m.memory.device)) { ret 0; }
-    o.memory.dtype = m.memory.dtype;
+    if (!T.init(?o.memory, 0)) { ret 0; }
+    if (!T.place(?o.memory, m.memory.device)) {
+        dnit(o);
+        ret 0;
+    }
+
+    val dtype:  B.DType = m.memory.dtype;
+    val narrow: u1      = sel dtype.half || sel dtype.bfloat;
+    o.memory.dtype = B.accumulation(dtype);
 
     var widest: usize      = 1;
     var p:      *Parameter = m.first;
@@ -312,16 +335,18 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
         scratch[i] = T.zeros(?o.memory, ?widest, 1, 0);
         i          = i + 1;
     }
+    var rounded: *Tensor = nil;
+    if (narrow) { rounded = T.blank_as(?o.memory, ?widest, 1, 0, dtype); }
+
     o.flag   = T.zeros(?o.memory, nil, 0, 0);
     o.zero   = T.zeros(?o.memory, nil, 0, 0);
     o.offset = T.zeros(?o.memory, nil, 0, 0);
 
     # the norm is the single element of a product, which needs two axes
     var unit: [2]usize = [2]usize{1, 1};
-    val sums: B.DType  = wide(o.memory.dtype);
-    o.norm  = T.zeros_as(?o.memory, ?unit[0], 2, 0, sums);
-    o.limit = T.zeros_as(?o.memory, nil, 0, 0, sums);
-    o.scale = T.zeros_as(?o.memory, nil, 0, 0, sums);
+    o.norm  = T.zeros(?o.memory, ?unit[0], 2, 0);
+    o.limit = T.zeros(?o.memory, nil, 0, 0);
+    o.scale = T.zeros(?o.memory, nil, 0, 0);
     if (o.scale == nil) {
         dnit(o);
         ret 0;
@@ -342,6 +367,16 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
             s.candidate = shaped(?o.memory, scratch[0], p.value);
             s.work      = shaped(?o.memory, scratch[1], p.value);
             s.gradient  = shaped(?o.memory, scratch[2], p.value);
+
+            if (narrow) {
+                s.rounded = shaped(?o.memory, rounded, p.value);
+                s.master  = T.blank(?o.memory, p.value.dims, p.value.rank, 0);
+                if (s.master == nil || !copy(s.master, p.value, 1.0, 0.0)) {
+                    dnit(o);
+                    ret 0;
+                }
+                s.version = p.value.store.version;
+            }
 
             i = 0;
             for (i < n) {
@@ -547,9 +582,18 @@ fun measure(o: *Optimizer) u1 {
         run(B.Operation.div{}, o.scale, o.limit, o.scale, 1.0, 0.0);
 }
 
+# current unrounded parameter for an update or checkpoint. a weight load or explicit write supersedes the master
+# ---
+# s:   optimizer state for one parameter
+# ret: borrowed tensor to read until the next update
+pub fun current(s: *State) *Tensor {
+    if (s.master != nil && s.version == s.param.value.store.version) { ret s.master; }
+    ret s.param.value;
+}
+
 fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
     val n: usize = slots(o.method);
-    if (!copy(s.candidate, s.param.value, 1.0, 0.0)) { ret 0; }
+    if (!copy(s.candidate, current(s), 1.0, 0.0)) { ret 0; }
 
     var i: usize = 0;
     for (i < n) {
@@ -562,6 +606,10 @@ fun propose(o: *Optimizer, s: *State, lr: f64) u1 {
     for (i < n) {
         if (!check(o, s.proposed[i])) { ret 0; }
         i = i + 1;
+    }
+    # a finite single can overflow when stored in the model
+    if (s.rounded != nil) {
+        ret copy(s.rounded, s.candidate, 1.0, 0.0) && check(o, s.rounded);
     }
     ret check(o, s.candidate);
 }
@@ -590,9 +638,18 @@ pub fun step(o: *Optimizer) u1 {
     s = o.first;
     for (s != nil) {
         if (T.gradient(s.param.value) != nil) {
-            if (!apply(o, s, s.param.value, ?s.slots, lr)) { ret 0; }
-            s.steps                     = s.steps + 1;
-            s.param.value.store.version = s.param.value.store.version + 1;
+            val x:     *Tensor = s.param.value;
+            var value: *Tensor = x;
+            if (s.master != nil) {
+                value = s.master;
+                if (current(s) == x && !copy(value, x, 1.0, 0.0)) { ret 0; }
+            }
+
+            if (!apply(o, s, value, ?s.slots, lr))       { ret 0; }
+            if (value != x && !copy(x, value, 1.0, 0.0)) { ret 0; }
+            s.steps         = s.steps + 1;
+            x.store.version = x.store.version + 1;
+            s.version       = x.store.version;
         }
         s = s.next;
     }
@@ -1024,4 +1081,71 @@ test bound_parameter_changes_invalidate_backward {
     nn.freeze(p);
     nn.thaw(p);
     if (autograd.backward(?t, loss) || !sel t.failure.stale) { ret 7; }
+}
+
+#[testing]
+fun mixed_updates(dtype: B.DType) u1 {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 0; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, dtype)) { ret 0; }
+
+    val p: *Parameter = nn.parameter(?m, "p", nil, 0);
+    if (p == nil) { ret 0; }
+    T.write(p.value, 0, 1.0);
+
+    var o: Optimizer;
+    if (!init(?o, ?m, adam(), SMALL_UPDATE)) { ret 0; }
+    fin { dnit(?o); }
+    if (!sel o.first.master.store.buffer.dtype.single || !sel o.first.slots[1].store.buffer.dtype.single) { ret 0; }
+
+    var t: T.Tape;
+    if (!T.init(?t, 1)) { ret 0; }
+    fin { T.dnit(?t); }
+    t.dtype = dtype;
+
+    # the small derivative rounds to zero in half without scaling
+    var i: usize = 0;
+    for (i < MIXED_STEPS) {
+        T.reset(?t);
+        zero_grad(?m);
+        val loss: *Tensor = ops.scale(?t, T.bind(?t, p.value), TINY_GRADIENT);
+        if (!autograd.backward_scaled(?t, loss, LOSS_SCALE)) { ret 0; }
+        val g: *Tensor = T.gradient(p.value);
+        if (g == nil || !sel g.store.buffer.dtype.single || T.get(g, 0) != TINY_GRADIENT) { ret 0; }
+        if (!step(?o))                                                                    { ret 0; }
+        if (i == 0 && T.get(p.value, 0) != 1.0)                                           { ret 0; }
+        nn.freeze(p);
+        nn.thaw(p);
+        i = i + 1;
+    }
+
+    val expected: f64 = 1.0 - MIXED_STEPS::f64 * SMALL_UPDATE * TINY_GRADIENT / (TINY_GRADIENT + ADAM_EPSILON);
+    if (F.abs_f64(T.get(current(o.first), 0) - expected) > MASTER_TOLERANCE || T.get(p.value, 0) >= 1.0) { ret 0; }
+
+    # a direct write replaces the old base for the next update
+    T.write(p.value, 0, 2.0);
+    if (current(o.first) != p.value || !seed(p, TINY_GRADIENT) || !step(?o)) { ret 0; }
+    ret T.get(current(o.first), 0) > 1.5;
+}
+
+test mixed_adam_preserves_small_gradients_and_updates {
+    if (!mixed_updates(B.DType.half{}))   { ret 1; }
+    if (!mixed_updates(B.DType.bfloat{})) { ret 2; }
+}
+
+test narrow_overflow_rejects_whole_step {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.half{})) { ret 2; }
+
+    val a: *Parameter = nn.parameter(?m, "a", nil, 0);
+    val b: *Parameter = nn.parameter(?m, "b", nil, 0);
+    var o: Optimizer;
+    if (b == nil || !init(?o, ?m, momentum(0.5), 2.0)) { ret 3; }
+    fin { dnit(?o); }
+    if (!seed(a, 1.0) || !seed(b, HALF_MAX) || step(?o))                      { ret 4; }
+    if (o.steps != 0 || T.get(a.value, 0) != 0.0 || T.get(b.value, 0) != 0.0) { ret 5; }
+    if (T.get(o.first.master, 0) != 0.0 || T.get(o.first.slots[0], 0) != 0.0) { ret 6; }
 }

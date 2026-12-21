@@ -16,8 +16,7 @@ use smll.backend.cpu;
 #[testing]
 use F: std.math.float;
 
-#[testing]
-val MASK_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
 
 val DIFFERENCE_STEP: f64 = 0.00001;
 val GRAD_TOLERANCE:  f64 = 0.00000001;
@@ -49,7 +48,20 @@ val GELU_CUBIC:       f64 = 0.044715;
 # loss: tracked single-element result
 # ret:  one on success, zero with the error in failure
 pub fun backward(t: *Tape, loss: *Tensor) u1 {
-    if (!reverse(t, loss, 0)) { ret 0; }
+    ret backward_scaled(t, loss, 1.0);
+}
+
+# seed backward with a larger gradient to protect small derivatives in narrow arithmetic
+#
+# gradients on this tape carry the scale. every contribution to a bound parameter is divided by it
+# when accumulated in the owning model, including contributions from recomputed segments
+# ---
+# t:     unused training tape
+# loss:  tracked single-element result
+# scale: finite multiplier of at least one, exactly representable in the tape precision
+# ret:   one on success, zero with the error on t
+pub fun backward_scaled(t: *Tape, loss: *Tensor, scale: f64) u1 {
+    if (!reverse(t, loss, 0, scale)) { ret 0; }
 
     # merge shared parameters once after all reverse rules run
     if (!T.each_binding(t, merge)) {
@@ -61,12 +73,12 @@ pub fun backward(t: *Tape, loss: *Tensor) u1 {
 
 fun merge(source: *Tensor, local: *Tensor) u1 {
     val g: *Tensor = T.gradient(local);
-    if (g != nil) { O.accumulate(source, g); }
+    if (g != nil) { ret O.merge_gradient(source, g, local.tape.loss_scale); }
     ret sel local.tape.failure.ok;
 }
 
 # run every recorded rule whose output received a gradient, newest first
-fun reverse(t: *Tape, loss: *Tensor, graph: u1) u1 {
+fun reverse(t: *Tape, loss: *Tensor, graph: u1, scale: f64) u1 {
     if (!T.valid(t, loss)) { ret 0; }
     if (t.consumed) {
         T.fail(t, T.Error.consumed{});
@@ -81,7 +93,21 @@ fun reverse(t: *Tape, loss: *Tensor, graph: u1) u1 {
         ret 0;
     }
 
-    ret sweep(t, loss, O.constant(t, 1.0), graph);
+    if (scale != 1.0) {
+        var word: u64;
+        if (!(scale >= 1.0) || scale == -NEG_INFINITY || !B.real(t.dtype)) {
+            T.fail(t, T.Error.configuration{});
+            ret 0;
+        }
+        B.store(t.dtype, ?word, 0, scale);
+        if (B.load(t.dtype, ?word, 0) != scale) {
+            T.fail(t, T.Error.configuration{});
+            ret 0;
+        }
+    }
+
+    t.loss_scale = scale;
+    ret sweep(t, loss, O.constant(t, scale), graph);
 }
 
 # hand back the gradient of a rule's output when the rule made the storage and the gradient is the tape's own
@@ -184,6 +210,7 @@ fun checkpoint_pull(n: *Node) {
         ret;
     }
 
+    s.loss_scale = t.loss_scale;
     val seed: *Tensor = enter(?s, T.gradient(n.output));
     if (seed == nil || !sweep(?s, output, seed, 0)) {
         T.fail(t, s.failure);
@@ -256,7 +283,7 @@ pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) 
     }
 
     # the first pass records how the gradient of x depends on x
-    if (!reverse(t, loss, 1)) { ret nil; }
+    if (!reverse(t, loss, 1, 1.0)) { ret nil; }
 
     val g:      *Tensor = T.gradient(x);
     var change: *Tensor;
@@ -265,7 +292,7 @@ pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) 
         if (inner == nil) { ret nil; }
 
         t.consumed = 0;
-        if (!reverse(t, inner, 0)) { ret nil; }
+        if (!reverse(t, inner, 0, 1.0)) { ret nil; }
         change = T.gradient(x);
     }
 
@@ -897,10 +924,10 @@ test mask_suppresses_nonfinite_branches {
     if (x == nil) { ret 2; }
     T.write(x, 0, 4.0);
 
-    val y: *Tensor = O.masked_fill(?t, x, mask, MASK_INFINITY);
-    if (y == nil || T.get(y, 0) != MASK_INFINITY || T.get(y, 1) != 4.0) { ret 3; }
-    val clean: *Tensor = O.where(?t, mask, x, O.constant(?t, MASK_INFINITY));
-    if (clean == nil || T.get(clean, 0) != 4.0 || T.get(clean, 1) != MASK_INFINITY) { ret 4; }
+    val y: *Tensor = O.masked_fill(?t, x, mask, NEG_INFINITY);
+    if (y == nil || T.get(y, 0) != NEG_INFINITY || T.get(y, 1) != 4.0) { ret 3; }
+    val clean: *Tensor = O.where(?t, mask, x, O.constant(?t, NEG_INFINITY));
+    if (clean == nil || T.get(clean, 0) != 4.0 || T.get(clean, 1) != NEG_INFINITY) { ret 4; }
 
     val z: *Tensor = O.masked_fill(?t, x, mask, 8.0);
     if (z == nil || T.get(z, 2) != 5.0 || !backward(?t, O.sum(?t, z))) { ret 5; }
@@ -1193,7 +1220,7 @@ fun segment_loss(t: *Tape, b: *Block, x: *Tensor, saved: u1) *Tensor {
 }
 
 #[testing]
-fun segment_grads(saved: u1, out: *f64) u1 {
+fun segment_grads(saved: u1, scale: f64, out: *f64) u1 {
     var leaves: Tape;
     if (!T.init(?leaves, 1)) { ret 0; }
     fin { T.dnit(?leaves); }
@@ -1210,7 +1237,7 @@ fun segment_grads(saved: u1, out: *f64) u1 {
 
     val local: *Tensor = T.bind(?t, x);
     val loss:  *Tensor = segment_loss(?t, ?b, local, saved);
-    if (!backward(?t, loss)) { ret 0; }
+    if (!backward_scaled(?t, loss, scale)) { ret 0; }
 
     out[0] = T.get(loss, 0);
     var i: usize = 0;
@@ -1234,7 +1261,7 @@ fun segment_grads(saved: u1, out: *f64) u1 {
 test checkpoint_matches_recorded {
     var plain: [19]f64;
     var saved: [19]f64;
-    if (!segment_grads(0, ?plain[0]) || !segment_grads(1, ?saved[0])) { ret 1; }
+    if (!segment_grads(0, 1.0, ?plain[0]) || !segment_grads(1, 256.0, ?saved[0])) { ret 1; }
 
     # the recomputation repeats the same operations, so every gradient matches exactly
     var i: usize = 0;

@@ -121,6 +121,7 @@ pub rec Tape {
     allocations: usize;
     training:    u1;
     graph:       u1;
+    loss_scale:  f64;
     consumed:    u1;
     pass:        u64;
     last:        *Node;
@@ -152,6 +153,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
 | `training` | `u1` | whether new tensors can track gradients and record operations |
 | `graph` | `u1` | whether the running backward pass records its own operations |
+| `loss_scale` | `f64` | seed multiplier of the current backward pass, removed when merging parameter gradients |
 | `consumed` | `u1` | whether backward has run |
 | `pass` | `u64` | generation of the gradients that are currently valid |
 | `last` | `*Node` | newest operation in reverse order |
@@ -172,6 +174,7 @@ pub rec Storage {
     tracked:   u1;
     root:      *Tensor;
     version:   u64;
+    tracking:  u64;
     owner:     *Tensor;
     maker:     *Node;
 }
@@ -187,7 +190,8 @@ physical elements shared by all views of an allocation
 | `exclusive` | `u1` | whether grad is a private buffer that in-place accumulation may overwrite |
 | `tracked` | `u1` | whether operations on this storage record gradients |
 | `root` | `*Tensor` | local dense tensor, shared by views |
-| `version` | `u64` | incremented on writes, weight updates and changes to tracking |
+| `version` | `u64` | incremented when values change |
+| `tracking` | `u64` | incremented when gradient tracking changes, independent of value writes |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
 | `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
 

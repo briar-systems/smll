@@ -33,6 +33,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`dnit`](#dnit) | release optimizer state while preserving the model |
 | [`zero_grad`](#zero_grad) | clear accumulated gradients before a new training step |
 | [`rate`](#rate) | learning rate the next step applies |
+| [`current`](#current) | current unrounded parameter for an update or checkpoint |
 | [`step`](#step) | apply updates to parameters that received gradients, or change nothing |
 
 ---
@@ -240,6 +241,9 @@ optimizer state tied to a fixed parameter registry
 ```mach
 pub rec State {
     param:     *Parameter;
+    master:    *Tensor;
+    version:   u64;
+    rounded:   *Tensor;
     slots:     [MAX_SLOTS]*Tensor;
     steps:     u64;
     candidate: *Tensor;
@@ -258,6 +262,9 @@ per-parameter state and its views of the shared scratch buffers
 | Field | Type | |
 | :--- | :--- | :--- |
 | `param` | `*Parameter` | borrowed trainable parameter |
+| `master` | `*Tensor` | full precision weight for 16-bit parameters, otherwise nil |
+| `version` | `u64` | parameter value version represented by master |
+| `rounded` | `*Tensor` | shared scratch for checking the proposed value in model precision |
 | `slots` | `[MAX_SLOTS]*Tensor` | method state shaped like the parameter, nil past the method's slot count |
 | `steps` | `u64` | updates applied to this parameter |
 | `candidate` | `*Tensor` | scratch for the proposed value |
@@ -354,6 +361,9 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1
 
 allocate optimizer state on the model's device for the current parameters
 
+half and bfloat weights use single precision masters and slots. only the accepted update is rounded
+into the model. single and double parameters serve as their own masters
+
 | Parameter | |
 | :--- | :--- |
 | `o` | uninitialized destination |
@@ -398,6 +408,19 @@ learning rate the next step applies
 | :--- | :--- |
 | `o` | initialized optimizer |
 | **returns** | base rate after warmup and schedule |
+
+### current
+
+```mach
+pub fun current(s: *State) *Tensor
+```
+
+current unrounded parameter for an update or checkpoint. a weight load or explicit write supersedes the master
+
+| Parameter | |
+| :--- | :--- |
+| `s` | optimizer state for one parameter |
+| **returns** | borrowed tensor to read until the next update |
 
 ### step
 

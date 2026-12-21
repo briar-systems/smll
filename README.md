@@ -17,7 +17,7 @@ The simple machine learning library for Mach. Build a model from ordinary Mach r
 - **Differentiates twice.** Every backward rule is written in differentiable operations, so gradients run on the device and Hessian-vector products work through every layer.
 - **Is deterministic.** CPU results are bitwise identical for any thread count, loader batches are identical for any worker count, and an optimizer step that would produce a non-finite value changes nothing.
 
-It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 187 in-module tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
+It is about 22,500 lines of Mach plus 2,200 for the Vulkan backend, with 196 core tests and six Vulkan backend tests. It depends on `mach-std`, `mach-math` for transcendental functions and `mach-json` for safetensors headers.
 
 ## Performance
 
@@ -283,6 +283,23 @@ Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows
 
 Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. Each gradient is scaled by `limit / max(norm, limit)` as its rule reads it, on the device with no readback. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
 
+### Mixed-precision training
+
+Place a model in `half` or `bfloat` before registration. The optimizer keeps an FP32 master weight per trainable parameter and computes its updates, moments and clipping norm in FP32. The model sees the rounded weights. An update that would overflow the model precision rejects the entire step. Freezing and thawing retain the master weight. Loading fresh weights or writing a parameter replaces its base for the next update.
+
+For an FP16 training tape, use a fixed loss scale to protect small derivatives. With `loss` computed on `t` after clearing gradients, the update is
+
+```mach
+val LOSS_SCALE: f64 = 1024.0;
+
+if (!autograd.backward_scaled(?t, loss, LOSS_SCALE)) { ret 0; }
+if (!optim.step(?opt)) { ret 0; }
+```
+
+The tape's local gradients carry the multiplier. Bound parameter gradients are unscaled as they accumulate in FP32, including inside recomputed blocks. Clipping and weight decay use those unscaled values. If scaling overflows, clear gradients and repeat the forward and backward passes with a smaller multiplier. The library does not adjust it automatically.
+
+Training checkpoints preserve the master weights. Standalone weight files contain the values at the model's storage precision. Use the checkpoint format to resume small updates exactly.
+
 ## Second derivatives
 
 Use `autograd.hessian_vector(?t, loss, x, direction)` in place of backward on a fresh training graph. The target must be a dense tracked leaf or the local tensor returned by `T.bind`. Give the direction the same shape. The operation computes the Hessian of the scalar loss with respect to that leaf times the direction. It consumes the tape and leaves persistent model gradients untouched.
@@ -444,6 +461,6 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 - Sound is read from WAV files only.
 - `ops.erf`, and the exact GELU on it, is two dozen elementwise passes around a rational approximation accurate to 1.5e-7, whatever the storage precision. It should be one backend operation.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
-- Optimizer state lives in the parameter precision, so Adam on half precision parameters rejects small-gradient steps at its default epsilon. An epsilon of `1e-4` works.
+- Mixed precision uses explicit tape and model placement. There is no automatic per-operation precision selection or dynamic loss scaling.
 - The Vulkan backend stores no `double`, and one device runs one command stream at a time.
 

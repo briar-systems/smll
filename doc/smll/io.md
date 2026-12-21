@@ -109,6 +109,8 @@ pub fun checkpoint(t: *smll.tensor.Tape, o: *smll.optim.Optimizer) Bytes
 
 capture a training boundary after stepping and before accumulating new gradients
 
+the weight section stores unrounded master values where present, so resume preserves sub-precision updates
+
 | Parameter | |
 | :--- | :--- |
 | `t` | scratch tape owning the result |

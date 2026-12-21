@@ -9,6 +9,7 @@ Source: [`src/autograd.mach`](../../src/autograd.mach)
 | Functions | |
 | :--- | :--- |
 | [`backward`](#backward) | seed a scalar with one and accumulate gradients into reachable parameters |
+| [`backward_scaled`](#backward_scaled) | seed backward with a larger gradient to protect small derivatives in narrow arithmetic |
 | [`checkpoint`](#checkpoint) | evaluate f without keeping its intermediates, recomputing them during backward to save memory |
 | [`hessian_vector`](#hessian_vector) | differentiate a scalar gradient along one direction without materializing the Hessian |
 
@@ -29,6 +30,24 @@ seed a scalar with one and accumulate gradients into reachable parameters
 | `t` | unused training tape |
 | `loss` | tracked single-element result |
 | **returns** | one on success, zero with the error in failure |
+
+### backward_scaled
+
+```mach
+pub fun backward_scaled(t: *Tape, loss: *Tensor, scale: f64) u1
+```
+
+seed backward with a larger gradient to protect small derivatives in narrow arithmetic
+
+gradients on this tape carry the scale. every contribution to a bound parameter is divided by it
+when accumulated in the owning model, including contributions from recomputed segments
+
+| Parameter | |
+| :--- | :--- |
+| `t` | unused training tape |
+| `loss` | tracked single-element result |
+| `scale` | finite multiplier of at least one, exactly representable in the tape precision |
+| **returns** | one on success, zero with the error on t |
 
 ### checkpoint
 

@@ -20,6 +20,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | :--- | :--- |
 | [`size`](#size) | bytes per element of a representation |
 | [`real`](#real) | whether a representation holds real numbers |
+| [`accumulation`](#accumulation) | precision for persistent gradients, master weights and optimizer arithmetic |
 | [`load`](#load) | decode one element of host-visible storage |
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
@@ -279,6 +280,19 @@ whether a representation holds real numbers
 | :--- | :--- |
 | `dtype` | element representation |
 | **returns** | zero for integer representations |
+
+### accumulation
+
+```mach
+pub fun accumulation(dtype: DType) DType
+```
+
+precision for persistent gradients, master weights and optimizer arithmetic
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | model storage precision |
+| **returns** | single for either 16-bit format, otherwise the original precision |
 
 ### load
 

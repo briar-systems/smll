@@ -60,6 +60,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`gelu_erf`](#gelu_erf) | apply the Gaussian error linear unit, x times the normal distribution function at x, as PyTorch's GELU does by default and BERT-family models are trained with |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
+| [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
 | [`zip`](#zip) | apply a binary host rule with right-aligned broadcasting |
 | [`index_select`](#index_select) | select slices along any axis by index, summing gradients of repeated indices in a fixed order |
@@ -746,6 +747,21 @@ updated in place. a missing contribution or untracked x does nothing
 | :--- | :--- |
 | `x` | tensor whose gradient grows, possibly a view |
 | `c` | contribution on the tape running backward, nil after an earlier failure |
+
+### merge_gradient
+
+```mach
+pub fun merge_gradient(x: *Tensor, g: *Tensor, scale: f64) u1
+```
+
+merge a dense local gradient into its persistent parameter, unscaling before accumulation
+
+| Parameter | |
+| :--- | :--- |
+| `x` | dense source of a binding |
+| `g` | corresponding local gradient from the completed sweep |
+| `scale` | seed multiplier used in that sweep |
+| **returns** | one on success, zero on allocation or device failure |
 
 ### map
 
