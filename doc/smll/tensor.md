@@ -27,6 +27,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
 | [`valid`](#valid) | check ownership and earlier errors before using an input |
 | [`zeros_as`](#zeros_as) | allocate dense zero-filled storage in row-major order with an explicit representation |
+| [`blank_as`](#blank_as) | allocate dense storage in row-major order whose values are unspecified until written |
+| [`blank`](#blank) | allocate dense storage in the tape precision whose values are unspecified until written |
 | [`zeros`](#zeros) | allocate dense zero-filled storage in the tape precision |
 | [`matrix`](#matrix) | allocate a dense zero-filled matrix |
 | [`from`](#from) | copy row-major values into a dense tensor with one transfer |
@@ -347,6 +349,40 @@ allocate dense zero-filled storage in row-major order with an explicit represent
 | `rank` | number of dimensions |
 | `tracked` | record gradients when training, ignored for integers |
 | `dtype` | element representation |
+| **returns** | new tensor or nil on failure |
+
+### blank_as
+
+```mach
+pub fun blank_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: smll.backend.DType) *Tensor
+```
+
+allocate dense storage in row-major order whose values are unspecified until written. only for a result
+that the next command overwrites entirely, which spares clearing a reused buffer
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `dims` | pointer to rank positive dimensions, nil for a scalar |
+| `rank` | number of dimensions |
+| `tracked` | record gradients when training, ignored for integers |
+| `dtype` | element representation |
+| **returns** | new tensor or nil on failure |
+
+### blank
+
+```mach
+pub fun blank(t: *Tape, dims: *usize, rank: usize, tracked: u1) *Tensor
+```
+
+allocate dense storage in the tape precision whose values are unspecified until written
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `dims` | pointer to rank positive dimensions, nil for a scalar |
+| `rank` | number of dimensions |
+| `tracked` | record gradients when training |
 | **returns** | new tensor or nil on failure |
 
 ### zeros
