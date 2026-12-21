@@ -22,18 +22,21 @@ use smll.autograd;
 #[testing]
 use std.types.string.str_equals;
 
-val SEED_MIX:       u64 = 0x9e3779b97f4a7c15;
-val SEED_WORD_2:    u64 = 17;
-val SEED_WORD_3:    u64 = 93;
-val UNIT_SCALE:     f64 = 9007199254740992.0;
-val RANDOM_SHIFT:   u64 = 11;
-val GLOROT_FACTOR:  f64 = 6.0;
-val UNIT_VARIANCE:  f64 = 3.0;
-val NEG_INFINITY:   f64 = (0xfff0000000000000u64):~f64;
-val LOSS_TOLERANCE: f64 = 0.0000001;
-val EXTREME_LOGIT:  f64 = 1000.0;
-val EXPECTED_LOSS:  f64 = 1000.69314718056;
-val NAME_SEPARATOR: u8  = '.';
+val SEED_MIX:       u64   = 0x9e3779b97f4a7c15;
+val SEED_WORD_2:    u64   = 17;
+val SEED_WORD_3:    u64   = 93;
+val UNIT_SCALE:     f64   = 9007199254740992.0;
+val RANDOM_SHIFT:   u64   = 11;
+val GLOROT_FACTOR:  f64   = 6.0;
+val UNIT_VARIANCE:  f64   = 3.0;
+val NEG_INFINITY:   f64   = (0xfff0000000000000u64):~f64;
+val LOSS_TOLERANCE: f64   = 0.0000001;
+val EXTREME_LOGIT:  f64   = 1000.0;
+val EXPECTED_LOSS:  f64   = 1000.69314718056;
+val NAME_SEPARATOR: u8    = '.';
+val LSTM_GATES:     usize = 4;
+val GRU_GATES:      usize = 3;
+val POSITION_BASE:  f64   = 10000.0;
 
 #[testing]
 val CHECK_TOLERANCE: f64 = 0.000001;
@@ -619,6 +622,512 @@ fun scaled_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, causal: u1) *
     ret O.matmul(t, softmax(t, O.add(t, scores, mask)), v);
 }
 
+# learnable layer normalization over the last axis
+# ---
+# weight:  per-feature scale, initially one
+# bias:    per-feature shift, initially zero
+# epsilon: positive stabilizer added to variance
+pub rec LayerNorm {
+    weight:  *Parameter;
+    bias:    *Parameter;
+    epsilon: f64;
+}
+
+# register layer normalization with unit scale and zero shift
+# ---
+# m:       initialized model
+# name:    prefix of the weight and bias keys
+# width:   positive extent of the last axis
+# epsilon: positive stabilizer added to variance
+# ret:     layer or nil on failure
+pub fun layernorm(m: *Model, name: *u8, width: usize, epsilon: f64) *LayerNorm {
+    if (!(epsilon > 0.0)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val layer: *LayerNorm = T.reserve[LayerNorm](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+    layer.weight  = register(m, name, "weight", ?width, 1, 1);
+    layer.bias    = register(m, name, "bias", ?width, 1, 1);
+    layer.epsilon = epsilon;
+    if (layer.bias == nil) { ret nil; }
+
+    if (!K.fill(layer.weight.value, 1.0)) {
+        T.fail(?m.memory, T.Error.backend{});
+        ret nil;
+    }
+    ret layer;
+}
+
+# standardize the last axis, then scale and shift each feature
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     input shaped [..., width]
+# ret:   tensor of the input shape or nil on failure
+pub fun standardize(t: *Tape, layer: *LayerNorm, x: *Tensor) *Tensor {
+    if (layer == nil)                                                  { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x))                                                { ret nil; }
+    if (x.rank == 0 || x.dims[x.rank - 1] != layer.weight.value.count) { ret T.fail(t, T.Error.shape{}); }
+
+    val normal: *Tensor = layer_norm(t, x, layer.epsilon);
+    ret O.add(t, O.mul(t, normal, T.bind(t, layer.weight.value)), T.bind(t, layer.bias.value));
+}
+
+# state carried between steps of a recurrent cell
+# ---
+# h: hidden output shaped [..., hidden], nil for zeros before the first step
+# c: cell memory of the same shape, nil for zeros or for cells without one
+pub rec State {
+    h: *Tensor;
+    c: *Tensor;
+}
+
+# a recurrent step over one time slice, so any cell runs through unroll
+# ---
+# layer: cell parameters passed to step
+# step:  next state from the tape, layer, input shaped [..., features] and previous state, h nil on failure
+pub rec Cell {
+    layer: ptr;
+    step:  fun(*Tape, ptr, *Tensor, State) State;
+}
+
+# long short-term memory cell with gates in input, forget, cell, output order
+# ---
+# input:  input weights shaped [inputs, 4 hidden]
+# hidden: recurrent weights shaped [hidden, 4 hidden]
+# bias:   gate bias of length 4 hidden, forget gate initially one
+# size:   hidden width
+pub rec LSTM {
+    input:  *Parameter;
+    hidden: *Parameter;
+    bias:   *Parameter;
+    size:   usize;
+}
+
+# gated recurrent unit with gates in reset, update, candidate order
+# ---
+# input:       input weights shaped [inputs, 3 hidden]
+# hidden:      recurrent weights shaped [hidden, 3 hidden]
+# input_bias:  bias added to the input projection, length 3 hidden
+# hidden_bias: bias added to the recurrent projection, length 3 hidden
+# size:        hidden width
+pub rec GRU {
+    input:       *Parameter;
+    hidden:      *Parameter;
+    input_bias:  *Parameter;
+    hidden_bias: *Parameter;
+    size:        usize;
+}
+
+# weights uniform in plus or minus one over the square root of the hidden width
+fun recurrent(m: *Model, name: *u8, inputs: usize, hidden: usize, gates: usize, out: **Parameter) u1 {
+    var across: [2]usize = [2]usize{inputs, gates * hidden};
+    var within: [2]usize = [2]usize{hidden, gates * hidden};
+    out[0] = register(m, name, "weight_ih", ?across[0], 2, 1);
+    out[1] = register(m, name, "weight_hh", ?within[0], 2, 1);
+    if (out[1] == nil) { ret 0; }
+
+    val bound: f64 = 1.0 / F.sqrt_f64(hidden::f64);
+    ret uniform(m, out[0].value, bound) && uniform(m, out[1].value, bound);
+}
+
+# register an LSTM cell, starting the forget gate open so early gradients survive long sequences
+# ---
+# m:      initialized model
+# name:   prefix of the weight and bias keys
+# inputs: positive input feature count
+# hidden: positive hidden width
+# ret:    layer or nil on failure
+pub fun lstm(m: *Model, name: *u8, inputs: usize, hidden: usize) *LSTM {
+    val layer: *LSTM = T.reserve[LSTM](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    var weights: [2]*Parameter;
+    if (!recurrent(m, name, inputs, hidden, LSTM_GATES, ?weights[0])) { ret nil; }
+    var width: usize = LSTM_GATES * hidden;
+    layer.input  = weights[0];
+    layer.hidden = weights[1];
+    layer.bias   = register(m, name, "bias", ?width, 1, 1);
+    layer.size   = hidden;
+    if (layer.bias == nil) { ret nil; }
+
+    if (!K.fill(T.slice(?m.memory, layer.bias.value, 0, hidden, hidden), 1.0)) {
+        T.fail(?m.memory, T.Error.backend{});
+        ret nil;
+    }
+    ret layer;
+}
+
+# register a GRU cell
+# ---
+# m:      initialized model
+# name:   prefix of the weight and bias keys
+# inputs: positive input feature count
+# hidden: positive hidden width
+# ret:    layer or nil on failure
+pub fun gru(m: *Model, name: *u8, inputs: usize, hidden: usize) *GRU {
+    val layer: *GRU = T.reserve[GRU](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    var weights: [2]*Parameter;
+    if (!recurrent(m, name, inputs, hidden, GRU_GATES, ?weights[0])) { ret nil; }
+    var width: usize = GRU_GATES * hidden;
+    layer.input       = weights[0];
+    layer.hidden      = weights[1];
+    layer.input_bias  = register(m, name, "bias_ih", ?width, 1, 1);
+    layer.hidden_bias = register(m, name, "bias_hh", ?width, 1, 1);
+    layer.size        = hidden;
+    if (layer.hidden_bias == nil) { ret nil; }
+    ret layer;
+}
+
+# the given state, or zeros shaped like x with the last axis replaced by the hidden width
+fun initial(t: *Tape, x: *Tensor, state: *Tensor, hidden: usize) *Tensor {
+    if (state != nil) { ret state; }
+
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        dims[i] = x.dims[i];
+        i       = i + 1;
+    }
+    dims[x.rank - 1] = hidden;
+    ret T.zeros(t, ?dims[0], x.rank, 0);
+}
+
+# one gate block of a fused projection
+fun gate(t: *Tape, z: *Tensor, index: usize, width: usize) *Tensor {
+    if (z == nil) { ret nil; }
+    ret T.slice(t, z, z.rank - 1, index * width, width);
+}
+
+# advance an LSTM by one time slice
+# ---
+# t:     tape owning the results and any saved gradients
+# layer: cell owned by a live model
+# x:     input shaped [..., inputs]
+# state: previous hidden output and cell memory
+# ret:   next state, with h nil on failure
+pub fun lstm_step(t: *Tape, layer: *LSTM, x: *Tensor, state: State) State {
+    if (layer == nil) {
+        T.fail(t, T.Error.configuration{});
+        ret State{};
+    }
+    if (!T.valid(t, x) || x.rank == 0) { ret State{}; }
+
+    val n: usize   = layer.size;
+    val h: *Tensor = initial(t, x, state.h, n);
+    val c: *Tensor = initial(t, x, state.c, n);
+    val z: *Tensor = O.add(t, O.add(t, O.matmul(t, x, T.bind(t, layer.input.value)),
+        O.matmul(t, h, T.bind(t, layer.hidden.value))), T.bind(t, layer.bias.value));
+
+    val keep:   *Tensor = O.sigmoid(t, gate(t, z, 1, n));
+    val admit:  *Tensor = O.sigmoid(t, gate(t, z, 0, n));
+    val memory: *Tensor = O.add(t, O.mul(t, keep, c), O.mul(t, admit, O.tanh(t, gate(t, z, 2, n))));
+    val reveal: *Tensor = O.sigmoid(t, gate(t, z, 3, n));
+    ret State{h: O.mul(t, reveal, O.tanh(t, memory)), c: memory};
+}
+
+# advance a GRU by one time slice
+# ---
+# t:     tape owning the results and any saved gradients
+# layer: cell owned by a live model
+# x:     input shaped [..., inputs]
+# state: previous hidden output, c unused
+# ret:   next state, with h nil on failure
+pub fun gru_step(t: *Tape, layer: *GRU, x: *Tensor, state: State) State {
+    if (layer == nil) {
+        T.fail(t, T.Error.configuration{});
+        ret State{};
+    }
+    if (!T.valid(t, x) || x.rank == 0) { ret State{}; }
+
+    val n:  usize   = layer.size;
+    val h:  *Tensor = initial(t, x, state.h, n);
+    val xs: *Tensor = O.add(t, O.matmul(t, x, T.bind(t, layer.input.value)), T.bind(t, layer.input_bias.value));
+    val hs: *Tensor = O.add(t, O.matmul(t, h, T.bind(t, layer.hidden.value)), T.bind(t, layer.hidden_bias.value));
+
+    val reset:     *Tensor = O.sigmoid(t, O.add(t, gate(t, xs, 0, n), gate(t, hs, 0, n)));
+    val update:    *Tensor = O.sigmoid(t, O.add(t, gate(t, xs, 1, n), gate(t, hs, 1, n)));
+    val candidate: *Tensor = O.tanh(t, O.add(t, gate(t, xs, 2, n), O.mul(t, reset, gate(t, hs, 2, n))));
+
+    # h' = (1 - update) candidate + update h
+    ret State{h: O.add(t, candidate, O.mul(t, update, O.sub(t, h, candidate)))};
+}
+
+fun lstm_cell_step(t: *Tape, layer: ptr, x: *Tensor, state: State) State {
+    ret lstm_step(t, layer, x, state);
+}
+
+fun gru_cell_step(t: *Tape, layer: ptr, x: *Tensor, state: State) State {
+    ret gru_step(t, layer, x, state);
+}
+
+# an LSTM as a cell for unroll
+# ---
+# layer: cell owned by a live model
+# ret:   cell stepping the layer
+pub fun lstm_cell(layer: *LSTM) Cell {
+    ret Cell{layer: layer, step: lstm_cell_step};
+}
+
+# a GRU as a cell for unroll
+# ---
+# layer: cell owned by a live model
+# ret:   cell stepping the layer
+pub fun gru_cell(layer: *GRU) Cell {
+    ret Cell{layer: layer, step: gru_cell_step};
+}
+
+# run a cell over the leading time axis, recording every step on the tape
+# ---
+# t:     tape owning the results and any saved gradients
+# cell:  recurrent step and its parameters
+# x:     sequence shaped [time, ..., features]
+# start: state before the first step, zero fields for zeros
+# last:  optional destination for the state after the final step
+# ret:   hidden outputs stacked as [time, ..., hidden] or nil on failure
+pub fun unroll(t: *Tape, cell: Cell, x: *Tensor, start: State, last: *State) *Tensor {
+    if (cell.step == nil) { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x))   { ret nil; }
+    if (x.rank < 2)       { ret T.fail(t, T.Error.shape{}); }
+
+    val steps:   usize    = x.dims[0];
+    val outputs: **Tensor = T.reserve[*Tensor](t, steps);
+    if (outputs == nil) { ret nil; }
+
+    var state: State = start;
+    var i:     usize = 0;
+    for (i < steps) {
+        state = cell.step(t, cell.layer, O.select(t, x, 0, i), state);
+        if (state.h == nil) { ret nil; }
+        outputs[i] = state.h;
+        i          = i + 1;
+    }
+
+    if (last != nil) { @last = state; }
+    ret O.stack(t, outputs, steps, 0);
+}
+
+# multi-head attention with learned query, key, value and output projections
+# ---
+# query:  projection of queries
+# key:    projection of keys
+# value:  projection of values
+# output: projection of the merged heads
+# heads:  number of heads, dividing the width
+pub rec MultiHead {
+    query:  *Linear;
+    key:    *Linear;
+    value:  *Linear;
+    output: *Linear;
+    heads:  usize;
+}
+
+# a nested key prefix, owned by the model
+fun child(m: *Model, name: *u8, suffix: *u8) *u8 {
+    if (name == nil) { ret nil; }
+    ret label(m, name, suffix);
+}
+
+# register multi-head attention over features of one width
+# ---
+# m:     initialized model
+# name:  prefix of the projection keys
+# width: positive model width
+# heads: positive number of heads dividing width
+# ret:   layer or nil on failure
+pub fun multihead(m: *Model, name: *u8, width: usize, heads: usize) *MultiHead {
+    if (heads == 0 || width % heads != 0) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val layer: *MultiHead = T.reserve[MultiHead](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+    layer.query  = linear(m, child(m, name, "query"), width, width);
+    layer.key    = linear(m, child(m, name, "key"), width, width);
+    layer.value  = linear(m, child(m, name, "value"), width, width);
+    layer.output = linear(m, child(m, name, "output"), width, width);
+    layer.heads  = heads;
+    if (layer.output == nil) { ret nil; }
+    ret layer;
+}
+
+# view [..., length, width] as [..., heads, length, depth]
+fun split_heads(t: *Tape, x: *Tensor, heads: usize) *Tensor {
+    if (x == nil) { ret nil; }
+
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        dims[i] = x.dims[i];
+        i       = i + 1;
+    }
+    dims[x.rank - 1] = heads;
+    dims[x.rank]     = x.dims[x.rank - 1] / heads;
+    ret T.transpose(t, T.reshape(t, x, ?dims[0], x.rank + 1), x.rank - 2, x.rank - 1);
+}
+
+# merge [..., heads, length, depth] back into [..., length, width]
+fun merge_heads(t: *Tape, y: *Tensor) *Tensor {
+    if (y == nil) { ret nil; }
+
+    val moved: *Tensor = O.copy(t, T.transpose(t, y, y.rank - 3, y.rank - 2));
+    if (moved == nil) { ret nil; }
+
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i + 1 < y.rank) {
+        dims[i] = moved.dims[i];
+        i       = i + 1;
+    }
+    dims[y.rank - 2] = moved.dims[y.rank - 2] * moved.dims[y.rank - 1];
+    ret T.reshape(t, moved, ?dims[0], y.rank - 1);
+}
+
+# attend from queries to keys and values, each head over its own slice of the projected width
+# ---
+# t:      tape owning the result and any saved gradients
+# layer:  layer owned by a live model
+# query:  queries shaped [..., query length, width]
+# key:    keys shaped [..., key length, width]
+# value:  values shaped [..., key length, width]
+# causal: hide later keys from each query, for equal lengths
+# ret:    tensor shaped like query or nil on failure
+pub fun attend(t: *Tape, layer: *MultiHead, query: *Tensor, key: *Tensor, value: *Tensor, causal: u1) *Tensor {
+    if (layer == nil)                                                 { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, query) || !T.valid(t, key) || !T.valid(t, value)) { ret nil; }
+    if (query.rank < 2 || key.rank < 2 || value.rank < 2)             { ret T.fail(t, T.Error.shape{}); }
+
+    val q: *Tensor = split_heads(t, forward(t, layer.query, query), layer.heads);
+    val k: *Tensor = split_heads(t, forward(t, layer.key, key), layer.heads);
+    val v: *Tensor = split_heads(t, forward(t, layer.value, value), layer.heads);
+    ret forward(t, layer.output, merge_heads(t, scaled_attention(t, q, k, v, causal)));
+}
+
+# fixed sinusoidal position codes, computed once on the host and kept in model memory without registration
+# ---
+# table: codes shaped [length, width]
+pub rec Positional {
+    table: *Tensor;
+}
+
+# compute sine codes in even columns and cosine codes in odd columns at geometric frequencies
+# ---
+# m:      initialized model whose memory keeps the table
+# length: positive number of positions
+# width:  positive code width
+# ret:    codes or nil on failure, never saved with the weights
+pub fun positional(m: *Model, length: usize, width: usize) *Positional {
+    val codes: *Positional = T.reserve[Positional](?m.memory, 1);
+    if (codes == nil) { ret nil; }
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) {
+        T.fail(?m.memory, T.Error.allocation{});
+        ret nil;
+    }
+    val values: res[*f64, A.Error] = A.allocate[f64](?a, length * width);
+    if (sel values.err) {
+        T.fail(?m.memory, T.Error.allocation{});
+        ret nil;
+    }
+    fin { A.deallocate[f64](?a, values.ok, length * width); }
+
+    var p: usize = 0;
+    for (p < length) {
+        var j: usize = 0;
+        for (j < width) {
+            # columns 2i and 2i + 1 share the frequency base^(-2i / width)
+            val rate:  f64 = S.pow_f64(POSITION_BASE, -((j - j % 2)::f64) / width::f64);
+            val angle: f64 = p::f64 * rate;
+            if (j % 2 == 0) { values.ok[p * width + j] = S.sin_f64(angle); }
+            or              { values.ok[p * width + j] = S.cos_f64(angle); }
+            j = j + 1;
+        }
+        p = p + 1;
+    }
+
+    var dims: [2]usize = [2]usize{length, width};
+    codes.table = T.from(?m.memory, ?dims[0], 2, values.ok, length * width, 0);
+    if (codes.table == nil) { ret nil; }
+    ret codes;
+}
+
+# add position codes along the second-to-last axis
+# ---
+# t:     tape owning the result and any saved gradients
+# codes: table owned by a live model
+# x:     input shaped [..., length, width] with length within the table
+# ret:   tensor of the input shape or nil on failure
+pub fun encode_positions(t: *Tape, codes: *Positional, x: *Tensor) *Tensor {
+    if (codes == nil)   { ret T.fail(t, T.Error.configuration{}); }
+    if (!T.valid(t, x)) { ret nil; }
+
+    val table: *Tensor = codes.table;
+    if (x.rank < 2 || x.dims[x.rank - 1] != table.dims[1] || x.dims[x.rank - 2] > table.dims[0]) {
+        ret T.fail(t, T.Error.shape{});
+    }
+    ret O.add(t, x, T.slice(t, T.bind(t, table), 0, 0, x.dims[x.rank - 2]));
+}
+
+# pre-norm transformer encoder block: attention then a GELU perceptron, each on a normalized residual branch
+# ---
+# attention_norm: normalization before attention
+# attention:      self-attention over the sequence
+# mlp_norm:       normalization before the perceptron
+# expand:         projection from the width to the hidden width
+# contract:       projection back to the width
+pub rec Encoder {
+    attention_norm: *LayerNorm;
+    attention:      *MultiHead;
+    mlp_norm:       *LayerNorm;
+    expand:         *Linear;
+    contract:       *Linear;
+}
+
+# register a pre-norm encoder block
+# ---
+# m:       initialized model
+# name:    prefix of every key in the block
+# width:   positive model width
+# heads:   positive number of heads dividing width
+# hidden:  positive perceptron width
+# epsilon: positive stabilizer of both normalizations
+# ret:     block or nil on failure
+pub fun encoder(m: *Model, name: *u8, width: usize, heads: usize, hidden: usize, epsilon: f64) *Encoder {
+    val block: *Encoder = T.reserve[Encoder](?m.memory, 1);
+    if (block == nil) { ret nil; }
+
+    block.attention_norm = layernorm(m, child(m, name, "attention_norm"), width, epsilon);
+    block.attention      = multihead(m, child(m, name, "attention"), width, heads);
+    block.mlp_norm       = layernorm(m, child(m, name, "mlp_norm"), width, epsilon);
+    block.expand         = linear(m, child(m, name, "expand"), width, hidden);
+    block.contract       = linear(m, child(m, name, "contract"), hidden, width);
+    if (block.contract == nil) { ret nil; }
+    ret block;
+}
+
+# apply an encoder block to a sequence
+# ---
+# t:      tape owning the result and any saved gradients
+# block:  block owned by a live model
+# x:      sequence shaped [..., length, width]
+# causal: hide later positions from each position
+# ret:    tensor of the input shape or nil on failure
+pub fun encode(t: *Tape, block: *Encoder, x: *Tensor, causal: u1) *Tensor {
+    if (block == nil) { ret T.fail(t, T.Error.configuration{}); }
+
+    val normal: *Tensor = standardize(t, block.attention_norm, x);
+    val mixed:  *Tensor = O.add(t, x, attend(t, block.attention, normal, normal, normal, causal));
+    val inner:  *Tensor = O.gelu(t, forward(t, block.expand, standardize(t, block.mlp_norm, mixed)));
+    ret O.add(t, mixed, forward(t, block.contract, inner));
+}
+
 test stable_loss {
     var t: Tape;
     if (!T.init(?t, 1)) { ret 1; }
@@ -809,4 +1318,268 @@ test loss_references {
     val slope: *Tensor = T.gradient(p);
     if (F.abs_f64(T.get(smooth, 0) - value) > LOSS_TOLERANCE)                           { ret 6; }
     if (F.abs_f64(T.get(slope, 0) - 0.05) > LOSS_TOLERANCE || T.get(slope, 3) != -0.25) { ret 7; }
+}
+
+# every parameter of a model followed by one input, for gradient checks
+#[testing]
+fun leaves_of(m: *Model, input: *Tensor, out: **Tensor) usize {
+    var n: usize      = 0;
+    var p: *Parameter = m.first;
+    for (p != nil) {
+        if (p.trainable) {
+            out[n] = p.value;
+            n      = n + 1;
+        }
+        p = p.next;
+    }
+    out[n] = input;
+    ret n + 1;
+}
+
+#[testing]
+rec Layers {
+    x:      *Tensor;
+    norm:   *LayerNorm;
+    lstm:   *LSTM;
+    gru:    *GRU;
+    heads:  *MultiHead;
+    block:  *Encoder;
+    codes:  *Positional;
+    causal: u1;
+}
+
+#[testing]
+fun weigh(t: *Tape, y: *Tensor) *Tensor {
+    if (y == nil) { ret nil; }
+
+    val w: *Tensor = T.zeros(t, y.dims, y.rank, 0);
+    if (w == nil) { ret nil; }
+
+    var i: usize = 0;
+    for (i < w.count) {
+        T.write(w, i, S.cos_f64(i::f64 * 0.7));
+        i = i + 1;
+    }
+    ret O.sum(t, O.mul(t, y, w));
+}
+
+#[testing]
+fun recurrent_loss(t: *Tape, context: ptr) *Tensor {
+    val c:     *Layers = context;
+    val x:     *Tensor = T.bind(t, c.x);
+    var final: State;
+    val long:  *Tensor = unroll(t, lstm_cell(c.lstm), x, State{}, ?final);
+    val short: *Tensor = unroll(t, gru_cell(c.gru), long, State{}, nil);
+    ret O.add(t, O.add(t, weigh(t, long), weigh(t, short)), weigh(t, final.c));
+}
+
+test recurrent_gradients {
+    var m: Model;
+    if (!init(?m, 11)) { ret 1; }
+    fin { dnit(?m); }
+
+    var c: Layers = Layers{lstm: lstm(?m, "lstm", 2, 3), gru: gru(?m, "gru", 3, 2)};
+    if (c.gru == nil || T.get(c.lstm.bias.value, 3) != 1.0 || T.get(c.lstm.bias.value, 2) != 0.0) { ret 2; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 3; }
+    fin { T.dnit(?leaves); }
+
+    # three steps of a batch of two with two features
+    var dims: [3]usize = [3]usize{3, 2, 2};
+    c.x = autograd.leaf(?leaves, ?dims[0], 3, 0.8);
+    if (c.x == nil) { ret 4; }
+
+    var list:  [16]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 8 || autograd.gradcheck(recurrent_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 5; }
+}
+
+#[testing]
+fun attention_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Layers = context;
+    val x: *Tensor = encode_positions(t, c.codes, T.bind(t, c.x));
+    val y: *Tensor = attend(t, c.heads, x, x, x, c.causal);
+    ret weigh(t, standardize(t, c.norm, y));
+}
+
+test attention_gradients {
+    var m: Model;
+    if (!init(?m, 5)) { ret 1; }
+    fin { dnit(?m); }
+
+    var c: Layers = Layers{heads: multihead(?m, "attention", 4, 2), norm: layernorm(?m, "norm", 4, 0.00001), codes: positional(?m, 8, 4)};
+    if (c.codes == nil || !str_equals(c.heads.query.weight.name, "attention.query.weight")) { ret 2; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 3; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [3]usize = [3]usize{2, 3, 4};
+    c.x = autograd.leaf(?leaves, ?dims[0], 3, 1.2);
+    if (c.x == nil) { ret 4; }
+
+    var list:  [16]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (autograd.gradcheck(attention_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 5; }
+    c.causal = 1;
+    if (autograd.gradcheck(attention_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 6; }
+}
+
+test causal_heads_prefix {
+    var m: Model;
+    if (!init(?m, 9)) { ret 1; }
+    fin { dnit(?m); }
+
+    val heads: *MultiHead = multihead(?m, "attention", 4, 2);
+    if (heads == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 4; }
+    fin { T.dnit(?leaves); }
+    var dims: [2]usize = [2]usize{5, 4};
+    val x:    *Tensor  = autograd.leaf(?leaves, ?dims[0], 2, 0.3);
+    if (x == nil) { ret 5; }
+
+    var before: [20]f64;
+    val first:  *Tensor = attend(?t, heads, T.bind(?t, x), T.bind(?t, x), T.bind(?t, x), 1);
+    if (first == nil || !T.download(first, ?before[0], 20)) { ret 6; }
+
+    # changing the last position leaves every earlier output untouched
+    T.write(x, 17, 40.0);
+    T.reset(?t);
+    val second: *Tensor = attend(?t, heads, T.bind(?t, x), T.bind(?t, x), T.bind(?t, x), 1);
+    if (second == nil) { ret 7; }
+
+    var i: usize = 0;
+    for (i < 20) {
+        val equal: u1 = T.get(second, i) == before[i];
+        if (i < 16 && !equal) { ret 8; }
+        if (i >= 16 && equal) { ret 9; }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun encoder_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Layers = context;
+    ret weigh(t, encode(t, c.block, T.bind(t, c.x), c.causal));
+}
+
+test encoder_gradients {
+    var m: Model;
+    if (!init(?m, 13)) { ret 1; }
+    fin { dnit(?m); }
+
+    var c: Layers = Layers{block: encoder(?m, "block", 4, 2, 6, 0.00001), causal: 1};
+    if (c.block == nil || !str_equals(c.block.mlp_norm.bias.name, "block.mlp_norm.bias")) { ret 2; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 3; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [3]usize = [3]usize{2, 3, 4};
+    c.x = autograd.leaf(?leaves, ?dims[0], 3, 2.2);
+    if (c.x == nil) { ret 4; }
+
+    var list:  [32]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 17 || autograd.gradcheck(encoder_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0) { ret 5; }
+}
+
+test position_codes {
+    var m: Model;
+    if (!init(?m, 1)) { ret 1; }
+    fin { dnit(?m); }
+
+    val codes: *Positional = positional(?m, 3, 5);
+    if (codes == nil || m.count != 0) { ret 2; }
+
+    # position p, column 2i holds sin(p / 10000^(2i / 5)) and column 2i + 1 the cosine
+    val table: *Tensor = codes.table;
+    if (T.get(table, 0) != 0.0 || T.get(table, 1) != 1.0 || T.get(table, 5) != S.sin_f64(1.0))         { ret 3; }
+    if (F.abs_f64(T.get(table, 13) - S.cos_f64(2.0 / S.pow_f64(POSITION_BASE, 0.4))) > LOSS_TOLERANCE) { ret 4; }
+}
+
+#[testing]
+fun logistic(x: f64) f64 {
+    ret 1.0 / (1.0 + S.exp_f64(-x));
+}
+
+#[testing]
+fun hyperbolic(x: f64) f64 {
+    ret 2.0 * logistic(2.0 * x) - 1.0;
+}
+
+#[testing]
+fun fill_sequence(x: *Tensor, start: f64) {
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, start + 0.3 * i::f64);
+        i = i + 1;
+    }
+}
+
+test recurrent_reference {
+    var m: Model;
+    if (!init(?m, 2)) { ret 1; }
+    fin { dnit(?m); }
+
+    val long:  *LSTM = lstm(?m, "lstm", 1, 1);
+    val short: *GRU  = gru(?m, "gru", 1, 1);
+    if (short == nil) { ret 2; }
+    fill_sequence(long.input.value, -0.4);
+    fill_sequence(long.hidden.value, 0.2);
+    fill_sequence(long.bias.value, -0.1);
+    fill_sequence(short.input.value, 0.5);
+    fill_sequence(short.hidden.value, -0.3);
+    fill_sequence(short.input_bias.value, 0.1);
+    fill_sequence(short.hidden_bias.value, -0.2);
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    val in: *Tensor = single(?t, 0.7);
+    val h:  *Tensor = single(?t, -0.5);
+    val c:  *Tensor = single(?t, 0.9);
+    val a:  State   = lstm_step(?t, long, in, State{h: h, c: c});
+    val b:  State   = gru_step(?t, short, in, State{h: h});
+    if (a.h == nil || b.h == nil) { ret 4; }
+
+    # gates in input, forget, cell, output order from z = x w + h u + b
+    var z: [4]f64;
+    var k: usize = 0;
+    for (k < 4) {
+        z[k] = 0.7 * (-0.4 + 0.3 * k::f64) - 0.5 * (0.2 + 0.3 * k::f64) + (-0.1 + 0.3 * k::f64);
+        k    = k + 1;
+    }
+    val memory: f64 = logistic(z[1]) * 0.9 + logistic(z[0]) * hyperbolic(z[2]);
+    val output: f64 = logistic(z[3]) * hyperbolic(memory);
+    if (F.abs_f64(T.get(a.c, 0) - memory) > LOSS_TOLERANCE || F.abs_f64(T.get(a.h, 0) - output) > LOSS_TOLERANCE) { ret 5; }
+
+    # reset, update and candidate with the reset applied to the recurrent candidate term
+    var xs: [3]f64;
+    var hs: [3]f64;
+    k = 0;
+    for (k < 3) {
+        xs[k] = 0.7 * (0.5 + 0.3 * k::f64) + 0.1 + 0.3 * k::f64;
+        hs[k] = -0.5 * (-0.3 + 0.3 * k::f64) - 0.2 + 0.3 * k::f64;
+        k     = k + 1;
+    }
+    val reset:     f64 = logistic(xs[0] + hs[0]);
+    val update:    f64 = logistic(xs[1] + hs[1]);
+    val candidate: f64 = hyperbolic(xs[2] + reset * hs[2]);
+    if (F.abs_f64(T.get(b.h, 0) - ((1.0 - update) * candidate + update * -0.5)) > LOSS_TOLERANCE) { ret 6; }
+}
+
+# a one-by-one matrix holding v
+#[testing]
+fun single(t: *Tape, v: f64) *Tensor {
+    var one: [2]usize = [2]usize{1, 1};
+    ret O.full(t, ?one[0], 2, v);
 }
