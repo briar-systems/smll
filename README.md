@@ -30,7 +30,7 @@ Read the [XOR source](demo/xor/src/main.mach) or follow [one training step](doc/
 
 [Setup, downloads and run commands](doc/examples.md)
 
-## Documentation
+## [Documentation](doc/README.md)
 
 - [Training, autograd and optimizers](doc/training.md)
 - [Data, models and saving weights](doc/models.md)

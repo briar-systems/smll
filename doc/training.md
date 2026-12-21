@@ -10,6 +10,7 @@ This fragment uses the model, layers, inputs and labels from the XOR demo. The m
 T.reset(?t);
 optim.zero_grad(?model);
 
+val x:      *T.Tensor = T.from(?t, ?shape[0], 2, ?inputs[0], ROWS * FEATURES, 0);
 val h:      *T.Tensor = ops.tanh(?t, nn.forward(?t, hidden, x));
 val logits: *T.Tensor = nn.forward(?t, output, h);
 val loss:   *T.Tensor = nn.cross_entropy(?t, logits, ?labels[0], ROWS);
@@ -70,6 +71,8 @@ Masks are ordinary real tensors of zeros and ones that never receive gradients. 
 | `nn.nll` | Log probabilities and int32 targets, picked on the device |
 | `nn.cross_entropy` | Raw scores and host labels, uploaded once as int32 indices |
 | `nn.cross_entropy_ignore` | Skip rows with the specified label. The mean uses only retained rows. An entirely ignored batch returns a domain error. |
+
+Use `nn.rmsnorm` with `nn.rescale` for a learned gain, or `nn.layernorm` with `nn.standardize` for a learned gain and bias. Both normalize over the last axis. Their forward passes use one autograd node and their backward passes recompute statistics to support higher derivatives.
 
 `nn.groupnorm` registers PyTorch's `GroupNorm` scale and shift, and `nn.group_normalize` standardizes each group of channels of each sample over its channels and positions, the same in training and inference. `vision.upsample2d` repeats every pixel over a block of whole factors. `ops.leaky_relu`, `ops.elu` and `ops.softplus` take PyTorch's slopes at zero.
 

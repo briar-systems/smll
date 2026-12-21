@@ -2,8 +2,6 @@
 
 [SMLL](../README.md) · [API reference](smll/README.md)
 
-## Coming from PyTorch
-
 A tape plays the part of PyTorch's implicit graph. It owns every intermediate value of one forward and backward pass, and `T.reset` releases them all at once.
 
 | PyTorch | SMLL |
@@ -33,7 +31,9 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `peft.LoraConfig`, `get_peft_model` | `nn.lora` with `nn.adapt` for one projection, `llama.adapt` for a language model |
 | `nn.LSTM`, `nn.GRU` | `nn.lstm`, `nn.gru` with `nn.unroll` |
 | `nn.MultiheadAttention`, `nn.TransformerEncoderLayer` | `nn.multihead` with `nn.attend`, `nn.encoder` with `nn.encode` |
-| `F.cross_entropy(logits, targets)` | `nn.nll(?t, nn.log_softmax(?t, logits), targets)` |
+| `F.cross_entropy(logits, targets)` | `nn.cross_entropy(?t, logits, labels, count)` for host labels or `nn.nll(?t, nn.log_softmax(?t, logits), targets)` for tensor labels |
+| `F.cross_entropy(..., ignore_index=...)` | `nn.cross_entropy_ignore(?t, logits, labels, count, ignore)` with an unsigned label sentinel |
+| Optimizer parameter groups | `optim.assign(?o, parameter, group)` |
 | `loss.backward()` | `autograd.backward(?t, loss)` |
 | `torch.optim.AdamW(...)`, `opt.step()` | `optim.init(?opt, ?model, optim.adamw(0.01), rate)`, `optim.step(?opt)` |
 | `clip_grad_norm_(params, 1.0)` | `opt.clip = optim.Clip.norm{1.0}` |

@@ -215,6 +215,10 @@ for scatter the output space is [1, 1, segments, columns] and b holds the plan
 segment s adds source rows starts[s] to starts[s + 1] into row rows[s] of y, using a.step and y.step
 as row strides and the last strides for columns. rows are distinct, so no two writers overlap
 
+rowwise commands use [1, 1, rows, 1] and one contiguous input row of inner values per coordinate.
+stride 2 advances between rows. b is a shared gain vector for normalization or one int32 index per
+row for entropy. entropy emits one scalar per row, the other row operations emit inner values
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `Operation` | requested operation |
