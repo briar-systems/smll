@@ -4,6 +4,7 @@ Version 0.1.0.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
+| `product` | `module` | [`smll.backend.vulkan.product`](backend/vulkan/product.md) |
 | `smll` | `static` | `smll.lib.smll` |
 
 | Directory | |
@@ -21,4 +22,4 @@ Version 0.1.0.
 | [`tensor`](tensor.md) | tensor storage, zero-copy views and reverse-mode differentiation |
 | [`vision`](vision.md) | valid spatial windows on images shaped [batch, channels, height, width] |
 
-Depends on `std`, `math`.
+Depends on `std`, `math`, `vk`.

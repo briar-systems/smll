@@ -1,12 +1,14 @@
-[smll_vk](README.md) / **compute**
+[smll](../README.md) / [backend](README.md) / **vulkan**
 
-# smll_vk.compute
+# smll.backend.vulkan
 
 synchronous binary32 matrix products on a dedicated Vulkan compute queue
 
 mach-vk uses process-wide dispatch. keep one device alive and serialize calls.
 
-Source: [`src/compute.mach`](../../src/compute.mach)
+Source: [`src/backend/vulkan.mach`](../../../src/backend/vulkan.mach)
+
+Uses types from [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |

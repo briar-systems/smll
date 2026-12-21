@@ -87,7 +87,7 @@ For training, call `io.save_checkpoint` after an optimizer step. Recreate the mo
 
 ## Optional Vulkan products
 
-[smll_vk](backend/vulkan/doc/smll_vk/compute.md) is a separate package. Its build compiles a Mach compute shader to SPIR-V and embeds it. The [Vulkan demo](demo/vulkan/src/main.mach) shows how to provide the platform loader, choose an adapter, attach `compute.kernel(?device)` to a tape and release the device.
+[smll.backend.vulkan](doc/smll/backend/vulkan.md) ships in SMLL. The library build compiles the Mach compute shader to SPIR-V and embeds it. Only programs using Vulkan need to link a loader. The [Vulkan demo](demo/vulkan/src/main.mach) shows how to provide the platform loader, choose an adapter, attach `vulkan.kernel(?device)` to a tape and release the device.
 
 ```sh
 mach dep pull demo/vulkan
