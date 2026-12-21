@@ -50,6 +50,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`write`](#write) | write one physical element before exposing its tensor to a graph |
 | [`upload`](#upload) | replace every value of a dense tensor from host values |
 | [`unpack`](#unpack) | replace every value of a dense tensor from packed elements of any precision |
+| [`unpack_range`](#unpack_range) | replace a contiguous range of a dense tensor from packed elements of any precision |
 | [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
 | [`get`](#get) | read a logical element in row-major order |
@@ -723,6 +724,24 @@ precision move as bytes, and others convert a bounded stretch at a time, so a la
 | `dtype` | representation of the source elements |
 | `data` | pointer to n readable elements in row-major order, at any alignment |
 | `n` | element count of x |
+| **returns** | one on success, zero with the error on the tensor's tape |
+
+### unpack_range
+
+```mach
+pub fun unpack_range(x: *Tensor, offset: usize, dtype: smll.backend.DType, data: ptr, n: usize) u1
+```
+
+replace a contiguous range of a dense tensor from packed elements of any precision. elements in the tensor's own
+precision move as bytes, and others convert a bounded stretch at a time, so a large file loads without a widened copy
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor in its storage's root layout |
+| `offset` | first element index to replace |
+| `dtype` | representation of the source elements |
+| `data` | pointer to n readable elements in row-major order, at any alignment |
+| `n` | element count to copy into x starting at offset |
 | **returns** | one on success, zero with the error on the tensor's tape |
 
 ### download
