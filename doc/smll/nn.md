@@ -42,7 +42,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`freeze_all`](#freeze_all) | freeze every parameter of a model, as for a base model that adapters or a new head are trained on |
 | [`thaw_all`](#thaw_all) | thaw every parameter of a model |
 | [`uniform`](#uniform) | fill a parameter's value with draws from the model's random stream, uniform within a bound, for layers built from plain parameters |
-| [`linear`](#linear-1) | register a layer with Glorot uniform weights and zero bias |
+| [`linear`](#linear-1) | register a layer with Glorot uniform weights and, when it takes one, a zero bias |
 | [`forward`](#forward) | compute x times the transposed weight plus bias |
 | [`embedding`](#embedding-1) | register a lookup table with unit-variance uniform entries |
 | [`lookup`](#lookup) | select the vector of each id |
@@ -107,7 +107,6 @@ pub rec Model {
     first:  *Parameter;
     last:   *Parameter;
     count:  usize;
-    plain:  u1;
 }
 ```
 
@@ -120,7 +119,6 @@ persistent registry of parameters and buffers in creation order. keep its addres
 | `first` | `*Parameter` | first registered tensor |
 | `last` | `*Parameter` | last registered tensor |
 | `count` | `usize` | number of registered tensors, trainable or not |
-| `plain` | `u1` | set while registering linear and convolution layers that take no bias, as PyTorch's bias=False does, and clear it again for the layers that do |
 
 ### Parameter
 
@@ -176,7 +174,7 @@ affine transform applied to the last axis
 | Field | Type | |
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | matrix shaped [outputs, inputs], as PyTorch's Linear stores it |
-| `bias` | `*Parameter` | vector of length outputs |
+| `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 
 ### Embedding
 
@@ -236,7 +234,7 @@ cross-correlation of sequences shaped [batch, channels, length] with learned fil
 | Field | Type | |
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | filters shaped [outputs, inputs, width] |
-| `bias` | `*Parameter` | vector of length outputs |
+| `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `stride` | `usize` | positive step between the positions a filter is applied at |
 | `padding` | `usize` | zeros added before and after each sequence |
 
@@ -256,7 +254,7 @@ cross-correlation of images shaped [batch, channels, height, width] with learned
 | Field | Type | |
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | filters shaped [outputs, inputs / groups, height, width] |
-| `bias` | `*Parameter` | vector of length outputs |
+| `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `placement` | `smll.vision.Placement` | strides, zero border and gaps of the filters |
 | `groups` | `usize` | positive number of channel groups, each read by its own run of filters |
 
@@ -276,7 +274,7 @@ transposed cross-correlation spreading every pixel through learned filters, in P
 | Field | Type | |
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | filters shaped [inputs, outputs / groups, height, width] |
-| `bias` | `*Parameter` | vector of length outputs |
+| `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `spread` | `smll.vision.Transposition` | placement of the reversed convolution and the rows and columns added beyond it |
 | `groups` | `usize` | positive number of channel groups, each spread by its own run of filters |
 
@@ -610,10 +608,10 @@ from plain parameters
 ### linear
 
 ```mach
-pub fun linear(m: *Model, name: *u8, inputs: usize, outputs: usize) *Linear
+pub fun linear(m: *Model, name: *u8, inputs: usize, outputs: usize, bias: u1) *Linear
 ```
 
-register a layer with Glorot uniform weights and zero bias
+register a layer with Glorot uniform weights and, when it takes one, a zero bias
 
 | Parameter | |
 | :--- | :--- |
@@ -621,6 +619,7 @@ register a layer with Glorot uniform weights and zero bias
 | `name` | prefix of the weight and bias keys |
 | `inputs` | positive input feature count |
 | `outputs` | positive output feature count |
+| `bias` | whether to learn an additive offset for each output |
 | **returns** | layer or nil on failure |
 
 ### forward
@@ -705,7 +704,7 @@ normalize each feature, updating running statistics on training tapes
 ### conv2d
 
 ```mach
-pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: smll.vision.Placement) *Conv2d
+pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: smll.vision.Placement, bias: u1) *Conv2d
 ```
 
 register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default
@@ -719,12 +718,13 @@ register a convolution with weights and bias uniform within one over the square 
 | `height` | positive filter rows |
 | `width` | positive filter columns |
 | `placement` | positive strides, the zero border convolve applies and the gaps between filter taps |
+| `bias` | whether the layer adds a trained value to each filter's channel |
 | **returns** | layer or nil on failure |
 
 ### conv1d
 
 ```mach
-pub fun conv1d(m: *Model, name: *u8, inputs: usize, outputs: usize, width: usize, stride: usize, padding: usize) *Conv1d
+pub fun conv1d(m: *Model, name: *u8, inputs: usize, outputs: usize, width: usize, stride: usize, padding: usize, bias: u1) *Conv1d
 ```
 
 register a convolution over sequences with filters and a bias drawn as PyTorch's Conv1d draws them
@@ -738,6 +738,7 @@ register a convolution over sequences with filters and a bias drawn as PyTorch's
 | `width` | positive filter length |
 | `stride` | positive step between the positions a filter is applied at |
 | `padding` | zeros added before and after each sequence |
+| `bias` | whether the layer adds a trained value to each filter's channel |
 | **returns** | layer or nil on failure |
 
 ### convolve1d
@@ -759,7 +760,7 @@ cross-correlate sequences with the filters of a layer and add its bias
 
 ```mach
 pub fun grouped_conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
-    placement: smll.vision.Placement) *Conv2d
+    placement: smll.vision.Placement, bias: u1) *Conv2d
 ```
 
 register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is
@@ -775,6 +776,7 @@ with the fan-in of one group. one group per input channel is a depthwise convolu
 | `height` | positive filter rows |
 | `width` | positive filter columns |
 | `placement` | positive strides, the zero border convolve applies and the gaps between filter taps |
+| `bias` | whether the layer adds a trained value to each filter's channel |
 | **returns** | layer or nil on failure |
 
 ### convolve
@@ -796,7 +798,7 @@ slide the filters over zero-padded images and add each filter's bias to its chan
 
 ```mach
 pub fun conv_transpose2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
-    spread: smll.vision.Transposition) *ConvTranspose2d
+    spread: smll.vision.Transposition, bias: u1) *ConvTranspose2d
 ```
 
 register a transposed convolution with weights and bias uniform within one over the square root of the fan-in
@@ -812,6 +814,7 @@ PyTorch gives it, the outputs of one group times the filter area
 | `height` | positive filter rows |
 | `width` | positive filter columns |
 | `spread` | placement of the reversed convolution and the rows and columns added beyond it, as vision.reversible accepts |
+| `bias` | whether the layer adds a trained value to each output channel |
 | **returns** | layer or nil on failure |
 
 ### convolve_transposed
