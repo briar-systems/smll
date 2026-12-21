@@ -70,6 +70,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`dropout`](#dropout) | randomly zero elements during training and rescale survivors |
 | [`attention`](#attention) | apply scaled dot-product attention with broadcast batch axes |
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
+| [`causal_attention_offset`](#causal_attention_offset) | causal attention over a suffix of queries against a longer key and value history |
 | [`padding_bias`](#padding_bias) | an attention bias that hides the padding of right-padded sequences from every query: zero over the first lengths[b] keys of sequence b and negative infinity over the rest |
 | [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
 | [`standardize`](#standardize) | standardize the last axis, then scale and shift each feature |
@@ -1067,6 +1068,25 @@ mask future keys before softmax for equal query and key lengths
 | `k` | keys shaped [..., key length, depth] |
 | `v` | values shaped [..., key length, value depth] |
 | **returns** | weighted prefix values or nil on failure |
+
+### causal_attention_offset
+
+```mach
+pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, first: usize) *Tensor
+```
+
+causal attention over a suffix of queries against a longer key and value history
+
+inference streams long histories through bounded tiles. training retains differentiable scores
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape for all three inputs |
+| `q` | queries shaped [..., rows, depth] |
+| `k` | keys shaped [..., keys, depth] |
+| `v` | values shaped [..., keys, output depth] |
+| `first` | absolute index of the first query in the key history |
+| **returns** | attended values or nil on failure |
 
 ### padding_bias
 

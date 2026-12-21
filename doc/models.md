@@ -96,7 +96,7 @@ if (net == nil || !safetensors.load(?model, "model/model.safetensors")) { ret 0;
 There are two ways to run it:
 
 - `llama.logits(?t, net, tokens, batch)` is the whole differentiable pass, `[batch, positions, vocabulary]`, for training and for scoring text. On an inference tape it rewinds after every block. With `net.frugal` set, a training tape recomputes each block during backward instead of keeping its intermediates, which takes a third less device memory in the fine-tune demo and is what fits 1.7B adapters on an 8 GB card.
-- A `llama.Session` generates. `llama.open` reserves the keys and values of a number of positions on the device, `llama.feed(?s, ids, count, scores)` takes the conversation so far and computes only the tokens it has not seen, and `llama.restart` forgets it. Each new token costs one position.
+- A `llama.Session` generates. `llama.open` reserves the keys and values of a number of positions on the device, `llama.feed(?s, ids, count, scores)` takes the conversation so far and computes only the tokens it has not seen, and `llama.restart` forgets it. Each call processes the unseen suffix together. Sessions cache rotary angles alongside keys and values. Long causal prompts on inference tapes use online softmax over 128 by 128 tiles, so no full attention matrix is needed. Use `nn.causal_attention_offset` for a query block starting partway through a key history.
 
 A test builds a small model from weights PyTorch initialized and requires `LlamaForCausalLM`'s logits, from the batched pass and from a session fed one token at a time.
 

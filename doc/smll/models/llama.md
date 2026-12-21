@@ -173,6 +173,8 @@ pub rec Session {
     work:     smll.tensor.Tape;
     keys:     **smll.tensor.Tensor;
     values:   **smll.tensor.Tensor;
+    cosine:   *smll.tensor.Tensor;
+    sine:     *smll.tensor.Tensor;
     capacity: usize;
     seen:     usize;
 }
@@ -187,6 +189,8 @@ the state of one generation: the keys and values of every position fed so far, s
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `keys` | `**smll.tensor.Tensor` | rotated keys per block, one row per position |
 | `values` | `**smll.tensor.Tensor` | values per block, one row per position |
+| `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the session device |
+| `sine` | `*smll.tensor.Tensor` | cached rotary sines on the session device |
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
 
@@ -346,8 +350,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence the session has seen a prefix of and report the scores of the token that follows it
 
-only the tokens past the prefix are computed: a new sequence in one causal pass, and tokens after it one position
-at a time. the tokens before s.seen must be the ones fed earlier
+only the tokens past the prefix are computed, in one causal pass per call. the tokens before s.seen must be the ones fed earlier
 
 | Parameter | |
 | :--- | :--- |
