@@ -22,6 +22,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | :--- | :--- |
 | [`rowwise`](#rowwise) | whether an operation consumes complete dense rows of width inner |
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
+| [`packed`](#packed) | identify products whose second operand holds packed weights |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`reset_peaks`](#reset_peaks) | begin a new measurement window without changing the buffers |
 | [`size`](#size) | bytes per element of a representation |
@@ -109,6 +110,8 @@ pub tag Operation: u8 {
     entropy_grad;
     windows;
     adaptive;
+    q4;
+    q8;
 }
 ```
 
@@ -151,6 +154,8 @@ operations understood by the device dispatcher. a and b address elements at each
 | `entropy_grad` |  | softmax minus the target indicator |
 | `windows` |  | ordered copies for each filter tap, independent across channels and images |
 | `adaptive` |  | a / (sqrt(b) + epsilon), with the usual output blend |
+| `q4` |  | product with packed four-bit weight rows in b |
+| `q8` |  | product with packed eight-bit weight rows in b |
 
 ### Buffer
 
@@ -247,6 +252,9 @@ for scatter the output space is [1, 1, segments, columns] and b holds the plan
 [rows of each segment | segment starts, one more than segments | source rows in segment order].
 segment s adds source rows starts[s] to starts[s + 1] into row rows[s] of y, using a.step and y.step
 as row strides and the last strides for columns. rows are distinct, so no two writers overlap
+
+q4 and q8 multiply inner contiguous features of a by the packed row starting at word b, whose storage is int32.
+a row is one block for every 32 features, the last one padded, laid out as smll.backend.packing says
 
 rowwise commands use [1, 1, rows, 1] and one contiguous input row of inner values per coordinate.
 stride 2 advances between rows. b is a shared gain vector for normalization or one int32 index per
@@ -370,6 +378,19 @@ identify activation kernels that read an incoming gradient as their second opera
 | `op` | requested operation |
 | **returns** | one for a fused activation backward pass |
 
+### packed
+
+```mach
+pub fun packed(op: Operation) u1
+```
+
+identify products whose second operand holds packed weights
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | one for q4 and q8 |
+
 ### floating_only
 
 ```mach
@@ -381,7 +402,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations and row operations |
+| **returns** | true for the fused floating-point activations, row operations and packed products |
 
 ### reset_peaks
 

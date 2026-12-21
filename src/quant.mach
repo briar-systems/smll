@@ -1,0 +1,529 @@
+# symmetric weight-only quantization for inference on a separate or shared device
+
+use B: smll.backend;
+use P: smll.backend.packing;
+use O: smll.ops;
+use T: smll.tensor;
+use smll.tensor.Tape;
+use smll.tensor.Tensor;
+use A: std.allocator;
+use std.allocator.page;
+use F: std.math.float;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+#[testing]
+use smll.backend.cpu;
+#[testing]
+use smll.nn;
+
+val GROUP:    usize = P.GROUP::usize;
+val INFINITY: f64   = (0x7ff0000000000000u64):~f64;
+
+# blocks packed between transfers, and the words that hold them at the widest precision beside their packed form
+val CHUNK:   usize = 4096;
+val SCRATCH: usize = CHUNK * GROUP + CHUNK * P.Q8_WORDS::usize / 2;
+
+# number of bits per weight code
+# ---
+# int8: symmetric values from -127 to 127
+# int4: symmetric values from -7 to 7
+pub tag Format: u8 {
+    int8;
+    int4;
+}
+
+# packed output rows with one binary32 scale per group of 32 input features
+# ---
+# format:  code layout
+# inputs:  logical input width before padding
+# outputs: number of rows
+# words:   dense int32 tensor of raw scale and code words, owned by the packing tape
+pub rec Matrix {
+    format:  Format;
+    inputs:  usize;
+    outputs: usize;
+    words:   *Tensor;
+}
+
+# blocks holding one row of inputs weights
+fun blocks(inputs: usize) usize {
+    ret (inputs - 1) / GROUP + 1;
+}
+
+# words of one block
+fun width(format: Format) usize {
+    if (sel format.int4) { ret P.Q4_WORDS::usize; }
+    ret P.Q8_WORDS::usize;
+}
+
+# one block from count weights, the rest padded with zeros. zero for weights that are not finite or beyond binary32
+fun encode(out: *u32, raw: ptr, dtype: B.DType, start: usize, count: usize, format: Format) u1 {
+    var peak:   f64   = 0.0;
+    var values: [GROUP]f64;
+    var i:      usize = 0;
+    for (i < count) {
+        val x: f64 = B.load(dtype, raw, start + i);
+        if (!(F.abs_f64(x) < INFINITY)) { ret 0; }
+        if (F.abs_f64(x) > peak)        { peak = F.abs_f64(x); }
+        values[i] = x;
+        i         = i + 1;
+    }
+
+    var limit: i32 = P.Q8_ZERO;
+    if (sel format.int4) { limit = P.Q4_ZERO; }
+    var scale: f32 = 1.0;
+    if (peak > 0.0)               { scale = (peak / limit::f64)::f32; }
+    if (!(scale::f64 < INFINITY)) { ret 0; }
+
+    # weights too small for a binary32 scale round to zero
+    if (scale == 0.0) { scale = 1.0; }
+    out[0] = scale:~u32;
+
+    val bytes: *u8 = (?out[1])::ptr;
+    i = 0;
+    for (i < GROUP) {
+        var code: i32 = limit;
+        if (i < count) {
+            val n: i32 = (F.abs_f64(values[i]) / scale::f64 + 0.5)::i32;
+            if (values[i] < 0.0)  { code = limit - n; }
+            or                    { code = limit + n; }
+            if (code < 0)         { code = 0; }
+            if (code > 2 * limit) { code = 2 * limit; }
+        }
+        if (sel format.int4 && i >= P.HALF::usize) {
+            val lane: usize = i - P.HALF::usize;
+            bytes[lane] = bytes[lane] | (code::u8 << P.NIBBLE);
+        }
+        or { bytes[i] = code::u8; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# pack a dense matrix a bounded stretch at a time. the result is independent of the weights, which may then be released
+# ---
+# t:      destination tape, on the device that will multiply by the matrix. it must outlive every use of the matrix
+# weight: dense real tensor shaped [outputs, inputs], possibly on another device
+# format: packed code width
+# ret:    matrix owned by t, or nil with the error on t, a domain error for a weight that is not finite
+pub fun pack(t: *Tape, weight: *Tensor, format: Format) *Matrix {
+    if (weight == nil || !T.dense(weight) || weight.rank != 2 || !B.real(weight.store.buffer.dtype)) {
+        T.fail(t, T.Error.shape{});
+        ret nil;
+    }
+    if (weight.store.unloaded) {
+        T.fail(t, T.Error.unloaded{});
+        ret nil;
+    }
+
+    val rows:   usize    = weight.dims[0];
+    val inputs: usize    = weight.dims[1];
+    val groups: usize    = blocks(inputs);
+    val stride: usize    = width(format);
+    var dims:   [2]usize = [2]usize{rows, groups * stride};
+    val m:      *Matrix  = T.reserve[Matrix](t, 1);
+    val words:  *Tensor  = T.blank_as(t, ?dims[0], 2, 0, B.DType.int32{});
+    if (m == nil || words == nil) { ret nil; }
+    @m = Matrix{format: format, inputs: inputs, outputs: rows, words: words};
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) {
+        T.fail(t, T.Error.allocation{});
+        ret nil;
+    }
+    val scratch: res[*u64, A.Error] = A.allocate[u64](?a, SCRATCH);
+    if (sel scratch.err) {
+        T.fail(t, T.Error.allocation{});
+        ret nil;
+    }
+    fin { A.deallocate[u64](?a, scratch.ok, SCRATCH); }
+
+    val source: *B.Buffer = weight.store.buffer;
+    val size:   usize     = B.size(source.dtype);
+    val raw:    *u64      = scratch.ok;
+    val packed: *u32      = (?raw[CHUNK * GROUP])::ptr;
+    var at:     usize     = 0;
+    for (at < rows * groups) {
+        var end: usize = at + CHUNK;
+        if (end > rows * groups) { end = rows * groups; }
+        val start: usize = at / groups * inputs + at % groups * GROUP;
+        val stop:  usize = end / groups * inputs + end % groups * GROUP;
+        if (!B.transfer(source, start * size, raw, (stop - start) * size, 0)) {
+            T.fail(t, T.Error.backend{});
+            ret nil;
+        }
+
+        var i: usize = at;
+        for (i < end) {
+            val col:   usize = i % groups * GROUP;
+            var count: usize = inputs - col;
+            if (count > GROUP) { count = GROUP; }
+            if (!encode(?packed[(i - at) * stride], raw, source.dtype, i / groups * inputs + col - start, count, format)) {
+                T.fail(t, T.Error.domain{});
+                ret nil;
+            }
+            i = i + 1;
+        }
+        val bytes: usize = stride * $size_of(u32);
+        if (!B.transfer(words.store.buffer, at * bytes, packed, (end - at) * bytes, 1)) {
+            T.fail(t, T.Error.backend{});
+            ret nil;
+        }
+        at = end;
+    }
+    ret m;
+}
+
+# device storage a matrix takes
+# ---
+# m:   packed matrix
+# ret: bytes of scales, codes and padding
+pub fun bytes(m: *Matrix) usize {
+    ret m.words.count * $size_of(u32);
+}
+
+# project the last axis through packed rows without materializing floating point weights
+# ---
+# t:    inference tape on the packed matrix device
+# x:    real tensor shaped [..., inputs]
+# m:    packed weight matrix
+# bias: optional output bias on t
+# ret:  real tensor shaped [..., outputs] or nil on failure
+pub fun linear(t: *Tape, x: *Tensor, m: *Matrix, bias: *Tensor) *Tensor {
+    if (!T.valid(t, x)) { ret nil; }
+    if (t.training || m == nil || m.words == nil || !B.real(t.dtype) || !B.real(x.store.buffer.dtype)) {
+        ret T.fail(t, T.Error.configuration{});
+    }
+    val w: *Tensor = m.words;
+    if (x.rank == 0 || x.dims[x.rank - 1] != m.inputs || w.rank != 2 || !T.dense(w) ||
+        !sel w.store.buffer.dtype.int32 || w.dims[0] != m.outputs || w.dims[1] != blocks(m.inputs) * width(m.format)) {
+        ret T.fail(t, T.Error.shape{});
+    }
+    if (bias != nil && (!T.valid(t, bias) || bias.rank != 1 || bias.count != m.outputs)) { ret T.fail(t, T.Error.shape{}); }
+    if (!T.dense(x))                                                                     { x = O.copy(t, x); }
+    if (x == nil)                                                                        { ret nil; }
+
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        dims[i] = x.dims[i];
+        i       = i + 1;
+    }
+    dims[x.rank - 1] = m.outputs;
+    val y: *Tensor = T.blank(t, ?dims[0], x.rank, 0);
+    if (y == nil) { ret nil; }
+
+    var c: B.Command = B.command(B.Operation.q8{});
+    if (sel m.format.int4) { c.op = B.Operation.q4{}; }
+    c.inner   = m.inputs;
+    c.dims[2] = x.count / m.inputs;
+    c.dims[3] = m.outputs;
+    c.a       = B.View{buffer: x.store.buffer, strides: [4]usize{0, 0, m.inputs, 0}};
+    c.b       = B.View{buffer: w.store.buffer, strides: [4]usize{0, 0, 0, w.dims[1]}};
+    c.y       = B.View{buffer: y.store.buffer, strides: [4]usize{0, 0, m.outputs, 1}};
+    if (!B.submit(?c)) { ret T.fail(t, T.Error.backend{}); }
+    if (bias != nil)   { ret O.add(t, y, bias); }
+    ret y;
+}
+
+#[testing]
+val WEIGHTS_ACROSS: usize = 33;
+
+# the words of a matrix as stored
+#[testing]
+fun stored(m: *Matrix, out: *u32) u1 {
+    ret B.transfer(m.words.store.buffer, 0, out, bytes(m), 0);
+}
+
+test literal_layout {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # extremes, ties and zeros, a weight in the second half, and one weight alone in a second block
+    var int4: [2 * WEIGHTS_ACROSS]f64;
+    int4[0]                   = 3.5;
+    int4[1]                   = -3.5;
+    int4[2]                   = 0.25;
+    int4[3]                   = -0.25;
+    int4[4]                   = 0.24;
+    int4[16]                  = 0.5;
+    int4[17]                  = -1.0;
+    int4[32]                  = -14.0;
+    int4[WEIGHTS_ACROSS + 31] = 7.0;
+    var pair: [2]usize = [2]usize{2, WEIGHTS_ACROSS};
+    val q4:   *Matrix  = pack(?t, T.from(?t, ?pair[0], 2, ?int4[0], 2 * WEIGHTS_ACROSS, 0), Format.int4{});
+    if (q4 == nil || q4.words.rank != 2 || q4.words.dims[0] != 2 || q4.words.dims[1] != 10 || bytes(q4) != 80) { ret 2; }
+
+    # a scale of one half, then the codes seven above the values, second half in the high nibbles
+    val want4: [20]u32 = [20]u32{
+        0x3f000000, 0x7678508e, 0x77777777, 0x77777777, 0x77777777, 0x40000000, 0x77777770, 0x77777777, 0x77777777, 0x77777777,
+        0x3f800000, 0x77777777, 0x77777777, 0x77777777, 0xe7777777, 0x3f800000, 0x77777777, 0x77777777, 0x77777777, 0x77777777,
+    };
+    var got: [20]u32;
+    if (!stored(q4, ?got[0])) { ret 3; }
+    var i: usize = 0;
+    for (i < 20) {
+        if (got[i] != want4[i]) { ret 4; }
+        i = i + 1;
+    }
+
+    var int8: [WEIGHTS_ACROSS]f64;
+    int8[0]  = 254.0;
+    int8[1]  = -254.0;
+    int8[2]  = 1.0;
+    int8[3]  = -1.0;
+    int8[17] = -4.0;
+    int8[32] = 0.5;
+    var lone: [2]usize = [2]usize{1, WEIGHTS_ACROSS};
+    val q8:   *Matrix  = pack(?t, T.from(?t, ?lone[0], 2, ?int8[0], WEIGHTS_ACROSS, 0), Format.int8{});
+    if (q8 == nil || q8.words.count != 18 || !stored(q8, ?got[0])) { ret 5; }
+    val want8: [18]u32 = [18]u32{
+        0x40000000, 0x7e8000fe, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7d7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f,
+        0x3b810204, 0x7f7f7ffe, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f, 0x7f7f7f7f,
+    };
+    i = 0;
+    for (i < 18) {
+        if (got[i] != want8[i]) { ret 6; }
+        i = i + 1;
+    }
+}
+
+# the weight a packed row holds at column k, read from the documented layout without the encoder's constants
+#[testing]
+fun decoded(words: *u32, four: u1, k: usize) f64 {
+    if (four) {
+        val block: *u32 = ?words[k / 32 * 5];
+        val word:  u32  = block[1 + k % 16 / 4];
+        val code:  u32  = (word >> (8 * (k % 4) + 4 * (k % 32 / 16))::u32) & 15;
+        ret block[0]:~f32::f64 * (code::f64 - 7.0);
+    }
+
+    val block: *u32 = ?words[k / 32 * 9];
+    val code:  u32  = (block[1 + k % 32 / 4] >> (8 * (k % 4))::u32) & 255;
+    ret block[0]:~f32::f64 * (code::f64 - 127.0);
+}
+
+#[testing]
+val OUTPUTS:    usize    = 3;
+#[testing]
+val WIDEST:     usize    = 97;
+#[testing]
+val WIDEST_ROW: usize    = 36;
+#[testing]
+val WIDTHS:     [7]usize = [7]usize{1, 31, 32, 33, 64, 65, WIDEST};
+#[testing]
+val CLOSE:      f64      = 0.00001;
+
+# a projection of rows activation rows against the product with its decoded weights, and against the weights packed
+#[testing]
+fun projected(d: *B.Device, dtype: B.DType, format: Format, inputs: usize, rows: usize) i32 {
+    var kept: Tape;
+    if (!T.init(?kept, 0)) { ret 1; }
+    fin { T.dnit(?kept); }
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 2; }
+    fin { T.dnit(?t); }
+    if (!T.place(?kept, d) || !T.place(?t, d)) { ret 3; }
+    t.dtype = dtype;
+
+    # the weights live on a tape that ends before the matrix is used
+    var weights: [OUTPUTS * WIDEST]f64;
+    var i:       usize = 0;
+    for (i < OUTPUTS * inputs) {
+        weights[i] = ((i * 37 % 101)::f64 - 50.0) / 16.0;
+        i          = i + 1;
+    }
+    var m: *Matrix;
+    {
+        var source: Tape;
+        if (!T.init(?source, 0)) { ret 4; }
+        fin { T.dnit(?source); }
+        var dims: [2]usize = [2]usize{OUTPUTS, inputs};
+        m = pack(?kept, T.from(?source, ?dims[0], 2, ?weights[0], OUTPUTS * inputs, 0), format);
+    }
+    if (m == nil) { ret 5; }
+
+    # activations held by column, so the projection has to gather its rows
+    var held:   [2]usize = [2]usize{inputs, rows};
+    var each:   [1]usize = [1]usize{OUTPUTS};
+    val across: *Tensor  = T.zeros(?t, ?held[0], 2, 0);
+    val bias:   *Tensor  = T.zeros(?t, ?each[0], 1, 0);
+    if (across == nil || bias == nil) { ret 6; }
+    i = 0;
+    for (i < across.count) {
+        T.write(across, i, ((i * 53 % 97)::f64 - 48.0) / 32.0);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < OUTPUTS) {
+        T.write(bias, i, i::f64 - 1.0);
+        i = i + 1;
+    }
+    val x: *Tensor = T.transpose(?t, across, 0, 1);
+    val y: *Tensor = linear(?t, x, m, bias);
+    if (y == nil || y.rank != 2 || y.dims[0] != rows || y.dims[1] != OUTPUTS) { ret 7; }
+
+    var words: [OUTPUTS * WIDEST_ROW]u32;
+    if (!stored(m, ?words[0])) { ret 8; }
+    val stride: usize = m.words.dims[1];
+    var levels: f64   = 254.0;
+    if (sel format.int4) { levels = 14.0; }
+
+    var r: usize = 0;
+    for (r < rows) {
+        var o: usize = 0;
+        for (o < OUTPUTS) {
+            var want:  f64   = o::f64 - 1.0;
+            var exact: f64   = want;
+            var slack: f64   = CLOSE;
+            var k:     usize = 0;
+            for (k < inputs) {
+                val a: f64 = T.get(x, r * inputs + k);
+                want  = want + a * decoded(?words[o * stride], sel format.int4, k);
+                exact = exact + a * weights[o * inputs + k];
+                slack = slack + F.abs_f64(a) * 3.125 / levels;
+                k     = k + 1;
+            }
+            val got: f64 = T.get(y, r * OUTPUTS + o);
+            if (!(F.abs_f64(got - want) <= CLOSE * (1.0 + F.abs_f64(want)) * inputs::f64)) { ret 9; }
+            if (!(F.abs_f64(got - exact) <= slack * (1.0 + CLOSE) + CLOSE * inputs::f64))  { ret 10; }
+            o = o + 1;
+        }
+        r = r + 1;
+    }
+    ret 0;
+}
+
+test projections_match_decoded_weights {
+    var i: usize = 0;
+    for (i < 7) {
+        # one row, a whole group of four that share a decoding, and one past it
+        var rows: usize = 1;
+        for (rows < 6) {
+            val four:  i32 = projected(?cpu.HOST, B.DType.single{}, Format.int4{}, WIDTHS[i], rows);
+            val eight: i32 = projected(?cpu.HOST, B.DType.single{}, Format.int8{}, WIDTHS[i], rows);
+            if (four != 0)  { ret four; }
+            if (eight != 0) { ret 20 + eight; }
+            rows = rows + 1;
+        }
+        val wide: i32 = projected(?cpu.HOST, B.DType.double{}, Format.int4{}, WIDTHS[i], 2);
+        if (wide != 0) { ret 40 + wide; }
+        i = i + 1;
+    }
+}
+
+# rows of three blocks, enough that a stretch ends inside one, each weight within half a step of its code
+test long_matrices_pack_in_stretches {
+    val rows:   usize    = CHUNK / 3 + 7;
+    val inputs: usize    = 65;
+    var dims:   [2]usize = [2]usize{rows, inputs};
+    var source: Tape;
+    if (!T.init(?source, 0)) { ret 1; }
+    fin { T.dnit(?source); }
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 2; }
+    fin { T.dnit(?t); }
+
+    val w: *Tensor = T.zeros(?source, ?dims[0], 2, 0);
+    if (w == nil) { ret 3; }
+    var i: usize = 0;
+    for (i < w.count) {
+        T.write(w, i, ((i * 7919 % 1013)::f64 - 506.0) / 128.0);
+        i = i + 1;
+    }
+
+    val m: *Matrix = pack(?t, w, Format.int8{});
+    if (m == nil) { ret 4; }
+    val words: *u32 = m.words.store.buffer.mapped;
+    i = 0;
+    for (i < w.count) {
+        val got: f64 = decoded(?words[i / inputs * 27], 0, i % inputs);
+        if (!(F.abs_f64(got - T.get(w, i)) <= 506.0 / 128.0 / 254.0 * (1.0 + CLOSE))) { ret 5; }
+        i = i + 1;
+    }
+}
+
+test refuses_unusable_weights {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims: [2]usize = [2]usize{2, 3};
+    val w:    *Tensor  = T.zeros(?t, ?dims[0], 2, 0);
+    if (w == nil) { ret 2; }
+
+    # weights that are not finite, or whose scale no binary32 holds
+    T.write(w, 4, INFINITY);
+    if (pack(?t, w, Format.int8{}) != nil || !sel t.failure.domain) { ret 3; }
+    T.reset(?t);
+    val large: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
+    if (large == nil) { ret 4; }
+    T.write(large, 0, 1.0e300);
+    if (pack(?t, large, Format.int4{}) != nil || !sel t.failure.domain) { ret 5; }
+
+    # weights below every binary32 scale are zero
+    T.reset(?t);
+    val small: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
+    if (small == nil) { ret 6; }
+    T.write(small, 0, 1.0e-300);
+    var words: [10]u32;
+    val zero:  *Matrix = pack(?t, small, Format.int4{});
+    if (zero == nil || !stored(zero, ?words[0]) || words[0] != 0x3f800000 || words[1] != 0x77777777) { ret 7; }
+
+    # anything but a dense real matrix, and weights no load has filled
+    if (pack(?t, T.transpose(?t, small, 0, 1), Format.int8{}) != nil || !sel t.failure.shape) { ret 8; }
+    T.reset(?t);
+    if (pack(?t, T.indices(?t, ?dims[0], 2), Format.int8{}) != nil || !sel t.failure.shape) { ret 9; }
+    T.reset(?t);
+    var m: nn.Model;
+    if (!nn.init(?m, 1) || !nn.defer(?m)) { ret 10; }
+    fin { nn.dnit(?m); }
+    val empty: *nn.Linear = nn.linear(?m, "l", 3, 2, 0);
+    if (empty == nil || pack(?t, empty.weight.value, Format.int8{}) != nil || !sel t.failure.unloaded) { ret 11; }
+}
+
+test refuses_unusable_projections {
+    var kept: Tape;
+    if (!T.init(?kept, 0)) { ret 1; }
+    fin { T.dnit(?kept); }
+    var dims: [2]usize = [2]usize{2, 3};
+    val m:    *Matrix  = pack(?kept, T.zeros(?kept, ?dims[0], 2, 0), Format.int8{});
+    if (m == nil) { ret 2; }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+    if (linear(?t, T.zeros(?t, ?dims[0], 2, 0), nil, nil) != nil || !sel t.failure.configuration) { ret 4; }
+    T.reset(?t);
+    if (linear(?t, T.zeros(?t, ?dims[0], 1, 0), m, nil) != nil || !sel t.failure.shape) { ret 5; }
+    T.reset(?t);
+    if (linear(?t, T.zeros(?t, ?dims[0], 2, 0), m, T.zeros(?t, ?dims[1], 1, 0)) != nil || !sel t.failure.shape) { ret 6; }
+
+    # dimensions the words do not hold
+    T.reset(?t);
+    var wrong: Matrix = @m;
+    wrong.format = Format.int4{};
+    if (linear(?t, T.zeros(?t, ?dims[0], 2, 0), ?wrong, nil) != nil || !sel t.failure.shape) { ret 7; }
+
+    # a matrix on another device
+    var device: B.Device;
+    val driver: B.Driver = cpu.driver();
+    if (!driver.open(driver.context, 0, ?device)) { ret 8; }
+    fin { B.close(?device); }
+    {
+        var away: Tape;
+        if (!T.init(?away, 0)) { ret 9; }
+        fin { T.dnit(?away); }
+        if (!T.place(?away, ?device))                                                                  { ret 10; }
+        if (linear(?away, T.zeros(?away, ?dims[0], 2, 0), m, nil) != nil || !sel away.failure.backend) { ret 11; }
+    }
+
+    var training: Tape;
+    if (!T.init(?training, 1)) { ret 12; }
+    fin { T.dnit(?training); }
+    if (linear(?training, T.zeros(?training, ?dims[0], 2, 0), m, nil) != nil || !sel training.failure.configuration) { ret 13; }
+}

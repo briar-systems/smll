@@ -10,6 +10,7 @@ The directory's root module is [`smll.backend`](../backend.md).
 | :--- | :--- |
 | [`activation`](activation.md) | scalar factors shared by the host and shader implementations of transformer activations |
 | [`cpu`](cpu.md) | reference host device |
+| [`packing`](packing.md) | storage layout of packed weights, shared by the packer and every backend |
 | [`space`](space.md) | lower logical iteration spaces into the fixed-rank commands understood by devices |
 
 | Directory | |

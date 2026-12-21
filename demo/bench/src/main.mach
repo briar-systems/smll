@@ -6,6 +6,7 @@ use smll.backend.cpu;
 use smll.nn;
 use smll.ops;
 use smll.optim;
+use smll.quant;
 use T: smll.tensor;
 use smll.vision;
 use A: std.allocator;
@@ -30,6 +31,9 @@ val BATCH:        usize = 256;
 val FEATURES:     usize = 784;
 val HIDDEN:       usize = 512;
 val CLASSES:      usize = 10;
+val INPUTS:       usize = 4096;
+val OUTPUTS:      usize = 8192;
+val PROMPT:       usize = 64;
 val SEED:         u64   = 7;
 val IMAGES:       usize = 128;
 val IMAGE_SIDE:   usize = 28;
@@ -80,6 +84,7 @@ val ROOT: std_args.Command = std_args.Command{
 # second: second convolution of the convolutional case
 # opt:    optimizer of the training case
 # ready:  whether model and opt need release
+# packed: weights of a packed projection
 rec State {
     work:   *T.Tape;
     data:   *T.Tape;
@@ -93,6 +98,7 @@ rec State {
     second: *nn.Conv2d;
     opt:    optim.Optimizer;
     ready:  u1;
+    packed: *quant.Matrix;
 }
 
 # one timed workload
@@ -102,6 +108,7 @@ rec State {
 # flops:    floating-point operations per step, zero when not meaningful
 # training: whether the work tape records gradients
 # large:    whether only --large runs it
+# narrow:   whether to run it in single precision alone
 # setup:    creates the inputs
 # step:     the timed work
 rec Case {
@@ -110,6 +117,7 @@ rec Case {
     flops:    f64;
     training: u1;
     large:    u1;
+    narrow:   u1;
     setup:    fun(*State) u1;
     step:     fun(*State) u1;
 }
@@ -140,6 +148,25 @@ fun square(s: *State) u1 {
     s.a = filled(s.data, s.side, s.side, 1);
     s.b = filled(s.data, s.side, s.side, 2);
     ret s.b != nil;
+}
+
+# side rows of activations against a weight matrix larger than the last level cache
+fun projection(s: *State) u1 {
+    s.a = filled(s.data, s.side, INPUTS, 1);
+    s.b = filled(s.data, OUTPUTS, INPUTS, 2);
+    ret s.b != nil;
+}
+
+fun projection_int8(s: *State) u1 {
+    if (!projection(s)) { ret 0; }
+    s.packed = quant.pack(s.data, s.b, quant.Format.int8{});
+    ret s.packed != nil;
+}
+
+fun projection_int4(s: *State) u1 {
+    if (!projection(s)) { ret 0; }
+    s.packed = quant.pack(s.data, s.b, quant.Format.int4{});
+    ret s.packed != nil;
 }
 
 fun vectors(s: *State) u1 {
@@ -191,6 +218,14 @@ fun convolutional(s: *State) u1 {
 
 fun product(s: *State) u1 {
     ret ops.matmul(s.work, T.bind(s.work, s.a), T.bind(s.work, s.b)) != nil;
+}
+
+fun project(s: *State) u1 {
+    ret ops.matmul(s.work, T.bind(s.work, s.a), T.transpose(s.work, T.bind(s.work, s.b), 0, 1)) != nil;
+}
+
+fun project_packed(s: *State) u1 {
+    ret quant.linear(s.work, T.bind(s.work, s.a), s.packed, nil) != nil;
 }
 
 fun add(s: *State) u1 {
@@ -270,12 +305,22 @@ fun convolve(s: *State) u1 {
 # forward, then gradients of the activations and of the weights
 val MLP_FLOPS: f64 = 3.0 * 2.0 * (BATCH * FEATURES * HIDDEN + BATCH * HIDDEN * CLASSES)::f64;
 
-val CASE_COUNT: usize            = 17;
+# one token and a prompt through a projection
+val TOKEN_FLOPS:  f64 = 2.0 * (INPUTS * OUTPUTS)::f64;
+val PROMPT_FLOPS: f64 = PROMPT::f64 * TOKEN_FLOPS;
+
+val CASE_COUNT: usize            = 23;
 val CASES:      [CASE_COUNT]Case = [CASE_COUNT]Case{
     Case{name: "matmul 128", side: 128, flops: 2.0 * 128.0 * 128.0 * 128.0, setup: square, step: product},
     Case{name: "matmul 512", side: 512, flops: 2.0 * 512.0 * 512.0 * 512.0, setup: square, step: product},
     Case{name: "matmul 1024", side: 1024, flops: 2.0 * 1024.0 * 1024.0 * 1024.0, setup: square, step: product},
     Case{name: "matmul 2048", side: 2048, flops: 2.0 * 2048.0 * 2048.0 * 2048.0, large: 1, setup: square, step: product},
+    Case{name: "token dense", side: 1, flops: TOKEN_FLOPS, narrow: 1, setup: projection, step: project},
+    Case{name: "token int8", side: 1, flops: TOKEN_FLOPS, narrow: 1, setup: projection_int8, step: project_packed},
+    Case{name: "token int4", side: 1, flops: TOKEN_FLOPS, narrow: 1, setup: projection_int4, step: project_packed},
+    Case{name: "prompt dense", side: PROMPT, flops: PROMPT_FLOPS, narrow: 1, setup: projection, step: project},
+    Case{name: "prompt int8", side: PROMPT, flops: PROMPT_FLOPS, narrow: 1, setup: projection_int8, step: project_packed},
+    Case{name: "prompt int4", side: PROMPT, flops: PROMPT_FLOPS, narrow: 1, setup: projection_int4, step: project_packed},
     Case{name: "add 1M", flops: ELEMENTS::f64, setup: vectors, step: add},
     Case{name: "activation silu", setup: vectors, step: silu},
     Case{name: "activation gelu", setup: vectors, step: gelu},
@@ -390,6 +435,7 @@ fun main(argc: i64, argv: **u8) i64 {
         for (i < CASE_COUNT) {
             val c: *Case = ?CASES[i];
             i = i + 1;
+            if (c.narrow && p == 1)                                                                  { cnt; }
             if (c.large && !large)                                                                   { cnt; }
             if (std_args.given(?line, ?ONLY) && !str_contains(c.name, std_args.value(?line, ?ONLY))) { cnt; }
 
