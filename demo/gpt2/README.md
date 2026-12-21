@@ -10,7 +10,7 @@ mach run demo/gpt2 --profile release -- vulkan
 mach run demo/gpt2 --profile release -- vulkan "The meaning of life is"
 ```
 
-The first argument is `host` or `vulkan`. With no prompt the program runs every prompt of `reference.json` and fails unless the token ids are identical, the listed next-token logits agree within 0.01 and the 30-token greedy continuation is identical. With a prompt it samples 120 tokens from the 40 most likely at temperature 0.8. Each new token reruns the whole sequence, since the model keeps no key and value cache.
+The first argument is `host` or `vulkan`. With no prompt the program runs every prompt of `reference.json` and fails unless the token ids are identical, the listed next-token logits agree within 0.01 and the 30-token greedy continuation is identical. With a prompt it samples 120 tokens from the 40 most likely at temperature 0.8. The program keeps the attention keys and values of every position it has processed, so each new token costs one position.
 
 `python demo/gpt2/reference.py` regenerates `reference.json`.
 

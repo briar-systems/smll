@@ -4,6 +4,7 @@ use json.lib.json;
 use posix_threads.backend;
 use B: smll.backend;
 use smll.backend.cpu;
+use K: smll.kernel;
 use smll.nn;
 use smll.ops;
 use smll.safetensors;
@@ -90,6 +91,10 @@ rec Block {
 # wpe:    position embeddings
 # blocks: transformer blocks
 # ln_f:   final normalization
+# kept:   tape owning the caches, never reset
+# keys:   attention keys of every position seen so far, per block
+# values: attention values of every position seen so far, per block
+# seen:   positions held by the caches
 # tape:   graph of one forward pass
 # words:  tokenizer
 # alloc:  allocator for host buffers
@@ -102,6 +107,10 @@ rec Gpt {
     wpe:    *nn.Embedding;
     blocks: [LAYERS]Block;
     ln_f:   *nn.LayerNorm;
+    kept:   T.Tape;
+    keys:   [LAYERS]*T.Tensor;
+    values: [LAYERS]*T.Tensor;
+    seen:   usize;
     tape:   T.Tape;
     words:  tokenizer.Tokenizer;
     alloc:  *A.Allocator;
@@ -161,22 +170,35 @@ fun build(g: *Gpt) u1 {
     ret g.ln_f != nil;
 }
 
-# scores of the token after count ids, left in g.logits
+# append rows to a cache at the positions they belong to and return every row held afterwards
+fun extend(g: *Gpt, cache: *T.Tensor, rows: *T.Tensor, count: usize) *T.Tensor {
+    val t:     *T.Tape   = ?g.tape;
+    val bound: *T.Tensor = T.bind(t, cache);
+    val place: *T.Tensor = T.slice(t, bound, 0, g.seen, count - g.seen);
+    if (place == nil || rows == nil)                                            { ret nil; }
+    if (!K.pointwise(B.Operation.copy{}, place, rows, nil, 1.0, 0.0, nil, nil)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.slice(t, bound, 0, 0, count);
+}
+
+# scores of the token after count ids, left in g.logits. only ids past g.seen are computed: the keys and
+# values of earlier positions come from the caches, so a continued sequence costs one position per token
 fun forward(g: *Gpt, ids: *usize, count: usize) u1 {
     val t: *T.Tape = ?g.tape;
     T.reset(t);
-    if (count == 0 || count > CONTEXT) { ret 0; }
+    if (count <= g.seen || count > CONTEXT) { ret 0; }
 
-    val places: res[*usize, A.Error] = A.allocate[usize](g.alloc, count);
-    if (sel places.err) { ret 0; }
-    fin { A.deallocate[usize](g.alloc, places.ok, count); }
-    var i: usize = 0;
-    for (i < count) {
-        places.ok[i] = i;
-        i            = i + 1;
+    # a causal mask covers a whole sequence, and one new position needs none
+    val fresh: usize = count - g.seen;
+    if (g.seen != 0 && fresh != 1) { ret 0; }
+
+    var places: [CONTEXT]usize;
+    var i:      usize = 0;
+    for (i < fresh) {
+        places[i] = g.seen + i;
+        i         = i + 1;
     }
 
-    var x: *T.Tensor = ops.add(t, nn.lookup(t, g.wte, T.indices(t, ids, count)), nn.lookup(t, g.wpe, T.indices(t, places.ok, count)));
+    var x: *T.Tensor = ops.add(t, nn.lookup(t, g.wte, T.indices(t, ?ids[g.seen], fresh)), nn.lookup(t, g.wpe, T.indices(t, ?places[0], fresh)));
     i = 0;
     for (i < LAYERS) {
         val b: *Block = ?g.blocks[i];
@@ -184,9 +206,9 @@ fun forward(g: *Gpt, ids: *usize, count: usize) u1 {
         # one projection yields queries, keys and values side by side
         val qkv: *T.Tensor = nn.forward(t, b.c_attn, nn.standardize(t, b.ln_1, x));
         val q:   *T.Tensor = T.slice(t, qkv, 1, 0, WIDTH);
-        val k:   *T.Tensor = T.slice(t, qkv, 1, WIDTH, WIDTH);
-        val v:   *T.Tensor = T.slice(t, qkv, 1, 2 * WIDTH, WIDTH);
-        x = ops.add(t, x, nn.forward(t, b.c_proj, nn.headed_attention(t, q, k, v, HEADS, 1)));
+        val k:   *T.Tensor = extend(g, g.keys[i], T.slice(t, qkv, 1, WIDTH, WIDTH), count);
+        val v:   *T.Tensor = extend(g, g.values[i], T.slice(t, qkv, 1, 2 * WIDTH, WIDTH), count);
+        x = ops.add(t, x, nn.forward(t, b.c_proj, nn.headed_attention(t, q, k, v, HEADS, g.seen == 0)));
 
         val hidden: *T.Tensor = ops.gelu(t, nn.forward(t, b.c_fc, nn.standardize(t, b.ln_2, x)));
         x = ops.add(t, x, nn.forward(t, b.c_out, hidden));
@@ -194,10 +216,12 @@ fun forward(g: *Gpt, ids: *usize, count: usize) u1 {
     }
 
     # only the last position predicts the next token, and the output projection is the token table
-    val last:   *T.Tensor = nn.standardize(t, g.ln_f, T.slice(t, x, 0, count - 1, 1));
+    val last:   *T.Tensor = nn.standardize(t, g.ln_f, T.slice(t, x, 0, fresh - 1, 1));
     val table:  *T.Tensor = T.bind(t, g.wte.table.value);
     val scores: *T.Tensor = ops.matmul(t, last, T.transpose(t, table, 0, 1));
-    ret scores != nil && T.download(scores, g.logits, VOCABULARY);
+    if (scores == nil || !T.download(scores, g.logits, VOCABULARY)) { ret 0; }
+    g.seen = count;
+    ret 1;
 }
 
 fun emit(g: *Gpt, id: usize) u1 {
@@ -268,6 +292,7 @@ fun compare(g: *Gpt, prompt: *json.Value) u1 {
     plain[length.ok] = 0;
 
     vector.clear[usize](?g.ids);
+    g.seen = 0;
     if (!tokenizer.encode(?g.words, ?plain[0], length.ok, ?g.ids)) { ret fail("tokenizer"); }
     if (g.ids.len != json.value_count(ids))                        { ret fail("token count"); }
     var i: usize = 0;
@@ -369,6 +394,20 @@ fun run(g: *Gpt, d: *B.Device, prompt: *u8) u1 {
 
     g.ids = vector.init[usize](g.alloc);
     fin { vector.dnit[usize](?g.ids); }
+
+    if (!T.init(?g.kept, 0)) { ret fail("cache"); }
+    fin { T.dnit(?g.kept); }
+    g.kept.dtype = B.DType.single{};
+    if (!T.place(?g.kept, d)) { ret fail("cache placement"); }
+
+    var whole: [2]usize = [2]usize{CONTEXT, WIDTH};
+    var i:     usize    = 0;
+    for (i < LAYERS) {
+        g.keys[i]   = T.zeros(?g.kept, ?whole[0], 2, 0);
+        g.values[i] = T.zeros(?g.kept, ?whole[0], 2, 0);
+        if (g.values[i] == nil) { ret fail("cache"); }
+        i = i + 1;
+    }
 
     if (prompt == nil) { ret check(g); }
     ret generate(g, prompt);
