@@ -7,6 +7,7 @@ use O: smll.ops;
 use T: smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
+use V: smll.vision;
 use A: std.allocator;
 use std.allocator.page;
 use F: std.math.float;
@@ -102,6 +103,17 @@ pub rec BatchNorm {
     momentum: f64;
     epsilon:  f64;
     axis:     usize;
+}
+
+# cross-correlation of images shaped [batch, channels, height, width] with learned filters, in PyTorch's Conv2d layout
+# ---
+# weight:    filters shaped [outputs, inputs, height, width]
+# bias:      vector of length outputs
+# placement: strides and zero border of the filters
+pub rec Conv2d {
+    weight:    *Parameter;
+    bias:      *Parameter;
+    placement: V.Placement;
 }
 
 # initialize a model on the CPU in double precision with a reproducible random stream
@@ -356,6 +368,52 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
 
     val restored: *Tensor = T.reshape(t, scaled, moved.dims, moved.rank);
     ret T.transpose(t, restored, layer.axis, last);
+}
+
+# register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default
+# ---
+# m:         initialized model
+# name:      prefix of the weight and bias keys
+# inputs:    positive input channel count
+# outputs:   positive filter count
+# height:    positive filter rows
+# width:     positive filter columns
+# placement: positive strides and the zero border convolve applies
+# ret:       layer or nil on failure
+pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: V.Placement) *Conv2d {
+    if (placement.stride_y == 0 || placement.stride_x == 0) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    var dims:  [4]usize = [4]usize{outputs, inputs, height, width};
+    val layer: *Conv2d  = T.reserve[Conv2d](?m.memory, 1);
+    if (layer == nil) { ret nil; }
+
+    layer.weight    = register(m, name, "weight", ?dims[0], 4, 1);
+    layer.bias      = register(m, name, "bias", ?outputs, 1, 1);
+    layer.placement = placement;
+    if (layer.bias == nil) { ret nil; }
+
+    val bound: f64 = 1.0 / F.sqrt_f64((inputs * height * width)::f64);
+    if (!uniform(m, layer.weight.value, bound) || !uniform(m, layer.bias.value, bound)) { ret nil; }
+    ret layer;
+}
+
+# slide the filters over zero-padded images and add each filter's bias to its channel
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     images shaped [batch, inputs, height, width]
+# ret:   images shaped [batch, outputs, rows, columns] or nil on failure
+pub fun convolve(t: *Tape, layer: *Conv2d, x: *Tensor) *Tensor {
+    if (layer == nil) { ret T.fail(t, T.Error.configuration{}); }
+
+    # the bias lies along the channel axis and expands over rows and columns
+    var dims: [3]usize = [3]usize{layer.bias.value.count, 1, 1};
+    val w:    *Tensor  = T.bind(t, layer.weight.value);
+    val b:    *Tensor  = T.reshape(t, T.bind(t, layer.bias.value), ?dims[0], 3);
+    ret O.add(t, V.conv2d(t, x, w, layer.placement), b);
 }
 
 # whether two tensors on t have exactly the same shape, recording a shape error otherwise
@@ -1296,6 +1354,92 @@ test embedding_rows {
 
     val g: *Tensor = T.gradient(layer.table.value);
     if (g == nil || T.get(g, 12) != 2.0 || T.get(g, 3) != 1.0 || T.get(g, 0) != 0.0) { ret 6; }
+}
+
+#[testing]
+rec Images {
+    x:     *Tensor;
+    layer: *Conv2d;
+}
+
+#[testing]
+fun convolved_loss(t: *Tape, context: ptr) *Tensor {
+    val c: *Images = context;
+    ret weigh(t, convolve(t, c.layer, T.bind(t, c.x)));
+}
+
+test convolution_layer {
+    var m: Model;
+    if (!init(?m, 7)) { ret 1; }
+    fin { dnit(?m); }
+
+    # three inputs under two by two filters have a fan-in of twelve
+    val placement: V.Placement = V.Placement{stride_y: 1, stride_x: 2, padding: V.Padding{top: 1, left: 1, right: 1}};
+    val layer:     *Conv2d     = conv2d(?m, "conv", 3, 2, 2, 2, placement);
+    if (layer == nil || m.count != 2)                                                               { ret 2; }
+    if (!str_equals(layer.weight.name, "conv.weight") || !str_equals(layer.bias.name, "conv.bias")) { ret 3; }
+
+    val w: *Tensor = layer.weight.value;
+    val b: *Tensor = layer.bias.value;
+    if (w.rank != 4 || w.dims[0] != 2 || w.dims[1] != 3 || w.dims[2] != 2 || w.dims[3] != 2 || b.rank != 1 || b.dims[0] != 2) { ret 4; }
+
+    val bound:  f64   = 1.0 / F.sqrt_f64(12.0);
+    var spread: f64   = 0.0;
+    var i:      usize = 0;
+    for (i < w.count) {
+        if (F.abs_f64(T.get(w, i)) > bound) { ret 5; }
+        spread = spread + F.abs_f64(T.get(w, i));
+        i      = i + 1;
+    }
+    if (spread < bound || F.abs_f64(T.get(b, 0)) > bound || T.get(b, 0) == 0.0 || T.get(b, 0) == T.get(b, 1)) { ret 6; }
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 7; }
+    fin { T.dnit(?leaves); }
+
+    var dims: [4]usize = [4]usize{2, 3, 2, 3};
+    var c:    Images   = Images{x: autograd.leaf(?leaves, ?dims[0], 4, 0.9), layer: layer};
+    if (c.x == nil) { ret 8; }
+
+    var list:  [3]*Tensor;
+    val count: usize = leaves_of(?m, c.x, ?list[0]);
+    if (count != 3 || autograd.gradcheck(convolved_loss, ?c, ?list[0], count, CHECK_TOLERANCE) != 0)             { ret 9; }
+    if (conv2d(?m, "still", 1, 1, 1, 1, V.Placement{stride_y: 1}) != nil || !sel m.memory.failure.configuration) { ret 10; }
+}
+
+test convolution_bias_reference {
+    var m: Model;
+    if (!init(?m, 7)) { ret 1; }
+    fin { dnit(?m); }
+
+    val layer: *Conv2d = conv2d(?m, "conv", 1, 2, 1, 1, V.Placement{stride_y: 1, stride_x: 1});
+    if (layer == nil) { ret 2; }
+    T.write(layer.weight.value, 0, 1.0);
+    T.write(layer.weight.value, 1, -2.0);
+    T.write(layer.bias.value, 0, 10.0);
+    T.write(layer.bias.value, 1, 20.0);
+
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    # two filters over two by two images, so a bias along the wrong axis would still broadcast
+    var dims:   [4]usize = [4]usize{1, 1, 2, 2};
+    var pixels: [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var want:   [8]f64   = [8]f64{11.0, 12.0, 13.0, 14.0, 18.0, 16.0, 14.0, 12.0};
+    val y:      *Tensor  = convolve(?t, layer, T.from(?t, ?dims[0], 4, ?pixels[0], 4, 0));
+    if (y == nil || y.rank != 4 || y.dims[1] != 2 || y.dims[2] != 2 || y.dims[3] != 2) { ret 4; }
+
+    var i: usize = 0;
+    for (i < 8) {
+        if (T.get(y, i) != want[i]) { ret 5; }
+        i = i + 1;
+    }
+
+    # each bias reaches every pixel of its channel once
+    if (!autograd.backward(?t, O.sum(?t, y))) { ret 6; }
+    val g: *Tensor = T.gradient(layer.bias.value);
+    if (g == nil || T.get(g, 0) != 4.0 || T.get(g, 1) != 4.0) { ret 7; }
 }
 
 #[testing]
