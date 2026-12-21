@@ -155,5 +155,5 @@ restore a checkpoint before starting the next batch
 | :--- | :--- |
 | `o` | initialized optimizer with matching model layout and method |
 | `path` | checkpoint file |
-| **returns** | one on success, zero without changes on failure |
+| **returns** | one on success. file and layout errors leave the destination unchanged. a device failure may interrupt a restore |
 

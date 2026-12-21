@@ -85,32 +85,36 @@ fun take(buf: *u8, off: *usize) u64 {
     ret value;
 }
 
-# copy a tensor's values into the buffer with one device transfer
+# read dense storage into the result, then widen backwards so each write leaves unread elements intact
 fun put_values(t: *T.Tape, buf: *u8, off: *usize, x: *T.Tensor) u1 {
-    val values: *f64 = T.reserve[f64](t, x.count);
-    if (values == nil || !T.download(x, values, x.count)) { ret 0; }
-
-    var i: usize = 0;
-    for (i < x.count) {
-        put(buf, off, values[i]:~u64);
-        i = i + 1;
+    val dtype: B.DType = x.store.buffer.dtype;
+    val width: usize   = B.size(dtype);
+    val data:  *u8     = ?buf[@off];
+    if (!B.transfer(x.store.buffer, 0, data, x.count * width, 0)) {
+        T.fail(t, T.Error.backend{});
+        ret 0;
     }
+
+    # names in the registry can leave the destination unaligned
+    if (!sel dtype.double) {
+        var i: usize = x.count;
+        for (i > 0) {
+            i = i - 1;
+            var packed: u64;
+            memory.raw_copy(?packed, ?data[i * width], width);
+            val value: f64 = B.load(dtype, ?packed, 0);
+            memory.raw_copy(?data[i * WORD_BYTES], ?value, WORD_BYTES);
+        }
+    }
+    @off = @off + x.count * WORD_BYTES;
     ret 1;
 }
 
-# read a tensor's values from the buffer into scratch, optionally uploading them
-fun take_values(t: *T.Tape, buf: *u8, off: *usize, x: *T.Tensor, check: u1, commit: u1) u1 {
-    val values: *f64 = T.reserve[f64](t, x.count);
-    if (values == nil) { ret 0; }
-
-    var i: usize = 0;
-    for (i < x.count) {
-        values[i] = take(buf, off):~f64;
-        if (check && !finite(values[i])) { ret 0; }
-        i = i + 1;
-    }
-    if (!commit) { ret 1; }
-    ret T.upload(x, values, x.count);
+# unpack reads unaligned binary64 values directly and bounds its conversion scratch
+fun take_values(buf: *u8, off: *usize, x: *T.Tensor) u1 {
+    if (!T.unpack(x, B.DType.double{}, ?buf[@off], x.count)) { ret 0; }
+    @off = @off + x.count * WORD_BYTES;
+    ret 1;
 }
 
 # serialize weights and buffers in registration order
@@ -169,17 +173,13 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
         p   = p.next;
     }
 
-    var scratch: T.Tape;
-    if (!T.init(?scratch, 0)) { ret 0; }
-    fin { T.dnit(?scratch); }
-
     # only mutate the model after all dimensions match
     off = HEADER_WORDS * WORD_BYTES;
     p   = m.first;
     for (p != nil) {
         val x: *T.Tensor = p.value;
         off = off + WORD_BYTES * (1 + x.rank);
-        if (!take_values(?scratch, bytes.data, ?off, x, 0, 1)) { ret 0; }
+        if (!take_values(bytes.data, ?off, x)) { ret 0; }
         p = p.next;
     }
 
@@ -329,10 +329,6 @@ fun finite(v: f64) u1 {
 }
 
 fun states(o: *optim.Optimizer, buf: *u8, start: usize, total: u64, commit: u1) u1 {
-    var scratch: T.Tape;
-    if (!T.init(?scratch, 0)) { ret 0; }
-    fin { T.dnit(?scratch); }
-
     val slots: usize        = optim.slots(o.method);
     var off:   usize        = start;
     var s:     *optim.State = o.first;
@@ -343,7 +339,17 @@ fun states(o: *optim.Optimizer, buf: *u8, start: usize, total: u64, commit: u1) 
 
         var i: usize = 0;
         for (i < slots) {
-            if (!take_values(?scratch, buf, ?off, s.slots[i], 1, commit)) { ret 0; }
+            val slot: *T.Tensor = s.slots[i];
+            if (commit) {
+                if (!take_values(buf, ?off, slot)) { ret 0; }
+            }
+            or {
+                var j: usize = 0;
+                for (j < slot.count) {
+                    if (!finite(take(buf, ?off):~f64)) { ret 0; }
+                    j = j + 1;
+                }
+            }
             i = i + 1;
         }
         s = s.next;
@@ -403,7 +409,7 @@ pub fun save_checkpoint(o: *optim.Optimizer, path: Path) u1 {
 # ---
 # o:    initialized optimizer with matching model layout and method
 # path: checkpoint file
-# ret:  one on success, zero without changes on failure
+# ret:  one on success. file and layout errors leave the destination unchanged. a device failure may interrupt a restore
 pub fun load_checkpoint(o: *optim.Optimizer, path: Path) u1 {
     var t: T.Tape;
     if (!T.init(?t, 0)) { ret 0; }
@@ -497,4 +503,38 @@ test checkpoint_rejects_swapped_optimizer_membership {
     T.write(a.value, 0, 2.0);
     if (restore(?second, snapshot) || second.rate != 0.5 || T.get(a.value, 0) != 2.0) { ret 7; }
     if (!restore(?first, snapshot) || T.get(a.value, 0) != 0.0)                       { ret 8; }
+}
+
+test narrow_checkpoint_preserves_unaligned_values {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.single{};
+
+    var n: usize      = 5;
+    val p: *Parameter = nn.parameter(?m, "x", ?n, 1);
+    if (p == nil) { ret 2; }
+
+    var o: optim.Optimizer;
+    if (!optim.init(?o, ?m, optim.adam(), 0.01)) { ret 3; }
+    fin { optim.dnit(?o); }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 4; }
+    fin { T.dnit(?t); }
+
+    var i: usize = 0;
+    for (i < n) {
+        T.write(p.value, i, i::f64 - 2.5);
+        i = i + 1;
+    }
+    val snapshot: Bytes = checkpoint(?t, ?o);
+    if (snapshot.data == nil || !optim.seed(p, 1.0) || !optim.step(?o)) { ret 5; }
+    if (!restore(?o, snapshot))                                         { ret 6; }
+
+    i = 0;
+    for (i < n) {
+        if (T.get(p.value, i) != i::f64 - 2.5 || T.get(o.first.slots[0], i) != 0.0) { ret 7; }
+        i = i + 1;
+    }
 }

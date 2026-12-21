@@ -73,5 +73,5 @@ restore parameters by name from a safetensors file
 | :--- | :--- |
 | `m` | model with the expected parameter names and shapes |
 | `path` | source file |
-| **returns** | one on success, zero with the model unchanged on failure |
+| **returns** | one on success. file and layout errors leave the model unchanged. a device failure may interrupt a restore |
 
