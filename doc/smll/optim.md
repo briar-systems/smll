@@ -19,10 +19,12 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`Schedule`](#schedule) | `tag` | multiplier of the base rate as training advances, applied after warmup |
 | [`Clip`](#clip) | `tag` | bound on the gradients a step consumes, leaving the stored gradients as backward wrote them |
 | [`Optimizer`](#optimizer) | `rec` | optimizer state tied to a fixed parameter registry |
+| [`Group`](#group) | `rec` | shared update settings copied to selected parameters |
 | [`State`](#state) | `rec` | per-parameter state and its views of the shared scratch buffers |
 
 | Functions | |
 | :--- | :--- |
+| [`assign`](#assign) | assign a group to one parameter without resetting its moments or step count |
 | [`sgd`](#sgd-1) | plain stochastic gradient descent |
 | [`momentum`](#momentum) | heavy-ball momentum |
 | [`adam`](#adam-1) | Adam with PyTorch's default hyperparameters |
@@ -209,6 +211,7 @@ pub rec Optimizer {
     flag:     *Tensor;
     zero:     *Tensor;
     offset:   *Tensor;
+    peak:     *Tensor;
     norm:     *Tensor;
     limit:    *Tensor;
     scale:    *Tensor;
@@ -232,9 +235,26 @@ optimizer state tied to a fixed parameter registry
 | `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
 | `offset` | `*Tensor` | scalar holding the step's stabilizer |
-| `norm` | `*Tensor` | single element summing the squared gradients of a clipped step, then holding their norm |
+| `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger |
+| `norm` | `*Tensor` | norm in units of peak |
 | `limit` | `*Tensor` | scalar holding the clip limit |
 | `scale` | `*Tensor` | scalar factor every gradient of a clipped step takes |
+
+### Group
+
+```mach
+pub rec Group {
+    method: Method;
+    factor: f64;
+}
+```
+
+shared update settings copied to selected parameters
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `method` | `Method` | same algorithm and number of slots as the optimizer |
+| `factor` | `f64` | positive multiplier of the scheduled rate, zero reserved for unassigned states |
 
 ### State
 
@@ -250,9 +270,7 @@ pub rec State {
     proposed:  [MAX_SLOTS]*Tensor;
     work:      *Tensor;
     gradient:  *Tensor;
-    measured:  *Tensor;
-    row:       *Tensor;
-    column:    *Tensor;
+    group:     Group;
     next:      *State;
 }
 ```
@@ -271,12 +289,25 @@ per-parameter state and its views of the shared scratch buffers
 | `proposed` | `[MAX_SLOTS]*Tensor` | scratch for the proposed slots |
 | `work` | `*Tensor` | scratch for intermediate terms |
 | `gradient` | `*Tensor` | scratch for the clipped and penalized gradient |
-| `measured` | `*Tensor` | gradient the row and column view, nil until a clipped step sees one |
-| `row` | `*Tensor` | the measured gradient as one row |
-| `column` | `*Tensor` | the measured gradient as one column |
+| `group` | `Group` | optional override of method settings and scheduled rate |
 | `next` | `*State` | next state in registration order |
 
 ## Functions
+
+### assign
+
+```mach
+pub fun assign(o: *Optimizer, p: *Parameter, group: Group) u1
+```
+
+assign a group to one parameter without resetting its moments or step count
+
+| Parameter | |
+| :--- | :--- |
+| `o` | optimizer owning the parameter state |
+| `p` | registered parameter |
+| `group` | update settings, recreated by the caller before resuming a checkpoint |
+| **returns** | one if the parameter and settings are compatible |
 
 ### sgd
 
