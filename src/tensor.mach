@@ -4,6 +4,7 @@ use B: smll.backend;
 use smll.backend.cpu;
 use A: std.allocator;
 use std.allocator.arena;
+use std.allocator.heap;
 use std.allocator.page;
 use std.types.error.err;
 use std.types.result.res;
@@ -13,6 +14,9 @@ val INITIAL_CAPACITY: usize = 65536;
 val WIDEST_ELEMENT:   usize = $size_of(f64);
 val INDEX_LIMIT:      usize = 0x7fffffff;
 val HALF_MAX:         f64   = 65504.0;
+val SPARE_BUCKETS:    usize = 128;
+#[testing]
+val REUSE_PASSES:     usize = 4;
 
 # most axes a tensor may have, so iteration spaces fit fixed arrays
 pub val MAX_RANK: usize = 16;
@@ -45,32 +49,43 @@ pub tag Error: u8 {
 fwd smll.backend.DType;
 
 # owns a single forward pass and its backward passes. keep its address stable
+#
+# reset keeps the pass's device buffers as spares, and the next pass takes a spare of equal precision
+# and size before asking the device for a new one. a spare left unused for a whole pass is released
 # ---
-# pool:     arena holding all temporary allocations
-# alloc:    allocator backed by pool
-# failure:  first failure, cleared by reset
-# dtype:    storage precision for newly allocated tensors
-# device:   placement selected before the first allocation
-# buffers:  list of allocations released on reset
-# training: whether new tensors can track gradients and record operations
-# graph:    whether the running backward pass records its own operations
-# consumed: whether backward has run
-# pass:     generation of the gradients that are currently valid
-# last:     newest operation in reverse order
-# bindings: borrowed parameters and their versions
+# pool:        arena holding all temporary allocations
+# alloc:       allocator backed by pool
+# heap:        storage for buffer records and device metadata, which outlive a reset
+# keep:        allocator backed by heap
+# failure:     first failure, cleared by reset
+# dtype:       storage precision for newly allocated tensors
+# device:      placement selected before the first allocation
+# buffers:     list of allocations recycled on reset
+# spares:      buffers from the previous pass awaiting reuse, hashed by element count
+# allocations: buffers ever requested from the device, the measure of reuse
+# training:    whether new tensors can track gradients and record operations
+# graph:       whether the running backward pass records its own operations
+# consumed:    whether backward has run
+# pass:        generation of the gradients that are currently valid
+# last:        newest operation in reverse order
+# bindings:    borrowed parameters and their versions
 pub rec Tape {
-    pool:     arena.Arena;
-    alloc:    A.Allocator;
-    failure:  Error;
-    dtype:    B.DType;
-    device:   *B.Device;
-    buffers:  *B.Buffer;
-    training: u1;
-    graph:    u1;
-    consumed: u1;
-    pass:     u64;
-    last:     *Node;
-    bindings: *Binding;
+    pool:        arena.Arena;
+    alloc:       A.Allocator;
+    heap:        heap.Heap;
+    keep:        A.Allocator;
+    failure:     Error;
+    dtype:       B.DType;
+    device:      *B.Device;
+    buffers:     *B.Buffer;
+    spares:      [SPARE_BUCKETS]*B.Buffer;
+    allocations: usize;
+    training:    u1;
+    graph:       u1;
+    consumed:    u1;
+    pass:        u64;
+    last:        *Node;
+    bindings:    *Binding;
 }
 
 # physical elements shared by all views of an allocation
@@ -154,6 +169,22 @@ pub fun init_with(t: *Tape, backing: *A.Allocator, training: u1) u1 {
         ret 0;
     }
 
+    # the arena's copy of the backing has the tape's lifetime, so the heap may borrow it
+    var source: heap.Source;
+    heap.allocator_source(?source, ?t.pool.backing);
+    val built: err[A.Error] = heap.init(?t.heap, ?source, 0);
+    if (sel built.err) {
+        arena.dnit(?t.pool);
+        ret 0;
+    }
+
+    val kept: err[A.Error] = heap.allocator_owned(?t.keep, ?t.heap);
+    if (sel kept.err) {
+        heap.dnit(?t.heap);
+        arena.dnit(?t.pool);
+        ret 0;
+    }
+
     ret 1;
 }
 
@@ -179,39 +210,138 @@ pub fun place(t: *Tape, d: *B.Device) u1 {
     if (d == nil || t.buffers != nil || t.bindings != nil || t.consumed)                                      { ret 0; }
     if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
 
+    # spares belong to the previous device, which may close once the tape detaches
+    if (d != t.device && !drain(t)) { ret 0; }
+
     if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     t.device = d;
     if (d != ?cpu.HOST) { d.users = d.users + 1; }
     ret 1;
 }
 
-fun release(t: *Tape) u1 {
-    val ok: u1        = B.sync(t.device);
-    var b:  *B.Buffer = t.buffers;
+fun discard(t: *Tape, b: *B.Buffer) {
+    b.device.release(b.device.context, b);
+    A.deallocate[B.Buffer](?t.keep, b, 1);
+}
+
+fun bucket(dtype: B.DType, bytes: usize) usize {
+    ret (bytes / B.size(dtype)) % SPARE_BUCKETS;
+}
+
+fun same(a: B.DType, b: B.DType) u1 {
+    if (sel a.double) { ret sel b.double; }
+    if (sel a.single) { ret sel b.single; }
+    if (sel a.half)   { ret sel b.half; }
+    if (sel a.bfloat) { ret sel b.bfloat; }
+    ret sel b.int32;
+}
+
+# release every spare once the device has finished with it
+fun drain(t: *Tape) u1 {
+    val ok: u1    = B.sync(t.device);
+    var i:  usize = 0;
+    for (i < SPARE_BUCKETS) {
+        var b: *B.Buffer = t.spares[i];
+        for (b != nil) {
+            val next: *B.Buffer = b.next;
+            discard(t, b);
+            b = next;
+        }
+        t.spares[i] = nil;
+        i           = i + 1;
+    }
+    ret ok;
+}
+
+# keep the pass's buffers as spares when the device can clear them for reuse
+fun recycle(t: *Tape) {
+    var b: *B.Buffer = t.buffers;
     for (b != nil) {
         val next: *B.Buffer = b.next;
-        t.device.release(t.device.context, b);
+        if (b.device.supports(b.device.context, B.Operation.fill{}, b.dtype)) {
+            val i: usize = bucket(b.dtype, b.bytes);
+            b.next      = t.spares[i];
+            t.spares[i] = b;
+        }
+        or { discard(t, b); }
         b = next;
     }
     t.buffers = nil;
-    ret ok;
+}
+
+fun take(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
+    val i:    usize      = bucket(dtype, bytes);
+    var link: **B.Buffer = ?t.spares[i];
+    for (@link != nil) {
+        val b: *B.Buffer = @link;
+        if (b.bytes == bytes && same(b.dtype, dtype)) {
+            @link = b.next;
+            ret b;
+        }
+        link = ?b.next;
+    }
+    ret nil;
+}
+
+# zero a reused buffer in submission order, as allocate would have
+fun clear(b: *B.Buffer) u1 {
+    var c: B.Command = B.command(B.Operation.fill{});
+    c.alpha   = 0.0;
+    c.y       = B.View{buffer: b, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.dims[3] = b.bytes / B.size(b.dtype);
+    ret B.submit(?c);
+}
+
+# zeroed storage owned by the tape, reusing a spare of the same precision and size when one exists
+fun acquire(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
+    var b: *B.Buffer = take(t, dtype, bytes);
+    if (b != nil) {
+        b.next    = t.buffers;
+        t.buffers = b;
+        if (!clear(b)) {
+            fail(t, Error.backend{});
+            ret nil;
+        }
+        ret b;
+    }
+
+    val r: res[*B.Buffer, A.Error] = A.zallocate[B.Buffer](?t.keep, 1);
+    if (sel r.err) {
+        fail(t, Error.allocation{});
+        ret nil;
+    }
+    b  = r.ok;
+    @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes};
+    if (!t.device.allocate(t.device.context, ?t.keep, b)) {
+        A.deallocate[B.Buffer](?t.keep, b, 1);
+        fail(t, Error.allocation{});
+        ret nil;
+    }
+
+    t.allocations = t.allocations + 1;
+    b.next        = t.buffers;
+    t.buffers     = b;
+    ret b;
 }
 
 # release all tape allocations and invalidate its tensors
 # ---
 # t: initialized tape
 pub fun dnit(t: *Tape) {
-    release(t);
+    recycle(t);
+    drain(t);
     if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
+    heap.dnit(?t.heap);
     arena.dnit(?t.pool);
     @t = Tape{};
 }
 
-# discard tensors, bindings and errors for the next pass
+# discard tensors, bindings and errors for the next pass, keeping device buffers for reuse
 # ---
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
-    val ok: u1 = release(t);
+    val ok: u1 = drain(t);
+    recycle(t);
     arena.reset(?t.pool);
     t.last     = nil;
     t.bindings = nil;
@@ -316,12 +446,8 @@ pub fun zeros_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: B.DTyp
     x.store.owner   = x;
     x.store.tracked = t.training && tracked && B.real(dtype);
 
-    val buffer: *B.Buffer = reserve[B.Buffer](t, 1);
-    if (buffer == nil) { ret nil; }
-    @buffer = B.Buffer{device: t.device, dtype: dtype, bytes: x.count * B.size(dtype), next: t.buffers};
-    if (!t.device.allocate(t.device.context, ?t.alloc, buffer)) { ret fail(t, Error.allocation{}); }
-    x.store.buffer = buffer;
-    t.buffers      = buffer;
+    x.store.buffer = acquire(t, dtype, x.count * B.size(dtype));
+    if (x.store.buffer == nil) { ret nil; }
     ret x;
 }
 
@@ -951,4 +1077,32 @@ test reject_foreign_parameter {
     if (!place(?t, ?device)) { ret 3; }
     val weight: *Tensor = matrix(?model, 2, 2, 1);
     if (bind(?t, weight) != nil || !sel t.failure.foreign) { ret 4; }
+}
+
+test reuse_zeroes_and_ages_spares {
+    var t: Tape;
+    if (!init(?t, 1)) { ret 1; }
+    fin { dnit(?t); }
+
+    var pass: usize = 0;
+    for (pass < REUSE_PASSES) {
+        reset(?t);
+        val x: *Tensor = matrix(?t, 3, 5, 1);
+        val y: *Tensor = zeros_as(?t, nil, 0, 0, B.DType.half{});
+        val z: *Tensor = zeros_as(?t, nil, 0, 0, B.DType.bfloat{});
+        if (x == nil || y == nil || z == nil)                         { ret 2; }
+        if (get(x, 7) != 0.0 || get(y, 0) != 0.0 || get(z, 0) != 0.0) { ret 3; }
+        write(x, 7, 1.5);
+        write(y, 0, 2.0);
+        write(z, 0, 3.0);
+
+        # half and bfloat share a size but never a spare
+        if (t.allocations != 3) { ret 4; }
+        pass = pass + 1;
+    }
+
+    # a spare unused for a whole pass is released, so the next request allocates again
+    reset(?t);
+    reset(?t);
+    if (matrix(?t, 3, 5, 0) == nil || t.allocations != 4) { ret 5; }
 }
