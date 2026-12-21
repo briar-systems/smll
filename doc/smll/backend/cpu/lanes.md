@@ -2,13 +2,13 @@
 
 # smll.backend.cpu.lanes
 
-contiguous rows of binary32 and binary64 elements, several outputs at a time
+rows of binary32 and binary64 elements at any strides, several outputs at a time where a row is contiguous
 
-each lane performs the operations of the scalar reference path in its order and precision, widening binary32
-operands and rounding once on store, so results are bitwise identical to that path. binary32 rows that need
-no blending stay in binary32 lanes where that is exact: a single rounding of one sum, difference, product
-or quotient of binary32 operands equals the reference's binary64 result rounded once, and comparisons
-and selections round nothing
+every output is computed by the operations of the scalar reference path in its order and precision, widening
+binary32 operands and rounding once on store, so results are bitwise identical to that path. binary32 rows
+stay in binary32 where that is exact: a single rounding of one sum, difference, product, quotient or square
+root of binary32 operands equals the reference's binary64 result rounded once, and comparisons and selections
+round nothing. sums and maxima keep each output's contraction order, so only neighbouring outputs share a step
 
 Source: [`src/backend/cpu/lanes.mach`](../../../../src/backend/cpu/lanes.mach)
 
@@ -16,7 +16,7 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`covers`](#covers) | whether every row of a command is a contiguous run in one real precision this module evaluates |
+| [`covers`](#covers) | whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output share one real precision |
 | [`evaluate`](#evaluate) | evaluate a command this module covers |
 
 ---
@@ -29,12 +29,13 @@ Uses types from [`smll.backend`](../../backend.md).
 pub fun covers(c: *smll.backend.Command) u1
 ```
 
-whether every row of a command is a contiguous run in one real precision this module evaluates
+whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output
+share one real precision
 
 | Parameter | |
 | :--- | :--- |
 | `c` | validated command |
-| **returns** | one for fills, copies, rectifiers, arithmetic, sums and maxima over contiguous binary32 or binary64 rows |
+| **returns** | one when evaluate accepts the command |
 
 ### evaluate
 

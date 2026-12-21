@@ -22,6 +22,10 @@ Uses types from [`smll.backend`](backend.md).
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
 | [`init`](#init) | initialize a page-backed tape |
 | [`place`](#place) | select placement before creating tensors |
+| [`lease`](#lease) | open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what persist names |
+| [`persist`](#persist) | keep the storage of a tensor made under its tape's open lease past the reclaim |
+| [`reclaim`](#reclaim) | close a lease, handing the storage taken under it back to the tape for reuse |
+| [`drop`](#drop) | hand the storage of one tensor back to its tape for reuse |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
 | [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
@@ -121,6 +125,10 @@ pub rec Tape {
     pass:        u64;
     last:        *Node;
     bindings:    *Binding;
+    retain:      u1;
+    leasing:     u1;
+    floor:       *smll.backend.Buffer;
+    held:        *smll.backend.Buffer;
 }
 ```
 
@@ -148,6 +156,10 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `pass` | `u64` | generation of the gradients that are currently valid |
 | `last` | `*Node` | newest operation in reverse order |
 | `bindings` | `*Binding` | borrowed parameters and their versions |
+| `retain` | `u1` | set to keep the gradient of every intermediate result after backward, which otherwise hands each one back as soon as the rules that read it have run |
+| `leasing` | `u1` | whether a lease is open |
+| `floor` | `*smll.backend.Buffer` | newest allocation when the open lease began |
+| `held` | `*smll.backend.Buffer` | allocations made under the open lease that outlive it |
 
 ### Storage
 
@@ -161,6 +173,7 @@ pub rec Storage {
     root:      *Tensor;
     version:   u64;
     owner:     *Tensor;
+    maker:     *Node;
 }
 ```
 
@@ -176,6 +189,7 @@ physical elements shared by all views of an allocation
 | `root` | `*Tensor` | local dense tensor, shared by views |
 | `version` | `u64` | incremented on weight updates and loads |
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
+| `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
 
 ### Tensor
 
@@ -287,6 +301,56 @@ select placement before creating tensors. the device must remain open until tape
 | `t` | initialized empty tape |
 | `d` | live device or the built-in CPU |
 | **returns** | one on success, zero without changing placement on failure |
+
+### lease
+
+```mach
+pub fun lease(t: *Tape)
+```
+
+open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what
+persist names. backward leases the tape around each rule, whose intermediates nothing reads afterwards
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape with no lease open |
+
+### persist
+
+```mach
+pub fun persist(x: *Tensor)
+```
+
+keep the storage of a tensor made under its tape's open lease past the reclaim. without a lease it does nothing
+
+| Parameter | |
+| :--- | :--- |
+| `x` | dense tensor |
+
+### reclaim
+
+```mach
+pub fun reclaim(t: *Tape)
+```
+
+close a lease, handing the storage taken under it back to the tape for reuse. the tensors it stored are invalid
+afterwards as they are after reset. without a lease it does nothing
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape |
+
+### drop
+
+```mach
+pub fun drop(x: *Tensor)
+```
+
+hand the storage of one tensor back to its tape for reuse. the tensor and every view of it are invalid afterwards
+
+| Parameter | |
+| :--- | :--- |
+| `x` | dense tensor that owns its storage on a tape with no lease open |
 
 ### dnit
 

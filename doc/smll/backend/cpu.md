@@ -3,7 +3,7 @@
 # smll.backend.cpu
 
 reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
-and vector lanes for contiguous binary32 and binary64 rows
+and typed rows for binary32 and binary64 elementwise work and reductions, in vector lanes where a row is contiguous
 
 HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.

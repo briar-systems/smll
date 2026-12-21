@@ -4,12 +4,16 @@
 
 persistent worker threads that share one job at a time with the thread that submits it
 
+a job is published as one word holding its generation and its unclaimed parts, and any thread takes a part by
+decrementing that word. the submitter returns once every part has finished, so a worker that is asleep,
+late or descheduled delays nothing: the threads that are running take its share
+
 Source: [`src/backend/cpu/pool.mach`](../../../../src/backend/cpu/pool.mach)
 
 | Type | | |
 | :--- | :--- | :--- |
 | [`Job`](#job) | `rec` | parts of one job, claimed in any order by any thread, so each part must write disjoint memory |
-| [`Pool`](#pool) | `rec` | workers and the state they wait on |
+| [`Pool`](#pool) | `rec` | workers and the state they share |
 | [`Spawn`](#spawn) | `def` | starts one thread running an entry with its argument, as thread.spawn_with does |
 
 | Functions | |
@@ -31,7 +35,6 @@ pub rec Job {
     context: ptr;
     run:     fun(ptr, usize, usize);
     parts:   usize;
-    next:    i64;
 }
 ```
 
@@ -41,29 +44,26 @@ parts of one job, claimed in any order by any thread, so each part must write di
 | :--- | :--- | :--- |
 | `context` | `ptr` | borrowed state for run |
 | `run` | `fun(ptr, usize, usize)` | evaluates one part by zero-based index on the thread of the given index, zero for the submitter |
-| `parts` | `usize` | number of parts |
-| `next` | `i64` | next unclaimed part |
+| `parts` | `usize` | number of parts, below PART_MASK |
 
 ### Pool
 
 ```mach
 pub rec Pool {
-    alloc:      std.allocator.Allocator;
-    threads:    *std.sync.thread.Thread;
-    seats:      *Seat;
-    capacity:   usize;
-    workers:    usize;
-    lock:       Mutex;
-    wake:       Condition;
-    done:       Condition;
-    generation: i64;
-    pending:    i64;
-    stopping:   i64;
-    job:        *Job;
+    alloc:    std.allocator.Allocator;
+    threads:  *std.sync.thread.Thread;
+    seats:    *Seat;
+    capacity: usize;
+    workers:  usize;
+    ticket:   i64;
+    pending:  i64;
+    asleep:   i64;
+    waiting:  i64;
+    job:      Job;
 }
 ```
 
-workers and the state they wait on. keep its address stable from start to stop
+workers and the state they share. keep its address stable from start to stop
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -72,13 +72,11 @@ workers and the state they wait on. keep its address stable from start to stop
 | `seats` | `*Seat` | one start record per worker |
 | `capacity` | `usize` | length of threads and seats |
 | `workers` | `usize` | spawned threads, excluding the submitting thread |
-| `lock` | `Mutex` | guards sleeping on wake and done |
-| `wake` | `Condition` | workers sleep here between jobs |
-| `done` | `Condition` | the submitter sleeps here until the job finishes |
-| `generation` | `i64` | number of jobs published, read by workers to notice a new one |
-| `pending` | `i64` | workers yet to finish the current job |
-| `stopping` | `i64` | nonzero once stop asks the workers to exit |
-| `job` | `*Job` | current job, valid while pending is nonzero |
+| `ticket` | `i64` | generation and unclaimed parts of the current job, or STOPPED. idle workers sleep on it |
+| `pending` | `i64` | parts of the current job yet to finish. the submitter sleeps on it |
+| `asleep` | `i64` | workers sleeping on ticket |
+| `waiting` | `i64` | nonzero while the submitter sleeps on pending |
+| `job` | `Job` | current job, read only by a thread holding one of its parts |
 
 ### Spawn
 
@@ -160,5 +158,5 @@ run every part of a job across the workers and the calling thread, returning onc
 | Parameter | |
 | :--- | :--- |
 | `p` | started pool, used by one submitter at a time |
-| `job` | parts to run with next at zero |
+| `job` | parts to run |
 
