@@ -85,7 +85,11 @@ With running statistics, batch normalization is one scale and one shift for each
 | `half` | 7.26 billion | 5.45 billion | 86 ms | 80 ms |
 | `bfloat` | 6.71 billion | 5.09 billion | 79 ms | 73 ms |
 
-The Vulkan backend 0.1.1 has no affine command, so it multiplies and then adds.
+The Vulkan backend has no affine command yet, so it multiplies and then adds. Its figures are for backend 0.1.1.
+
+### Convolution on Vulkan
+
+Since [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13) the backend runs the convolution commands in kernels of their own. ResNet-18 over 16 images in `single`, with the normalization above and the upload of the images, takes 26 ms, where backend 0.1.1 takes 64 ms. Both are the best of six alternated runs on the same machine, built with Mach 8.20.4.
 
 ### Packed weights
 
@@ -168,7 +172,7 @@ mach run demo/vulkan --profile release -- bench
 ## Limits
 
 - SiLU, both GELU variants and erf each use one elementwise kernel per direction. First-order backward writes directly into the input gradient. Higher derivatives use differentiable operations. General elementwise fusion is still missing.
-- On a device without the convolution commands, such as the Vulkan backend 0.1.1, unit-stride 1×1 convolutions multiply directly over image channels and other convolutions build a matrix of every patch before multiplying it. That is memory traffic the size of the input times the filter area, and it is why the convolutional rows of the performance table are four to twelve times PyTorch's.
+- On a device without the convolution commands, such as the Vulkan backend up to 0.1.1, unit-stride 1×1 convolutions multiply directly over image channels and other convolutions build a matrix of every patch before multiplying it. That is memory traffic the size of the input times the filter area, and it is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - CPU products and convolutions sum in binary32 unless the output is `double`, and the scalar reference sums in binary64. A `half` or `bfloat` result is therefore usually the reference's, or its neighbour when the two sums fall on different sides of a halfway point. Where large terms cancel, the small result can be further off. The tests allow a difference of 2^-10 for `half` and 2^-7 for `bfloat`, relative to one plus the size of the result. The thread count never changes a result.
