@@ -9,6 +9,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Commands may carry a bias, one more operand that joins the result of the operation before `alpha`, on devices whose new `backend.Device.biases` accepts it. A backend that does not set it keeps working unchanged and never receives one ([#75](https://github.com/briar-systems/smll/issues/75)).
+- `vision.biased_conv2d` and `vision.biased_conv_transpose2d`, which add a bias to every output channel, and `kernel.biased_convolve` below them ([#75](https://github.com/briar-systems/smll/issues/75)).
+
+### Changed
+
+- Convolution layers add their bias in the pass that computes the convolution, where the device can. The CPU can. A folded ResNet-18 over 16 images in `half` takes 230 ms instead of 240 on 4 CPU threads, and single layers take up to 39% less. Training holds one image less for each convolution with a bias. Under autocast the output of such a layer now rounds once and keeps the narrow type, as one without a bias does ([#75](https://github.com/briar-systems/smll/issues/75)).
+
 ## [0.2.0] - 2026-12-22
 
 Faster on the CPU, with device commands that let a GPU do the same work in fewer passes. GGUF files load with their tokenizer and straight into packed weights. The Vulkan backend needs version 0.2.0 to go with it.

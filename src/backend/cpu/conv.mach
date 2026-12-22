@@ -10,6 +10,9 @@
 # compute them. a sweep with fewer maps than a register tile has rows, as every depthwise one, reads its operands in
 # place a line at a time
 #
+# a bias joins the sums of the first contraction block before they settle, whichever thread computes them, and the sums of
+# later blocks are added to that
+#
 # operands narrower than the sums are widened as they are packed. 16-bit outputs hold their sums in binary32 from the
 # first contraction block to the last, as gemm does, and are rounded once
 
@@ -53,7 +56,7 @@ def Pack: fun(*Sweep, *Run, usize, usize, usize, ptr);
 rec Kernel[T] {
     product: gemm.Kernel[T];
     pack:    Pack;
-    store:   fun(*Sweep, *Run, usize, *T, usize, usize, usize, u1);
+    store:   fun(*Sweep, *Run, usize, *T, usize, usize, usize, *T, u1);
 }
 
 # threads and working memory convolutions borrow from a device
@@ -80,8 +83,8 @@ rec Walk {
     origin: i64;
 }
 
-# out[image, map, row, col] = alpha * sum of taps[map, channel, v, u] * source[image, channel, down of (row, v),
-# across of (col, u)] over channel, v and u, plus beta * out, where a position outside the source reads zero
+# out[image, map, row, col] = alpha * (sum of taps[map, channel, v, u] * source[image, channel, down of (row, v),
+# across of (col, u)] over channel, v and u, plus bias[map]) + beta * out, where a position outside the source reads zero
 # ---
 # images:   leading extent of the output and source
 # maps:     extent of the output each row of taps computes
@@ -98,6 +101,7 @@ rec Walk {
 # strides:  elements between images, maps, rows and columns of the output
 # taps:     view of the taps by map, channel, row and column
 # source:   view of the source by image, channel, row and column
+# bias:     terms of the maps, step apart, without a buffer for none
 # alpha:    result scale
 # beta:     previous output scale, zero to overwrite without reading
 rec Sweep {
@@ -116,6 +120,7 @@ rec Sweep {
     strides:  [B.RANK]usize;
     taps:     B.View;
     source:   B.View;
+    bias:     B.View;
     alpha:    f64;
     beta:     f64;
 }
@@ -173,6 +178,7 @@ rec Block {
 # out:       bytes between the outputs of neighbouring groups
 # taps:      elements between their taps
 # source:    elements between their source channels
+# bias:      elements between their terms
 # maps:      maps per block
 # columns:   columns per block
 # across:    blocks of maps in a group
@@ -191,6 +197,7 @@ rec Plan {
     out:       usize;
     taps:      usize;
     source:    usize;
+    bias:      usize;
     maps:      usize;
     columns:   usize;
     across:    usize;
@@ -346,7 +353,10 @@ fun plan(c: *B.Command, r: *Resources, at_y: usize, at_x: usize) Plan {
         p.taps         = k.outputs * b[0][0];
         p.source       = k.outputs * a[0][1];
     }
-    p.out = p.out * B.size(c.y.buffer.dtype);
+    p.out       = p.out * B.size(c.y.buffer.dtype);
+    s.bias      = c.bias;
+    s.bias.step = c.bias.strides[1];
+    p.bias      = s.maps * s.bias.step;
     ret p;
 }
 
@@ -356,6 +366,7 @@ fun grouped(p: *Plan, group: usize) Sweep {
     s.out           = ?out[group * p.out];
     s.taps.offset   = s.taps.offset + group * p.taps;
     s.source.offset = s.source.offset + group * p.source;
+    s.bias.offset   = s.bias.offset + group * p.bias;
     ret s;
 }
 
@@ -652,13 +663,13 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     }
 
     #[extension("avx2")]
-    fun wide_single_store(s: *Sweep, runs: *Run, n: usize, tile: *f32, width: usize, map: usize, maps: usize, first: u1) {
-        store[f32, f32x8, [8]f32](s, runs, n, tile, width, map, maps, first);
+    fun wide_single_store(s: *Sweep, runs: *Run, n: usize, tile: *f32, width: usize, map: usize, maps: usize, bias: *f32, first: u1) {
+        store[f32, f32x8, [8]f32](s, runs, n, tile, width, map, maps, bias, first);
     }
 
     #[extension("avx2")]
-    fun wide_double_store(s: *Sweep, runs: *Run, n: usize, tile: *f64, width: usize, map: usize, maps: usize, first: u1) {
-        store[f64, f64x4, [4]f64](s, runs, n, tile, width, map, maps, first);
+    fun wide_double_store(s: *Sweep, runs: *Run, n: usize, tile: *f64, width: usize, map: usize, maps: usize, bias: *f64, first: u1) {
+        store[f64, f64x4, [4]f64](s, runs, n, tile, width, map, maps, bias, first);
     }
 }
 
@@ -728,14 +739,45 @@ fun pack_strip[T](s: *Sweep, k: *Kernel[T], column: usize, count: usize, width: 
     gemm.blank[T](width - count, width, length, ?out[count]);
 }
 
-# write the sums of a tile over one contraction block, settling every element as gemm.settle_row does
+# term a map adds to its sums, zero without a bias
 #[inline("always")]
-fun store[T, V, L](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map: usize, maps: usize, first: u1) {
+fun term[T](s: *Sweep, map: usize) T {
+    if (s.bias.buffer == nil) { ret 0.0::T; }
+    ret B.load(s.bias.buffer.dtype, s.bias.buffer.mapped, s.bias.offset + map * s.bias.step)::T;
+}
+
+# add one term for each map to the first count lanes of their sums
+#[inline("always")]
+fun raise[T, V, L](tile: *T, width: usize, count: usize, bias: *T, maps: usize) {
+    val lanes: usize = $length_of(L);
+    var m:     usize = 0;
+    for (m < maps) {
+        val row:  *T    = ?tile[m * width];
+        val each: V     = vector.each[T, V](bias[m]);
+        var l:    usize = 0;
+        for (l + lanes <= count) {
+            row[l, $length_of(L)] = (row[l, $length_of(L)]::V + each)::L;
+            l                     = l + lanes;
+        }
+        for (l < count) {
+            row[l] = row[l] + bias[m];
+            l      = l + 1;
+        }
+        m = m + 1;
+    }
+}
+
+# write the sums of a tile over one contraction block, settling every element as gemm.settle_row does. a bias, one term
+# for each map, joins the sums in the tile, and is nil where there is none to add
+#[inline("always")]
+fun store[T, V, L](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map: usize, maps: usize, bias: *T, first: u1) {
     val lanes: usize = $length_of(L);
     val out:   *T    = s.out;
     val alpha: V     = vector.each[T, V](s.alpha::T);
     val whole: u1    = s.strides[3] == 1 && (!first || s.beta == 0.0);
-    var m:     usize = 0;
+    if (bias != nil) { raise[T, V, L](tile, width, runs[n - 1].lane + runs[n - 1].count, bias, maps); }
+
+    var m: usize = 0;
     for (m < maps) {
         var i: usize = 0;
         for (i < n) {
@@ -776,6 +818,8 @@ fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], depth: usize, first: u1, taps:
     val turns:  u1    = b.maps > gemm.BLOCK_ROWS;
     var tile:   [gemm.TILE]T;
     var runs:   [gemm.COLUMN_UNIT]Run;
+    var bias:   [gemm.BLOCK_ROWS]T;
+    val biased: u1    = first && s.bias.buffer != nil;
     var strips: usize = gemm.COLUMN_UNIT;
     if (turns) { strips = gemm.BLOCK_COLS; }
 
@@ -796,14 +840,23 @@ fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], depth: usize, first: u1, taps:
             if (taps != nil)       { left = ?taps[(b.map + map) * length]; }
             or (turns || col == 0) { pack_taps[T](s, b.map + map, maps, k.product.rows, depth, length, left); }
 
+            # like the taps, the bias stays converted while the strips pass
+            var i: usize = 0;
+            for (biased && (turns || col == 0) && i < maps) {
+                bias[i] = term[T](s, b.map + map + i);
+                i       = i + 1;
+            }
+
             j = 0;
             for (j < cols) {
                 val width: usize = gemm.tile_width[T](?k.product, j, cols);
                 val n:     usize = split_output(s, b.column + col + j, least(width, cols - j), ?runs[0]);
-                var i:     usize = 0;
+                i = 0;
                 for (i < maps) {
+                    var joins: *T = nil;
+                    if (biased) { joins = ?bias[i]; }
                     k.product.tiles[width / k.product.lanes - 1](?left[i * length], ?right[j * length], length, ?tile[0]);
-                    k.store(s, ?runs[0], n, ?tile[0], width, b.map + map + i, least(k.product.rows, maps - i), first);
+                    k.store(s, ?runs[0], n, ?tile[0], width, b.map + map + i, least(k.product.rows, maps - i), joins, first);
                     i = i + k.product.rows;
                 }
                 j = j + width;
@@ -898,11 +951,13 @@ fun share[T](p: *Plan, index: usize, k: *Kernel[T]) {
     pack_taps[T](?s, map, least(gemm.BLOCK_ROWS, s.maps - map), k.product.rows, depth, length, ?to[index / chunks * panels[T](?s, k) + map * length]);
 }
 
-# the sums of every output over count contraction blocks from block first, one dense matrix of maps by columns after another
+# the sums of every output over count contraction blocks from block first, one dense matrix of maps by columns after
+# another, which settle blends with the bias
 fun sums[T](s: *Sweep, k: *Kernel[T], first: usize, count: usize, scratch: ptr, out: *T) {
     var all:  Block = Block{maps: s.maps, columns: columns(s)};
     var bare: Sweep = @s;
     bare.strides = [B.RANK]usize{s.rows * s.cols, all.columns, s.cols, 1};
+    bare.bias    = B.View{};
     bare.alpha   = 1.0;
     bare.beta    = 0.0;
 
@@ -944,9 +999,13 @@ fun settle[T](p: *Plan, k: *Kernel[T], from: *T, first: usize, last: usize) {
         val n:      usize = split_output(?h, column, b.columns, ?runs[0]);
         if (held && s.beta != 0.0 && p.first == 0) { exchange(p.output, ?s, ?h, ?b, 0); }
 
-        var i: usize = 0;
+        var bias: T     = term[T](?s, map);
+        var i:    usize = 0;
         for (i < p.blocks) {
-            k.store(?h, ?runs[0], n, ?from[(i * s.maps + map) * total + column], gemm.COLUMN_UNIT, map, 1, p.first + i == 0);
+            val first: u1 = p.first + i == 0;
+            var joins: *T = nil;
+            if (first && s.bias.buffer != nil) { joins = ?bias; }
+            k.store(?h, ?runs[0], n, ?from[(i * s.maps + map) * total + column], gemm.COLUMN_UNIT, map, 1, joins, first);
             i = i + 1;
         }
         if (held && p.first + p.blocks == depths(p)) { exchange(p.output, ?s, ?h, ?b, 1); }
@@ -993,7 +1052,7 @@ fun spaced[T, V](x: *T, by: usize) V {
 
 # the sums of neighbouring outputs from column j, every tap of which falls on the source, one vector held through them all
 #[inline("always")]
-fun vector_sums[T, V, L](s: *Sweep, l: *Line, j: usize) L {
+fun vector_sums[T, V, L](s: *Sweep, l: *Line, j: usize, bias: T) L {
     val by:    usize = s.across.step::usize * s.source.strides[3];
     val along: i64   = s.across.pitch * s.source.strides[3]::i64;
     val below: i64   = s.down.pitch * s.source.strides[2]::i64;
@@ -1002,8 +1061,8 @@ fun vector_sums[T, V, L](s: *Sweep, l: *Line, j: usize) L {
     val n:     usize = s.taps_x;
     val rows:  usize = l.bottom - l.top;
 
-    # rows of taps take turns with four sums, so no addition waits for the row before
-    var a: V;
+    # rows of taps take turns with four sums, so no addition waits for the row before. one of them starts from the bias
+    var a: V = vector.each[T, V](bias);
     var b: V;
     var c: V;
     var d: V;
@@ -1043,16 +1102,16 @@ fun vector_sums[T, V, L](s: *Sweep, l: *Line, j: usize) L {
 
 # the sum of the output in column j, from whole lines of the taps that fall on the source
 #[inline("always")]
-fun element_sum[T, V, L](s: *Sweep, l: *Line, j: usize) T {
+fun element_sum[T, V, L](s: *Sweep, l: *Line, j: usize, bias: T) T {
     val taps:   *T = s.taps.buffer.mapped;
     val source: *T = s.source.buffer.mapped;
     var lo:     usize;
     var hi:     usize;
     within(position(?s.across, j, 0), s.across.pitch, s.taps_x, s.width, ?lo, ?hi);
-    if (lo == hi) { ret 0.0::T; }
+    if (lo == hi) { ret bias; }
 
     val col:     usize = position(?s.across, j, lo)::usize * s.source.strides[3];
-    var total:   T     = 0.0::T;
+    var total:   T     = bias;
     var channel: usize = 0;
     for (channel < s.channels) {
         var v: usize = l.top;
@@ -1092,11 +1151,12 @@ fun lines[T, V, L](s: *Sweep, first: usize, last: usize) {
         var l:     Line  = Line{row: line % s.rows, taps: s.taps.offset + map * s.taps.strides[0], source: s.source.offset + image * s.source.strides[0]};
         within(position(?s.down, l.row, 0), s.down.pitch, s.taps_y, s.height, ?l.top, ?l.bottom);
 
-        val to: *T    = ?out[image * s.strides[0] + map * s.strides[1] + l.row * s.strides[2]];
-        var j:  usize = 0;
+        val to:   *T    = ?out[image * s.strides[0] + map * s.strides[1] + l.row * s.strides[2]];
+        val bias: T     = term[T](s, map);
+        var j:    usize = 0;
         for (j < s.cols) {
             if (j < start || j >= stop || stop - start < lanes) {
-                var sum: T = element_sum[T, V, L](s, ?l, j);
+                var sum: T = element_sum[T, V, L](s, ?l, j, bias);
                 gemm.settle_row[T](?to[j * s.strides[3]], s.strides[3], ?sum, 1, s.alpha, s.beta, 1);
                 j = j + 1;
                 cnt;
@@ -1105,7 +1165,7 @@ fun lines[T, V, L](s: *Sweep, first: usize, last: usize) {
             # the last vector steps back over outputs already written, which it leaves alone
             var at: usize = j;
             if (at + lanes > stop) { at = stop - lanes; }
-            var sums: L = vector_sums[T, V, L](s, ?l, at);
+            var sums: L = vector_sums[T, V, L](s, ?l, at, bias);
             gemm.settle_row[T](?to[j * s.strides[3]], s.strides[3], ?sums[j - at], at + lanes - j, s.alpha, s.beta, 1);
             j = at + lanes;
         }
@@ -1137,19 +1197,26 @@ fun in_place(s: *Sweep, single: u1, first: usize, last: usize) {
     or          { lines[f64, f64x2, [2]f64](s, first, last); }
 }
 
-# lines of 16-bit outputs no tap falls on, counted as lines counts them, which only scales what they held
+# lines of 16-bit outputs no tap falls on, counted as lines counts them, which take their bias and scale what they held
 fun rescale(dtype: B.DType, s: *Sweep, first: usize, last: usize) {
     val out:  *u16  = s.out;
-    var none: [gemm.COLUMN_UNIT]f32;
+    var sums: [gemm.COLUMN_UNIT]f32;
     var held: [gemm.COLUMN_UNIT]f32;
     var line: usize = first;
     for (line < last) {
+        val bias: f32   = term[f32](s, line / s.rows % s.maps);
+        var l:    usize = 0;
+        for (l < gemm.COLUMN_UNIT) {
+            sums[l] = bias;
+            l       = l + 1;
+        }
+
         val to: *u16  = ?out[line / s.rows / s.maps * s.strides[0] + line / s.rows % s.maps * s.strides[1] + line % s.rows * s.strides[2]];
         var j:  usize = 0;
         for (j < s.cols) {
             val n: usize = least(gemm.COLUMN_UNIT, s.cols - j);
             narrow.read(dtype, ?to[j * s.strides[3]], s.strides[3], n, ?held[0]);
-            gemm.settle_row[f32](?held[0], 1, ?none[0], n, s.alpha, s.beta, 1);
+            gemm.settle_row[f32](?held[0], 1, ?sums[0], n, s.alpha, s.beta, 1);
             narrow.write(dtype, ?held[0], n, ?to[j * s.strides[3]], s.strides[3]);
             j = j + n;
         }
@@ -1394,7 +1461,7 @@ fun compute(p: *Plan) {
     val s:     *Sweep = ?p.sweep;
     val parts: usize  = portions(p.resources, p.groups * s.maps * columns(s) * terms(s), GRAIN);
 
-    # positions no tap falls on are only scaled, which reads neither operand
+    # positions no tap falls on take their bias alone, which reads neither operand
     if (terms(s) == 0 || (native(p) && s.maps < gemm.ROW_UNIT)) {
         p.parts = least(parts, p.groups * s.images * s.maps * s.rows);
         execute(p.resources, p, lines_part, p.parts);
@@ -1557,6 +1624,7 @@ pub fun evaluate(c: *B.Command, first: usize, last: usize) {
         if (sel c.op.conv_output) { value = output_value(c, i0, i1, i2, i3); }
         or (sel c.op.conv_image)  { value = image_value(c, i0, i1, i2, i3); }
         or                        { value = filter_value(c, i0, i1, i2, i3); }
+        if (c.bias.buffer != nil) { value = value + read(?c.bias, i0, i1, i2, i3); }
         value = c.alpha * value;
         if (c.beta != 0.0) { value = value + c.beta * read(?c.y, i0, i1, i2, i3); }
 
