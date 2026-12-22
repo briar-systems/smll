@@ -6,7 +6,7 @@
 
 Each demo keeps downloads in its own `out/data/` directory so Mach skips them when copying local dependencies. If you already downloaded weights into a demo's `data/` directory, move it to `out/data/` there before running the demo. The fetch scripts can recreate this cache after cleaning the output directory.
 
-Run from the checkout root with Mach 8.21.0 or newer, which the Vulkan backend needs, and the dependencies pinned in each manifest.
+Run from the checkout root with Mach 8.23.0 or newer, which the Vulkan backend needs, and the dependencies pinned in each manifest.
 
 ```sh
 mach dep pull .
