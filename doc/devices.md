@@ -85,7 +85,7 @@ With running statistics, batch normalization is one scale and one shift for each
 | `half` | 7.26 billion | 5.45 billion | 86 ms | 80 ms |
 | `bfloat` | 6.71 billion | 5.09 billion | 79 ms | 73 ms |
 
-The Vulkan backend has no affine command yet, so it multiplies and then adds. Its figures are for backend 0.1.1.
+The Vulkan figures are for backend 0.1.1, which has no affine command and multiplies and then adds. Since [smll-be-vulkan#15](https://github.com/briar-systems/smll-be-vulkan/pull/15) the backend has one. With the convolution kernels below, it takes the pass from 18.9 to 17.5 ms in `single`, from 23.5 to 21.5 ms in `half` and from 20.3 to 18.7 ms in `bfloat`, not counting the upload of the images.
 
 ### Convolution on Vulkan
 

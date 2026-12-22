@@ -71,6 +71,13 @@ val MASTER_TOLERANCE: f64 = 0.000002;
 val HALF_TOLERANCE:   f64 = 0.002;
 val BFLOAT_TOLERANCE: f64 = 0.016;
 
+# two units in the last place of binary32, where a fused and an unfused result differ by at most one
+val FUSED_TOLERANCE: f64 = 1.0 / 4194304.0;
+
+# axes of a scaled image, and elements that hold every operand of one side by side
+val AXES:  usize = 5;
+val JOINT: usize = 8000;
+
 # rounding edges of binary16 and bfloat16, each exact in binary32: ties to even, subnormals, overflow and signed zero
 val EDGES: [_]f64 = [_]f64{
     0.0, -0.0, 0.1, -3.14159, 1234.5678, 1.00048828125, 1.00146484375, 1.0004892349243164, -2.0009765625,
@@ -937,6 +944,165 @@ fun network(t: *T.Tape, x: *T.Tensor) *T.Tensor {
     ret ops.add(t, nn.log_softmax(t, mixed), ops.sum_axis(t, mixed, 0));
 }
 
+# a scale and shift of an image
+# ---
+# name:   what the case reaches
+# image:  its extents, after leading axes of one
+# pair:   extents of the scale and of the shift, each that of the image or one
+# loose:  whether every operand is a view with its axes reversed and gaps between its elements
+# joint:  whether the operands lie side by side in one buffer
+# within: whether the output is the image itself
+# alpha:  result scale
+# beta:   previous output scale
+rec Affine {
+    name:   *u8;
+    image:  [AXES]usize;
+    pair:   [AXES]usize;
+    loose:  u1;
+    joint:  u1;
+    within: u1;
+    alpha:  f64;
+    beta:   f64;
+}
+
+val VIEWS: Affine = Affine{name: "affine, views", image: [AXES]usize{1, 3, 37, 16, 21}, pair: [AXES]usize{1, 1, 37, 1, 1}, loose: 1, alpha: 0.5, beta: 0.25};
+
+val AFFINES: [_]Affine = [_]Affine{
+    Affine{name: "affine, constants for each feature", image: [AXES]usize{1, 3, 37, 16, 21}, pair: [AXES]usize{1, 1, 37, 1, 1}, alpha: 1.0},
+    Affine{name: "affine, constants along the last axis", image: [AXES]usize{1, 1, 5, 40, 131}, pair: [AXES]usize{1, 1, 1, 1, 131}, alpha: 1.0},
+    Affine{name: "affine, constants for every element", image: [AXES]usize{1, 1, 5, 40, 131}, pair: [AXES]usize{1, 1, 5, 40, 131}, alpha: 1.0},
+    Affine{name: "affine, one scale and one shift", image: [AXES]usize{1, 1, 1, 70, 131}, pair: [AXES]usize{1, 1, 1, 1, 1}, alpha: 0.5, beta: 1.0},
+    VIEWS,
+    Affine{name: "affine, views of every element", image: [AXES]usize{1, 3, 9, 16, 21}, pair: [AXES]usize{1, 3, 9, 16, 21}, loose: 1, alpha: 0.5, beta: 0.25},
+    Affine{name: "affine, five axes", image: [AXES]usize{3, 4, 5, 6, 7}, pair: [AXES]usize{3, 1, 5, 1, 7}, alpha: 1.0, beta: 1.0},
+    Affine{name: "affine, over the image", image: [AXES]usize{1, 3, 37, 16, 21}, pair: [AXES]usize{1, 1, 37, 1, 1}, within: 1, alpha: 1.0, beta: 0.5},
+    Affine{name: "affine, operands in one buffer", image: [AXES]usize{1, 3, 37, 5, 7}, pair: [AXES]usize{1, 1, 37, 1, 1}, joint: 1, alpha: 0.5, beta: 1.0}
+};
+
+# signed values of ten fractional bits. their products and sums are exact in binary32 and round in 16-bit storage
+fun grains(i: usize) f64 {
+    ret ((i * 37) % 4093)::f64 / 1024.0 - 2.0;
+}
+
+# values from one to two whose products round in binary32
+fun thirds(i: usize) f64 {
+    ret 1.0 + ((i * 37) % 4093)::f64 / 12289.0;
+}
+
+# an operand of a scale and shift as a dense tensor or as a view
+fun strewn(t: *T.Tape, dims: *usize, rank: usize, loose: u1, rule: fun(usize) f64, dtype: B.DType) *T.Tensor {
+    if (!loose) { ret ruled_as(t, dims, rank, rule, dtype); }
+
+    var outer: [AXES + 1]usize;
+    var i:     usize = 0;
+    for (i < rank) {
+        outer[i] = dims[rank - 1 - i] + 3;
+        i        = i + 1;
+    }
+    var x: *T.Tensor = ruled_as(t, ?outer[0], rank, rule, dtype);
+    i = 0;
+    for (i < rank && x != nil) {
+        x = T.slice(t, x, i, 1, dims[rank - 1 - i]);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < rank / 2 && x != nil) {
+        x = T.transpose(t, x, i, rank - 1 - i);
+        i = i + 1;
+    }
+    ret x;
+}
+
+# part of a flat tensor in the shape of an operand
+fun carve(t: *T.Tape, whole: *T.Tensor, dims: *usize, rank: usize, at: *usize) *T.Tensor {
+    var n: usize = 1;
+    var i: usize = 0;
+    for (i < rank) {
+        n = n * dims[i];
+        i = i + 1;
+    }
+    val part: *T.Tensor = T.slice(t, whole, 0, @at, n);
+    @at = @at + n;
+    if (part == nil) { ret nil; }
+    ret T.reshape(t, part, dims, rank);
+}
+
+# the output of a case on one tape in the precision of the tape
+# ---
+# rule:  values of every operand
+# image: storage of the image
+# pair:  storage of the scale and shift
+fun scaled(t: *T.Tape, c: *Affine, rule: fun(usize) f64, image: B.DType, pair: B.DType) *T.Tensor {
+    var both: [AXES + 1]usize;
+    var i:    usize = 0;
+    both[0] = 2;
+    for (i < AXES) {
+        both[i + 1] = c.pair[i];
+        i           = i + 1;
+    }
+
+    var x: *T.Tensor;
+    var p: *T.Tensor;
+    var y: *T.Tensor;
+    if (c.joint) {
+        var n:     usize     = JOINT;
+        var at:    usize     = 1;
+        val whole: *T.Tensor = ruled_as(t, ?n, 1, rule, t.dtype);
+        if (whole == nil) { ret nil; }
+        x = carve(t, whole, ?c.image[0], AXES, ?at);
+        p = carve(t, whole, ?both[0], AXES + 1, ?at);
+        y = carve(t, whole, ?c.image[0], AXES, ?at);
+    }
+    or {
+        x = strewn(t, ?c.image[0], AXES, c.loose, rule, image);
+        p = strewn(t, ?both[0], AXES + 1, c.loose, rule, pair);
+        y = x;
+        if (!c.within) { y = strewn(t, ?c.image[0], AXES, c.loose, rule, t.dtype); }
+    }
+    if (x == nil || p == nil || y == nil || !K.affine(y, x, p, c.alpha, c.beta)) { ret nil; }
+    ret y;
+}
+
+# scale and shift through every layout, then through every storage of the operands
+fun affines(d: *B.Device, dtype: B.DType, label: *u8) u1 {
+    if (!d.supports(d.context, B.Operation.affine{}, dtype)) { ret 0; }
+
+    var p: Pair;
+    if (!open_as(?p, d, dtype)) { ret 0; }
+    fin { close(?p); }
+
+    print.printlnf("{} scale and shift:", label);
+    val single: B.DType = B.DType.single{};
+    var i:      usize   = 0;
+    for (i < $length_of(AFFINES)) {
+        T.reset(?p.host);
+        T.reset(?p.gpu);
+        var c: Affine = AFFINES[i];
+        if (!exact(c.name, ?p.host, scaled(?p.host, ?c, grains, dtype, single), scaled(?p.gpu, ?c, grains, dtype, single))) { ret 0; }
+        i = i + 1;
+    }
+
+    print.printlnf("{} scale and shift of single, half and bfloat images, each with single, half and bfloat constants:", label);
+    var views:  Affine     = VIEWS;
+    var stores: [3]B.DType = [3]B.DType{B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    i = 0;
+    for (i < $length_of(stores) * $length_of(stores)) {
+        T.reset(?p.host);
+        T.reset(?p.gpu);
+        val image: B.DType = stores[i / $length_of(stores)];
+        val pair:  B.DType = stores[i % $length_of(stores)];
+        if (!exact(views.name, ?p.host, scaled(?p.host, ?views, grains, image, pair), scaled(?p.gpu, ?views, grains, image, pair))) { ret 0; }
+        i = i + 1;
+    }
+    if (!sel dtype.single) { ret 1; }
+
+    # a device that fuses the multiplication and the addition rounds once where the host rounds twice
+    T.reset(?p.host);
+    T.reset(?p.gpu);
+    var first: Affine = AFFINES[0];
+    ret within("affine, products that round", ?p.host, scaled(?p.host, ?first, thirds, single, single), scaled(?p.gpu, ?first, thirds, single, single), FUSED_TOLERANCE);
+}
+
 fun activation(p: *Pair, f: fun(*T.Tape, *T.Tensor) *T.Tensor) u1 {
     T.reset(?p.host);
     T.reset(?p.gpu);
@@ -1501,6 +1667,9 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!thins(?first, B.DType.single{}, "single") || !thins(?first, B.DType.half{}, "half") || !thins(?first, B.DType.bfloat{}, "bfloat")) { ret 17; }
     if (!convolutions(?first, B.DType.single{}, "single") || !convolutions(?first, B.DType.half{}, "half") || !convolutions(?first, B.DType.bfloat{}, "bfloat")) {
         ret 18;
+    }
+    if (!affines(?first, B.DType.single{}, "single") || !affines(?first, B.DType.half{}, "half") || !affines(?first, B.DType.bfloat{}, "bfloat")) {
+        ret 19;
     }
     if (!kernels(?first))        { ret 6; }
     if (!indexing(?first))       { ret 7; }
