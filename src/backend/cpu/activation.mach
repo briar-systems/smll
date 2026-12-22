@@ -1,0 +1,417 @@
+# the exponential, activations and their gradients in vector lanes over any strides
+#
+# a row is computed in binary32, or in binary64 for a binary64 output. every element passes through the same lanes, those
+# after the last whole vector too, so neither the split over threads nor the processor shows in a result. the scalar
+# reference computes in binary64, so binary32 differs from it by a few units in the last place
+#
+# an exponential turns the rounding error of its argument into a relative error of its result. the arguments that
+# grow faster than x are therefore kept in two parts, and tails stay as accurate as the rest of a curve
+
+use B: smll.backend;
+use A: smll.backend.activation;
+use smll.backend.cpu.exponential;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+#[testing]
+use std.memory;
+use std.types.size.usize;
+
+# elements that pass through the working precision at a time, a multiple of every lane count and few enough that the
+# space costs a short command little
+val STAGE: usize = 64;
+
+# space for what a row cannot be read or written in place
+# ---
+# x: first operand
+# g: incoming gradient
+# y: previous outputs, then new ones
+rec Space[T] {
+    x: [STAGE]T;
+    g: [STAGE]T;
+    y: [STAGE]T;
+}
+
+# a value in two parts whose sum is more precise than either
+# ---
+# high: the value but for its last bits
+# low:  what that leaves out
+rec Pair[V] {
+    high: V;
+    low:  V;
+}
+
+# a logistic function and one minus it, both to full relative precision
+rec Gate[V] {
+    at:   V;
+    rest: V;
+}
+
+# whether an operation is one of the curves computed here
+fun curved(op: B.Operation) u1 {
+    ret sel op.exp || sel op.sigmoid || sel op.tanh || sel op.silu || sel op.gelu || sel op.erf || sel op.gelu_erf || B.activation_gradient(op);
+}
+
+# whether a command is evaluated here, which takes operands no wider than the precision it is computed in
+# ---
+# c:   validated command
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    if (!curved(c.op) || !B.real(c.y.buffer.dtype) || !stage.fits(c, ?c.a)) { ret 0; }
+    ret !B.activation_gradient(c.op) || stage.fits(c, ?c.b);
+}
+
+# sign bits of a vector, for flipping and copying signs
+#[inline("always")]
+fun signs[T, V, U]() U {
+    ret vector.each[T, V](-0.0):~U;
+}
+
+#[inline("always")]
+fun magnitude[T, V, U](x: V) V {
+    ret (x:~U & ~signs[T, V, U]()):~V;
+}
+
+# lanes brought to where every tail has just vanished, while arguments there are still small enough for their low parts to
+# be corrections. a nan stays one
+#[inline("always")]
+fun within[T, V, U](x: V) V {
+    var reach: f64 = 15.0;
+    if ($size_of(T) == $size_of(f64)) { reach = 40.0; }
+    val most:  V = vector.each[T, V](reach::T);
+    val least: V = vector.each[T, V]((-reach)::T);
+    val low:   V = vector.choose[V, U](x > most, most, x);
+    ret vector.choose[V, U](low < least, least, low);
+}
+
+# lanes without the last bits of their significand, so that products with other short factors are exact
+#
+# the product of two halves is exact, and so is that of three thirds
+#[inline("always")]
+fun half[T, V, U](x: V) V {
+    $if ($size_of(T) == $size_of(f64)) { ret (x:~U >> 27 << 27):~V; }
+    $or                                { ret (x:~U >> 12 << 12):~V; }
+}
+
+#[inline("always")]
+fun third[T, V, U](x: V) V {
+    $if ($size_of(T) == $size_of(f64)) { ret (x:~U >> 36 << 36):~V; }
+    $or                                { ret (x:~U >> 16 << 16):~V; }
+}
+
+# coefficients a and b of the gate, and what the product b loses to binary64
+val LINEAR: f64 = 2.0 * A.GELU_SCALE;
+val CURVE:  f64 = LINEAR * A.GELU_CUBIC;
+val LOST:   f64 = 3.3591871225076503e-19;
+
+# argument of the logistic form of the tanh gelu gate, x (a + b x^2)
+#[inline("always")]
+fun cubic[T, V, U](x: V) Pair[V] {
+    # both coefficients as a short factor and the rest, with what the working precision loses of them
+    val a:      V = half[T, V, U](vector.each[T, V](LINEAR::T));
+    val b:      V = third[T, V, U](vector.each[T, V](CURVE::T));
+    val a_rest: V = vector.each[T, V](LINEAR::T) - a + vector.each[T, V]((LINEAR - LINEAR::T::f64)::T);
+    val b_rest: V = vector.each[T, V](CURVE::T) - b + vector.each[T, V]((CURVE - CURVE::T::f64 + LOST)::T);
+
+    # b x^2 as an exact product and the rest of it
+    val short: V = third[T, V, U](x);
+    val bent:  V = b * (short * short);
+    val rest:  V = b * ((x - short) * (x + short)) + b_rest * (x * x);
+
+    # the sum with a the same way, then its product with x
+    val sum:   V = half[T, V, U](a + (bent + rest));
+    val error: V = a - sum + bent + (rest + a_rest);
+    val lead:  V = half[T, V, U](x);
+    ret Pair[V]{high: lead * sum, low: (x - lead) * sum + x * error};
+}
+
+# the logistic function of an argument in two parts, from the exponential of its distance below zero
+#[inline("always")]
+fun logistic[T, V, U](x: Pair[V]) Gate[V] {
+    val flip:  U = ~x.high:~U & signs[T, V, U]();
+    val e:     V = exponential.below[T, V, U]((x.high:~U ^ flip):~V, (x.low:~U ^ flip):~V);
+    val major: V = vector.each[T, V](1.0) / (vector.each[T, V](1.0) + e);
+    val minor: V = e * major;
+    val under: U = x.high < vector.each[T, V](0.0);
+    ret Gate[V]{at: vector.choose[V, U](under, minor, major), rest: vector.choose[V, U](under, major, minor)};
+}
+
+#[inline("always")]
+fun alone[T, V](x: V) Pair[V] {
+    ret Pair[V]{high: x, low: vector.each[T, V](0.0)};
+}
+
+# e^(-k x^2) for k of one or one half
+#[inline("always")]
+fun bell[T, V, U](x: V, k: f64) V {
+    val near: V = within[T, V, U](x);
+    val lead: V = half[T, V, U](near);
+    val by:   V = vector.each[T, V]((-k)::T);
+    ret exponential.below[T, V, U](by * (lead * lead), by * ((near - lead) * (near + lead)));
+}
+
+# one minus the error function of |x|, given e^(-x^2)
+#[inline("always")]
+fun tail[T, V, U](x: V, decay: V) V {
+    val one: V = vector.each[T, V](1.0);
+    val u:   V = one / (one + vector.each[T, V](A.REACH::T) * magnitude[T, V, U](x));
+
+    var v: V = vector.each[T, V](A.FIFTH::T);
+    v = vector.horner[T, V](v, u, A.FOURTH);
+    v = vector.horner[T, V](v, u, A.THIRD);
+    v = vector.horner[T, V](v, u, A.SECOND);
+    v = vector.horner[T, V](v, u, A.FIRST);
+
+    # the approximation misses one at zero by its own error
+    ret vector.choose[V, U](x == vector.each[T, V](0.0), one, u * v * decay);
+}
+
+# the hyperbolic tangent, -e / (2 + e) with the sign of x for e = e^-2|x| - 1, which loses nothing next to zero
+#[inline("always")]
+fun tangent[T, V, U](x: V) V {
+    val sign: U = x:~U & signs[T, V, U]();
+    val e:    V = exponential.less_one[T, V, U](vector.each[T, V](-2.0) * magnitude[T, V, U](x));
+    val t:    V = e / (vector.each[T, V](-2.0) - e);
+    ret (t:~U & ~signs[T, V, U]() | sign):~V;
+}
+
+#[inline("always")]
+fun gelu_slope[T, V, U](x: V) V {
+    val near:  V       = within[T, V, U](x);
+    val gate:  Gate[V] = logistic[T, V, U](cubic[T, V, U](near));
+    val inner: V       = vector.horner[T, V](vector.each[T, V]((3.0 * CURVE)::T), near * near, LINEAR);
+    ret gate.at * (vector.each[T, V](1.0) + near * inner * gate.rest);
+}
+
+# x times the standard normal distribution at x, or the slope of that
+#[inline("always")]
+fun normal[T, V, U](x: V, slope: u1) V {
+    val zero:  V = vector.each[T, V](0.0);
+    val two:   V = vector.each[T, V](2.0);
+    val decay: V = bell[T, V, U](x, 0.5);
+    val past:  V = tail[T, V, U](x * vector.each[T, V](A.ROOT_HALF::T), decay);
+    val twice: V = vector.choose[V, U](x < zero, past, two - past);
+    val mean:  V = vector.each[T, V](0.5) * twice;
+    if (slope) { ret mean + x * vector.each[T, V](A.NORMAL_PEAK::T) * decay; }
+    ret x * mean;
+}
+
+# the value of an operation, with the incoming gradient in g where it takes one
+#[inline("always")]
+fun value[T, V, U](op: B.Operation, x: V, g: V) V {
+    if (sel op.exp)     { ret exponential.full[T, V, U](x); }
+    if (sel op.tanh)    { ret tangent[T, V, U](x); }
+    if (sel op.sigmoid) { ret logistic[T, V, U](alone[T, V](x)).at; }
+    if (sel op.silu)    { ret x * logistic[T, V, U](alone[T, V](x)).at; }
+    if (sel op.gelu)    { ret x * logistic[T, V, U](cubic[T, V, U](within[T, V, U](x))).at; }
+    if (sel op.silu_grad) {
+        val gate: Gate[V] = logistic[T, V, U](alone[T, V](x));
+        ret g * (gate.at * (vector.each[T, V](1.0) + x * gate.rest));
+    }
+    if (sel op.gelu_grad)     { ret g * gelu_slope[T, V, U](x); }
+    if (sel op.gelu_erf)      { ret normal[T, V, U](x, 0); }
+    if (sel op.gelu_erf_grad) { ret g * normal[T, V, U](x, 1); }
+
+    val decay: V = bell[T, V, U](x, 1.0);
+    if (sel op.erf_grad) { ret g * (vector.each[T, V](A.ERF_SLOPE::T) * decay); }
+    val e: V = vector.each[T, V](1.0) - tail[T, V, U](x, decay);
+    ret (e:~U | x:~U & signs[T, V, U]()):~V;
+}
+
+# outputs of one operation for n elements and those up to the next whole vector, scaled and blended with the outputs there
+#[inline("always")]
+fun curve[T, V, U, L](op: B.Operation, c: *B.Command, x: *T, g: *T, y: *T, n: usize) {
+    val alpha:  V     = vector.each[T, V](c.alpha::T);
+    val beta:   V     = vector.each[T, V](c.beta::T);
+    val scales: u1    = c.alpha != 1.0;
+    val blends: u1    = c.beta != 0.0;
+    var i:      usize = 0;
+    for (i < n) {
+        var v: V = value[T, V, U](op, x[i, $length_of(V)]::V, g[i, $length_of(V)]::V);
+        if (scales) { v = alpha * v; }
+        if (blends) { v = v + beta * y[i, $length_of(V)]::V; }
+        y[i, $length_of(V)] = v::L;
+        i                   = i + $length_of(V);
+    }
+}
+
+# choose the operation before the loop over its outputs
+#[inline("always")]
+fun curves[T, V, U, L](c: *B.Command, x: *T, g: *T, y: *T, n: usize) {
+    val op: B.Operation = c.op;
+    if (sel op.exp)       { curve[T, V, U, L](B.Operation.exp{}, c, x, g, y, n); }
+    or (sel op.sigmoid)   { curve[T, V, U, L](B.Operation.sigmoid{}, c, x, g, y, n); }
+    or (sel op.tanh)      { curve[T, V, U, L](B.Operation.tanh{}, c, x, g, y, n); }
+    or (sel op.silu)      { curve[T, V, U, L](B.Operation.silu{}, c, x, g, y, n); }
+    or (sel op.gelu)      { curve[T, V, U, L](B.Operation.gelu{}, c, x, g, y, n); }
+    or (sel op.erf)       { curve[T, V, U, L](B.Operation.erf{}, c, x, g, y, n); }
+    or (sel op.gelu_erf)  { curve[T, V, U, L](B.Operation.gelu_erf{}, c, x, g, y, n); }
+    or (sel op.silu_grad) { curve[T, V, U, L](B.Operation.silu_grad{}, c, x, g, y, n); }
+    or (sel op.gelu_grad) { curve[T, V, U, L](B.Operation.gelu_grad{}, c, x, g, y, n); }
+    or (sel op.erf_grad)  { curve[T, V, U, L](B.Operation.erf_grad{}, c, x, g, y, n); }
+    or                    { curve[T, V, U, L](B.Operation.gelu_erf_grad{}, c, x, g, y, n); }
+}
+
+# whether the elements of a row lie side by side in the working precision
+#[inline("always")]
+fun in_place[T](v: *B.View) u1 {
+    ret stage.native[T](v.buffer.dtype) && v.strides[3] == 1;
+}
+
+#[inline("always")]
+fun element[T](v: *B.View, at: usize) *T {
+    val data: *T = v.buffer.mapped;
+    ret ?data[at];
+}
+
+# n elements of a row from the one at index i, followed by zeros up to a whole vector
+#[inline("always")]
+fun load[T, V](v: *B.View, first: usize, i: usize, n: usize, to: *T) {
+    val by: usize = v.strides[3];
+    stage.gather[T](v, first + i * by, by, n, to);
+    stage.pad[T, V](to, n, 0.0);
+}
+
+# one row, whose whole vectors are computed in place where every operand and the output lie so, and the rest in stages
+#[inline("always")]
+fun row[T, V, U, L](c: *B.Command, r: stage.Row, direct: u1, s: *Space[T]) {
+    val sloped: u1    = B.activation_gradient(c.op);
+    val whole:  usize = c.dims[3] - c.dims[3] % $length_of(V);
+    var i:      usize = 0;
+    for (i < c.dims[3]) {
+        val here: u1    = direct && i < whole;
+        var n:    usize = c.dims[3] - i;
+        if (here)      { n = whole; }
+        or (n > STAGE) { n = STAGE; }
+
+        var x: *T = ?s.x[0];
+        var g: *T = ?s.g[0];
+        var y: *T = ?s.y[0];
+        if (here) {
+            x = element[T](?c.a, r.a);
+            y = element[T](?c.y, r.y);
+            if (sloped) { g = element[T](?c.b, r.b); }
+        }
+        or {
+            load[T, V](?c.a, r.a, i, n, x);
+            if (sloped)        { load[T, V](?c.b, r.b, i, n, g); }
+            if (c.beta != 0.0) { load[T, V](?c.y, r.y, i, n, y); }
+        }
+
+        # an operation without a gradient never reads it, so any elements stand in
+        if (!sloped) { g = x; }
+        curves[T, V, U, L](c, x, g, y, n);
+        if (!here) { stage.spread[T](?c.y, r.y + i * c.y.strides[3], c.y.strides[3], n, y); }
+        i = i + n;
+    }
+}
+
+#[inline("always")]
+fun rows[T, V, U, L](c: *B.Command) {
+    val direct: u1    = in_place[T](?c.a) && in_place[T](?c.y) && (!B.activation_gradient(c.op) || in_place[T](?c.b));
+    var s:      Space[T];
+    var i0:     usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                row[T, V, U, L](c, stage.place(c, i0, i1, i2), direct, ?s);
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command) {
+        rows[f32, f32x8, u32x8, [8]f32](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command) {
+        rows[f64, f64x4, u64x4, [4]f64](c);
+    }
+}
+
+# compute a command on the widest vector unit of the processor
+fun compute(c: *B.Command) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c); }
+            or          { wide_single(c); }
+            ret;
+        }
+    }
+    if (double) { rows[f64, f64x4, u64x4, [4]f64](c); }
+    or          { rows[f32, f32x8, u32x8, [8]f32](c); }
+}
+
+fun swap(v: *B.View) {
+    val by: usize = v.strides[2];
+    v.strides[2] = v.strides[3];
+    v.strides[3] = by;
+}
+
+# evaluate every output of a command
+# ---
+# c: command covers accepts
+pub fun evaluate(c: *B.Command) {
+    if (c.dims[2] <= c.dims[3] || c.dims[3] >= $length_of(f32x8)) {
+        compute(c);
+        ret;
+    }
+
+    # the longer of the last two axes fills vectors, and no output depends on another
+    var turned: B.Command = @c;
+    turned.dims[2] = c.dims[3];
+    turned.dims[3] = c.dims[2];
+    swap(?turned.a);
+    swap(?turned.b);
+    swap(?turned.y);
+    compute(?turned);
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[testing]
+    val SAMPLES: usize = 333;
+
+    test avx2_changes_no_bit {
+        if (!vector.wide()) { ret 77; }
+
+        val ops: [11]B.Operation = [11]B.Operation{B.Operation.exp{}, B.Operation.sigmoid{}, B.Operation.tanh{}, B.Operation.silu{},
+            B.Operation.gelu{}, B.Operation.erf{}, B.Operation.gelu_erf{}, B.Operation.silu_grad{}, B.Operation.gelu_grad{},
+            B.Operation.erf_grad{}, B.Operation.gelu_erf_grad{}};
+        var x:  [SAMPLES]f64;
+        var y0: [SAMPLES]f64;
+        var y1: [SAMPLES]f64;
+        var k:  usize = 0;
+        for (k < 22) {
+            var dtype: B.DType = B.DType.double{};
+            if (k % 2 == 1) { dtype = B.DType.single{}; }
+            var from: B.Buffer = B.Buffer{dtype: dtype, mapped: ?x[0], bytes: SAMPLES * $size_of(f64)};
+            var wide: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y0[0], bytes: SAMPLES * $size_of(f64)};
+            var base: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y1[0], bytes: SAMPLES * $size_of(f64)};
+            var i:    usize    = 0;
+            for (i < SAMPLES) {
+                B.store(dtype, ?x[0], i, (i::f64 - 170.0) * 0.137);
+                i = i + 1;
+            }
+
+            var c: B.Command = B.command(ops[k / 2]);
+            c.dims[3] = SAMPLES;
+            c.a       = B.View{buffer: ?from, strides: [B.RANK]usize{0, 0, 0, 1}};
+            c.b       = c.a;
+            c.y       = B.View{buffer: ?wide, strides: c.a.strides};
+            evaluate(?c);
+            c.y.buffer = ?base;
+            if (sel dtype.double)                                           { rows[f64, f64x4, u64x4, [4]f64](?c); }
+            or                                                              { rows[f32, f32x8, u32x8, [8]f32](?c); }
+            if (!memory.raw_equal(?y0[0], ?y1[0], SAMPLES * $size_of(f64))) { ret (1 + k)::i32; }
+            k = k + 1;
+        }
+    }
+}
