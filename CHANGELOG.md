@@ -14,6 +14,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - Device commands for a whole convolution and both of its gradients, with a CPU kernel that reads the image where it lies. A device without them still multiplies a matrix of patches ([#48](https://github.com/briar-systems/smll/issues/48)). The Vulkan backend has them from [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13).
 - `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
 - The device commands `softmax` and `softmax_grad`, which normalize whole rows of scores with a scale, a bias and a causal limit, and compute their gradient. A device without them computes softmax as before ([#50](https://github.com/briar-systems/smll/issues/50)).
+- The device commands `pool_max` and `pool_max_grad`, which take the greatest pixel of every window of an image where it lies, and its gradient. A device without them still copies every window ([#65](https://github.com/briar-systems/smll/issues/65)).
 
 ### Changed
 
@@ -23,6 +24,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - Casts between `single` and 16-bit storage run in vector lanes on the CPU, many times faster than before.
 - `nn.softmax`, attention and sparse cross-entropy compute whole rows of probabilities in vector lanes on the CPU. A 512-token prompt of SmolLM2-135M takes about a third less time on 16 threads. Results can differ from earlier versions by rounding ([#50](https://github.com/briar-systems/smll/issues/50)).
 - The exponential, activations, their gradients and RMS and layer normalization run in vector lanes on the CPU, eight to twenty times faster in `single`. A 512-token prompt of SmolLM2-135M takes a fifth fewer cycles. Results can differ from earlier versions by a few units in the last place ([#68](https://github.com/briar-systems/smll/issues/68)).
+- `vision.max_pool2d` and `vision.avg_pool2d` no longer copy every window. An average is now a convolution with one repeated tap, on any device with the convolution commands. On one CPU thread the maximum of ResNet-18 takes a quarter of the time in `single` and a tenth in `bfloat`, and a ResNet-18 pass takes 214 ms on 4 threads instead of 237. Averages and gradients can differ from earlier versions by rounding ([#65](https://github.com/briar-systems/smll/issues/65)).
 
 ## [0.1.0] - 2026-12-21
 

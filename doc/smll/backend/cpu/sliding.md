@@ -1,0 +1,88 @@
+[smll](../../README.md) / [backend](../README.md) / [cpu](README.md) / **sliding**
+
+# smll.backend.cpu.sliding
+
+maxima and sums over windows that slide over every channel of an image, and their gradients, in vector lanes
+
+the sums are convolutions of single channels whose filter repeats one tap, as an average over windows is. a window is
+its rows by its columns, so a row of windows folds the rows it covers into one line and then that line along itself.
+a gradient runs back over the same rows. the gradient of a sum spreads along a line and then over its rows, and that of
+a maximum counts what ties in every window and gives each its share
+
+rows of the image pass through scratch in the working precision, with what lies outside the image beside them, so no
+loop looks for the border. a row that needs neither is read where it lies. each output is folded, or gathers its
+windows, in one order whatever neighbours are computed with it, so neither the split over threads nor the processor
+shows in a result
+
+Source: [`src/backend/cpu/sliding.mach`](../../../../src/backend/cpu/sliding.mach)
+
+Uses types from [`smll.backend`](../../backend.md).
+
+| Functions | |
+| :--- | :--- |
+| [`covers`](#covers) | whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap |
+| [`work`](#work) | element operations a command performs, the measure for splitting it |
+| [`evaluate`](#evaluate) | evaluate one part of the outputs of a command |
+| [`reference`](#reference) | evaluate output elements of a pooling command as Convolution defines them, in binary64 with one rounding |
+
+---
+
+## Functions
+
+### covers
+
+```mach
+pub fun covers(c: *smll.backend.Command) u1
+```
+
+whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated command |
+| **returns** | one when evaluate accepts the command |
+
+### work
+
+```mach
+pub fun work(c: *smll.backend.Command) usize
+```
+
+element operations a command performs, the measure for splitting it
+
+| Parameter | |
+| :--- | :--- |
+| `c` | command covers accepts |
+| **returns** | elements read and written |
+
+### evaluate
+
+```mach
+pub fun evaluate(c: *smll.backend.Command, index: usize, parts: usize, scratch: ptr)
+```
+
+evaluate one part of the outputs of a command
+
+parts hold whole rows, or stretches of them where a command has fewer rows than parts
+
+| Parameter | |
+| :--- | :--- |
+| `c` | command covers accepts |
+| `index` | zero-based part |
+| `parts` | parts of the command |
+| `scratch` | gemm.SCRATCH bytes private to the caller, aligned to a cache line |
+
+### reference
+
+```mach
+pub fun reference(c: *smll.backend.Command, first: usize, last: usize)
+```
+
+evaluate output elements of a pooling command as Convolution defines them, in binary64 with one rounding
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated pooling command over any precisions |
+| `first` | first element, counted along the last axis first |
+| `last` | one past the last element |
+

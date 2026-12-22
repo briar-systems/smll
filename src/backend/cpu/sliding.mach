@@ -1,0 +1,772 @@
+# maxima and sums over windows that slide over every channel of an image, and their gradients, in vector lanes
+#
+# the sums are convolutions of single channels whose filter repeats one tap, as an average over windows is. a window is
+# its rows by its columns, so a row of windows folds the rows it covers into one line and then that line along itself.
+# a gradient runs back over the same rows. the gradient of a sum spreads along a line and then over its rows, and that of
+# a maximum counts what ties in every window and gives each its share
+#
+# rows of the image pass through scratch in the working precision, with what lies outside the image beside them, so no
+# loop looks for the border. a row that needs neither is read where it lies. each output is folded, or gathers its
+# windows, in one order whatever neighbours are computed with it, so neither the split over threads nor the processor
+# shows in a result
+
+use B: smll.backend;
+use smll.backend.cpu.gemm;
+use smll.backend.cpu.narrow;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use std.types.size.usize;
+
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+# most lanes of a vector here
+val LANES: usize = 8;
+
+# elements a line may reach by laying small channels side by side, which spares each the cost of a loop of its own
+val SHARED: usize = 128;
+
+# least columns of an output worth computing together where memory does not allow a whole row
+val LEAST: usize = 64;
+
+# lines of working space besides the rows of the image and of the sums
+val LINES: usize = 6;
+
+# a command as windows over single channels
+# ---
+# maximum:  whether windows take a maximum and not a sum
+# back:     whether the command writes the gradient of the image
+# shape:    windows
+# tall:     rows from the first to the last tap of a window
+# wide:     columns likewise
+# planes:   channels of every image
+# rows:     rows of the operand written
+# cols:     columns of the operand written
+# plain:    whether lines of the image are contiguous and in the working precision
+# length:   elements a line may have
+# columns:  most columns computed together, zero where the windows do not fit the working space
+# image:    view of the image, unused by the gradient of a sum
+# gradient: view of the gradient of the windows, unused by a forward pass
+# out:      view of the operand written
+# alpha:    result scale, including the tap of a sum
+# beta:     previous output scale, zero to overwrite
+rec Slide {
+    maximum:  u1;
+    back:     u1;
+    shape:    *B.Convolution;
+    tall:     usize;
+    wide:     usize;
+    planes:   usize;
+    rows:     usize;
+    cols:     usize;
+    plain:    u1;
+    length:   usize;
+    columns:  usize;
+    image:    B.View;
+    gradient: B.View;
+    out:      B.View;
+    alpha:    f64;
+    beta:     f64;
+}
+
+# working space of one thread
+#
+# positions count from the border: position p of a line is column p - left of the image, and line p likewise. a line holds
+# the same stretch of every channel of a block, one after the other. a window that would begin in one channel and end in
+# the next is computed with the others and never used. rows and sums hold a line for each row a window spans, at the
+# position of the line modulo their number
+# ---
+# length: elements of a line
+# each:   elements one channel takes of it
+# rows:   lines of the image
+# sums:   lines of the gradient of the image
+# row_at: one more than the position each line of rows holds, zero for none
+# sum_at: the same for sums
+# line:   rows folded into one
+# best:   windows that begin at every position
+# ties:   taps of those windows that tie
+# share:  gradient each such tap receives
+# given:  gradients of a row of windows, then values on their way to the output
+# old:    previous outputs
+rec Space[T] {
+    length: usize;
+    each:   usize;
+    rows:   *T;
+    sums:   *T;
+    row_at: *usize;
+    sum_at: *usize;
+    line:   *T;
+    best:   *T;
+    ties:   *T;
+    share:  *T;
+    given:  *T;
+    old:    *T;
+}
+
+# a block of outputs at one place of consecutive channels
+# ---
+# plane:  first channel, counted over every image
+# planes: channels
+# row:    first row
+# rows:   rows
+# col:    first column
+# cols:   columns
+rec Block {
+    plane:  usize;
+    planes: usize;
+    row:    usize;
+    rows:   usize;
+    col:    usize;
+    cols:   usize;
+}
+
+#[inline("always")]
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+#[inline("always")]
+fun most(a: usize, b: usize) usize {
+    if (a > b) { ret a; }
+    ret b;
+}
+
+fun ceiling(n: usize, unit: usize) usize {
+    ret (n + unit - 1) / unit;
+}
+
+fun load(v: *B.View, index: usize) f64 {
+    ret B.load(v.buffer.dtype, v.buffer.mapped, index);
+}
+
+# whether every tap of a filter is one stored element, in groups of one input and one output
+fun uniform(c: *B.Command) u1 {
+    val k: *B.Convolution = c.shape;
+    if (k.inputs != 1 || k.outputs != 1) { ret 0; }
+
+    val dims: [B.RANK]usize = B.filter_dims(k);
+    var i:    usize         = 0;
+    for (i < B.RANK) {
+        if (dims[i] != 1 && c.b.strides[i] != 0) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# elements a line may have for the working space to hold it
+fun reach(s: *Slide) usize {
+    var size: usize = $size_of(f32);
+    if (sel s.out.buffer.dtype.double)                    { size = $size_of(f64); }
+    if (s.tall >= gemm.SCRATCH || s.wide >= gemm.SCRATCH) { ret 0; }
+
+    val marks: usize = 2 * s.tall * $size_of(usize);
+    if (marks >= gemm.SCRATCH) { ret 0; }
+    ret (gemm.SCRATCH - marks) / ((2 * s.tall + LINES) * size);
+}
+
+# most columns of the operand written whose lines fit the working space
+fun columns(s: *Slide, length: usize) usize {
+    # a line begins windows at one vector of positions or more, and those that meet a pixel reach up to a window beside it
+    var spare: usize = s.wide + LANES;
+    if (s.back)             { spare = spare + s.wide; }
+    if (length < spare + 1) { ret 0; }
+    var widest: usize = length - spare;
+    if (!s.back)                       { widest = widest / s.shape.stride_x + 1; }
+    if (widest < least(LEAST, s.cols)) { ret 0; }
+    ret least(widest, s.cols);
+}
+
+# channels worth computing side by side, whose parts of a line together stay within SHARED elements
+fun beside(s: *Slide) usize {
+    var each: usize = s.cols + 2 * s.wide;
+    if (!s.back)            { each = s.cols * s.shape.stride_x + s.wide; }
+    if (s.columns < s.cols) { ret 1; }
+    ret most(least(SHARED, s.length) / each, 1);
+}
+
+fun describe(c: *B.Command) Slide {
+    val k: *B.Convolution = c.shape;
+    var s: Slide          = Slide{maximum: B.pooling(c.op), back: sel c.op.pool_max_grad || sel c.op.conv_image, shape: k, tall: (k.taps_y - 1) * k.pitch_y + 1,
+        wide: (k.taps_x - 1) * k.pitch_x + 1, planes: k.batch * k.groups, rows: c.dims[2], cols: c.dims[3], out: c.y, alpha: c.alpha, beta: c.beta};
+    if (!s.maximum) { s.alpha = s.alpha * load(?c.b, c.b.offset); }
+    if (sel c.op.pool_max_grad) {
+        s.image    = c.a;
+        s.gradient = c.b;
+    }
+    or (s.back) { s.gradient = c.a; }
+    or          { s.image = c.a; }
+    if (s.maximum || !s.back) {
+        val from: B.DType = s.image.buffer.dtype;
+        s.plain = s.image.strides[3] == 1 && ((sel from.single && !sel s.out.buffer.dtype.double) || (sel from.double && sel s.out.buffer.dtype.double));
+    }
+    s.length  = reach(?s);
+    s.columns = columns(?s, s.length);
+    ret s;
+}
+
+# whether a command is evaluated in lanes here: windows that fit the working space of a thread, over operands no wider
+# than the precision they are computed in
+fun fits(c: *B.Command) u1 {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    if (!double && !narrow.fits_single(c.y.buffer.dtype)) { ret 0; }
+
+    val a: B.DType = c.a.buffer.dtype;
+    if ((double && !B.real(a)) || (!double && !narrow.fits_single(a))) { ret 0; }
+    if (sel c.op.pool_max_grad) {
+        val b: B.DType = c.b.buffer.dtype;
+        if ((double && !B.real(b)) || (!double && !narrow.fits_single(b))) { ret 0; }
+    }
+    val s: Slide = describe(c);
+    ret s.columns != 0;
+}
+
+# whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap
+# ---
+# c:   validated command
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    if (B.pooling(c.op)) { ret 1; }
+    ret (sel c.op.conv_output || sel c.op.conv_image) && uniform(c) && fits(c);
+}
+
+# first element of a row of one plane
+#[inline("always")]
+fun start(v: *B.View, s: *Slide, plane: usize, row: usize) usize {
+    ret v.offset + plane / s.shape.groups * v.strides[0] + plane % s.shape.groups * v.strides[1] + row * v.strides[2];
+}
+
+#[inline("always")]
+fun repeat[T](to: *T, value: T, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        to[i] = value;
+        i     = i + 1;
+    }
+}
+
+# the loops below take at least one vector of independent elements. where lanes do not divide a row, its last elements
+# form a vector that overlaps the one before. it is computed first, from operands the loop has not written
+
+#[inline("always")]
+fun folded[V, U](maximum: u1, x: V, y: V) V {
+    if (maximum) { ret vector.choose[V, U]((y > x) | (y != y), y, x); }
+    ret x + y;
+}
+
+# to = a folded with b, which wins a maximum when it is greater or nan
+#[inline("always")]
+fun fold[T, V, U, L](maximum: u1, to: *T, a: *T, b: *T, n: usize) {
+    var i:    usize = 0;
+    val end:  usize = n - $length_of(L);
+    val last: V     = folded[V, U](maximum, a[end, $length_of(L)]::V, b[end, $length_of(L)]::V);
+    for (i < end) {
+        to[i, $length_of(L)] = folded[V, U](maximum, a[i, $length_of(L)]::V, b[i, $length_of(L)]::V)::L;
+        i                    = i + $length_of(L);
+    }
+    to[end, $length_of(L)] = last::L;
+}
+
+# what a tap adds to its total: a value, where the best one is not above x
+#[inline("always")]
+fun added[V, U](total: V, best: V, x: V, value: V) V {
+    val above: U = best > x;
+    ret total + (~above & value:~U):~V;
+}
+
+# count the elements that no best value is above
+#[inline("always")]
+fun count[T, V, U, L](ties: *T, best: *T, x: *T, n: usize) {
+    val one:  V     = vector.each[T, V](1.0::T);
+    var i:    usize = 0;
+    val end:  usize = n - $length_of(L);
+    val last: V     = added[V, U](ties[end, $length_of(L)]::V, best[end, $length_of(L)]::V, x[end, $length_of(L)]::V, one);
+    for (i < end) {
+        ties[i, $length_of(L)] = added[V, U](ties[i, $length_of(L)]::V, best[i, $length_of(L)]::V, x[i, $length_of(L)]::V, one)::L;
+        i                      = i + $length_of(L);
+    }
+    ties[end, $length_of(L)] = last::L;
+}
+
+# add a share to the elements that no best value is above
+#[inline("always")]
+fun give[T, V, U, L](to: *T, best: *T, x: *T, share: *T, n: usize) {
+    var i:    usize = 0;
+    val end:  usize = n - $length_of(L);
+    val last: V     = added[V, U](to[end, $length_of(L)]::V, best[end, $length_of(L)]::V, x[end, $length_of(L)]::V, share[end, $length_of(L)]::V);
+    for (i < end) {
+        to[i, $length_of(L)] = added[V, U](to[i, $length_of(L)]::V, best[i, $length_of(L)]::V, x[i, $length_of(L)]::V,
+            share[i, $length_of(L)]::V)::L;
+        i = i + $length_of(L);
+    }
+    to[end, $length_of(L)] = last::L;
+}
+
+# lay the working space for lines of a length, each channel taking its part of them, over a thread's scratch
+#[inline("always")]
+fun lay[T](s: *Slide, length: usize, each: usize, scratch: ptr) Space[T] {
+    val marks: *usize = scratch;
+    val lines: *T     = (?marks[2 * s.tall])::ptr;
+    val rest:  *T     = ?lines[2 * s.tall * length];
+    var i:     usize  = 0;
+    for (i < 2 * s.tall) {
+        marks[i] = 0;
+        i        = i + 1;
+    }
+    ret Space[T]{length: length, each: each, rows: lines, sums: ?lines[s.tall * length], row_at: marks, sum_at: ?marks[s.tall], line: rest, best: ?rest[length],
+        ties: ?rest[2 * length], share: ?rest[3 * length], given: ?rest[4 * length], old: ?rest[5 * length]};
+}
+
+# line p of the image from position low on, where it lies or read once while windows span it
+# ---
+# p:   position of the line
+# low: position the elements of a channel begin at
+#[inline("always")]
+fun row[T, V, L](s: *Slide, m: *Space[T], b: *Block, p: usize, low: usize) *T {
+    val k:    *B.Convolution = s.shape;
+    val held: u1             = p >= k.top && p - k.top < k.height;
+    if (s.plain && held && b.planes == 1 && low >= k.left && low - k.left + m.length <= k.width) {
+        val stored: *T = s.image.buffer.mapped;
+        ret ?stored[start(?s.image, s, b.plane, p - k.top) + low - k.left];
+    }
+
+    val slot: usize = p % s.tall;
+    val to:   *T    = ?m.rows[slot * m.length];
+    if (m.row_at[slot] == p + 1) { ret to; }
+    m.row_at[slot] = p + 1;
+
+    # what every channel reads of its row, with the border before and after it
+    var before: usize = 0;
+    var n:      usize = 0;
+    if (low < k.left)                            { before = least(k.left - low, m.each); }
+    if (held && low + before - k.left < k.width) { n = least(k.width - (low + before - k.left), m.each - before); }
+
+    if (n < m.each || m.each * b.planes < m.length) {
+        var empty: T = 0.0::T;
+        if (s.maximum) { empty = NEG_INFINITY::T; }
+        repeat[T](to, empty, m.length);
+    }
+    var i: usize = 0;
+    for (i < b.planes && n != 0) {
+        val by: usize = s.image.strides[3];
+        val at: usize = start(?s.image, s, b.plane + i, p - k.top) + (low + before - k.left) * by;
+        if (s.plain && n >= $length_of(L)) {
+            val stored: *T = s.image.buffer.mapped;
+            copy[T, V, L](?to[i * m.each + before], ?stored[at], n);
+        }
+        or { stage.gather[T](?s.image, at, by, n, ?to[i * m.each + before]); }
+        i = i + 1;
+    }
+    ret to;
+}
+
+# fold the windows of row r that begin at the n positions from skip on, into best
+# ---
+# low:  position the lines begin at
+# skip: elements of the lines before the first window
+#[inline("always")]
+fun slide[T, V, U, L](s: *Slide, m: *Space[T], b: *Block, r: usize, low: usize, skip: usize, n: usize) {
+    val k:    *B.Convolution = s.shape;
+    val top:  usize          = r * k.stride_y;
+    val span: usize          = n + s.wide - 1;
+    var line: *T             = ?(row[T, V, L](s, m, b, top, low))[skip];
+    var v:    usize          = 1;
+    for (v < k.taps_y) {
+        fold[T, V, U, L](s.maximum, m.line, line, ?(row[T, V, L](s, m, b, top + v * k.pitch_y, low))[skip], span);
+        line = m.line;
+        v    = v + 1;
+    }
+
+    if (k.taps_x == 1) {
+        copy[T, V, L](m.best, line, n);
+        ret;
+    }
+    fold[T, V, U, L](s.maximum, m.best, line, ?line[k.pitch_x], n);
+    var u: usize = 2;
+    for (u < k.taps_x) {
+        fold[T, V, U, L](s.maximum, m.best, m.best, ?line[u * k.pitch_x], n);
+        u = u + 1;
+    }
+}
+
+#[inline("always")]
+fun copy[T, V, L](to: *T, from: *T, n: usize) {
+    val end: usize = n - $length_of(L);
+    var i:   usize = 0;
+    for (i < end) {
+        to[i, $length_of(L)] = (from[i, $length_of(L)]::V)::L;
+        i                    = i + $length_of(L);
+    }
+    to[end, $length_of(L)] = (from[end, $length_of(L)]::V)::L;
+}
+
+# scale a row of values, blend it with the previous outputs and store it
+# ---
+# at:     first output element
+# values: n values, overwritten
+#[inline("always")]
+fun store[T, V, L](s: *Slide, m: *Space[T], at: usize, values: *T, n: usize) {
+    val by:    usize = s.out.strides[3];
+    val alpha: T     = s.alpha::T;
+    val beta:  T     = s.beta::T;
+    if (alpha != 1.0 || beta != 0.0) {
+        if (beta != 0.0) { stage.gather[T](?s.out, at, by, n, m.old); }
+        var i: usize = 0;
+        for (i + $length_of(L) <= n) {
+            var x: V = vector.each[T, V](alpha) * values[i, $length_of(L)]::V;
+            if (beta != 0.0) { x = x + vector.each[T, V](beta) * m.old[i, $length_of(L)]::V; }
+            values[i, $length_of(L)] = x::L;
+            i                        = i + $length_of(L);
+        }
+        for (i < n) {
+            values[i] = alpha * values[i];
+            if (beta != 0.0) { values[i] = values[i] + beta * m.old[i]; }
+            i = i + 1;
+        }
+    }
+    stage.spread[T](?s.out, at, by, n, values);
+}
+
+#[inline("always")]
+fun forward[T, V, U, L](s: *Slide, b: *Block, scratch: ptr) {
+    val k:    *B.Convolution = s.shape;
+    val low:  usize          = b.col * k.stride_x;
+    val each: usize          = (b.cols - 1) * k.stride_x + s.wide;
+    val n:    usize          = most(b.planes * each + 1 - s.wide, $length_of(L));
+    var m:    Space[T]       = lay[T](s, n + s.wide - 1, each, scratch);
+
+    var r: usize = b.row;
+    for (r < b.row + b.rows) {
+        slide[T, V, U, L](s, ?m, b, r, low, 0, n);
+        var i: usize = 0;
+        for (i < b.planes) {
+            var values: *T = ?m.best[i * each];
+            if (k.stride_x != 1) {
+                var c: usize = 0;
+                for (c < b.cols) {
+                    m.given[c] = values[c * k.stride_x];
+                    c          = c + 1;
+                }
+                values = m.given;
+            }
+            store[T, V, L](s, ?m, start(?s.out, s, b.plane + i, r) + b.col * s.out.strides[3], values, b.cols);
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+}
+
+# line p of the gradient of the image, cleared when windows first reach it
+#[inline("always")]
+fun sum[T](s: *Slide, m: *Space[T], p: usize) *T {
+    val slot: usize = p % s.tall;
+    val to:   *T    = ?m.sums[slot * m.length];
+    if (m.sum_at[slot] != p + 1) {
+        m.sum_at[slot] = p + 1;
+        repeat[T](to, 0.0::T, m.length);
+    }
+    ret to;
+}
+
+# first window that ends at a position or after it
+fun reaching(at: usize, span: usize, stride: usize) usize {
+    if (at < span) { ret 0; }
+    ret ceiling(at + 1 - span, stride);
+}
+
+# store the lines of the block from its row on whose positions are below a limit, which no later window meets
+#[inline("always")]
+fun settle[T, V, L](s: *Slide, m: *Space[T], b: *Block, row: *usize, limit: usize, low: usize) {
+    val k: *B.Convolution = s.shape;
+    for (@row < b.row + b.rows && @row + k.top < limit) {
+        val line: *T    = sum[T](s, m, @row + k.top);
+        var i:    usize = 0;
+        for (i < b.planes) {
+            store[T, V, L](s, m, start(?s.out, s, b.plane + i, @row) + b.col * s.out.strides[3], ?line[i * m.each + b.col + k.left - low], b.cols);
+            i = i + 1;
+        }
+        @row = @row + 1;
+    }
+}
+
+#[inline("always")]
+fun backward[T, V, U, L](s: *Slide, b: *Block, scratch: ptr) {
+    val k:     *B.Convolution = s.shape;
+    val above: usize          = b.row + k.top;
+    val left:  usize          = b.col + k.left;
+
+    # the windows that meet the block
+    val first_row: usize = reaching(above, s.tall, k.stride_y);
+    val last_row:  usize = least(k.rows, ceiling(above + b.rows, k.stride_y));
+    val first_col: usize = reaching(left, s.wide, k.stride_x);
+    val last_col:  usize = least(k.cols, ceiling(left + b.cols, k.stride_x));
+
+    # the part of a line one channel takes holds the block and those windows
+    var low:     usize = left;
+    var high:    usize = left + b.cols;
+    var skip:    usize = 0;
+    var windows: usize = 0;
+    if (first_col < last_col) {
+        windows = last_col - first_col;
+        low     = least(low, first_col * k.stride_x);
+        high    = most(high, (last_col - 1) * k.stride_x + s.wide);
+        skip    = first_col * k.stride_x - low;
+    }
+    val each: usize    = high - low;
+    val n:    usize    = most(b.planes * each - least(skip + s.wide - 1, b.planes * each), $length_of(L));
+    var m:    Space[T] = lay[T](s, skip + n + s.wide - 1, each, scratch);
+
+    var next: usize = b.row;
+    var r:    usize = first_row;
+    for (r < last_row && windows != 0) {
+        settle[T, V, L](s, ?m, b, ?next, r * k.stride_y, low);
+
+        val along: usize = s.gradient.strides[3];
+        var i:     usize = 0;
+        for (i < b.planes) {
+            stage.gather[T](?s.gradient, start(?s.gradient, s, b.plane + i, r) + first_col * along, along, windows, ?m.given[i * windows]);
+            i = i + 1;
+        }
+        if (s.maximum) { share[T, V, U, L](s, ?m, b, r, low, skip, n, windows); }
+        or             { spread[T, V, U, L](s, ?m, b, r, skip, n, windows); }
+        r = r + 1;
+    }
+    settle[T, V, L](s, ?m, b, ?next, b.row + b.rows + k.top, low);
+}
+
+# whether line p of the image is in a block
+#[inline("always")]
+fun holds(s: *Slide, b: *Block, p: usize) u1 {
+    ret p >= b.row + s.shape.top && p < b.row + b.rows + s.shape.top;
+}
+
+# give the gradient of row r of the windows to what ties in each
+#[inline("always")]
+fun share[T, V, U, L](s: *Slide, m: *Space[T], b: *Block, r: usize, low: usize, skip: usize, n: usize, windows: usize) {
+    val k:   *B.Convolution = s.shape;
+    val top: usize          = r * k.stride_y;
+    slide[T, V, U, L](s, m, b, r, low, skip, n);
+
+    repeat[T](m.ties, 0.0::T, n);
+    var i: usize = 0;
+    for (i < k.taps_y * k.taps_x) {
+        val x: *T = row[T, V, L](s, m, b, top + i / k.taps_x * k.pitch_y, low);
+        count[T, V, U, L](m.ties, m.best, ?x[skip + i % k.taps_x * k.pitch_x], n);
+        i = i + 1;
+    }
+
+    # positions between windows share nothing
+    repeat[T](m.share, 0.0::T, n);
+    i = 0;
+    for (i < b.planes) {
+        val at: usize = i * m.each;
+        var c:  usize = 0;
+        for (c < windows) {
+            m.share[at + c * k.stride_x] = m.given[i * windows + c] / m.ties[at + c * k.stride_x];
+            c                            = c + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < k.taps_y * k.taps_x) {
+        val p: usize = top + i / k.taps_x * k.pitch_y;
+        val u: usize = skip + i % k.taps_x * k.pitch_x;
+        if (holds(s, b, p)) { give[T, V, U, L](?(sum[T](s, m, p))[u], m.best, ?(row[T, V, L](s, m, b, p, low))[u], m.share, n); }
+        i = i + 1;
+    }
+}
+
+# give the gradient of row r of the windows to all they cover
+#[inline("always")]
+fun spread[T, V, U, L](s: *Slide, m: *Space[T], b: *Block, r: usize, skip: usize, n: usize, windows: usize) {
+    val k:    *B.Convolution = s.shape;
+    val span: usize          = n + s.wide - 1;
+    repeat[T](m.share, 0.0::T, n);
+    var i: usize = 0;
+    for (i < b.planes) {
+        val at: usize = i * m.each;
+        var c:  usize = 0;
+        for (c < windows) {
+            m.share[at + c * k.stride_x] = m.given[i * windows + c];
+            c                            = c + 1;
+        }
+        i = i + 1;
+    }
+
+    repeat[T](m.line, 0.0::T, span);
+    i = 0;
+    for (i < k.taps_x) {
+        val to: *T = ?m.line[i * k.pitch_x];
+        fold[T, V, U, L](0, to, to, m.share, n);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < k.taps_y) {
+        val p: usize = r * k.stride_y + i * k.pitch_y;
+        if (holds(s, b, p)) {
+            val to: *T = ?(sum[T](s, m, p))[skip];
+            fold[T, V, U, L](0, to, to, m.line, span);
+        }
+        i = i + 1;
+    }
+}
+
+#[inline("always")]
+fun compute[T, V, U, L](s: *Slide, b: *Block, scratch: ptr) {
+    if (s.back) { backward[T, V, U, L](s, b, scratch); }
+    or          { forward[T, V, U, L](s, b, scratch); }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(s: *Slide, b: *Block, scratch: ptr) {
+        compute[f32, f32x8, u32x8, [8]f32](s, b, scratch);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(s: *Slide, b: *Block, scratch: ptr) {
+        compute[f64, f64x4, u64x4, [4]f64](s, b, scratch);
+    }
+}
+
+# compute a block a part of its columns at a time
+fun evaluate_block(s: *Slide, b: Block, scratch: ptr) {
+    val double: u1    = sel s.out.buffer.dtype.double;
+    var wide:   u1    = 0;
+    var part:   Block = b;
+    $if ($mach.build.arch == $mach.arch.x86_64) { wide = vector.wide(); }
+    for (part.col < b.col + b.cols) {
+        part.cols = least(s.columns, b.col + b.cols - part.col);
+        if (!wide) {
+            if (double) { compute[f64, f64x2, u64x2, [2]f64](s, ?part, scratch); }
+            or          { compute[f32, f32x4, u32x4, [4]f32](s, ?part, scratch); }
+        }
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            if (wide && double) { wide_double(s, ?part, scratch); }
+            or (wide)           { wide_single(s, ?part, scratch); }
+        }
+        part.col = part.col + part.cols;
+    }
+}
+
+# element operations a command performs, the measure for splitting it
+# ---
+# c:   command covers accepts
+# ret: elements read and written
+pub fun work(c: *B.Command) usize {
+    val k: *B.Convolution = c.shape;
+    ret k.batch * k.groups * (k.height * k.width + k.rows * k.cols);
+}
+
+# evaluate one part of the outputs of a command
+#
+# parts hold whole rows, or stretches of them where a command has fewer rows than parts
+# ---
+# c:       command covers accepts
+# index:   zero-based part
+# parts:   parts of the command
+# scratch: gemm.SCRATCH bytes private to the caller, aligned to a cache line
+pub fun evaluate(c: *B.Command, index: usize, parts: usize, scratch: ptr) {
+    if (!fits(c)) {
+        reference(c, B.count(c) * index / parts, B.count(c) * (index + 1) / parts);
+        ret;
+    }
+
+    var s:      Slide = describe(c);
+    val lines:  usize = s.planes * s.rows;
+    var pieces: usize = 1;
+    if (lines < parts) { pieces = least(ceiling(parts, lines), s.cols); }
+
+    var at:   usize = lines * pieces * index / parts;
+    val last: usize = lines * pieces * (index + 1) / parts;
+    for (at < last) {
+        val line:  usize = at / pieces;
+        val piece: usize = at % pieces;
+        var b:     Block = Block{plane: line / s.rows, planes: 1, row: line % s.rows, rows: 1, cols: s.cols};
+        if (pieces == 1) {
+            b.rows = least(s.rows - b.row, last - at);
+            if (b.rows == s.rows) { b.planes = least(beside(?s), (last - at) / s.rows); }
+        }
+        or {
+            b.col  = s.cols * piece / pieces;
+            b.cols = s.cols * (piece + 1) / pieces - b.col;
+        }
+        evaluate_block(?s, b, scratch);
+        at = at + b.planes * b.rows;
+    }
+}
+
+# what a tap of a window meets, negative infinity outside the image
+fun pixel(c: *B.Command, image: usize, channel: usize, down: usize, across: usize) f64 {
+    val k: *B.Convolution = c.shape;
+    if (down < k.top || down - k.top >= k.height || across < k.left || across - k.left >= k.width) { ret NEG_INFINITY; }
+    ret load(?c.a, c.a.offset + image * c.a.strides[0] + channel * c.a.strides[1] + (down - k.top) * c.a.strides[2] + (across - k.left) * c.a.strides[3]);
+}
+
+# the greatest value the taps of a window meet, or how many of them tie with one
+fun window(c: *B.Command, image: usize, channel: usize, row: usize, col: usize, counting: u1, best: f64) f64 {
+    val k:     *B.Convolution = c.shape;
+    var value: f64            = NEG_INFINITY;
+    if (counting) { value = 0.0; }
+
+    var i: usize = 0;
+    for (i < k.taps_y * k.taps_x) {
+        val x: f64 = pixel(c, image, channel, row * k.stride_y + i / k.taps_x * k.pitch_y, col * k.stride_x + i % k.taps_x * k.pitch_x);
+        if (counting) {
+            if (!(best > x)) { value = value + 1.0; }
+        }
+        or (x > value || x != x) { value = x; }
+        i = i + 1;
+    }
+    ret value;
+}
+
+# the shares one pixel receives from every window that meets it
+fun received(c: *B.Command, image: usize, channel: usize, y: usize, x: usize) f64 {
+    val k:     *B.Convolution = c.shape;
+    val here:  f64            = pixel(c, image, channel, y + k.top, x + k.left);
+    var total: f64            = 0.0;
+    var i:     usize          = 0;
+    for (i < k.taps_y * k.taps_x) {
+        val down:   usize = i / k.taps_x * k.pitch_y;
+        val across: usize = i % k.taps_x * k.pitch_x;
+        if (down <= y + k.top && across <= x + k.left) {
+            val row: usize = (y + k.top - down) / k.stride_y;
+            val col: usize = (x + k.left - across) / k.stride_x;
+            if (row < k.rows && col < k.cols && row * k.stride_y + down == y + k.top && col * k.stride_x + across == x + k.left) {
+                val best: f64 = window(c, image, channel, row, col, 0, 0.0);
+                if (!(best > here)) {
+                    val g: f64 = load(?c.b, c.b.offset + image * c.b.strides[0] + channel * c.b.strides[1] + row * c.b.strides[2] + col * c.b.strides[3]);
+                    total = total + g / window(c, image, channel, row, col, 1, best);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ret total;
+}
+
+# evaluate output elements of a pooling command as Convolution defines them, in binary64 with one rounding
+# ---
+# c:     validated pooling command over any precisions
+# first: first element, counted along the last axis first
+# last:  one past the last element
+pub fun reference(c: *B.Command, first: usize, last: usize) {
+    var at: usize = first;
+    for (at < last) {
+        val i3: usize = at % c.dims[3];
+        val i2: usize = at / c.dims[3] % c.dims[2];
+        val i1: usize = at / c.dims[3] / c.dims[2] % c.dims[1];
+        val i0: usize = at / c.dims[3] / c.dims[2] / c.dims[1];
+
+        var value: f64;
+        if (sel c.op.pool_max) { value = window(c, i0, i1, i2, i3, 0, 0.0); }
+        or                     { value = received(c, i0, i1, i2, i3); }
+        value = c.alpha * value;
+
+        val to: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2] + i3 * c.y.strides[3];
+        if (c.beta != 0.0) { value = value + c.beta * load(?c.y, to); }
+        B.store(c.y.buffer.dtype, c.y.buffer.mapped, to, value);
+        at = at + 1;
+    }
+}

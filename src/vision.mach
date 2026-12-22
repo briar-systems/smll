@@ -559,27 +559,142 @@ pub fun conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p
     ret interior(t, y, ?s.padding);
 }
 
-# reduce every window of every channel along its flattened pixels, over a border of one value
-fun pool(t: *Tape, x: *Tensor, w: Window, border: f64, reduce: fun(*Tape, *Tensor, usize) *Tensor) *Tensor {
-    if (!T.valid(t, x)) { ret nil; }
-
-    # the border may be half the window and no wider, the bound PyTorch sets
+# lay pooling windows over x, whose border may be half the window and no wider, the bound PyTorch sets
+fun windows(t: *Tape, x: *Tensor, w: Window) *B.Convolution {
     val p: Padding = w.padding;
     if (p.top > w.height / 2 || p.bottom > w.height / 2 || p.left > w.width / 2 || p.right > w.width / 2) {
-        ret T.fail(t, T.Error.shape{});
+        T.fail(t, T.Error.shape{});
+        ret nil;
     }
 
-    val steps:  Placement = Placement{stride_y: w.stride_y, stride_x: w.stride_x, gap_y: w.gap_y, gap_x: w.gap_x};
-    val padded: *Tensor   = bordered(t, x, p, border);
-    val g:      *Geometry = geometry(t, padded, w.height, w.width, steps);
+    val g: *Geometry      = geometry(t, x, w.height, w.width, Placement{stride_y: w.stride_y, stride_x: w.stride_x, padding: p, gap_y: w.gap_y, gap_x: w.gap_x});
+    val s: *B.Convolution = T.reserve[B.Convolution](t, 1);
+    if (g == nil || s == nil) { ret nil; }
+
+    @s = B.Convolution{batch: x.dims[0], groups: x.dims[1], inputs: 1, outputs: 1, height: x.dims[2], width: x.dims[3], taps_y: w.height, taps_x: w.width,
+        rows: g.rows, cols: g.cols, stride_y: w.stride_y, stride_x: w.stride_x, pitch_y: g.pitch_y, pitch_x: g.pitch_x, top: p.top, left: p.left};
+    ret s;
+}
+
+# the grid of windows as unfold and fold take it
+fun pattern(t: *Tape, s: *B.Convolution) *Geometry {
+    val g: *Geometry = T.reserve[Geometry](t, 1);
     if (g == nil) { ret nil; }
 
-    val patches: *Tensor = unfold(t, padded, g);
-    if (patches == nil) { ret nil; }
+    @g = Geometry{height: s.taps_y, width: s.taps_x, stride_y: s.stride_y, stride_x: s.stride_x, pitch_y: s.pitch_y, pitch_x: s.pitch_x, rows: s.rows,
+        cols: s.cols};
+    ret g;
+}
 
-    var dims:    [3]usize = [3]usize{x.dims[1], w.height * w.width, patches.dims[1]};
-    val windows: *Tensor  = T.reshape(t, patches, ?dims[0], 3);
-    ret batch_first(t, reduce(t, windows, 1), g, x.dims[0], x.dims[1]);
+# the pixels of every window side by side, laid out [channels, taps, batch * rows * cols] over a border of one value
+fun window_taps(t: *Tape, x: *Tensor, s: *B.Convolution, border: f64) *Tensor {
+    val g:      *Geometry = pattern(t, s);
+    val padded: *Tensor   = bordered(t, x, margin(s), border);
+    if (g == nil || padded == nil) { ret nil; }
+    val taps: *Tensor = unfold(t, padded, g);
+    if (taps == nil) { ret nil; }
+
+    var dims: [3]usize = [3]usize{x.dims[1], s.taps_y * s.taps_x, taps.dims[1]};
+    ret T.reshape(t, taps, ?dims[0], 3);
+}
+
+# border that just holds the taps of every window
+fun margin(s: *B.Convolution) Padding {
+    val tall: usize   = (s.rows - 1) * s.stride_y + (s.taps_y - 1) * s.pitch_y + 1;
+    val wide: usize   = (s.cols - 1) * s.stride_x + (s.taps_x - 1) * s.pitch_x + 1;
+    var p:    Padding = Padding{top: s.top, left: s.left};
+    if (tall > s.top + s.height) { p.bottom = tall - s.top - s.height; }
+    if (wide > s.left + s.width) { p.right = wide - s.left - s.width; }
+    ret p;
+}
+
+# one value for each channel and window, laid out [channels, 1, batch * rows * cols], as an image batch and back
+fun gathered(t: *Tape, y: *Tensor, s: *B.Convolution) *Tensor {
+    val g: *Geometry = pattern(t, s);
+    if (g == nil) { ret nil; }
+    ret batch_first(t, y, g, s.batch, s.groups);
+}
+
+fun scattered(t: *Tape, y: *Tensor, s: *B.Convolution) *Tensor {
+    var dims: [3]usize = [3]usize{s.groups, 1, s.batch * s.rows * s.cols};
+    ret T.reshape(t, compact(t, T.transpose(t, y, 0, 1)), ?dims[0], 3);
+}
+
+# a tap of one, repeated over the filters of a sum over windows
+fun repeated(t: *Tape, s: *B.Convolution) *Tensor {
+    var one:  usize         = 1;
+    val tap:  *Tensor       = T.blank(t, ?one, 1, 0);
+    var dims: [B.RANK]usize = B.filter_dims(s);
+    var none: [B.RANK]usize;
+    if (tap == nil)        { ret nil; }
+    if (!K.fill(tap, 1.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.strided(t, tap, ?dims[0], ?none[0], IMAGE_RANK, 0);
+}
+
+# run an average over windows or its transpose, each the gradient of the other
+fun averaging(t: *Tape, op: B.Operation, dims: [B.RANK]usize, x: *Tensor, tap: *Tensor, s: *B.Convolution, pull: fun(*T.Node)) *Tensor {
+    if (x == nil || tap == nil) { ret nil; }
+
+    val y: *Tensor = T.blank(t, ?dims[0], IMAGE_RANK, T.tracked(x));
+    if (y == nil)                                                             { ret nil; }
+    if (!K.convolve(op, y, x, tap, s, 1.0 / (s.taps_y * s.taps_x)::f64, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, tap, s, pull);
+}
+
+fun averaged(t: *Tape, x: *Tensor, tap: *Tensor, s: *B.Convolution) *Tensor {
+    ret averaging(t, B.Operation.conv_output{}, B.output_dims(s), x, tap, s, averaged_pull);
+}
+
+fun averaged_pull(n: *T.Node) {
+    ops.accumulate(n.left, shared(n.output.tape, T.gradient(n.output), n.right, n.context));
+}
+
+# the images whose pixels sum an even share of every window that covers them
+fun shared(t: *Tape, y: *Tensor, tap: *Tensor, s: *B.Convolution) *Tensor {
+    ret averaging(t, B.Operation.conv_image{}, B.image_dims(s), y, tap, s, shared_pull);
+}
+
+fun shared_pull(n: *T.Node) {
+    ops.accumulate(n.left, averaged(n.output.tape, T.gradient(n.output), n.right, n.context));
+}
+
+fun greatest_pull(n: *T.Node) {
+    val t: *Tape          = n.output.tape;
+    val x: *Tensor        = n.left;
+    val s: *B.Convolution = n.context;
+    val g: *Tensor        = T.gradient(n.output);
+    if (!t.graph) {
+        val dx: *Tensor = T.blank(t, x.dims, IMAGE_RANK, 0);
+        if (dx == nil) { ret; }
+        if (!K.pool_max_grad(dx, x, g, s, 1.0, 0.0)) {
+            T.fail(t, T.Error.backend{});
+            ret;
+        }
+        ops.accumulate(x, dx);
+        ret;
+    }
+
+    # a gradient that is differentiated again is laid out as shares of every window, summed back over the image
+    val met:  *Tensor = window_taps(t, ops.detach(t, x), s, NEG_INFINITY);
+    val best: *Tensor = scattered(t, ops.detach(t, n.output), s);
+    val dy:   *Tensor = scattered(t, g, s);
+    if (met == nil || best == nil || dy == nil) { ret; }
+
+    ops.accumulate(x, regained(t, ops.mul(t, dy, ops.tied(t, met, best, 1)), s));
+}
+
+# sum the values of every tap of every window, laid out as window_taps does, into the pixels they came from
+fun regained(t: *Tape, y: *Tensor, s: *B.Convolution) *Tensor {
+    val g: *Geometry = pattern(t, s);
+    val p: *Padding  = T.reserve[Padding](t, 1);
+    if (y == nil || g == nil || p == nil) { ret nil; }
+    @p = margin(s);
+
+    var flat: [2]usize          = [2]usize{y.dims[0] * y.dims[1], y.dims[2]};
+    var dims: [IMAGE_RANK]usize = [IMAGE_RANK]usize{s.batch, s.groups, s.height + p.top + p.bottom, s.width + p.left + p.right};
+    val x:    *Tensor           = fold(t, T.reshape(t, y, ?flat[0], 2), ?dims[0], g);
+    if (x == nil) { ret nil; }
+    ret interior(t, x, p);
 }
 
 # average the windows of each channel, counting the zeros of the border as PyTorch does by default
@@ -589,7 +704,12 @@ fun pool(t: *Tape, x: *Tensor, w: Window, border: f64, reduce: fun(*Tape, *Tenso
 # w:   window dimensions, strides, zero border and gaps
 # ret: pooled image batch or nil on failure
 pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
-    ret pool(t, x, w, 0.0, ops.mean_axis);
+    if (!T.valid(t, x)) { ret nil; }
+    val s: *B.Convolution = windows(t, x, w);
+    if (s == nil) { ret nil; }
+
+    if (B.real(x.store.buffer.dtype) && B.convolves(t.device, t.dtype)) { ret averaged(t, x, repeated(t, s), s); }
+    ret gathered(t, ops.mean_axis(t, window_taps(t, x, s, 0.0), 1), s);
 }
 
 # take the maximum of the windows of each channel, splitting the gradient evenly among tied pixels
@@ -599,7 +719,16 @@ pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
 # w:   window dimensions, strides, gaps and a border that never wins, as PyTorch pads with negative infinity
 # ret: pooled image batch or nil on failure
 pub fun max_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
-    ret pool(t, x, w, NEG_INFINITY, ops.max_axis);
+    if (!T.valid(t, x)) { ret nil; }
+    val s: *B.Convolution = windows(t, x, w);
+    if (s == nil)                                                     { ret nil; }
+    if (!B.real(x.store.buffer.dtype) || !B.pools(t.device, t.dtype)) { ret gathered(t, ops.max_axis(t, window_taps(t, x, s, NEG_INFINITY), 1), s); }
+
+    var dims: [IMAGE_RANK]usize = B.output_dims(s);
+    val y:    *Tensor           = T.blank(t, ?dims[0], IMAGE_RANK, T.tracked(x));
+    if (y == nil)                       { ret nil; }
+    if (!K.pool_max(y, x, s, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, x, nil, s, greatest_pull);
 }
 
 test overlap_gradients {
@@ -1306,6 +1435,72 @@ test device_without_convolution {
         if (!same(results[0], results[2]) || !same(results[1], results[3]))                                    { ret (20 + i)::i32; }
         i = i + 1;
     }
+}
+
+# the CPU without any command that reads windows of an image where it lies
+#[testing]
+fun without_windows(context: ptr, op: B.Operation, dtype: B.DType) u1 {
+    ret !B.pooling(op) && !B.convolution(op) && cpu.HOST.supports(context, op, dtype);
+}
+
+# an output, gradient or product of the second derivative with a vector of one kind of pooling over tied pixels
+#[testing]
+fun pooled(t: *Tape, maximum: u1, product: usize) *Tensor {
+    var image: [4]usize = [4]usize{3, 4, 7, 5};
+    val w:     Window   = Window{height: 3, width: 2, stride_y: 2, stride_x: 1, padding: Padding{top: 1, bottom: 1, left: 1}, gap_x: 1};
+    val x:     *Tensor  = ramp(t, ?image[0], 4, 5.0);
+    val seen:  *Tensor  = T.transpose(t, x, 2, 3);
+    var y:     *Tensor;
+    if (maximum)                  { y = max_pool2d(t, seen, w); }
+    or                            { y = avg_pool2d(t, seen, w); }
+    if (y == nil || product == 0) { ret y; }
+    if (product == 1) {
+        if (!autograd.backward(t, weigh(t, y))) { ret nil; }
+        ret T.gradient(x);
+    }
+    ret autograd.hessian_vector(t, weigh(t, ops.mul(t, y, y)), x, ramp(t, ?image[0], 9, 4.0));
+}
+
+# a device without the commands copies every window, to the same outputs and derivatives
+test device_without_pooling {
+    var device: B.Device = cpu.HOST;
+    device.supports = without_windows;
+
+    var i: usize = 0;
+    for (i < 6) {
+        var direct: Tape;
+        var copied: Tape;
+        if (!T.init(?direct, 1)) { ret 1; }
+        fin { T.dnit(?direct); }
+        if (!T.init(?copied, 1)) { ret 1; }
+        fin { T.dnit(?copied); }
+        if (!T.place(?copied, ?device) || !B.pools(direct.device, direct.dtype) || B.pools(copied.device, copied.dtype)) { ret 2; }
+
+        val x: *Tensor = pooled(?direct, (i / 3) != 0, i % 3);
+        val y: *Tensor = pooled(?copied, (i / 3) != 0, i % 3);
+        if (x == nil || y == nil || x.count != y.count) { ret (10 + i)::i32; }
+        var j: usize = 0;
+        for (j < x.count) {
+            if (!(F.abs_f64(T.get(x, j) - T.get(y, j)) <= CHECK_TOLERANCE * CHECK_TOLERANCE)) { ret (20 + i)::i32; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+# a pass allocates its output and no copy of a window
+test pooling_in_place {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims: [4]usize = [4]usize{2, 3, 8, 8};
+    val x:    *Tensor  = ramp(?t, ?dims[0], 11, 5.0);
+    val w:    Window   = Window{height: 3, width: 3, stride_y: 2, stride_x: 2, padding: Padding{top: 1, bottom: 1, left: 1, right: 1}};
+    if (x == nil || max_pool2d(?t, x, w) == nil || t.allocations != 2) { ret 2; }
+
+    # an average adds the one tap its sum repeats
+    if (avg_pool2d(?t, x, w) == nil || t.allocations != 4) { ret 3; }
 }
 
 test grouped_panels_with_a_short_final_batch {

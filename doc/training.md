@@ -164,6 +164,11 @@ allocates only its result. On other devices it packs at most 1,048,576
 patch elements per panel, or one image if larger. It packs them again for the weight gradient. Unit filters
 at stride one use the input directly.
 
+Pooling allocates only its result on a device with the pooling commands,
+such as the CPU. An average needs only the convolution commands. Other
+devices copy every window of the image, and so do the second derivatives
+of a maximum.
+
 With more than 128 keys, plain and causal attention save only the output.
 On a device with the softmax commands, such as the CPU, forward and
 backward compute the probabilities of a block of queries over every key
