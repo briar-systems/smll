@@ -11,7 +11,7 @@ Version 0.1.0.
 | [`backend/`](backend/README.md) | typed device interface |
 | [`lib/`](lib/README.md) |  |
 | [`models/`](models/README.md) |  |
-| [`tokenizer/`](tokenizer/README.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
+| [`tokenizer/`](tokenizer/README.md) | tokenizer for GPT-2 vocab.json/merges.txt and GGUF (gpt2 byte-BPE and llama SentencePiece) |
 
 | Module | |
 | :--- | :--- |
@@ -32,7 +32,7 @@ Version 0.1.0.
 | [`safetensors`](safetensors.md) | model parameters in the safetensors format, keyed by parameter name |
 | [`sample`](sample.md) | choosing the next token from host-side scores |
 | [`tensor`](tensor.md) | tensor storage, zero-copy views, host access and operation recording |
-| [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt |
+| [`tokenizer`](tokenizer.md) | tokenizer for GPT-2 vocab.json/merges.txt and GGUF (gpt2 byte-BPE and llama SentencePiece) |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |
 | [`vision`](vision.md) | padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width] |
 | [`wordpiece`](wordpiece.md) | WordPiece tokenizer compatible with BERT, read from a Hugging Face vocab.txt |

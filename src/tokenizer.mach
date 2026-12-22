@@ -1,6 +1,7 @@
-# byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt
+# tokenizer for GPT-2 vocab.json/merges.txt and GGUF (gpt2 byte-BPE and llama SentencePiece)
 
 use json.lib.json;
+use smll.gguf;
 use smll.tokenizer.unicode;
 use A: std.allocator;
 use std.allocator.page;
@@ -9,7 +10,7 @@ use std.collections.map;
 use std.collections.slice;
 use std.collections.vector;
 use std.collections.vector.Vector;
-use std.crypto.hash.fnv1a;
+use std.crypto.hash.siphash;
 use fs: std.filesystem;
 use std.memory;
 use std.text.utf8;
@@ -55,6 +56,28 @@ val LETTER: Class = 1;
 val NUMBER: Class = 2;
 val SPACE:  Class = 3;
 
+val MODE_BPE: u8 = 0;
+val MODE_SPM: u8 = 1;
+
+val PRE_GPT2:   u8 = 0;
+val PRE_SMOLLM: u8 = 1;
+val PRE_LLAMA3: u8 = 2;
+val PRE_QWEN2:  u8 = 3;
+
+val TOK_UNDEFINED:    u8 = 0;
+val TOK_NORMAL:       u8 = 1;
+val TOK_UNKNOWN:      u8 = 2;
+val TOK_CONTROL:      u8 = 3;
+val TOK_USER_DEFINED: u8 = 4;
+val TOK_UNUSED:       u8 = 5;
+val TOK_BYTE:         u8 = 6;
+
+val SPECIAL_LEN_MAX:   usize = 256;
+val SPECIAL_NODES_MAX: usize = 1 << 20;
+
+# UTF-8 encoding of U+2581 LOWER ONE EIGHTH BLOCK, used as the SentencePiece space marker
+val METASPACE: [3]u8 = [3]u8{0xe2, 0x96, 0x81};
+
 # bytes that have no printable spelling, in the order their codepoints were assigned
 rec Alphabet {
     shifted: [BYTES]u8;
@@ -64,12 +87,6 @@ rec Alphabet {
 # where one token's bytes sit in the pool
 rec Span {
     offset: usize;
-    length: usize;
-}
-
-# borrowed token bytes, the key of the vocabulary index
-rec Piece {
-    data:   *u8;
     length: usize;
 }
 
@@ -99,43 +116,144 @@ rec Entry {
     at:   usize;
 }
 
-# a loaded vocabulary, its ranked merges and the scratch state of one encode call. keep its address stable
+# one SentencePiece symbol over spm_text, linked to its live neighbors
+rec SpmSym {
+    off:  usize;
+    len:  usize;
+    prev: usize;
+    next: usize;
+}
+
+# a queued SentencePiece bigram merge, ordered by higher score then smaller left index
+rec SpmEntry {
+    score: f32;
+    left:  usize;
+    right: usize;
+    size:  usize;
+}
+
+fun spm_order(a: *SpmEntry, b: *SpmEntry) i64 {
+    if (a.score > b.score) { ret -1; }
+    if (a.score < b.score) { ret 1; }
+    if (a.left < b.left)   { ret -1; }
+    if (a.left > b.left)   { ret 1; }
+    ret 0;
+}
+
+# a loaded vocabulary, its ranked merges or scores and the scratch state of one encode call. keep its address stable
 # ---
-# alloc:    page allocator behind every table
-# pool:     bytes of every token back to back
-# capacity: allocated size of pool
-# spans:    location of each token in pool, by id
-# count:    number of tokens
-# index:    token id by its bytes
-# merges:   rank and result of every mergeable pair
-# base:     token id of each single byte, ABSENT for a byte the vocabulary has no token for
-# specials: ids matched whole in text before pre-tokenization
-# apart:    whether every number character is a pre-token of its own
-# word:     symbols of the word being merged
-# queue:    pending merges of that word
-# touched:  symbols whose pair changed in the current round
+# alloc:            page allocator behind every table
+# pool:             bytes of every token back to back
+# capacity:         allocated size of pool
+# spans:            location of each token in pool, by id
+# count:            number of tokens
+# index_key:        random SipHash-2-4 key for index, merges and special_trie
+# index:            token id head by SipHash-2-4 digest of its bytes
+# index_next:       collision chain linking token ids sharing a digest (ABSENT terminates)
+# merges:           rank and result of every mergeable pair
+# base:             token id of each single byte, ABSENT for a byte the vocabulary has no token for
+# specials:         ids matched whole in text before pre-tokenization
+# special_trie:     trie transitions packing (node << 8 | byte) -> child node
+# special_term:     terminal token id for each trie node (ABSENT when non-terminal)
+# mode:             MODE_BPE or MODE_SPM
+# pre:              BPE pre-tokenizer rule (PRE_GPT2, PRE_SMOLLM, PRE_LLAMA3 or PRE_QWEN2)
+# ignore_merges:    whether BPE checks for a whole-piece TOK_NORMAL before merging
+# add_space_prefix: whether SentencePiece prepends and strips a leading space
+# add_bos:          GGUF add_bos_token metadata flag (not injected automatically by encode)
+# add_eos:          GGUF add_eos_token metadata flag (not injected automatically by encode)
+# bos:              GGUF bos_token_id metadata, when present
+# eos:              GGUF eos_token_id metadata, when present
+# unk:              GGUF unknown_token_id metadata, when present
+# scores:           per-token SentencePiece scores (nil in MODE_BPE)
+# types:            per-token GGUF token_type values (nil in legacy APIs)
+# special_first:    256-bit bitmap of first bytes of specials
+# word:             symbols of the word being merged
+# queue:            pending merges of that word
+# touched:          symbols whose pair changed in the current round
+# spm_text:         escaped SentencePiece scratch text
+# spm_syms:         SentencePiece symbols of the current stretch
+# spm_queue:        pending SentencePiece bigram merges
 pub rec Tokenizer {
-    alloc:    A.Allocator;
-    pool:     *u8;
-    capacity: usize;
-    spans:    *Span;
-    count:    usize;
-    index:    map.MapBy[Piece, usize];
-    merges:   map.Map[Pair, Merge];
-    base:     [BYTES]usize;
-    specials: Vector[usize];
-    apart:    u1;
-    word:     Vector[Symbol];
-    queue:    heap.Heap[Entry, heap.Min];
-    touched:  Vector[usize];
+    alloc:            A.Allocator;
+    pool:             *u8;
+    capacity:         usize;
+    spans:            *Span;
+    count:            usize;
+    index_key:        siphash.Key;
+    index:            map.MapKeyed[u64, usize];
+    index_next:       *usize;
+    merges:           map.MapKeyed[Pair, Merge];
+    base:             [BYTES]usize;
+    specials:         Vector[usize];
+    special_trie:     map.MapKeyed[u64, usize];
+    special_term:     Vector[usize];
+    mode:             u8;
+    pre:              u8;
+    ignore_merges:    u1;
+    add_space_prefix: u1;
+    add_bos:          u1;
+    add_eos:          u1;
+    bos:              opt[usize];
+    eos:              opt[usize];
+    unk:              opt[usize];
+    scores:           *f32;
+    types:            *u8;
+    special_first:    [4]u64;
+    word:             Vector[Symbol];
+    queue:            heap.Heap[Entry, heap.Min];
+    touched:          Vector[usize];
+    spm_text:         Vector[u8];
+    spm_syms:         Vector[SpmSym];
+    spm_queue:        heap.HeapBy[SpmEntry];
 }
 
-fun hash(p: *Piece) u64 {
-    ret fnv1a.step_bytes(fnv1a.FNV_INIT, p.data, p.length);
+fun alloc_index_next(tok: *Tokenizer, count: usize) u1 {
+    val nexts: res[*usize, A.Error] = A.allocate[usize](?tok.alloc, count);
+    if (sel nexts.err) { ret 0; }
+    tok.index_next = nexts.ok;
+    var i: usize = 0;
+    for (i < count) {
+        tok.index_next[i] = ABSENT;
+        i                 = i + 1;
+    }
+    ret 1;
 }
 
-fun same(a: *Piece, b: *Piece) u1 {
-    ret a.length == b.length && memory.equal[u8](a.data, b.data, a.length);
+fun index_match(tok: *Tokenizer, head: usize, data: *u8, length: usize, out_id: *usize) u1 {
+    var cur: usize = head;
+    for (cur != ABSENT) {
+        val span: Span = tok.spans[cur];
+        if (span.length == length && (length == 0 || memory.equal[u8](?tok.pool[span.offset], data, length))) {
+            @out_id = cur;
+            ret 1;
+        }
+        cur = tok.index_next[cur];
+    }
+    ret 0;
+}
+
+fun index_insert(tok: *Tokenizer, id: usize, out_inserted: *u1) res[u1, A.Error] {
+    val span: Span        = tok.spans[id];
+    val data: *u8         = ?tok.pool[span.offset];
+    var h:    u64         = siphash.bytes(tok.index_key, data, span.length);
+    val hit:  opt[*usize] = map.get_keyed[u64, usize](?tok.index, ?h);
+    if (sel hit.some) {
+        var existing: usize = 0;
+        if (index_match(tok, @hit.some, data, span.length, ?existing)) {
+            @out_inserted = 0;
+            ret res[u1, A.Error].ok{1};
+        }
+        tok.index_next[id] = @hit.some;
+        @hit.some          = id;
+        @out_inserted      = 1;
+        ret res[u1, A.Error].ok{1};
+    }
+
+    tok.index_next[id] = ABSENT;
+    val added: res[u1, A.Error] = map.insert_keyed[u64, usize](?tok.index, h, id);
+    if (sel added.err) { ret added; }
+    @out_inserted = 1;
+    ret res[u1, A.Error].ok{1};
 }
 
 fun printable(b: u8) u1 {
@@ -221,6 +339,7 @@ fun vocabulary(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u
     if (sel spans.err) { ret 0; }
     tok.spans = spans.ok;
     tok.count = total;
+    if (!alloc_index_next(tok, total)) { ret 0; }
 
     # an id is unseen until a key claims it
     i = 0;
@@ -252,12 +371,11 @@ fun vocabulary(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u
         if (n == 0) { ret 0; }
 
         # two keys may not spell the same bytes
-        val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: ?tok.pool[used], length: n}, id);
-        if (sel added.err) { ret 0; }
-        if (!added.ok)     { ret 0; }
-
         tok.spans[id] = Span{offset: used, length: n};
-        used          = used + n;
+        var inserted: u1               = 0;
+        val added:    res[u1, A.Error] = index_insert(tok, id, ?inserted);
+        if (sel added.err || !inserted) { ret 0; }
+        used = used + n;
     }
 
     var b: usize = 0;
@@ -305,7 +423,7 @@ fun ranking(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u1 {
         if (!find(tok, joined.data, left + right, ?merge.id))                                                { ret 0; }
 
         # a repeated pair keeps its last rank, as the reference table does
-        val added: res[u1, A.Error] = map.insert[Pair, Merge](?tok.merges, pair, merge);
+        val added: res[u1, A.Error] = map.insert_keyed[Pair, Merge](?tok.merges, pair, merge);
         if (sel added.err) { ret 0; }
 
         rank = rank + 1;
@@ -314,19 +432,34 @@ fun ranking(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u1 {
     ret 1;
 }
 
-fun initialize(tok: *Tokenizer) u1 {
+fun initialize_with_key(tok: *Tokenizer, key: siphash.Key) u1 {
     @tok = Tokenizer{};
     val made: err[A.Error] = page.make(?tok.alloc);
     if (sel made.err) { ret 0; }
 
-    tok.index    = map.init_by[Piece, usize](?tok.alloc, hash, same);
-    tok.merges   = map.init[Pair, Merge](?tok.alloc);
-    tok.specials = vector.init[usize](?tok.alloc);
-    tok.word     = vector.init[Symbol](?tok.alloc);
-    tok.queue    = heap.init[Entry, heap.Min](?tok.alloc);
-    tok.touched  = vector.init[usize](?tok.alloc);
+    tok.index_key    = key;
+    tok.bos          = opt[usize].none{};
+    tok.eos          = opt[usize].none{};
+    tok.unk          = opt[usize].none{};
+    tok.index        = map.init_keyed[u64, usize](?tok.alloc, key);
+    tok.merges       = map.init_keyed[Pair, Merge](?tok.alloc, key);
+    tok.specials     = vector.init[usize](?tok.alloc);
+    tok.special_trie = map.init_keyed[u64, usize](?tok.alloc, key);
+    tok.special_term = vector.init[usize](?tok.alloc);
+    tok.word         = vector.init[Symbol](?tok.alloc);
+    tok.queue        = heap.init[Entry, heap.Min](?tok.alloc);
+    tok.touched      = vector.init[usize](?tok.alloc);
+    tok.spm_text     = vector.init[u8](?tok.alloc);
+    tok.spm_syms     = vector.init[SpmSym](?tok.alloc);
+    tok.spm_queue    = heap.init_by[SpmEntry](?tok.alloc, spm_order);
 
     ret 1;
+}
+
+fun initialize(tok: *Tokenizer) u1 {
+    val key: opt[siphash.Key] = siphash.random_key();
+    if (sel key.none) { ret 0; }
+    ret initialize_with_key(tok, key.some);
 }
 
 # build a tokenizer from the text of vocab.json and merges.txt
@@ -371,14 +504,22 @@ pub fun load(tok: *Tokenizer, vocab: Path, merges: Path) u1 {
 # ---
 # tok: initialized tokenizer
 pub fun dnit(tok: *Tokenizer) {
+    heap.dnit_by[SpmEntry](?tok.spm_queue);
+    vector.dnit[SpmSym](?tok.spm_syms);
+    vector.dnit[u8](?tok.spm_text);
     vector.dnit[usize](?tok.touched);
     heap.dnit[Entry, heap.Min](?tok.queue);
     vector.dnit[Symbol](?tok.word);
+    vector.dnit[usize](?tok.special_term);
+    map.dnit_keyed[u64, usize](?tok.special_trie);
     vector.dnit[usize](?tok.specials);
-    map.dnit[Pair, Merge](?tok.merges);
-    map.dnit_by[Piece, usize](?tok.index);
-    A.deallocate[Span](?tok.alloc, tok.spans, tok.count);
-    A.deallocate[u8](?tok.alloc, tok.pool, tok.capacity);
+    map.dnit_keyed[Pair, Merge](?tok.merges);
+    map.dnit_keyed[u64, usize](?tok.index);
+    if (tok.index_next != nil) { A.deallocate[usize](?tok.alloc, tok.index_next, tok.count); }
+    if (tok.scores != nil)     { A.deallocate[f32](?tok.alloc, tok.scores, tok.count); }
+    if (tok.types != nil)      { A.deallocate[u8](?tok.alloc, tok.types, tok.count); }
+    if (tok.spans != nil)      { A.deallocate[Span](?tok.alloc, tok.spans, tok.count); }
+    if (tok.pool != nil)       { A.deallocate[u8](?tok.alloc, tok.pool, tok.capacity); }
     @tok = Tokenizer{};
 }
 
@@ -398,12 +539,62 @@ pub fun count(tok: *Tokenizer) usize {
 # id:     receives the token id
 # ret:    one when the vocabulary holds the token
 pub fun find(tok: *Tokenizer, token: *u8, length: usize, id: *usize) u1 {
-    var piece: Piece       = Piece{data: token, length: length};
-    val found: opt[*usize] = map.get_by[Piece, usize](?tok.index, ?piece);
+    if (tok.count == 0 || tok.index_next == nil) { ret 0; }
+    var h:     u64         = siphash.bytes(tok.index_key, token, length);
+    val found: opt[*usize] = map.get_keyed[u64, usize](?tok.index, ?h);
     if (sel found.none) { ret 0; }
+    ret index_match(tok, @found.some, token, length, id);
+}
 
-    @id = @found.some;
-    ret 1;
+fun find_normal(tok: *Tokenizer, data: *u8, length: usize, id: *usize) u1 {
+    if (!find(tok, data, length, id)) { ret 0; }
+    ret tok.types == nil || tok.types[@id] == TOK_NORMAL;
+}
+
+fun mark_special_byte(tok: *Tokenizer, b: u8) {
+    val idx: usize = b::usize >> 6;
+    tok.special_first[idx] = tok.special_first[idx] | (1::u64 << (b::usize & 63));
+}
+
+fun add_special_id(tok: *Tokenizer, id: usize) res[u1, A.Error] {
+    val span: Span = tok.spans[id];
+    if (span.length == 0) { ret res[u1, A.Error].ok{0}; }
+
+    if (tok.special_term.len == 0) {
+        val root: res[usize, A.Error] = vector.push[usize](?tok.special_term, ABSENT);
+        if (sel root.err) { ret res[u1, A.Error].err{root.err}; }
+    }
+
+    var node: usize = 0;
+    var j:    usize = 0;
+    for (j < span.length) {
+        var edge: u64         = (node::u64 << 8) | tok.pool[span.offset + j]::u64;
+        val hit:  opt[*usize] = map.get_keyed[u64, usize](?tok.special_trie, ?edge);
+        if (sel hit.some) {
+            node = @hit.some;
+        }
+        or {
+            if (tok.special_term.len >= SPECIAL_NODES_MAX) {
+                ret res[u1, A.Error].err{A.Error.exhausted{}};
+            }
+            val child:  usize               = tok.special_term.len;
+            val pushed: res[usize, A.Error] = vector.push[usize](?tok.special_term, ABSENT);
+            if (sel pushed.err) { ret res[u1, A.Error].err{pushed.err}; }
+            val added: res[u1, A.Error] = map.insert_keyed[u64, usize](?tok.special_trie, edge, child);
+            if (sel added.err) { ret added; }
+            node = child;
+        }
+        j = j + 1;
+    }
+
+    if (tok.special_term.data[node] != ABSENT) { ret res[u1, A.Error].ok{0}; }
+    tok.special_term.data[node] = id;
+
+    val pushed: res[usize, A.Error] = vector.push[usize](?tok.specials, id);
+    if (sel pushed.err) { ret res[u1, A.Error].err{pushed.err}; }
+
+    mark_special_byte(tok, tok.pool[span.offset]);
+    ret res[u1, A.Error].ok{1};
 }
 
 # make encode emit a token whole wherever text spells it, as Hugging Face does for <|endoftext|>
@@ -411,19 +602,18 @@ pub fun find(tok: *Tokenizer, token: *u8, length: usize, id: *usize) u1 {
 # tok:    loaded tokenizer
 # token:  bytes of a token in the vocabulary
 # length: number of token bytes
-# ret:    one on success, zero when the vocabulary lacks the token or allocation fails
+# ret:    one on success, zero when the vocabulary lacks the token, the token is empty or allocation fails
 pub fun special(tok: *Tokenizer, token: *u8, length: usize) u1 {
     var id: usize = 0;
     if (!find(tok, token, length, ?id)) { ret 0; }
+    if (tok.spans[id].length == 0)      { ret 0; }
 
-    var i: usize = 0;
-    for (i < tok.specials.len) {
-        if (tok.specials.data[i] == id) { ret 1; }
-        i = i + 1;
+    val added: res[u1, A.Error] = add_special_id(tok, id);
+    if (sel added.err) { ret 0; }
+    if (added.ok && tok.mode == MODE_SPM && tok.types != nil && tok.types[id] == TOK_NORMAL) {
+        tok.types[id] = TOK_USER_DEFINED;
     }
-
-    val pushed: res[usize, A.Error] = vector.push[usize](?tok.specials, id);
-    ret sel pushed.ok;
+    ret 1;
 }
 
 # make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as
@@ -431,7 +621,7 @@ pub fun special(tok: *Tokenizer, token: *u8, length: usize) u1 {
 # ---
 # tok: loaded tokenizer
 pub fun isolate_digits(tok: *Tokenizer) {
-    tok.apart = 1;
+    if (tok.mode == MODE_BPE) { tok.pre = PRE_SMOLLM; }
 }
 
 # classify the character at a position. a byte that starts no valid UTF-8 sequence stands alone as other, so any bytes encode and decode back
@@ -491,13 +681,126 @@ fun piece(text: *u8, length: usize, start: usize) usize {
     ret at;
 }
 
+fun fold_contraction(cp: u32) u32 {
+    if (cp == 0x017f)           { ret 's'; }
+    if (cp >= 'A' && cp <= 'Z') { ret cp + 32; }
+    ret cp;
+}
+
+# match (?i:'s|'t|'re|'ve|'m|'ll|'d) at start, decoding UTF-8 so U+017F (2 bytes) advances accurately
+fun cl100k_contraction(text: *u8, length: usize, start: usize) usize {
+    if (text[start] != '\'' || start + 1 >= length) { ret 0; }
+
+    var cp1: utf8.Codepoint = 0;
+    val w1:  usize          = utf8.decode(?text[start + 1], length - start - 1, ?cp1);
+    if (w1 == 0) { ret 0; }
+
+    val c1: u32 = fold_contraction(cp1);
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') { ret start + 1 + w1; }
+
+    val at2: usize = start + 1 + w1;
+    if (at2 >= length) { ret 0; }
+
+    var cp2: utf8.Codepoint = 0;
+    val w2:  usize          = utf8.decode(?text[at2], length - at2, ?cp2);
+    if (w2 == 0) { ret 0; }
+
+    val c2: u32 = fold_contraction(cp2);
+    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+        ret at2 + w2;
+    }
+    ret 0;
+}
+
+fun decode_class(text: *u8, length: usize, at: usize, cp: *utf8.Codepoint, width: *usize) Class {
+    @width = utf8.decode(?text[at], length - at, cp);
+    if (@width == 0) {
+        @cp    = 0;
+        @width = 1;
+        ret OTHER;
+    }
+    if (unicode.space(@cp))  { ret SPACE; }
+    if (unicode.letter(@cp)) { ret LETTER; }
+    if (unicode.number(@cp)) { ret NUMBER; }
+    ret OTHER;
+}
+
+# end of the pre-token starting at a position by (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,digit_limit}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+fun piece_cl100k(text: *u8, length: usize, start: usize, digit_limit: usize) usize {
+    val cont: usize = cl100k_contraction(text, length, start);
+    if (cont != 0) { ret cont; }
+
+    var cp0:   utf8.Codepoint = 0;
+    var w0:    usize          = 0;
+    val kind0: Class          = decode_class(text, length, start, ?cp0, ?w0);
+
+    # [^\r\n\p{L}\p{N}]?\p{L}+
+    if (cp0 != '\r' && cp0 != '\n' && kind0 != NUMBER) {
+        var at: usize = start;
+        var w:  usize = 0;
+        if (kind0 == LETTER) {
+            at = start + w0;
+            for (at < length && class(text, length, at, ?w) == LETTER) { at = at + w; }
+            ret at;
+        }
+        if (start + w0 < length && class(text, length, start + w0, ?w) == LETTER) {
+            at = start + w0 + w;
+            for (at < length && class(text, length, at, ?w) == LETTER) { at = at + w; }
+            ret at;
+        }
+    }
+
+    # \p{N}{1,digit_limit}
+    if (kind0 == NUMBER) {
+        var at:    usize = start + w0;
+        var count: usize = 1;
+        var w:     usize = 0;
+        for (at < length && count < digit_limit && class(text, length, at, ?w) == NUMBER) {
+            at    = at + w;
+            count = count + 1;
+        }
+        ret at;
+    }
+
+    #  ?[^\s\p{L}\p{N}]+[\r\n]*
+    var p_at: usize = start;
+    if (text[p_at] == BLANK) { p_at = p_at + 1; }
+    if (p_at < length) {
+        var w: usize = 0;
+        if (class(text, length, p_at, ?w) == OTHER) {
+            p_at = p_at + w;
+            for (p_at < length && class(text, length, p_at, ?w) == OTHER) { p_at = p_at + w; }
+            for (p_at < length && (text[p_at] == '\r' || text[p_at] == '\n')) { p_at = p_at + 1; }
+            ret p_at;
+        }
+    }
+
+    # \s*[\r\n]+|\s+(?!\S)|\s+
+    var at:       usize = start;
+    var last_eol: usize = start;
+    var last_ws:  usize = start;
+    var ws_count: usize = 0;
+    var w:        usize = 0;
+    for (at < length && class(text, length, at, ?w) == SPACE) {
+        last_ws = at;
+        if (w == 1 && (text[at] == '\r' || text[at] == '\n')) { last_eol = at + 1; }
+        at       = at + w;
+        ws_count = ws_count + 1;
+    }
+    if (last_eol > start)            { ret last_eol; }
+    if (ws_count > 1 && at < length) { ret last_ws; }
+    if (ws_count > 0)                { ret at; }
+
+    ret start + w0;
+}
+
 # what the pair starting at a live symbol merges into
 fun pairing(tok: *Tokenizer, at: usize) Merge {
     val s: *Symbol = ?tok.word.data[at];
     if (s.next == ABSENT) { ret Merge{rank: ABSENT}; }
 
     var pair:  Pair        = Pair{left: s.id, right: tok.word.data[s.next].id};
-    val found: opt[*Merge] = map.get[Pair, Merge](?tok.merges, ?pair);
+    val found: opt[*Merge] = map.get_keyed[Pair, Merge](?tok.merges, ?pair);
     if (sel found.none) { ret Merge{rank: ABSENT}; }
     ret @found.some;
 }
@@ -556,6 +859,14 @@ fun round(tok: *Tokenizer, rank: usize) u1 {
 
 # append the tokens of one pre-token, merging its bytes in rank order
 fun word(tok: *Tokenizer, bytes: *u8, length: usize, out: *Vector[usize]) u1 {
+    if (tok.ignore_merges) {
+        var whole: usize = 0;
+        if (find_normal(tok, bytes, length, ?whole)) {
+            val pushed: res[usize, A.Error] = vector.push[usize](out, whole);
+            ret sel pushed.ok;
+        }
+    }
+
     # a call that failed may have left entries behind
     vector.clear[Symbol](?tok.word);
     tok.queue.len = 0;
@@ -605,9 +916,130 @@ fun word(tok: *Tokenizer, bytes: *u8, length: usize, out: *Vector[usize]) u1 {
 fun pieces(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
     var at: usize = 0;
     for (at < length) {
-        val end: usize = piece(text, length, at);
+        var end: usize = 0;
+        if (tok.pre == PRE_LLAMA3)                { end = piece_cl100k(text, length, at, 3); }
+        or (tok.pre == PRE_QWEN2)                 { end = piece_cl100k(text, length, at, 1); }
+        or                                        { end = piece(text, length, at); }
         if (!word(tok, ?text[at], end - at, out)) { ret 0; }
         at = end;
+    }
+    ret 1;
+}
+
+# queue the SentencePiece bigram merge for adjacent symbols if it forms a TOK_NORMAL token
+fun spm_try_bigram(tok: *Tokenizer, left: usize, right: usize) u1 {
+    if (left == ABSENT || right == ABSENT) { ret 1; }
+    val sl:   SpmSym = tok.spm_syms.data[left];
+    val sr:   SpmSym = tok.spm_syms.data[right];
+    val size: usize  = sl.len + sr.len;
+    var id:   usize  = 0;
+    if (!find_normal(tok, ?tok.spm_text.data[sl.off], size, ?id)) { ret 1; }
+
+    val entry:  SpmEntry            = SpmEntry{score: tok.scores[id], left: left, right: right, size: size};
+    val pushed: res[usize, A.Error] = heap.push_by[SpmEntry](?tok.spm_queue, entry);
+    ret sel pushed.ok;
+}
+
+# append the SentencePiece tokens of one plain stretch
+fun spm_encode(tok: *Tokenizer, text: *u8, length: usize, prepend_space: u1, out: *Vector[usize]) u1 {
+    if (length == 0) { ret 1; }
+
+    vector.clear[u8](?tok.spm_text);
+    vector.clear[SpmSym](?tok.spm_syms);
+    tok.spm_queue.len = 0;
+
+    val meta: slice.Slice[u8] = slice.make[u8](?METASPACE[0], 3);
+    if (prepend_space) {
+        val added: res[usize, A.Error] = vector.extend[u8](?tok.spm_text, meta);
+        if (sel added.err) { ret 0; }
+    }
+    var i: usize = 0;
+    for (i < length) {
+        if (text[i] == BLANK) {
+            val added: res[usize, A.Error] = vector.extend[u8](?tok.spm_text, meta);
+            if (sel added.err) { ret 0; }
+        }
+        or {
+            val pushed: res[usize, A.Error] = vector.push[u8](?tok.spm_text, text[i]);
+            if (sel pushed.err) { ret 0; }
+        }
+        i = i + 1;
+    }
+
+    var off: usize = 0;
+    for (off < tok.spm_text.len) {
+        var cp:    utf8.Codepoint = 0;
+        var width: usize          = utf8.decode(?tok.spm_text.data[off], tok.spm_text.len - off, ?cp);
+        if (width == 0) { width = 1; }
+
+        val idx: usize  = tok.spm_syms.len;
+        var sym: SpmSym = SpmSym{off: off, len: width, prev: ABSENT, next: ABSENT};
+        if (idx != 0) {
+            sym.prev                        = idx - 1;
+            tok.spm_syms.data[idx - 1].next = idx;
+        }
+        val pushed: res[usize, A.Error] = vector.push[SpmSym](?tok.spm_syms, sym);
+        if (sel pushed.err) { ret 0; }
+        off = off + width;
+    }
+
+    i = 1;
+    for (i < tok.spm_syms.len) {
+        if (!spm_try_bigram(tok, i - 1, i)) { ret 0; }
+        i = i + 1;
+    }
+
+    for {
+        val popped: opt[SpmEntry] = heap.pop_by[SpmEntry](?tok.spm_queue);
+        if (sel popped.none) { brk; }
+        val e: SpmEntry = popped.some;
+
+        val sl: *SpmSym = ?tok.spm_syms.data[e.left];
+        val sr: *SpmSym = ?tok.spm_syms.data[e.right];
+        if (sl.len == 0 || sr.len == 0 || sl.next != e.right || sl.len + sr.len != e.size) { cnt; }
+
+        sl.len  = sl.len + sr.len;
+        sr.len  = 0;
+        sl.next = sr.next;
+        if (sr.next != ABSENT) { tok.spm_syms.data[sr.next].prev = e.left; }
+
+        if (!spm_try_bigram(tok, sl.prev, e.left)) { ret 0; }
+        if (!spm_try_bigram(tok, e.left, sl.next)) { ret 0; }
+    }
+
+    var at: usize = 0;
+    for (at != ABSENT) {
+        val s:   SpmSym = tok.spm_syms.data[at];
+        val ptr: *u8    = ?tok.spm_text.data[s.off];
+        var id:  usize  = 0;
+        if (find_normal(tok, ptr, s.len, ?id)) {
+            val pushed: res[usize, A.Error] = vector.push[usize](out, id);
+            if (sel pushed.err) { ret 0; }
+        }
+        or {
+            var all_bytes: u1    = 1;
+            var j:         usize = 0;
+            for (j < s.len) {
+                if (tok.base[ptr[j]::usize] == ABSENT) {
+                    all_bytes = 0;
+                    brk;
+                }
+                j = j + 1;
+            }
+            if (all_bytes) {
+                j = 0;
+                for (j < s.len) {
+                    val pushed: res[usize, A.Error] = vector.push[usize](out, tok.base[ptr[j]::usize]);
+                    if (sel pushed.err) { ret 0; }
+                    j = j + 1;
+                }
+            }
+            or (sel tok.unk.some) {
+                val pushed: res[usize, A.Error] = vector.push[usize](out, tok.unk.some);
+                if (sel pushed.err) { ret 0; }
+            }
+        }
+        at = s.next;
     }
     ret 1;
 }
@@ -623,8 +1055,9 @@ fun stretch(text: *u8, length: usize, start: usize) usize {
 }
 
 # append the tokens of text that holds no special token
-fun plain(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
-    if (!tok.apart) { ret pieces(tok, text, length, out); }
+fun plain(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize], prepend_space: u1) u1 {
+    if (tok.mode == MODE_SPM)  { ret spm_encode(tok, text, length, prepend_space, out); }
+    if (tok.pre != PRE_SMOLLM) { ret pieces(tok, text, length, out); }
 
     # the pattern never sees past a number character, so each stretch is cut as a text of its own
     var at: usize = 0;
@@ -638,40 +1071,52 @@ fun plain(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
 
 # the longest special token spelled at a position, or ABSENT
 fun marked(tok: *Tokenizer, text: *u8, length: usize, at: usize) usize {
-    var best:  usize = ABSENT;
-    var width: usize = 0;
+    if (tok.special_term.len == 0) { ret ABSENT; }
 
-    var i: usize = 0;
-    for (i < tok.specials.len) {
-        val span: Span = tok.spans[tok.specials.data[i]];
-        if (span.length > width && span.length <= length - at && memory.equal[u8](?text[at], ?tok.pool[span.offset], span.length)) {
-            best  = tok.specials.data[i];
-            width = span.length;
-        }
-        i = i + 1;
+    var node: usize = 0;
+    var best: usize = ABSENT;
+    var pos:  usize = at;
+    for (pos < length) {
+        var edge: u64         = (node::u64 << 8) | text[pos]::u64;
+        val hit:  opt[*usize] = map.get_keyed[u64, usize](?tok.special_trie, ?edge);
+        if (sel hit.none) { brk; }
+        node = @hit.some;
+        pos  = pos + 1;
+        if (tok.special_term.data[node] != ABSENT) { best = tok.special_term.data[node]; }
     }
     ret best;
 }
 
 # append the tokens of text, cutting it at special tokens and pre-tokenizing each stretch between them on its own
 fun stretches(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
-    var start: usize = 0;
-    var at:    usize = 0;
+    var start:         usize = 0;
+    var at:            usize = 0;
+    var prepend_space: u1    = tok.add_space_prefix;
     for (tok.specials.len != 0 && at < length) {
+        val b: usize = text[at]::usize;
+        if (((tok.special_first[b >> 6] >> (b & 63)) & 1) == 0) {
+            at = at + 1;
+            cnt;
+        }
         val id: usize = marked(tok, text, length, at);
         if (id == ABSENT) {
             at = at + 1;
             cnt;
         }
-        if (!plain(tok, ?text[start], at - start, out)) { ret 0; }
+        if (at > start) {
+            if (!plain(tok, ?text[start], at - start, out, prepend_space)) { ret 0; }
+            prepend_space = 0;
+        }
 
         val pushed: res[usize, A.Error] = vector.push[usize](out, id);
         if (sel pushed.err) { ret 0; }
 
-        at    = at + tok.spans[id].length;
-        start = at;
+        prepend_space = tok.add_space_prefix;
+        at            = at + tok.spans[id].length;
+        start         = at;
     }
-    ret plain(tok, ?text[start], length - start, out);
+    if (length > start) { ret plain(tok, ?text[start], length - start, out, prepend_space); }
+    ret 1;
 }
 
 # append the token ids of text. one tokenizer serves one encode call at a time
@@ -689,7 +1134,55 @@ pub fun encode(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u
     ret 0;
 }
 
-# append the bytes that token ids spell. a split character leaves bytes that are not valid UTF-8 on their own
+fun spm_decode(tok: *Tokenizer, ids: *usize, count: usize, out: *Vector[u8]) u1 {
+    var strip_space: u1    = tok.add_space_prefix;
+    var i:           usize = 0;
+    for (i < count) {
+        val id: usize = ids[i];
+        if (id >= tok.count) { ret 0; }
+
+        val span: Span = tok.spans[id];
+        var tt:   u8   = TOK_NORMAL;
+        if (tok.types != nil) { tt = tok.types[id]; }
+
+        if (tt != TOK_NORMAL) {
+            if (span.length > 0) {
+                val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
+                if (sel added.err) { ret 0; }
+            }
+            if (tt == TOK_CONTROL || tt == TOK_USER_DEFINED) { strip_space = tok.add_space_prefix; }
+            or                                               { strip_space = 0; }
+        }
+        or (span.length > 0) {
+            val p:     *u8   = ?tok.pool[span.offset];
+            var j:     usize = 0;
+            var first: u1    = 1;
+            for (j < span.length) {
+                var ch: u8 = p[j];
+                if (j + 3 <= span.length && p[j] == 0xe2 && p[j + 1] == 0x96 && p[j + 2] == 0x81) {
+                    ch = BLANK;
+                    j  = j + 3;
+                }
+                or {
+                    j = j + 1;
+                }
+                if (first && strip_space && ch == BLANK) {
+                    first = 0;
+                    cnt;
+                }
+                first = 0;
+                val pushed: res[usize, A.Error] = vector.push[u8](out, ch);
+                if (sel pushed.err) { ret 0; }
+            }
+            strip_space = 0;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# append the bytes that token ids spell. a split character leaves bytes that are not valid UTF-8 on their own;
+# for SentencePiece tokenizers, U+2581 maps to space and a leading space is stripped when add_space_prefix is set
 # ---
 # tok:   loaded tokenizer
 # ids:   token ids to decode
@@ -698,14 +1191,21 @@ pub fun encode(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u
 # ret:   one on success, zero with out unchanged for an id outside the vocabulary or on allocation failure
 pub fun decode(tok: *Tokenizer, ids: *usize, count: usize, out: *Vector[u8]) u1 {
     val mark: usize = out.len;
+    if (tok.mode == MODE_SPM) {
+        if (spm_decode(tok, ids, count, out)) { ret 1; }
+        vector.truncate[u8](out, mark);
+        ret 0;
+    }
 
     var i: usize = 0;
     for (i < count) {
         if (ids[i] >= tok.count) { brk; }
 
-        val span:  Span                = tok.spans[ids[i]];
-        val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
-        if (sel added.err) { brk; }
+        val span: Span = tok.spans[ids[i]];
+        if (span.length > 0) {
+            val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
+            if (sel added.err) { brk; }
+        }
         i = i + 1;
     }
     if (i == count) { ret 1; }
@@ -773,6 +1273,7 @@ fun build_tokens(tok: *Tokenizer, pairs: *Pair, learned: usize) u1 {
     if (sel spans.err) { ret 0; }
     tok.spans = spans.ok;
     tok.count = count;
+    if (!alloc_index_next(tok, count)) { ret 0; }
     var id:   usize = 0;
     var used: usize = 0;
     for (id < count) {
@@ -806,12 +1307,12 @@ fun build_tokens(tok: *Tokenizer, pairs: *Pair, learned: usize) u1 {
             val right: Span  = tok.spans[pair.right];
             memory.raw_copy(bytes, ?tok.pool[left.offset], left.length);
             memory.raw_copy(?bytes[left.length], ?tok.pool[right.offset], right.length);
-            val added: res[u1, A.Error] = map.insert[Pair, Merge](?tok.merges, pair, Merge{rank: rank, id: id});
+            val added: res[u1, A.Error] = map.insert_keyed[Pair, Merge](?tok.merges, pair, Merge{rank: rank, id: id});
             if (sel added.err) { ret 0; }
         }
-        val indexed: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: bytes, length: span.length}, id);
-        if (sel indexed.err) { ret 0; }
-        if (!indexed.ok)     { ret 0; }
+        var inserted: u1               = 0;
+        val indexed:  res[u1, A.Error] = index_insert(tok, id, ?inserted);
+        if (sel indexed.err || !inserted) { ret 0; }
         id = id + 1;
     }
     ret 1;
@@ -902,13 +1403,15 @@ fun write_token(w: *writer.Writer, tok: *Tokenizer, id: usize, alphabet: *u32, q
 
 # write the byte alphabet and ranked merges in GPT-2 format
 #
-# each file is replaced atomically. special tokens and digit splitting are runtime options
+# each file is replaced atomically. special tokens and digit splitting are runtime options. returns zero for
+# SentencePiece tokenizers
 # ---
 # tok:    trained or loaded vocabulary
 # vocab:  vocabulary JSON destination
 # merges: merge list destination
 # ret:    one when both files were saved
 pub fun save(tok: *Tokenizer, vocab: Path, merges: Path) u1 {
+    if (tok.mode != MODE_BPE) { ret 0; }
     var alphabet: [BYTES]u32;
     var next:     u32   = SHIFTED;
     var i:        usize = 0;
@@ -939,15 +1442,15 @@ pub fun save(tok: *Tokenizer, vocab: Path, merges: Path) u1 {
     }
     if (!wrote(format.format(?w, "}}")) || !wrote(format.format(?r, "{}", VERSION_LINE))) { ret 0; }
 
-    val count: usize = map.length[Pair, Merge](tok.merges);
+    val count: usize = map.length_keyed[Pair, Merge](tok.merges);
     if (count != 0) {
         val list: res[*Ranked, A.Error] = A.allocate[Ranked](?tok.alloc, count);
         if (sel list.err) { ret 0; }
         fin { A.deallocate[Ranked](?tok.alloc, list.ok, count); }
-        var it:   map.Iter = map.iter[Pair, Merge](?tok.merges);
+        var it:   map.Iter = map.iter_keyed[Pair, Merge](?tok.merges);
         var item: map.Entry[Pair, Merge];
         i = 0;
-        for (map.next[Pair, Merge](?tok.merges, ?it, ?item)) {
+        for (map.next_keyed[Pair, Merge](?tok.merges, ?it, ?item)) {
             list.ok[i] = Ranked{pair: @item.key, rank: item.value.rank};
             i          = i + 1;
         }
@@ -966,6 +1469,454 @@ pub fun save(tok: *Tokenizer, vocab: Path, merges: Path) u1 {
     if (sel one.err) { ret 0; }
     val two: err[fs.FsError] = fs.replace_bytes_atomic(?tok.alloc, merges, ranks.buf, ranks.len, TABLE_MODE, DIRECTORY_MODE);
     ret sel two.ok;
+}
+
+fun parse_hex_nibble(c: u8, out: *u8) u1 {
+    if (c >= '0' && c <= '9') {
+        @out = c - '0';
+        ret 1;
+    }
+    if (c >= 'a' && c <= 'f') {
+        @out = c - 'a' + 10;
+        ret 1;
+    }
+    if (c >= 'A' && c <= 'F') {
+        @out = c - 'A' + 10;
+        ret 1;
+    }
+    ret 0;
+}
+
+fun parse_byte_token(s: *u8, len: usize, out: *u8) u1 {
+    if (len != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') { ret 0; }
+    var hi: u8 = 0;
+    var lo: u8 = 0;
+    if (!parse_hex_nibble(s[3], ?hi) || !parse_hex_nibble(s[4], ?lo)) { ret 0; }
+    @out = (hi << 4) | lo;
+    ret 1;
+}
+
+fun check_false_bool(f: *gguf.File, key: *u8) err[gguf.Error] {
+    if (gguf.kv_find(f, key) == nil) { ret err[gguf.Error].ok{}; }
+    var v: u1 = 0;
+    if (!gguf.kv_bool(f, key, ?v) || v) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_header(tok: *Tokenizer, f: *gguf.File) err[gguf.Error] {
+    var model: gguf.Str;
+    if (!gguf.kv_str(f, "tokenizer.ggml.model", ?model)) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    if (gguf.str_equals(model, "gpt2"))  { tok.mode = MODE_BPE; }
+    or (gguf.str_equals(model, "llama")) { tok.mode = MODE_SPM; }
+    or                                   { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    if (gguf.kv_find(f, "tokenizer.ggml.pre") != nil) {
+        var pre: gguf.Str;
+        if (!gguf.kv_str(f, "tokenizer.ggml.pre", ?pre)) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+        if (tok.mode == MODE_SPM) {
+            if (!gguf.str_equals(pre, "default")) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        }
+        or {
+            if (gguf.str_equals(pre, "gpt-2"))  { tok.pre = PRE_GPT2; }
+            or (gguf.str_equals(pre, "smollm")) { tok.pre = PRE_SMOLLM; }
+            or (gguf.str_equals(pre, "llama3") || gguf.str_equals(pre, "llama-v3") || gguf.str_equals(pre, "llama-bpe")) {
+                tok.pre           = PRE_LLAMA3;
+                tok.ignore_merges = 1;
+            }
+            or (gguf.str_equals(pre, "qwen2") || gguf.str_equals(pre, "deepseek-r1-qwen") || gguf.str_equals(pre, "stablelm2")) {
+                tok.pre = PRE_QWEN2;
+            }
+            or { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        }
+    }
+
+    tok.add_space_prefix = (tok.mode == MODE_SPM)::u1;
+    if (gguf.kv_find(f, "tokenizer.ggml.add_space_prefix") != nil) {
+        var sp: u1 = 0;
+        if (!gguf.kv_bool(f, "tokenizer.ggml.add_space_prefix", ?sp)) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+        if (tok.mode == MODE_BPE && sp) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        tok.add_space_prefix = sp;
+    }
+
+    if (gguf.kv_find(f, "tokenizer.ggml.metaspace.prepend_scheme") != nil) {
+        var scheme: gguf.Str;
+        if (!gguf.kv_str(f, "tokenizer.ggml.metaspace.prepend_scheme", ?scheme)) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+        if (tok.mode == MODE_SPM) {
+            val ok_always: u1 = tok.add_space_prefix && gguf.str_equals(scheme, "always");
+            val ok_never:  u1 = !tok.add_space_prefix && gguf.str_equals(scheme, "never");
+            if (!ok_always && !ok_never) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        }
+        or (!gguf.str_equals(scheme, "never")) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+    }
+
+    val e1: err[gguf.Error] = check_false_bool(f, "tokenizer.ggml.normalizer.nfc");
+    if (sel e1.err) { ret e1; }
+    val e2: err[gguf.Error] = check_false_bool(f, "tokenizer.ggml.normalizer.lowercase");
+    if (sel e2.err) { ret e2; }
+    val e3: err[gguf.Error] = check_false_bool(f, "tokenizer.ggml.normalizer.strip_accents");
+    if (sel e3.err) { ret e3; }
+
+    if (gguf.kv_find(f, "tokenizer.ggml.precompiled_charsmap") != nil) {
+        var cmap: gguf.ArrayInfo;
+        if (!gguf.kv_array_info(f, "tokenizer.ggml.precompiled_charsmap", ?cmap) ||
+            (cmap.elem_type != gguf.UINT8 && cmap.elem_type != gguf.INT8) ||
+            cmap.count != 0) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+    }
+    ret err[gguf.Error].ok{};
+}
+
+rec TokenCtx {
+    tok:      *Tokenizer;
+    alphabet: *Alphabet;
+    pool:     *Vector[u8];
+    seen:     usize;
+}
+
+fun visit_gguf_token(ctx_ptr: ptr, index: usize, s: *u8, slen: usize) err[gguf.Error] {
+    val ctx: *TokenCtx = ctx_ptr::*TokenCtx;
+    if (index >= ctx.tok.count) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    val tt:   u8    = ctx.tok.types[index];
+    val off:  usize = ctx.pool.len;
+    var outn: usize = 0;
+
+    if (tt == TOK_BYTE) {
+        var b: u8 = 0;
+        if (!parse_byte_token(s, slen, ?b)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        val pushed: res[usize, A.Error] = vector.push[u8](ctx.pool, b);
+        if (sel pushed.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        outn = 1;
+    }
+    or (ctx.tok.mode == MODE_BPE && tt == TOK_NORMAL) {
+        if (slen != 0) {
+            if (slen > (~(0::usize)) - off) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+            val room: res[usize, A.Error] = vector.ensure[u8](ctx.pool, off + slen);
+            if (sel room.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+            outn = unspell(ctx.alphabet, s, slen, ?ctx.pool.data[off]);
+            if (outn == 0) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+            ctx.pool.len = off + outn;
+        }
+    }
+    or (slen != 0) {
+        val added: res[usize, A.Error] = vector.extend[u8](ctx.pool, slice.make[u8](s, slen));
+        if (sel added.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        outn = slen;
+    }
+
+    ctx.tok.spans[index] = Span{offset: off, length: outn};
+    ctx.seen             = ctx.seen + 1;
+    ret err[gguf.Error].ok{};
+}
+
+rec MergeCtx {
+    tok:      *Tokenizer;
+    alphabet: *Alphabet;
+    joined:   *Vector[u8];
+}
+
+fun visit_gguf_merge(ctx_ptr: ptr, index: usize, s: *u8, slen: usize) err[gguf.Error] {
+    val ctx: *MergeCtx = ctx_ptr::*MergeCtx;
+    if (slen < 3) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    val split: usize = seek(s, slen, 0, BLANK);
+    if (split < 1 || split + 1 >= slen) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    val room: res[usize, A.Error] = vector.ensure[u8](ctx.joined, slen);
+    if (sel room.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+
+    val left: usize = unspell(ctx.alphabet, s, split, ctx.joined.data);
+    if (left == 0) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    val right: usize = unspell(ctx.alphabet, ?s[split + 1], slen - split - 1, ?ctx.joined.data[left]);
+    if (right == 0) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    var pair:  Pair  = Pair{};
+    var merge: Merge = Merge{rank: index};
+    if (!find_normal(ctx.tok, ctx.joined.data, left, ?pair.left) ||
+        !find_normal(ctx.tok, ?ctx.joined.data[left], right, ?pair.right) ||
+        !find_normal(ctx.tok, ctx.joined.data, left + right, ?merge.id)) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+
+    if (!map.contains_keyed[Pair, Merge](?ctx.tok.merges, ?pair)) {
+        val added: res[u1, A.Error] = map.insert_keyed[Pair, Merge](?ctx.tok.merges, pair, merge);
+        if (sel added.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    }
+    ret err[gguf.Error].ok{};
+}
+
+fun index_gguf_tokens(tok: *Tokenizer) err[gguf.Error] {
+    var b: usize = 0;
+    for (b < BYTES) {
+        tok.base[b] = ABSENT;
+        b           = b + 1;
+    }
+
+    var i: usize = 0;
+    for (i < tok.count) {
+        if (tok.types[i] == TOK_NORMAL) {
+            val span: Span = tok.spans[i];
+            if (span.length > 0) {
+                var inserted: u1               = 0;
+                val added:    res[u1, A.Error] = index_insert(tok, i, ?inserted);
+                if (sel added.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+                if (!inserted)     { ret err[gguf.Error].err{gguf.Error.format{}}; }
+                if (tok.mode == MODE_BPE && span.length == 1) {
+                    tok.base[tok.pool[span.offset]::usize] = i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < tok.count) {
+        if (tok.types[i] == TOK_BYTE) {
+            val span: Span  = tok.spans[i];
+            val idx:  usize = tok.pool[span.offset]::usize;
+            if (tok.mode == MODE_SPM) {
+                if (tok.base[idx] != ABSENT) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+                tok.base[idx] = i;
+            }
+            or (tok.base[idx] == ABSENT) {
+                tok.base[idx] = i;
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < tok.count) {
+        val tt: u8 = tok.types[i];
+        if (tt == TOK_CONTROL || tt == TOK_USER_DEFINED || tt == TOK_UNKNOWN) {
+            val span: Span = tok.spans[i];
+            if (span.length > 0) {
+                var inserted: u1               = 0;
+                val added:    res[u1, A.Error] = index_insert(tok, i, ?inserted);
+                if (sel added.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+                if (tt == TOK_CONTROL || tt == TOK_USER_DEFINED) {
+                    if (span.length > SPECIAL_LEN_MAX) {
+                        ret err[gguf.Error].err{gguf.Error.string_limit{}};
+                    }
+                    val sp: res[u1, A.Error] = add_special_id(tok, i);
+                    if (sel sp.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_id(f: *gguf.File, key: *u8, n_tokens: usize, out: *opt[usize]) err[gguf.Error] {
+    if (gguf.kv_find(f, key) == nil) { ret err[gguf.Error].ok{}; }
+    var v: u32 = 0;
+    if (!gguf.kv_u32(f, key, ?v) || v::usize >= n_tokens) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    @out = opt[usize].some{v::usize};
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_bool(f: *gguf.File, key: *u8, out: *u1) err[gguf.Error] {
+    if (gguf.kv_find(f, key) == nil) { ret err[gguf.Error].ok{}; }
+    var v: u1 = 0;
+    if (!gguf.kv_bool(f, key, ?v)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    @out = v;
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_types(tok: *Tokenizer, f: *gguf.File, n_tokens: usize) err[gguf.Error] {
+    var i: usize = 0;
+    for (i < n_tokens) {
+        tok.types[i] = TOK_NORMAL;
+        i            = i + 1;
+    }
+    if (gguf.kv_find(f, "tokenizer.ggml.token_type") == nil) { ret err[gguf.Error].ok{}; }
+
+    var info: gguf.ArrayInfo;
+    if (!gguf.kv_array_info(f, "tokenizer.ggml.token_type", ?info) || info.elem_type != gguf.INT32) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    if (info.count != n_tokens::u64) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+
+    val tmp: res[*i32, A.Error] = A.allocate[i32](?tok.alloc, n_tokens);
+    if (sel tmp.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { A.deallocate[i32](?tok.alloc, tmp.ok, n_tokens); }
+
+    val re: err[gguf.Error] = gguf.read_array_i32(f, "tokenizer.ggml.token_type", tmp.ok, n_tokens);
+    if (sel re.err) { ret re; }
+
+    i = 0;
+    for (i < n_tokens) {
+        val v: i32 = tmp.ok[i];
+        if (v < 0 || v > 6) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        tok.types[i] = v::u8;
+        i            = i + 1;
+    }
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_scores(tok: *Tokenizer, f: *gguf.File, n_tokens: usize) err[gguf.Error] {
+    val sc: res[*f32, A.Error] = A.zallocate[f32](?tok.alloc, n_tokens);
+    if (sel sc.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    tok.scores = sc.ok;
+
+    if (gguf.kv_find(f, "tokenizer.ggml.scores") == nil) { ret err[gguf.Error].ok{}; }
+
+    var info: gguf.ArrayInfo;
+    if (!gguf.kv_array_info(f, "tokenizer.ggml.scores", ?info) ||
+        (info.elem_type != gguf.FLOAT32 && info.elem_type != gguf.INT32)) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    if (info.count != n_tokens::u64) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+
+    if (info.elem_type == gguf.FLOAT32) {
+        val re: err[gguf.Error] = gguf.read_array_f32(f, "tokenizer.ggml.scores", tok.scores, n_tokens);
+        if (sel re.err) { ret re; }
+        var i: usize = 0;
+        for (i < n_tokens) {
+            if ((tok.scores[i]:~u32 & 0x7f800000) == 0x7f800000) {
+                ret err[gguf.Error].err{gguf.Error.nonfinite{}};
+            }
+            i = i + 1;
+        }
+        ret err[gguf.Error].ok{};
+    }
+
+    val tmp: res[*i32, A.Error] = A.allocate[i32](?tok.alloc, n_tokens);
+    if (sel tmp.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { A.deallocate[i32](?tok.alloc, tmp.ok, n_tokens); }
+
+    val re: err[gguf.Error] = gguf.read_array_i32(f, "tokenizer.ggml.scores", tmp.ok, n_tokens);
+    if (sel re.err) { ret re; }
+
+    var i: usize = 0;
+    for (i < n_tokens) {
+        tok.scores[i] = tmp.ok[i]::f32;
+        i             = i + 1;
+    }
+    ret err[gguf.Error].ok{};
+}
+
+fun load_gguf_inner(tok: *Tokenizer, f: *gguf.File) err[gguf.Error] {
+    val he: err[gguf.Error] = load_gguf_header(tok, f);
+    if (sel he.err) { ret he; }
+
+    var tinfo: gguf.ArrayInfo;
+    if (!gguf.kv_array_info(f, "tokenizer.ggml.tokens", ?tinfo) ||
+        tinfo.elem_type != gguf.STRING ||
+        tinfo.count == 0 ||
+        tinfo.count > gguf.ARRAY_MAX::u64 ||
+        tinfo.count > (~(0::usize))::u64) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    val n_tokens: usize = tinfo.count::usize;
+
+    val spans: res[*Span, A.Error] = A.zallocate[Span](?tok.alloc, n_tokens);
+    if (sel spans.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    tok.spans = spans.ok;
+    tok.count = n_tokens;
+    if (!alloc_index_next(tok, n_tokens)) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+
+    val types: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, n_tokens);
+    if (sel types.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    tok.types = types.ok;
+
+    val te: err[gguf.Error] = load_gguf_types(tok, f, n_tokens);
+    if (sel te.err) { ret te; }
+
+    var alphabet: Alphabet;
+    spell(?alphabet);
+
+    var pool_buf: Vector[u8] = vector.init[u8](?tok.alloc);
+    fin { vector.dnit[u8](?pool_buf); }
+
+    var tctx: TokenCtx        = TokenCtx{tok: tok, alphabet: ?alphabet, pool: ?pool_buf, seen: 0};
+    val se:   err[gguf.Error] = gguf.each_string(f, "tokenizer.ggml.tokens", ?tctx, visit_gguf_token);
+    if (sel se.err)            { ret se; }
+    if (tctx.seen != n_tokens) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    if (pool_buf.len > 0) {
+        val pool: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, pool_buf.len);
+        if (sel pool.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        memory.raw_copy(pool.ok, pool_buf.data, pool_buf.len);
+        tok.pool     = pool.ok;
+        tok.capacity = pool_buf.len;
+    }
+
+    val ie: err[gguf.Error] = index_gguf_tokens(tok);
+    if (sel ie.err) { ret ie; }
+
+    if (tok.mode == MODE_BPE) {
+        var minfo: gguf.ArrayInfo;
+        if (!gguf.kv_array_info(f, "tokenizer.ggml.merges", ?minfo) || minfo.elem_type != gguf.STRING) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+        var joined: Vector[u8] = vector.init[u8](?tok.alloc);
+        fin { vector.dnit[u8](?joined); }
+        var mctx: MergeCtx        = MergeCtx{tok: tok, alphabet: ?alphabet, joined: ?joined};
+        val me:   err[gguf.Error] = gguf.each_string(f, "tokenizer.ggml.merges", ?mctx, visit_gguf_merge);
+        if (sel me.err) { ret me; }
+        tok.add_bos = (tok.pre == PRE_LLAMA3)::u1;
+        tok.add_eos = 0;
+    }
+    or {
+        val sce: err[gguf.Error] = load_gguf_scores(tok, f, n_tokens);
+        if (sel sce.err) { ret sce; }
+        tok.add_bos = 1;
+        tok.add_eos = 0;
+        if (1 < n_tokens) { tok.bos = opt[usize].some{1}; }
+        if (2 < n_tokens) { tok.eos = opt[usize].some{2}; }
+        if (0 < n_tokens) { tok.unk = opt[usize].some{0}; }
+    }
+
+    val eb: err[gguf.Error] = load_gguf_id(f, "tokenizer.ggml.bos_token_id", n_tokens, ?tok.bos);
+    if (sel eb.err) { ret eb; }
+    val ee: err[gguf.Error] = load_gguf_id(f, "tokenizer.ggml.eos_token_id", n_tokens, ?tok.eos);
+    if (sel ee.err) { ret ee; }
+    val eu: err[gguf.Error] = load_gguf_id(f, "tokenizer.ggml.unknown_token_id", n_tokens, ?tok.unk);
+    if (sel eu.err) { ret eu; }
+    val ab: err[gguf.Error] = load_gguf_bool(f, "tokenizer.ggml.add_bos_token", ?tok.add_bos);
+    if (sel ab.err) { ret ab; }
+    val ae: err[gguf.Error] = load_gguf_bool(f, "tokenizer.ggml.add_eos_token", ?tok.add_eos);
+    if (sel ae.err) { ret ae; }
+
+    ret err[gguf.Error].ok{};
+}
+
+# load a tokenizer from an open GGUF v3 file (gpt2 byte-BPE or llama SentencePiece)
+#
+# records bos, eos, unk, add_bos and add_eos metadata without injecting BOS/EOS implicitly during encode.
+# rejects unsupported pre-tokenizers, normalization flags, malformed byte tokens and nonfinite scores
+# ---
+# tok: destination, reset on entry and released with dnit on success
+# f:   open GGUF file holding tokenizer.ggml.* metadata
+# ret: ok on success, or the gguf.Error explaining the refusal with nothing held
+pub fun load_gguf(tok: *Tokenizer, f: *gguf.File) err[gguf.Error] {
+    if (tok == nil) { ret err[gguf.Error].err{gguf.Error.io{}}; }
+    @tok = Tokenizer{};
+    if (f == nil || sel f.source.none) { ret err[gguf.Error].err{gguf.Error.io{}}; }
+    val key: opt[siphash.Key] = siphash.random_key();
+    if (sel key.none)                        { ret err[gguf.Error].err{gguf.Error.io{}}; }
+    if (!initialize_with_key(tok, key.some)) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+
+    val r: err[gguf.Error] = load_gguf_inner(tok, f);
+    if (sel r.err) {
+        dnit(tok);
+        ret r;
+    }
+    ret err[gguf.Error].ok{};
 }
 
 #[testing]
@@ -1421,4 +2372,860 @@ test train_byte_pairs {
 
     vector.clear[usize](?ids);
     if (!encode(?tok, text, str_len(text), ?ids) || ids.len != 3 || ids.data[1] != ids.data[2]) { ret 5; }
+}
+
+#[testing]
+fun buf_kv_str_arr(b: *gguf.Buf, k: *u8, items: **u8, n: usize) u1 {
+    if (!gguf.buf_kv_head(b, k, gguf.ARRAY) || !gguf.buf_u32(b, gguf.STRING) || !gguf.buf_u64(b, n::u64)) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (!gguf.buf_cstr(b, items[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun buf_kv_i32_arr(b: *gguf.Buf, k: *u8, items: *i32, n: usize) u1 {
+    if (!gguf.buf_kv_head(b, k, gguf.ARRAY) || !gguf.buf_u32(b, gguf.INT32) || !gguf.buf_u64(b, n::u64)) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        val v: i32 = items[i];
+        if (!gguf.buf_u32(b, v:~u32)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun buf_kv_f32_arr(b: *gguf.Buf, k: *u8, items: *f32, n: usize) u1 {
+    if (!gguf.buf_kv_head(b, k, gguf.ARRAY) || !gguf.buf_u32(b, gguf.FLOAT32) || !gguf.buf_u64(b, n::u64)) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (!gguf.buf_f32(b, items[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun buf_kv_u8_arr(b: *gguf.Buf, k: *u8, items: *u8, n: usize) u1 {
+    if (!gguf.buf_kv_head(b, k, gguf.ARRAY) || !gguf.buf_u32(b, gguf.UINT8) || !gguf.buf_u64(b, n::u64)) { ret 0; }
+    ret gguf.buf_raw(b, items, n);
+}
+
+#[testing]
+fun opt_is(v: opt[usize], want: usize) u1 {
+    if (sel v.some) { ret v.some == want; }
+    ret 0;
+}
+
+#[testing]
+fun cuts_cl100k(marks: *u8, digit_limit: usize) u1 {
+    var text:   [ROOM]u8;
+    var ends:   [ROOM]usize;
+    var length: usize = 0;
+    var count:  usize = 0;
+
+    var i: usize = 0;
+    for (marks[i] != 0) {
+        if (marks[i] == CUT) {
+            ends[count] = length;
+            count       = count + 1;
+        }
+        or {
+            text[length] = marks[i];
+            length       = length + 1;
+        }
+        i = i + 1;
+    }
+    ends[count] = length;
+    count       = count + 1;
+
+    var at: usize = 0;
+    var k:  usize = 0;
+    for (at < length) {
+        if (k == count) { ret 0; }
+        val prev: usize = at;
+        at = piece_cl100k(?text[0], length, at, digit_limit);
+        if (at <= prev || at != ends[k]) { ret 0; }
+        k = k + 1;
+    }
+    ret k == count;
+}
+
+#[testing]
+fun open_tok_gguf(tok: *Tokenizer, b: *gguf.Buf) u1 {
+    var f: gguf.File;
+    val o: err[gguf.Error] = gguf.open_bytes(?f, gguf.buf_bytes(b));
+    if (sel o.err) { ret 0; }
+    fin { gguf.dnit(?f); }
+
+    val r: err[gguf.Error] = load_gguf(tok, ?f);
+    ret !sel r.err;
+}
+
+#[testing]
+fun load_gguf_err_is(b: *gguf.Buf, want: gguf.Error) u1 {
+    var f: gguf.File;
+    val o: err[gguf.Error] = gguf.open_bytes(?f, gguf.buf_bytes(b));
+    if (sel o.err) { ret 0; }
+    fin { gguf.dnit(?f); }
+
+    var tok: Tokenizer;
+    val r:   err[gguf.Error] = load_gguf(?tok, ?f);
+    if (sel r.ok) {
+        dnit(?tok);
+        ret 0;
+    }
+    ret gguf.err_eq(r, want) && tok.pool == nil && tok.count == 0;
+}
+
+test cl100k_pre_tokenizer_cuts {
+    if (!cuts_cl100k("I|'S|x| we|'RE|x| you|'Ve|x| I|'LL|x| it|'\xc5\xbf|x| can|'t|x| Bob|'d|x| I|'M|x", 3)) { ret 1; }
+    if (!cuts_cl100k(".hello| world|\thello|\n|hello|1|hello", 3))                                           { ret 2; }
+    if (!cuts_cl100k("h\xc3\xa9llo| w\xc3\xb6rld\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e|\xe3\x80\x82", 3))      { ret 3; }
+    if (!cuts_cl100k("123|45| |123", 3))                                                                     { ret 4; }
+    if (!cuts_cl100k(" !!\r\n|...", 3))                                                                      { ret 5; }
+    if (!cuts_cl100k("a|!!!\n|b", 3))                                                                        { ret 6; }
+    if (!cuts_cl100k("  \n\n| | a", 3))                                                                      { ret 7; }
+    if (!cuts_cl100k("  | a", 3))                                                                            { ret 8; }
+    if (!cuts_cl100k("   ", 3))                                                                              { ret 9; }
+    if (!cuts_cl100k("\r\n", 3))                                                                             { ret 10; }
+    if (!cuts_cl100k("  \n  \n| ", 3))                                                                       { ret 11; }
+    if (!cuts_cl100k("a|\xff\xfe| b|\xc3|1", 3))                                                             { ret 12; }
+
+    if (!cuts_cl100k("1|2|3|4|5| |1|2", 1)) { ret 13; }
+    if (!cuts_cl100k("'S|x|'re|x", 1))      { ret 14; }
+    if (!cuts_cl100k(" !\r\n", 1))          { ret 15; }
+}
+
+test load_gguf_bpe_variants {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 2048)) { ret 2; }
+    fin { gguf.buf_dnit(?b); }
+
+    # smollm: digit isolation, literal UTF-8 CONTROL specials (space + non-ASCII), explicit add_bos = false
+    var sm_toks: [_]*u8 = [_]*u8{"<|im_start|>", "<|im_end|>", "<|im end\xc3\xa9|>", "1", "2", "12", "a"};
+    var sm_ty:   [_]i32 = [_]i32{3, 3, 3, 1, 1, 1, 1};
+    var sm_mrg:  [_]*u8 = [_]*u8{"1 2"};
+    if (!gguf.buf_header(?b, 0, 8) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "smollm") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?sm_toks[0], $length_of(sm_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?sm_ty[0], $length_of(sm_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?sm_mrg[0], $length_of(sm_mrg)) ||
+        !gguf.buf_kv_u32(?b, "tokenizer.ggml.bos_token_id", 0) ||
+        !gguf.buf_kv_u32(?b, "tokenizer.ggml.eos_token_id", 1) ||
+        !gguf.buf_kv_bool(?b, "tokenizer.ggml.add_bos_token", 0)) { ret 3; }
+    var sm: Tokenizer;
+    if (!open_tok_gguf(?sm, ?b)) { ret 4; }
+    fin { dnit(?sm); }
+    if (sm.add_bos != 0 || sm.add_eos != 0 || sm.ignore_merges != 0)  { ret 5; }
+    if (!opt_is(sm.bos, 0) || !opt_is(sm.eos, 1) || !sel sm.unk.none) { ret 6; }
+    var sm_num: [3]usize = [3]usize{6, 3, 4};
+    if (!spells(?sm, "a12", ?sm_num[0], 3)) { ret 7; }
+    var sm_sp: [3]usize = [3]usize{2, 6, 1};
+    if (!spells(?sm, "<|im end\xc3\xa9|>a<|im_end|>", ?sm_sp[0], 3)) { ret 8; }
+    var sm_pure: [1]usize = [1]usize{6};
+    if (!spells(?sm, "a", ?sm_pure[0], 1)) { ret 9; }
+
+    # llama-bpe: ignore_merges = 1, default add_bos = 1, duplicate merge keeps first rank, 3-digit split
+    b.len = 0;
+    var l3_toks: [_]*u8 = [_]*u8{
+        "<s>", "</s>", "a", "b", "c", "ab", "bc", "abc",
+        "x", "y", "z", "xy", "yz",
+        "1", "2", "3", "4", "12", "23", "34", "123", "1234",
+    };
+    var l3_ty:  [_]i32 = [_]i32{3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    var l3_mrg: [_]*u8 = [_]*u8{"x y", "y z", "x y", "1 2", "12 3", "2 3", "3 4"};
+    if (!gguf.buf_header(?b, 0, 7) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "llama-bpe") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?l3_toks[0], $length_of(l3_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?l3_ty[0], $length_of(l3_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?l3_mrg[0], $length_of(l3_mrg)) ||
+        !gguf.buf_kv_u32(?b, "tokenizer.ggml.bos_token_id", 0) ||
+        !gguf.buf_kv_u32(?b, "tokenizer.ggml.eos_token_id", 1)) { ret 10; }
+    var l3: Tokenizer;
+    if (!open_tok_gguf(?l3, ?b)) { ret 11; }
+    fin { dnit(?l3); }
+    if (l3.ignore_merges != 1 || l3.add_bos != 1 || l3.add_eos != 0) { ret 12; }
+    var l3_whole: [1]usize = [1]usize{7};
+    if (!spells(?l3, "abc", ?l3_whole[0], 1)) { ret 13; }
+    var l3_dup: [2]usize = [2]usize{11, 10};
+    if (!spells(?l3, "xyz", ?l3_dup[0], 2)) { ret 14; }
+    var l3_dig: [2]usize = [2]usize{20, 16};
+    if (!spells(?l3, "1234", ?l3_dig[0], 2)) { ret 15; }
+
+    # qwen2: ignore_merges = 0, 1-digit split, tolerates duplicate UNUSED and empty tail slots
+    b.len = 0;
+    var qw_toks: [_]*u8 = [_]*u8{"1", "2", "12", "a", "b", "ab", "<unused0>", "<unused0>", "", ""};
+    var qw_ty:   [_]i32 = [_]i32{1, 1, 1, 1, 1, 1, 5, 5, 5, 1};
+    var qw_mrg:  [_]*u8 = [_]*u8{"1 2"};
+    if (!gguf.buf_header(?b, 0, 5) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "qwen2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?qw_toks[0], $length_of(qw_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?qw_ty[0], $length_of(qw_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?qw_mrg[0], $length_of(qw_mrg))) { ret 16; }
+    var qw: Tokenizer;
+    if (!open_tok_gguf(?qw, ?b)) { ret 17; }
+    fin { dnit(?qw); }
+    if (qw.ignore_merges != 0 || qw.add_bos != 0) { ret 18; }
+    var qw_dig: [2]usize = [2]usize{0, 1};
+    if (!spells(?qw, "12", ?qw_dig[0], 2)) { ret 19; }
+    var qw_adig: [3]usize = [3]usize{3, 0, 1};
+    if (!spells(?qw, "a12", ?qw_adig[0], 3)) { ret 20; }
+    var qw_nomrg: [2]usize = [2]usize{3, 4};
+    if (!spells(?qw, "ab", ?qw_nomrg[0], 2)) { ret 21; }
+
+    # omitted pre defaults to gpt-2: ignore_merges = 0, add_bos = 0, digits merge normally
+    b.len = 0;
+    var g0_toks: [_]*u8 = [_]*u8{"1", "2", "12", "a", "b", "ab"};
+    var g0_mrg:  [_]*u8 = [_]*u8{"1 2"};
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?g0_toks[0], $length_of(g0_toks)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?g0_mrg[0], $length_of(g0_mrg))) { ret 22; }
+    var g0: Tokenizer;
+    if (!open_tok_gguf(?g0, ?b)) { ret 23; }
+    fin { dnit(?g0); }
+    if (g0.ignore_merges != 0 || g0.add_bos != 0 || g0.add_eos != 0) { ret 24; }
+    var g0_dig: [1]usize = [1]usize{2};
+    if (!spells(?g0, "12", ?g0_dig[0], 1)) { ret 25; }
+    var g0_nomrg: [2]usize = [2]usize{3, 4};
+    if (!spells(?g0, "ab", ?g0_nomrg[0], 2)) { ret 26; }
+
+    # explicit gpt-2 loaded from temp file; BPE TOK_BYTE does not clobber 1-byte TOK_NORMAL in either order
+    b.len = 0;
+    var g2_toks: [_]*u8 = [_]*u8{"a", "<0x61>", "<0x62>", "b"};
+    var g2_ty:   [_]i32 = [_]i32{1, 6, 6, 1};
+    if (!gguf.buf_header(?b, 0, 5) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "gpt-2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?g2_toks[0], $length_of(g2_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?g2_ty[0], $length_of(g2_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", nil, 0)) { ret 27; }
+    var tmp: res[fs.TempFile, fs.FsError] = fs.temp_create(?a, "smll_tok_gguf");
+    if (sel tmp.err) { ret 28; }
+    fin {
+        fs.temp_close_and_remove(?tmp.ok);
+        str_free(?a, tmp.ok.path);
+    }
+    val wr: err[fs.FsError] = fs.write_bytes(tmp.ok.path, b.data, b.len, 0o600);
+    if (sel wr.err) { ret 29; }
+    var gf: gguf.File;
+    val go: err[gguf.Error] = gguf.open(?gf, tmp.ok.path);
+    if (sel go.err) { ret 30; }
+    fin { gguf.dnit(?gf); }
+    var g2: Tokenizer;
+    val gl: err[gguf.Error] = load_gguf(?g2, ?gf);
+    if (sel gl.err) { ret 31; }
+    fin { dnit(?g2); }
+    if (g2.ignore_merges != 0 || g2.add_bos != 0) { ret 32; }
+    var g2_a: [1]usize = [1]usize{0};
+    if (!spells(?g2, "a", ?g2_a[0], 1)) { ret 33; }
+    var g2_b: [1]usize = [1]usize{3};
+    if (!spells(?g2, "b", ?g2_b[0], 1)) { ret 34; }
+}
+
+test load_gguf_spm_sentencepiece {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 4096)) { ret 2; }
+    fin { gguf.buf_dnit(?b); }
+
+    # default add_space_prefix = 1, default bos/eos/unk = 1/2/0, score-priority merges, <0xXX> fallback, CONTROL re-arm
+    var toks: [_]*u8 = [_]*u8{
+        "<unk>", "<s>", "</s>", "", "\xe2\x96\x81",
+        "a", "b", "c", "h", "e", "l", "o", "w", "r", "d",
+        "aa", "ab", "bc", "\xe2\x96\x81h", "\xe2\x96\x81w",
+        "<0xF0>", "<0x9f>", "<0x98>", "<0x80>", "<0xFF>",
+    };
+    var ty: [_]i32 = [_]i32{
+        2, 3, 3, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1,
+        6, 6, 6, 6, 6,
+    };
+    var sc: [_]f32 = [_]f32{
+        0.0, 0.0, 0.0, 0.0, -2.5,
+        -2.5, -2.5, -2.5, -2.5, -2.5, -2.5, -2.5, -2.5, -2.5, -2.5,
+        -1.0, -1.0, -0.5, -0.5, -0.5,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    };
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?toks[0], $length_of(toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?ty[0], $length_of(ty)) ||
+        !buf_kv_f32_arr(?b, "tokenizer.ggml.scores", ?sc[0], $length_of(sc))) { ret 3; }
+    var spm: Tokenizer;
+    if (!open_tok_gguf(?spm, ?b)) { ret 4; }
+    fin { dnit(?spm); }
+
+    if (spm.add_space_prefix != 1 || spm.add_bos != 1 || spm.add_eos != 0) { ret 5; }
+    if (!opt_is(spm.bos, 1) || !opt_is(spm.eos, 2) || !opt_is(spm.unk, 0)) { ret 6; }
+
+    var hw: [10]usize = [10]usize{18, 9, 10, 10, 11, 19, 11, 13, 10, 14};
+    if (!spells(?spm, "hello world", ?hw[0], 10)) { ret 7; }
+
+    # higher score merges first (-0.5 > -1.0): "abc" -> ["▁", "a", "bc"]
+    var abc: [3]usize = [3]usize{4, 5, 17};
+    if (!spells(?spm, "abc", ?abc[0], 3)) { ret 8; }
+
+    # tied score breaks left-to-right: "aaa" -> ["▁", "aa", "a"]
+    var aaa: [3]usize = [3]usize{4, 15, 5};
+    if (!spells(?spm, "aaa", ?aaa[0], 3)) { ret 9; }
+
+    # <0xXX> uppercase & lowercase byte fallback for unknown multi-byte UTF-8 and invalid byte
+    var emo: [5]usize = [5]usize{4, 20, 21, 22, 23};
+    if (!spells(?spm, "\xf0\x9f\x98\x80", ?emo[0], 5)) { ret 10; }
+    var bad: [2]usize = [2]usize{4, 24};
+    if (!spells(?spm, "\xff", ?bad[0], 2)) { ret 11; }
+
+    # CONTROL special tokens re-arm add_space_prefix / strip_space
+    var bos_no_sp: [6]usize = [6]usize{1, 18, 9, 10, 10, 11};
+    if (!spells(?spm, "<s>hello", ?bos_no_sp[0], 6)) { ret 12; }
+    var bos_sp: [7]usize = [7]usize{1, 4, 18, 9, 10, 10, 11};
+    if (!spells(?spm, "<s> hello", ?bos_sp[0], 7)) { ret 13; }
+
+    # empty TOK_NORMAL before "▁hello" must preserve strip_space in decode
+    var emp_ids: [6]usize   = [6]usize{3, 18, 9, 10, 10, 11};
+    var emp_out: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?emp_out); }
+    if (!decode(?spm, ?emp_ids[0], 6, ?emp_out))                         { ret 14; }
+    if (emp_out.len != 5 || !memory.equal[u8](emp_out.data, "hello", 5)) { ret 15; }
+
+    # save returns 0 for MODE_SPM
+    if (save(?spm, "/nonexistent/v.json", "/nonexistent/m.txt")) { ret 16; }
+
+    # manual special() on TOK_NORMAL promotes to TOK_USER_DEFINED so decode round-trips cleanly
+    if (!special(?spm, "ab", 2)) { ret 17; }
+    var ud_ab: [1]usize = [1]usize{16};
+    if (!spells(?spm, "ab", ?ud_ab[0], 1)) { ret 18; }
+    var ud_abh: [2]usize = [2]usize{16, 18};
+    if (!spells(?spm, "abh", ?ud_abh[0], 2)) { ret 19; }
+
+    # unknown multi-byte UTF-8 with unk and NO <0xXX> byte tokens emits unk ONCE
+    b.len = 0;
+    var u_toks: [_]*u8 = [_]*u8{"<unk>", "<s>", "</s>", "\xe2\x96\x81"};
+    var u_ty:   [_]i32 = [_]i32{2, 3, 3, 1};
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?u_toks[0], $length_of(u_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?u_ty[0], $length_of(u_ty))) { ret 20; }
+    var unk_tok: Tokenizer;
+    if (!open_tok_gguf(?unk_tok, ?b)) { ret 21; }
+    fin { dnit(?unk_tok); }
+    var emo_unk: [2]usize = [2]usize{3, 0};
+    if (!encodes(?unk_tok, "\xf0\x9f\x98\x80", ?emo_unk[0], 2)) { ret 22; }
+
+    # add_space_prefix = 0 with metaspace.prepend_scheme = "never"
+    b.len = 0;
+    var np_toks: [_]*u8 = [_]*u8{"<unk>", "<s>", "</s>", "\xe2\x96\x81", "h", "e", "l", "o", "w", "r", "d", "\xe2\x96\x81w"};
+    var np_ty:   [_]i32 = [_]i32{2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    if (!gguf.buf_header(?b, 0, 5) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !gguf.buf_kv_bool(?b, "tokenizer.ggml.add_space_prefix", 0) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.metaspace.prepend_scheme", "never") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?np_toks[0], $length_of(np_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?np_ty[0], $length_of(np_ty))) { ret 23; }
+    var np: Tokenizer;
+    if (!open_tok_gguf(?np, ?b)) { ret 24; }
+    fin { dnit(?np); }
+    if (np.add_space_prefix != 0) { ret 25; }
+    var np_w: [5]usize = [5]usize{11, 7, 9, 6, 10};
+    if (!spells(?np, " world", ?np_w[0], 5)) { ret 26; }
+    var np_h: [5]usize = [5]usize{4, 5, 6, 6, 7};
+    if (!spells(?np, "hello", ?np_h[0], 5)) { ret 27; }
+
+    # scores as INT32[] with explicit pre = "default"
+    b.len = 0;
+    var i_toks: [_]*u8 = [_]*u8{"<unk>", "<s>", "</s>", "\xe2\x96\x81", "a", "b", "c", "ab", "bc"};
+    var i_ty:   [_]i32 = [_]i32{2, 3, 3, 1, 1, 1, 1, 1, 1};
+    var i_sc:   [_]i32 = [_]i32{0, 0, 0, -2, -2, -2, -2, -1, 0};
+    if (!gguf.buf_header(?b, 0, 5) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "default") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?i_toks[0], $length_of(i_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?i_ty[0], $length_of(i_ty)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.scores", ?i_sc[0], $length_of(i_sc))) { ret 28; }
+    var ispm: Tokenizer;
+    if (!open_tok_gguf(?ispm, ?b)) { ret 29; }
+    fin { dnit(?ispm); }
+    var i_abc: [3]usize = [3]usize{3, 4, 8};
+    if (!spells(?ispm, "abc", ?i_abc[0], 3)) { ret 30; }
+}
+
+test load_gguf_rejects_invalid {
+    # tok == nil
+    var closed:    gguf.File       = gguf.File{};
+    val r_nil_tok: err[gguf.Error] = load_gguf(nil, ?closed);
+    if (!gguf.err_eq(r_nil_tok, gguf.Error.io{})) { ret 1; }
+
+    # nil and closed gguf.File on dirty Tokenizer must reset to clean/empty without leaking
+    var sentinel: u8              = 1;
+    var dirty:    Tokenizer       = Tokenizer{pool: ?sentinel, count: 7};
+    val r_nil_f:  err[gguf.Error] = load_gguf(?dirty, nil);
+    if (!gguf.err_eq(r_nil_f, gguf.Error.io{}) || dirty.pool != nil || dirty.count != 0) { ret 2; }
+
+    dirty = Tokenizer{pool: ?sentinel, count: 7};
+    val r_closed: err[gguf.Error] = load_gguf(?dirty, ?closed);
+    if (!gguf.err_eq(r_closed, gguf.Error.io{}) || dirty.pool != nil || dirty.count != 0) { ret 3; }
+
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 4; }
+
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 2048)) { ret 5; }
+    fin { gguf.buf_dnit(?b); }
+
+    var ab:      [_]*u8 = [_]*u8{"a", "b"};
+    var spm_min: [_]*u8 = [_]*u8{"<unk>", "<s>", "</s>", "a"};
+
+    # missing model
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 1) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab))) { ret 6; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 7; }
+
+    # unknown model: "bert", "t5"
+    var bad_models: [_]*u8 = [_]*u8{"bert", "t5"};
+    var i:          usize  = 0;
+    for (i < $length_of(bad_models)) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 2) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", bad_models[i]) ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab))) { ret 8; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 9; }
+        i = i + 1;
+    }
+
+    # unknown pre in BPE ("default", "tekken")
+    var bad_bpe_pre: [_]*u8 = [_]*u8{"default", "tekken"};
+    i = 0;
+    for (i < $length_of(bad_bpe_pre)) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", bad_bpe_pre[i]) ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab))) { ret 10; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 11; }
+        i = i + 1;
+    }
+
+    # non-"default" pre in SPM ("llama3")
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "llama3") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?spm_min[0], $length_of(spm_min))) { ret 12; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 13; }
+
+    # missing tokens
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 1) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2")) { ret 14; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 15; }
+
+    # empty tokens
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", nil, 0)) { ret 16; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 17; }
+
+    # wrong type for tokens (STRING, INT32[])
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.tokens", "nope")) { ret 18; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 19; }
+
+    var dummy_i32: [_]i32 = [_]i32{1, 2};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.tokens", ?dummy_i32[0], $length_of(dummy_i32))) { ret 20; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 21; }
+
+    # missing merges in BPE
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab))) { ret 62; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 63; }
+
+    # wrong type for merges (STRING, INT32[])
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.merges", "a b")) { ret 22; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 23; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.merges", ?dummy_i32[0], $length_of(dummy_i32))) { ret 24; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 25; }
+
+    # wrong type for token_type (STRING, FLOAT32[])
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.token_type", "bad")) { ret 26; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 27; }
+
+    var dummy_f32: [_]f32 = [_]f32{0.0, 0.0};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_f32_arr(?b, "tokenizer.ggml.token_type", ?dummy_f32[0], $length_of(dummy_f32))) { ret 28; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 29; }
+
+    # wrong type for scores (STRING, STRING[])
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.scores", "bad")) { ret 30; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 31; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.scores", ?ab[0], $length_of(ab))) { ret 32; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 33; }
+
+    # length mismatch on token_type and scores -> Error.shape{}
+    var one_ty: [_]i32 = [_]i32{1};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?one_ty[0], 1)) { ret 34; }
+    if (!load_gguf_err_is(?b, gguf.Error.shape{})) { ret 35; }
+
+    var one_sc: [_]f32 = [_]f32{0.0};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_f32_arr(?b, "tokenizer.ggml.scores", ?one_sc[0], 1)) { ret 36; }
+    if (!load_gguf_err_is(?b, gguf.Error.shape{})) { ret 37; }
+
+    # invalid token_type (-1, 7)
+    var bad_ty_vals: [_]i32 = [_]i32{-1, 7};
+    i = 0;
+    for (i < $length_of(bad_ty_vals)) {
+        var bty: [2]i32 = [2]i32{bad_ty_vals[i], 1};
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+            !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?bty[0], 2)) { ret 38; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 39; }
+        i = i + 1;
+    }
+
+    # non-finite f32 scores (NaN, +Inf, -Inf)
+    var nf_bits: [_]u32 = [_]u32{0x7fc00000, 0x7f800000, 0xff800000};
+    i = 0;
+    for (i < $length_of(nf_bits)) {
+        var nsc: [2]f32;
+        nsc[0] = nf_bits[i]:~f32;
+        nsc[1] = 0.0;
+        b.len  = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+            !buf_kv_f32_arr(?b, "tokenizer.ggml.scores", ?nsc[0], 2)) { ret 40; }
+        if (!load_gguf_err_is(?b, gguf.Error.nonfinite{})) { ret 41; }
+        i = i + 1;
+    }
+
+    # out-of-range bos / eos / unknown token ids
+    var id_keys: [_]*u8 = [_]*u8{"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.unknown_token_id"};
+    i = 0;
+    for (i < $length_of(id_keys)) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+            !gguf.buf_kv_u32(?b, id_keys[i], 2)) { ret 42; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 43; }
+        i = i + 1;
+    }
+
+    # malformed <0xXX> TOK_BYTE ("<0xGG>", "<0x1>")
+    var bad_bytes: [_]*u8 = [_]*u8{"<0xGG>", "<0x1>"};
+    i = 0;
+    for (i < $length_of(bad_bytes)) {
+        var btoks: [2]*u8 = [2]*u8{"a", bad_bytes[i]};
+        var bty:   [2]i32 = [2]i32{1, 6};
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?btoks[0], 2) ||
+            !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?bty[0], 2)) { ret 44; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 45; }
+        i = i + 1;
+    }
+
+    # duplicate TOK_BYTE for same byte in SPM
+    var dup_btoks: [_]*u8 = [_]*u8{"<0x0A>", "<0x0a>"};
+    var dup_bty:   [_]i32 = [_]i32{6, 6};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?dup_btoks[0], 2) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?dup_bty[0], 2)) { ret 46; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 47; }
+
+    # malformed merges in BPE
+    var mt:       [_]*u8 = [_]*u8{"a", "b", "ab", "<s>"};
+    var mty:      [_]i32 = [_]i32{1, 1, 1, 3};
+    var bad_mrgs: [_]*u8 = [_]*u8{"", "a", " a", "a ", "a z", "a <s>"};
+    i = 0;
+    for (i < $length_of(bad_mrgs)) {
+        var bm: [1]*u8 = [1]*u8{bad_mrgs[i]};
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?mt[0], $length_of(mt)) ||
+            !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?mty[0], $length_of(mty)) ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?bm[0], 1)) { ret 48; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 49; }
+        i = i + 1;
+    }
+
+    # BPE merge whose concatenated string is absent from tokens
+    var ab_mrg: [_]*u8 = [_]*u8{"a b"};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?ab_mrg[0], 1)) { ret 60; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 61; }
+
+    # duplicate TOK_NORMAL token bytes
+    var dup_norm: [_]*u8 = [_]*u8{"a", "a"};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?dup_norm[0], 2)) { ret 50; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 51; }
+
+    # unsupported flags
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ab[0], $length_of(ab)) ||
+        !gguf.buf_kv_bool(?b, "tokenizer.ggml.add_space_prefix", 1)) { ret 52; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 53; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?spm_min[0], $length_of(spm_min)) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.metaspace.prepend_scheme", "first")) { ret 54; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 55; }
+
+    var bool_flags: [_]*u8 = [_]*u8{
+        "tokenizer.ggml.normalizer.nfc",
+        "tokenizer.ggml.normalizer.lowercase",
+        "tokenizer.ggml.normalizer.strip_accents",
+    };
+    i = 0;
+    for (i < $length_of(bool_flags)) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+            !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?spm_min[0], $length_of(spm_min)) ||
+            !gguf.buf_kv_bool(?b, bool_flags[i], 1)) { ret 56; }
+        if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 57; }
+        i = i + 1;
+    }
+
+    var cmap: [_]u8 = [_]u8{1};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?spm_min[0], $length_of(spm_min)) ||
+        !buf_kv_u8_arr(?b, "tokenizer.ggml.precompiled_charsmap", ?cmap[0], 1)) { ret 58; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 59; }
+
+    # empty INT32[] precompiled_charsmap (wrong element type)
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "llama") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?spm_min[0], $length_of(spm_min)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.precompiled_charsmap", nil, 0)) { ret 64; }
+    if (!load_gguf_err_is(?b, gguf.Error.format{})) { ret 65; }
+}
+
+test special_trie_and_limits {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 16384)) { ret 2; }
+    fin { gguf.buf_dnit(?b); }
+
+    # prefix / longest-match / earliest-start semantics
+    var ov_toks: [_]*u8 = [_]*u8{
+        "a", "b", "c", "d", "e", "f", "<", "|", ">", "i", "m", "_", "s", "t", "r", "n", "o", "x",
+        "<|end|>", "<|endoftext|>", "<|end|>x", "bc", "abcd",
+    };
+    var ov_ty: [_]i32 = [_]i32{
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        3, 3, 3, 3, 3,
+    };
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?ov_toks[0], $length_of(ov_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?ov_ty[0], $length_of(ov_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", nil, 0)) { ret 3; }
+    var ov: Tokenizer;
+    if (!open_tok_gguf(?ov, ?b)) { ret 4; }
+    fin { dnit(?ov); }
+
+    var w_abcd: [1]usize = [1]usize{22};
+    if (!spells(?ov, "abcd", ?w_abcd[0], 1)) { ret 5; }
+    var w_endx: [1]usize = [1]usize{20};
+    if (!spells(?ov, "<|end|>x", ?w_endx[0], 1)) { ret 6; }
+    var w_enda: [2]usize = [2]usize{18, 0};
+    if (!spells(?ov, "<|end|>a", ?w_enda[0], 2)) { ret 7; }
+    var w_eot: [1]usize = [1]usize{19};
+    if (!spells(?ov, "<|endoftext|>", ?w_eot[0], 1)) { ret 8; }
+    var w_mix: [4]usize = [4]usize{20, 18, 19, 21};
+    if (!spells(?ov, "<|end|>x<|end|><|endoftext|>bc", ?w_mix[0], 4)) { ret 9; }
+    var w_mix2: [3]usize = [3]usize{0, 20, 22};
+    if (!spells(?ov, "a<|end|>xabcd", ?w_mix2[0], 3)) { ret 10; }
+    var w_mix3: [4]usize = [4]usize{0, 20, 21, 3};
+    if (!spells(?ov, "a<|end|>xbcd", ?w_mix3[0], 4)) { ret 11; }
+
+    # duplicate TOK_CONTROL deduplication: specials.len == 1, matches first registered id
+    b.len = 0;
+    var dup_toks: [_]*u8 = [_]*u8{"a", "<|dup|>", "<|dup|>"};
+    var dup_ty:   [_]i32 = [_]i32{1, 3, 3};
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?dup_toks[0], $length_of(dup_toks)) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?dup_ty[0], $length_of(dup_ty)) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", nil, 0)) { ret 12; }
+    var dup: Tokenizer;
+    if (!open_tok_gguf(?dup, ?b)) { ret 13; }
+    fin { dnit(?dup); }
+    if (dup.specials.len != 1) { ret 14; }
+    var w_dup: [3]usize = [3]usize{0, 1, 0};
+    if (!spells(?dup, "a<|dup|>a", ?w_dup[0], 3)) { ret 15; }
+
+    # large shared-prefix special set (512 tokens sharing "<|res_") with repeated prefix input
+    b.len = 0;
+    val base_n: usize = 6;
+    val sp_n:   usize = 512;
+    val tot_n:  usize = base_n + sp_n;
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_head(?b, "tokenizer.ggml.tokens", gguf.ARRAY) ||
+        !gguf.buf_u32(?b, gguf.STRING) ||
+        !gguf.buf_u64(?b, tot_n::u64)) { ret 16; }
+    var pref_chars: [_]*u8 = [_]*u8{"<", "|", "r", "e", "s", "_"};
+    var k:          usize  = 0;
+    for (k < base_n) {
+        if (!gguf.buf_cstr(?b, pref_chars[k])) { ret 17; }
+        k = k + 1;
+    }
+    k = 0;
+    for (k < sp_n) {
+        var sp: [12]u8;
+        sp[0]  = '<';
+        sp[1]  = '|';
+        sp[2]  = 'r';
+        sp[3]  = 'e';
+        sp[4]  = 's';
+        sp[5]  = '_';
+        sp[6]  = ('0'::usize + (k / 100))::u8;
+        sp[7]  = ('0'::usize + ((k / 10) % 10))::u8;
+        sp[8]  = ('0'::usize + (k % 10))::u8;
+        sp[9]  = '|';
+        sp[10] = '>';
+        sp[11] = 0;
+        if (!gguf.buf_cstr(?b, ?sp[0])) { ret 18; }
+        k = k + 1;
+    }
+    var many_ty: [518]i32;
+    k = 0;
+    for (k < base_n) {
+        many_ty[k] = 1;
+        k          = k + 1;
+    }
+    for (k < tot_n) {
+        many_ty[k] = 3;
+        k          = k + 1;
+    }
+    if (!buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?many_ty[0], tot_n) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", nil, 0)) { ret 19; }
+    var many: Tokenizer;
+    if (!open_tok_gguf(?many, ?b)) { ret 20; }
+    fin { dnit(?many); }
+    if (many.specials.len != sp_n) { ret 21; }
+
+    var rep:  [396]u8;
+    val reps: usize = 64;
+    k = 0;
+    for (k < reps) {
+        memory.raw_copy(?rep[k * 6], "<|res_", 6);
+        k = k + 1;
+    }
+    memory.raw_copy(?rep[reps * 6], "<|res_511|>", 11);
+    val rep_len: usize = reps * 6 + 11;
+
+    var ids: Vector[usize] = vector.init[usize](?a);
+    fin { vector.dnit[usize](?ids); }
+    if (!encode(?many, ?rep[0], rep_len, ?ids) || ids.len != reps * 6 + 1) { ret 22; }
+    k = 0;
+    for (k < reps * 6) {
+        if (ids.data[k] != k % 6) { ret 23; }
+        k = k + 1;
+    }
+    if (ids.data[reps * 6] != tot_n - 1) { ret 24; }
+
+    var back: Vector[u8] = vector.init[u8](?a);
+    fin { vector.dnit[u8](?back); }
+    if (!decode(?many, ids.data, ids.len, ?back) || back.len != rep_len || !memory.equal[u8](back.data, ?rep[0], rep_len)) { ret 25; }
+
+    # overlong special token (257 bytes > SPECIAL_LEN_MAX = 256) rejected with Error.string_limit{}
+    var long_sp: [258]u8;
+    k = 0;
+    for (k < 257) {
+        long_sp[k] = 'x';
+        k          = k + 1;
+    }
+    long_sp[257] = 0;
+    var over_toks: [2]*u8 = [2]*u8{"a", ?long_sp[0]};
+    var over_ty:   [2]i32 = [2]i32{1, 3};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?over_toks[0], 2) ||
+        !buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?over_ty[0], 2) ||
+        !buf_kv_str_arr(?b, "tokenizer.ggml.merges", nil, 0)) { ret 26; }
+    if (!load_gguf_err_is(?b, gguf.Error.string_limit{})) { ret 27; }
 }

@@ -2,13 +2,15 @@
 
 # smll.tokenizer
 
-byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt
+tokenizer for GPT-2 vocab.json/merges.txt and GGUF (gpt2 byte-BPE and llama SentencePiece)
 
 Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 
+Uses types from [`smll.gguf`](gguf.md).
+
 | Type | | |
 | :--- | :--- | :--- |
-| [`Tokenizer`](#tokenizer) | `rec` | a loaded vocabulary, its ranked merges and the scratch state of one encode call |
+| [`Tokenizer`](#tokenizer) | `rec` | a loaded vocabulary, its ranked merges or scores and the scratch state of one encode call |
 
 | Functions | |
 | :--- | :--- |
@@ -24,6 +26,7 @@ Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 | [`init_bytes`](#init_bytes) | initialize a lossless vocabulary with one token per byte and no merges |
 | [`train_bpe`](#train_bpe) | train byte-pair merges on the same word boundaries used during encoding |
 | [`save`](#save) | write the byte alphabet and ranked merges in GPT-2 format |
+| [`load_gguf`](#load_gguf) | load a tokenizer from an open GGUF v3 file (gpt2 byte-BPE or llama SentencePiece) |
 
 ---
 
@@ -33,23 +36,41 @@ Source: [`src/tokenizer.mach`](../../src/tokenizer.mach)
 
 ```mach
 pub rec Tokenizer {
-    alloc:    std.allocator.Allocator;
-    pool:     *u8;
-    capacity: usize;
-    spans:    *Span;
-    count:    usize;
-    index:    std.collections.map.MapBy[Piece, usize];
-    merges:   std.collections.map.Map[Pair, Merge];
-    base:     [BYTES]usize;
-    specials: Vector[usize];
-    apart:    u1;
-    word:     Vector[Symbol];
-    queue:    std.collections.heap.Heap[Entry, std.collections.heap.Min];
-    touched:  Vector[usize];
+    alloc:            std.allocator.Allocator;
+    pool:             *u8;
+    capacity:         usize;
+    spans:            *Span;
+    count:            usize;
+    index_key:        std.crypto.hash.siphash.Key;
+    index:            std.collections.map.MapKeyed[u64, usize];
+    index_next:       *usize;
+    merges:           std.collections.map.MapKeyed[Pair, Merge];
+    base:             [BYTES]usize;
+    specials:         Vector[usize];
+    special_trie:     std.collections.map.MapKeyed[u64, usize];
+    special_term:     Vector[usize];
+    mode:             u8;
+    pre:              u8;
+    ignore_merges:    u1;
+    add_space_prefix: u1;
+    add_bos:          u1;
+    add_eos:          u1;
+    bos:              opt[usize];
+    eos:              opt[usize];
+    unk:              opt[usize];
+    scores:           *f32;
+    types:            *u8;
+    special_first:    [4]u64;
+    word:             Vector[Symbol];
+    queue:            std.collections.heap.Heap[Entry, std.collections.heap.Min];
+    touched:          Vector[usize];
+    spm_text:         Vector[u8];
+    spm_syms:         Vector[SpmSym];
+    spm_queue:        std.collections.heap.HeapBy[SpmEntry];
 }
 ```
 
-a loaded vocabulary, its ranked merges and the scratch state of one encode call. keep its address stable
+a loaded vocabulary, its ranked merges or scores and the scratch state of one encode call. keep its address stable
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -58,14 +79,32 @@ a loaded vocabulary, its ranked merges and the scratch state of one encode call.
 | `capacity` | `usize` | allocated size of pool |
 | `spans` | `*Span` | location of each token in pool, by id |
 | `count` | `usize` | number of tokens |
-| `index` | `std.collections.map.MapBy[Piece, usize]` | token id by its bytes |
-| `merges` | `std.collections.map.Map[Pair, Merge]` | rank and result of every mergeable pair |
+| `index_key` | `std.crypto.hash.siphash.Key` | random SipHash-2-4 key for index, merges and special_trie |
+| `index` | `std.collections.map.MapKeyed[u64, usize]` | token id head by SipHash-2-4 digest of its bytes |
+| `index_next` | `*usize` | collision chain linking token ids sharing a digest (ABSENT terminates) |
+| `merges` | `std.collections.map.MapKeyed[Pair, Merge]` | rank and result of every mergeable pair |
 | `base` | `[BYTES]usize` | token id of each single byte, ABSENT for a byte the vocabulary has no token for |
 | `specials` | `Vector[usize]` | ids matched whole in text before pre-tokenization |
-| `apart` | `u1` | whether every number character is a pre-token of its own |
+| `special_trie` | `std.collections.map.MapKeyed[u64, usize]` | trie transitions packing (node \<\< 8 \| byte) -> child node |
+| `special_term` | `Vector[usize]` | terminal token id for each trie node (ABSENT when non-terminal) |
+| `mode` | `u8` | MODE_BPE or MODE_SPM |
+| `pre` | `u8` | BPE pre-tokenizer rule (PRE_GPT2, PRE_SMOLLM, PRE_LLAMA3 or PRE_QWEN2) |
+| `ignore_merges` | `u1` | whether BPE checks for a whole-piece TOK_NORMAL before merging |
+| `add_space_prefix` | `u1` | whether SentencePiece prepends and strips a leading space |
+| `add_bos` | `u1` | GGUF add_bos_token metadata flag (not injected automatically by encode) |
+| `add_eos` | `u1` | GGUF add_eos_token metadata flag (not injected automatically by encode) |
+| `bos` | `opt[usize]` | GGUF bos_token_id metadata, when present |
+| `eos` | `opt[usize]` | GGUF eos_token_id metadata, when present |
+| `unk` | `opt[usize]` | GGUF unknown_token_id metadata, when present |
+| `scores` | `*f32` | per-token SentencePiece scores (nil in MODE_BPE) |
+| `types` | `*u8` | per-token GGUF token_type values (nil in legacy APIs) |
+| `special_first` | `[4]u64` | 256-bit bitmap of first bytes of specials |
 | `word` | `Vector[Symbol]` | symbols of the word being merged |
 | `queue` | `std.collections.heap.Heap[Entry, std.collections.heap.Min]` | pending merges of that word |
 | `touched` | `Vector[usize]` | symbols whose pair changed in the current round |
+| `spm_text` | `Vector[u8]` | escaped SentencePiece scratch text |
+| `spm_syms` | `Vector[SpmSym]` | SentencePiece symbols of the current stretch |
+| `spm_queue` | `std.collections.heap.HeapBy[SpmEntry]` | pending SentencePiece bigram merges |
 
 ## Functions
 
@@ -155,7 +194,7 @@ make encode emit a token whole wherever text spells it, as Hugging Face does for
 | `tok` | loaded tokenizer |
 | `token` | bytes of a token in the vocabulary |
 | `length` | number of token bytes |
-| **returns** | one on success, zero when the vocabulary lacks the token or allocation fails |
+| **returns** | one on success, zero when the vocabulary lacks the token, the token is empty or allocation fails |
 
 ### isolate_digits
 
@@ -192,7 +231,8 @@ append the token ids of text. one tokenizer serves one encode call at a time
 pub fun decode(tok: *Tokenizer, ids: *usize, count: usize, out: *Vector[u8]) u1
 ```
 
-append the bytes that token ids spell. a split character leaves bytes that are not valid UTF-8 on their own
+append the bytes that token ids spell. a split character leaves bytes that are not valid UTF-8 on their own;
+for SentencePiece tokenizers, U+2581 maps to space and a leading space is stripped when add_space_prefix is set
 
 | Parameter | |
 | :--- | :--- |
@@ -241,7 +281,8 @@ pub fun save(tok: *Tokenizer, vocab: Path, merges: Path) u1
 
 write the byte alphabet and ranked merges in GPT-2 format
 
-each file is replaced atomically. special tokens and digit splitting are runtime options
+each file is replaced atomically. special tokens and digit splitting are runtime options. returns zero for
+SentencePiece tokenizers
 
 | Parameter | |
 | :--- | :--- |
@@ -249,4 +290,21 @@ each file is replaced atomically. special tokens and digit splitting are runtime
 | `vocab` | vocabulary JSON destination |
 | `merges` | merge list destination |
 | **returns** | one when both files were saved |
+
+### load_gguf
+
+```mach
+pub fun load_gguf(tok: *Tokenizer, f: *smll.gguf.File) err[smll.gguf.Error]
+```
+
+load a tokenizer from an open GGUF v3 file (gpt2 byte-BPE or llama SentencePiece)
+
+records bos, eos, unk, add_bos and add_eos metadata without injecting BOS/EOS implicitly during encode.
+rejects unsupported pre-tokenizers, normalization flags, malformed byte tokens and nonfinite scores
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | destination, reset on entry and released with dnit on success |
+| `f` | open GGUF file holding tokenizer.ggml.* metadata |
+| **returns** | ok on success, or the gguf.Error explaining the refusal with nothing held |
 

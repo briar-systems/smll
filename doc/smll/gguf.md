@@ -13,6 +13,7 @@ Uses types from [`smll.payload`](payload.md), [`smll.tensor`](tensor.md).
 | [`Error`](#error) | `tag` | reason a GGUF file, metadata query, or tensor read failed |
 | [`SourceKind`](#sourcekind) | `tag` | backing storage kind for an opened GGUF file |
 | [`Str`](#str) | `rec` | borrowed UTF-8 byte slice with explicit length (may contain embedded NUL in values) |
+| [`ArrayInfo`](#arrayinfo) | `rec` | location and shape of a top-level metadata array payload inside the header |
 | [`Kv`](#kv) | `rec` | parsed metadata key-value entry |
 | [`TensorInfo`](#tensorinfo) | `rec` | validated metadata describing one tensor in the data section |
 | [`File`](#file) | `rec` | open, validated GGUF v3 file handle |
@@ -28,6 +29,11 @@ Uses types from [`smll.payload`](payload.md), [`smll.tensor`](tensor.md).
 | [`kv_u32`](#kv_u32) | read a UINT32 metadata value |
 | [`kv_f32`](#kv_f32) | read a FLOAT32 metadata value |
 | [`kv_str`](#kv_str) | read a STRING metadata value |
+| [`kv_bool`](#kv_bool) | read a BOOL metadata value |
+| [`kv_array_info`](#kv_array_info) | read shape and header payload bounds for an ARRAY metadata value |
+| [`each_string`](#each_string) | visit each element of a STRING metadata array in order without retaining the array in memory |
+| [`read_array_i32`](#read_array_i32) | read an INT32 metadata array into caller-provided buffer of exact length count |
+| [`read_array_f32`](#read_array_f32) | read a FLOAT32 metadata array into caller-provided buffer of exact length count |
 | [`tensor_find`](#tensor_find) | look up a tensor descriptor by exact name |
 | [`validate_tensor`](#validate_tensor) | validate tensor shape, density, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1), finiteness, and destination representability pre-write |
 | [`transfer_tensor`](#transfer_tensor) | stream tensor data into x after validate_tensor |
@@ -150,6 +156,19 @@ pub rec Str {
 
 borrowed UTF-8 byte slice with explicit length (may contain embedded NUL in values)
 
+### ArrayInfo
+
+```mach
+pub rec ArrayInfo {
+    elem_type:   u32;
+    count:       u64;
+    data_offset: u64;
+    byte_len:    u64;
+}
+```
+
+location and shape of a top-level metadata array payload inside the header
+
 ### Kv
 
 ```mach
@@ -159,6 +178,7 @@ pub rec Kv {
     u64_val:    u64;
     f64_val:    f64;
     str_val:    Str;
+    array:      ArrayInfo;
 }
 ```
 
@@ -280,6 +300,46 @@ pub fun kv_str(f: *File, key: *u8, out: *Str) u1
 ```
 
 read a STRING metadata value
+
+### kv_bool
+
+```mach
+pub fun kv_bool(f: *File, key: *u8, out: *u1) u1
+```
+
+read a BOOL metadata value
+
+### kv_array_info
+
+```mach
+pub fun kv_array_info(f: *File, key: *u8, out: *ArrayInfo) u1
+```
+
+read shape and header payload bounds for an ARRAY metadata value
+
+### each_string
+
+```mach
+pub fun each_string(f: *File, key: *u8, ctx: ptr, visit: fun(ptr, usize, *u8, usize) err[Error]) err[Error]
+```
+
+visit each element of a STRING metadata array in order without retaining the array in memory
+
+### read_array_i32
+
+```mach
+pub fun read_array_i32(f: *File, key: *u8, out: *i32, count: usize) err[Error]
+```
+
+read an INT32 metadata array into caller-provided buffer of exact length count
+
+### read_array_f32
+
+```mach
+pub fun read_array_f32(f: *File, key: *u8, out: *f32, count: usize) err[Error]
+```
+
+read a FLOAT32 metadata array into caller-provided buffer of exact length count
 
 ### tensor_find
 

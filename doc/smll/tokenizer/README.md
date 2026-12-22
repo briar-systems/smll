@@ -2,7 +2,7 @@
 
 # smll.tokenizer
 
-byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt
+tokenizer for GPT-2 vocab.json/merges.txt and GGUF (gpt2 byte-BPE and llama SentencePiece)
 
 The directory's root module is [`smll.tokenizer`](../tokenizer.md).
 
