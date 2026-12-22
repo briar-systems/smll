@@ -135,6 +135,8 @@ A single projection, for one row of activations and a batch. Matrices are output
 | Vulkan, 960 by 960 | 1 | 53 us | 44 us | 44 us |
 | | 256 | 257 us | 270 us | 267 us |
 
+These figures are for backend 0.1.0, and the dense weights of the single projections were `single`. Since 0.1.1 the GPU reads dense weights a vector at a time for one row. The dense 1.7B model then writes about 25 tokens a second instead of 16, and one row through 8192 by 2048 dense weights takes 150 us in `single` and 80 us in `bfloat`. Packing still saves memory, and gains less speed than the tables show.
+
 Packing does not always pay:
 
 - Batches of many rows run up to 26% slower on the CPU and up to 16% slower on Vulkan, at 16 rows of the smallest matrix. Prompts on the CPU took 16% to 35% longer in the runs above. On Vulkan they took the same time.
@@ -154,7 +156,7 @@ mach run demo/vulkan --profile release -- bench
 ## Limits
 
 - SiLU, both GELU variants and erf each use one elementwise kernel per direction. First-order backward writes directly into the input gradient. Higher derivatives use differentiable operations. General elementwise fusion is still missing.
-- On a device without the convolution commands, such as the Vulkan backend 0.1.0, unit-stride 1×1 convolutions multiply directly over image channels and other convolutions build a matrix of every patch before multiplying it. That is memory traffic the size of the input times the filter area, and it is why the convolutional rows of the performance table are four to twelve times PyTorch's.
+- On a device without the convolution commands, such as the Vulkan backend 0.1.1, unit-stride 1×1 convolutions multiply directly over image channels and other convolutions build a matrix of every patch before multiplying it. That is memory traffic the size of the input times the filter area, and it is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - CPU products and convolutions that write `half` or `bfloat` storage are several times slower than on `single`. They sum in binary64 and round once. Vulkan computes both at full speed.
