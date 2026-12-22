@@ -1,0 +1,239 @@
+# rows of a * b + b', in vector lanes over any strides
+#
+# a row is one multiplication and one addition in binary32, or in binary64 for a binary64 output, and never a fused one.
+# every lane and every element after the last whole vector is therefore rounded alike, and neither the split over threads
+# nor the processor shows in a result. the scalar reference computes in binary64, so binary32 rounds once more than it.
+# 16-bit storage is widened a stage at a time and its outputs are rounded once
+
+use B: smll.backend;
+use smll.backend.cpu.narrow;
+use smll.backend.cpu.vector;
+use std.types.size.usize;
+
+# elements that pass through the working precision at a time
+val STAGE: usize = 256;
+
+# a row of an operand as elements of the working precision
+# ---
+# at: first element
+# by: zero where one element serves the whole row, otherwise one
+rec Row[T] {
+    at: *T;
+    by: usize;
+}
+
+# space for what a row cannot be read or written in place
+rec Stage[T] {
+    image: [STAGE]T;
+    scale: [STAGE]T;
+    shift: [STAGE]T;
+    sums:  [STAGE]T;
+}
+
+# whether a command is evaluated here, which takes operands no wider than the precision it is computed in
+# ---
+# c:   validated command
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    if (!sel c.op.affine)            { ret 0; }
+    if (sel c.y.buffer.dtype.double) { ret B.real(c.a.buffer.dtype) && B.real(c.b.buffer.dtype); }
+    ret narrow.fits_single(c.a.buffer.dtype) && narrow.fits_single(c.b.buffer.dtype) && narrow.fits_single(c.y.buffer.dtype);
+}
+
+# read elements of any storage no wider than T
+#[inline("always")]
+fun gather[T](v: *B.View, at: usize, by: usize, n: usize, to: *T) {
+    val dtype: B.DType = v.buffer.dtype;
+    $if ($type_of(to[0]) == f32) {
+        if (sel dtype.half) {
+            val from: *f16 = v.buffer.mapped;
+            narrow.read_row[f16](?from[at], by, n, to);
+            ret;
+        }
+        if (sel dtype.bfloat) {
+            val from: *u16 = v.buffer.mapped;
+            narrow.read_row[u16](?from[at], by, n, to);
+            ret;
+        }
+    }
+
+    var i: usize = 0;
+    for (i < n) {
+        to[i] = B.load(dtype, v.buffer.mapped, at + i * by)::T;
+        i     = i + 1;
+    }
+}
+
+# write a stage into the storage of the output
+#[inline("always")]
+fun spread[T](v: *B.View, at: usize, by: usize, n: usize, from: *T) {
+    val dtype: B.DType = v.buffer.dtype;
+    $if ($type_of(from[0]) == f32) {
+        if (sel dtype.half) {
+            val to: *f16 = v.buffer.mapped;
+            narrow.write_row[f16](from, n, ?to[at], by);
+            ret;
+        }
+        if (sel dtype.bfloat) {
+            val to: *u16 = v.buffer.mapped;
+            narrow.write_row[u16](from, n, ?to[at], by);
+            ret;
+        }
+    }
+
+    val to: *T    = v.buffer.mapped;
+    var i:  usize = 0;
+    for (i < n) {
+        to[at + i * by] = from[i];
+        i               = i + 1;
+    }
+}
+
+# whether storage holds the working precision itself
+#[inline("always")]
+fun native[T](dtype: B.DType) u1 {
+    if ($size_of(T) == $size_of(f64)) { ret sel dtype.double; }
+    ret sel dtype.single;
+}
+
+# some elements of an operand in the working precision, in place where they lie side by side and otherwise in a stage
+#[inline("always")]
+fun row[T](v: *B.View, at: usize, by: usize, n: usize, stage: *T) Row[T] {
+    val data: *T = v.buffer.mapped;
+    if (native[T](v.buffer.dtype) && by <= 1) { ret Row[T]{at: ?data[at], by: by}; }
+    if (by == 0) {
+        gather[T](v, at, 1, 1, stage);
+        ret Row[T]{at: stage};
+    }
+    gather[T](v, at, by, n, stage);
+    ret Row[T]{at: stage, by: 1};
+}
+
+#[inline("always")]
+fun lanes[T, V](r: Row[T], i: usize, each: V) V {
+    if (r.by == 0) { ret each; }
+    ret r.at[i, $length_of(V)]::V;
+}
+
+# n outputs side by side
+#[inline("always")]
+fun compute[T, V, L](x: Row[T], scale: Row[T], shift: Row[T], alpha: T, beta: T, y: *T, n: usize) {
+    val plain: u1    = alpha == 1.0 && beta == 0.0;
+    var i:     usize = 0;
+    if (n >= $length_of(L)) {
+        val x0:     V = vector.each[T, V](x.at[0]);
+        val scale0: V = vector.each[T, V](scale.at[0]);
+        val shift0: V = vector.each[T, V](shift.at[0]);
+        for (i + $length_of(L) <= n) {
+            var v: V = lanes[T, V](x, i, x0) * lanes[T, V](scale, i, scale0) + lanes[T, V](shift, i, shift0);
+            if (!plain)      { v = vector.each[T, V](alpha) * v; }
+            if (beta != 0.0) { v = v + vector.each[T, V](beta) * y[i, $length_of(L)]::V; }
+            y[i, $length_of(L)] = v::L;
+            i                   = i + $length_of(L);
+        }
+    }
+    for (i < n) {
+        var v: T = x.at[i * x.by] * scale.at[i * scale.by] + shift.at[i * shift.by];
+        if (!plain)      { v = alpha * v; }
+        if (beta != 0.0) { v = v + beta * y[i]; }
+        y[i] = v;
+        i    = i + 1;
+    }
+}
+
+# one row whose operands and output all lie in place
+# ---
+# a: first element of the image
+# b: its scale
+# y: first output
+#[inline("always")]
+fun direct[T, V, L](c: *B.Command, a: usize, b: usize, y: usize) {
+    val image: *T = c.a.buffer.mapped;
+    val pair:  *T = c.b.buffer.mapped;
+    val out:   *T = c.y.buffer.mapped;
+    compute[T, V, L](Row[T]{at: ?image[a], by: c.a.strides[3]}, Row[T]{at: ?pair[b], by: c.b.strides[3]},
+        Row[T]{at: ?pair[b + c.b.step], by: c.b.strides[3]}, c.alpha::T, c.beta::T, ?out[y], c.dims[3]);
+}
+
+# one row at any strides and in any storage, a stage at a time
+# ---
+# a: first element of the image
+# b: its scale
+# y: first output
+# s: space every row shares, since clearing it costs more than a short row
+#[inline("always")]
+fun staged[T, V, L](c: *B.Command, a: usize, b: usize, y: usize, s: *Stage[T]) {
+    val sa: usize = c.a.strides[3];
+    val sb: usize = c.b.strides[3];
+    val sy: usize = c.y.strides[3];
+    var i:  usize = 0;
+    for (i < c.dims[3]) {
+        var n: usize = c.dims[3] - i;
+        if (n > STAGE) { n = STAGE; }
+        val image: Row[T] = row[T](?c.a, a + i * sa, sa, n, ?s.image[0]);
+        val scale: Row[T] = row[T](?c.b, b + i * sb, sb, n, ?s.scale[0]);
+        val shift: Row[T] = row[T](?c.b, b + c.b.step + i * sb, sb, n, ?s.shift[0]);
+        if (c.beta != 0.0) { gather[T](?c.y, y + i * sy, sy, n, ?s.sums[0]); }
+        compute[T, V, L](image, scale, shift, c.alpha::T, c.beta::T, ?s.sums[0], n);
+        spread[T](?c.y, y + i * sy, sy, n, ?s.sums[0]);
+        i = i + n;
+    }
+}
+
+# whether the rows of a view hold the working precision side by side, or one element for the whole row
+#[inline("always")]
+fun in_place[T](v: *B.View) u1 {
+    ret native[T](v.buffer.dtype) && v.strides[3] <= 1;
+}
+
+#[inline("always")]
+fun rows[T, V, L](c: *B.Command) {
+    val whole: u1 = in_place[T](?c.a) && in_place[T](?c.b) && in_place[T](?c.y);
+    var s:     Stage[T];
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val a: usize = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2];
+                val b: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
+                val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
+                if (whole) { direct[T, V, L](c, a, b, y); }
+                or         { staged[T, V, L](c, a, b, y, ?s); }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command) {
+        rows[f32, f32x8, [8]f32](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command) {
+        rows[f64, f64x4, [4]f64](c);
+    }
+}
+
+# evaluate every output of a command
+# ---
+# c: command covers accepts
+pub fun evaluate(c: *B.Command) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c); }
+            or          { wide_single(c); }
+            ret;
+        }
+    }
+    if (double) { rows[f64, f64x2, [2]f64](c); }
+    or          { rows[f32, f32x4, [4]f32](c); }
+}
