@@ -1,0 +1,382 @@
+# compute and time the cases compare.py runs in PyTorch, one JSON object a line
+
+use posix_threads.backend;
+use smll.autograd;
+use B: smll.backend;
+use smll.backend.cpu;
+use K: smll.kernel;
+use smll.nn;
+use smll.ops;
+use smll.optim;
+use T: smll.tensor;
+use smll.vision;
+use vulkan:   smll_be_vk.device;
+use std_args: std.args;
+use std.chrono.time;
+use std.collections.slice.Slice;
+use F: std.math.float;
+use std.print;
+use std.runtime;
+use std.text.parse;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use vk.lib.vk;
+
+# the numbers from here to WARMUP are repeated in compare.py
+val VALUE_PRIME: usize = 7919;
+val VALUE_RANGE: usize = 2003;
+val VALUE_UNIT:  f64   = 1.0 / 2048.0;
+
+val ROWS:        usize = 256;
+val FEATURES:    usize = 784;
+val HIDDEN:      usize = 512;
+val CLASSES:     usize = 10;
+val IMAGES:      usize = 128;
+val SIDE:        usize = 28;
+val KERNEL:      usize = 5;
+val BORDER:      usize = 2;
+val POOL:        usize = 2;
+val FIRST_MAPS:  usize = 16;
+val SECOND_MAPS: usize = 32;
+val POOLED_SIDE: usize = (SIDE / POOL - KERNEL + 1) / POOL;
+
+val RATE:         f64   = 0.001;
+val DECAY:        f64   = 0.01;
+val WEIGHT_SCALE: f64   = 0.125;
+val PROBES:       usize = 16;
+val CHECKED:      usize = 5;
+val WARMUP:       usize = 20;
+
+val DEFAULT_RUNS: usize = 100;
+val UNAVAILABLE:  i64   = 3;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    val LOADER: *u8 = "vulkan-windows";
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val LOADER: *u8 = "vulkan-darwin";
+}
+$or {
+    val LOADER: *u8 = "vulkan-linux";
+}
+
+#[library(LOADER)]
+ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
+
+val THREADS: std_args.Flag = std_args.Flag{long: "threads", short: 't', value: "n", help: "host threads, default every hardware thread"};
+val RUNS:    std_args.Flag = std_args.Flag{long: "runs", short: 'r', value: "n", help: "timed runs per case"};
+
+val FLAG_COUNT: usize                      = 2;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?THREADS, ?RUNS};
+
+val ROOT: std_args.Command = std_args.Command{
+    name:        "compare", help: "time the cases of compare.py", usage: "[host|vulkan]",
+    flags:       Slice[*std_args.Flag]{data: ?FLAGS[0], size: FLAG_COUNT},
+    operand_min: 0, operand_max: 1,
+};
+
+# tensors and model of one case
+# ---
+# data:   tape holding the inputs, the product and host copies
+# work:   tape of one training step
+# side:   matrix extent of a product
+# a:      left operand or training batch
+# b:      right operand
+# y:      product
+# model:  network of a training case
+# first:  first convolution
+# second: second convolution
+# hidden: first layer of the perceptron
+# output: last layer of either network
+# opt:    optimizer of the network
+# labels: class of every row
+# result: number the last step read back
+rec State {
+    data:   T.Tape;
+    work:   T.Tape;
+    side:   usize;
+    a:      *T.Tensor;
+    b:      *T.Tensor;
+    y:      *T.Tensor;
+    model:  nn.Model;
+    first:  *nn.Conv2d;
+    second: *nn.Conv2d;
+    hidden: *nn.Linear;
+    output: *nn.Linear;
+    opt:    optim.Optimizer;
+    labels: [ROWS]usize;
+    result: f64;
+}
+
+# one workload
+# ---
+# name:  label shared with compare.py
+# side:  matrix extent of a product, zero for a training step
+# half:  whether to compute in half, which only the GPU runs
+# setup: creates everything the steps use
+# step:  the timed work, ending with a number read back to the host
+rec Case {
+    name:  str;
+    side:  usize;
+    half:  u1;
+    setup: fun(*State) u1;
+    step:  fun(*State) u1;
+}
+
+# fill a tensor by the integer formula, whose values every precision holds exactly
+fun fill(s: *State, x: *T.Tensor, scale: f64, salt: usize) u1 {
+    if (x == nil) { ret 0; }
+    val values: *f64 = T.reserve[f64](?s.data, x.count);
+    if (values == nil) { ret 0; }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        val centered: i64 = ((i * VALUE_PRIME + salt) % VALUE_RANGE)::i64 - (VALUE_RANGE / 2)::i64;
+        values[i] = centered::f64 * VALUE_UNIT * scale;
+        i         = i + 1;
+    }
+    ret T.upload(x, values, x.count);
+}
+
+fun operands(s: *State) u1 {
+    s.a = T.matrix(?s.data, s.side, s.side, 0);
+    s.b = T.matrix(?s.data, s.side, s.side, 0);
+    s.y = T.matrix(?s.data, s.side, s.side, 0);
+    ret s.y != nil && fill(s, s.a, 1.0, 1) && fill(s, s.b, 1.0, 2);
+}
+
+# weights and biases by the formula in the order of their registration, a class for every row, and the optimizer
+fun prepare(s: *State) u1 {
+    if (!sel s.model.memory.failure.ok || !fill(s, s.a, 1.0, 1)) { ret 0; }
+    var salt: usize         = 2;
+    var p:    *nn.Parameter = s.model.first;
+    for (p != nil) {
+        if (!fill(s, p.value, WEIGHT_SCALE, salt)) { ret 0; }
+        salt = salt + 1;
+        p    = p.next;
+    }
+
+    var i: usize = 0;
+    for (i < ROWS) {
+        s.labels[i] = i % CLASSES;
+        i           = i + 1;
+    }
+    ret optim.init(?s.opt, ?s.model, optim.adamw(DECAY), RATE);
+}
+
+fun perceptron(s: *State) u1 {
+    s.hidden = nn.linear(?s.model, "hidden", FEATURES, HIDDEN, 1);
+    s.output = nn.linear(?s.model, "output", HIDDEN, CLASSES, 1);
+    s.a      = T.matrix(?s.data, ROWS, FEATURES, 0);
+    ret prepare(s);
+}
+
+fun convolutional(s: *State) u1 {
+    val edge:   vision.Padding   = vision.Padding{top: BORDER, bottom: BORDER, left: BORDER, right: BORDER};
+    val padded: vision.Placement = vision.Placement{stride_y: 1, stride_x: 1, padding: edge};
+    val valid:  vision.Placement = vision.Placement{stride_y: 1, stride_x: 1};
+    s.first  = nn.conv2d(?s.model, "first", 1, FIRST_MAPS, KERNEL, KERNEL, padded, 1);
+    s.second = nn.conv2d(?s.model, "second", FIRST_MAPS, SECOND_MAPS, KERNEL, KERNEL, valid, 1);
+    s.output = nn.linear(?s.model, "output", SECOND_MAPS * POOLED_SIDE * POOLED_SIDE, CLASSES, 1);
+
+    var shape: [4]usize = [4]usize{IMAGES, 1, SIDE, SIDE};
+    s.a = T.zeros(?s.data, ?shape[0], 4, 0);
+    ret prepare(s);
+}
+
+fun multiply(s: *State) u1 {
+    if (!K.contract(s.y, s.a, s.b, 1.0, 0.0)) { ret 0; }
+    s.result = T.get(s.y, 0);
+    ret sel s.data.failure.ok;
+}
+
+# loss, backward pass and update, then the loss from before the update
+fun learn(s: *State, logits: *T.Tensor, rows: usize) u1 {
+    val loss: *T.Tensor = nn.cross_entropy(?s.work, logits, ?s.labels[0], rows);
+    if (loss == nil || !autograd.backward(?s.work, loss) || !optim.step(?s.opt)) { ret 0; }
+    s.result = T.get(loss, 0);
+    ret sel s.work.failure.ok;
+}
+
+fun train_perceptron(s: *State) u1 {
+    val t: *T.Tape = ?s.work;
+    T.reset(t);
+    optim.zero_grad(?s.model);
+    val h: *T.Tensor = ops.relu(t, nn.forward(t, s.hidden, T.bind(t, s.a)));
+    ret learn(s, nn.forward(t, s.output, h), ROWS);
+}
+
+fun train_convolutional(s: *State) u1 {
+    val t: *T.Tape = ?s.work;
+    T.reset(t);
+    optim.zero_grad(?s.model);
+    val pool:   vision.Window = vision.Window{height: POOL, width: POOL, stride_y: POOL, stride_x: POOL};
+    val first:  *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, s.first, T.bind(t, s.a))), pool);
+    val second: *T.Tensor     = vision.max_pool2d(t, ops.relu(t, nn.convolve(t, s.second, first)), pool);
+    ret learn(s, nn.forward(t, s.output, vision.flatten(t, second)), IMAGES);
+}
+
+val CASE_COUNT: usize            = 6;
+val CASES:      [CASE_COUNT]Case = [CASE_COUNT]Case{
+    Case{name: "product 1024", side: 1024, setup: operands, step: multiply},
+    Case{name: "product 2048", side: 2048, setup: operands, step: multiply},
+    Case{name: "product 1024", side: 1024, half: 1, setup: operands, step: multiply},
+    Case{name: "product 2048", side: 2048, half: 1, setup: operands, step: multiply},
+    Case{name: "perceptron step", setup: perceptron, step: train_perceptron},
+    Case{name: "convolutional step", setup: convolutional, step: train_convolutional},
+};
+
+# host copy of a tensor, with its squares added to total
+fun copied(s: *State, x: *T.Tensor, total: *f64) *f64 {
+    val values: *f64 = T.reserve[f64](?s.data, x.count);
+    if (values == nil || !T.download(x, values, x.count)) { ret nil; }
+
+    var i: usize = 0;
+    for (i < x.count) {
+        @total = @total + values[i] * values[i];
+        i      = i + 1;
+    }
+    ret values;
+}
+
+fun list(name: str, values: *f64, n: usize) {
+    print.printf(", \"{}\": [{}", name, values[0]);
+    var i: usize = 1;
+    for (i < n) {
+        print.printf(", {}", values[i]);
+        i = i + 1;
+    }
+    print.printf("]");
+}
+
+# print what compare.py checks: elements and norm of a product, or the first losses and the norm of all weights after them
+fun check(s: *State, c: *Case) u1 {
+    var outputs: [PROBES]f64;
+    var total:   f64   = 0.0;
+    var count:   usize = CHECKED;
+    var i:       usize = 0;
+    if (c.side != 0) {
+        count = PROBES;
+        if (!c.step(s)) { ret 0; }
+        val y: *f64 = copied(s, s.y, ?total);
+        if (y == nil) { ret 0; }
+        for (i < count) {
+            outputs[i] = y[i * VALUE_PRIME];
+            i          = i + 1;
+        }
+    }
+    or {
+        for (i < count) {
+            if (!c.step(s)) { ret 0; }
+            outputs[i] = s.result;
+            i          = i + 1;
+        }
+        var p: *nn.Parameter = s.model.first;
+        for (p != nil) {
+            if (copied(s, p.value, ?total) == nil) { ret 0; }
+            p = p.next;
+        }
+    }
+    list("outputs", ?outputs[0], count);
+    print.printf(", \"norm\": {}", F.sqrt_f64(total));
+    ret 1;
+}
+
+# inside the timer: the whole step, from recycling the last step's buffers and sending the labels to reading one number
+# back, which waits for the device. outside: inputs, weights, optimizer state and, after the warmup, every buffer
+fun measure(s: *State, c: *Case, runs: usize) u1 {
+    val took: *f64 = T.reserve[f64](?s.data, runs);
+    if (took == nil) { ret 0; }
+
+    var i: usize = 0;
+    for (i < WARMUP + runs) {
+        val started: time.InstantClock = time.instant();
+        if (sel started.err) { ret 0; }
+        if (!c.step(s))      { ret 0; }
+        val elapsed: time.Elapsed = time.elapsed(started.ok);
+        if (sel elapsed.err) { ret 0; }
+        if (i >= WARMUP)     { took[i - WARMUP] = elapsed.ok::f64; }
+        i = i + 1;
+    }
+    list("ns", took, runs);
+    ret 1;
+}
+
+fun run(d: *B.Device, c: *Case, runs: usize) u1 {
+    var s: State = State{side: c.side};
+    if (!T.init(?s.data, 0)) { ret 0; }
+    fin { T.dnit(?s.data); }
+    if (!T.init(?s.work, 1)) { ret 0; }
+    fin { T.dnit(?s.work); }
+    if (!nn.init(?s.model, 0)) { ret 0; }
+    fin { nn.dnit(?s.model); }
+
+    var dtype: B.DType = B.DType.single{};
+    if (c.half)                                                                                   { dtype = B.DType.half{}; }
+    if (!T.place(?s.data, d) || !T.place(?s.work, d) || !nn.place(?s.model, d, B.DType.single{})) { ret 0; }
+    s.data.dtype = dtype;
+    s.work.dtype = dtype;
+
+    if (!c.setup(?s)) { ret 0; }
+    fin {
+        if (s.opt.model != nil) { optim.dnit(?s.opt); }
+    }
+    ret check(?s, c) && measure(?s, c, runs);
+}
+
+# the value of a flag, or zero when it is not a positive number
+fun count(line: *std_args.Parsed, flag: *std_args.Flag, fallback: usize) usize {
+    if (!std_args.given(line, flag)) { ret fallback; }
+    val parsed: res[u64, parse.ParseError] = parse.parse_u64_exact(std_args.value(line, flag), 10);
+    if (sel parsed.err) { ret 0; }
+    ret parsed.ok::usize;
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    var line:  std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
+    var label: str             = "host";
+    val place: opt[str]        = std_args.operand(?line, 0);
+    if (sel place.some) { label = place.some; }
+    val gpu:    u1         = str_equals(label, "vulkan");
+    val runs:   usize      = count(?line, ?RUNS, DEFAULT_RUNS);
+    var config: cpu.Config = cpu.Config{threads: count(?line, ?THREADS, 0)};
+    val idle:   u1         = config.threads == 0 && std_args.given(?line, ?THREADS);
+    if (sel line.refusal.some || runs == 0 || idle || (!gpu && !str_equals(label, "host"))) {
+        print.eprintln("usage: compare [host|vulkan] [--threads n] [--runs n]");
+        ret 2;
+    }
+
+    var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
+    var driver: B.Driver               = cpu.configured(?config);
+    if (gpu) { driver = vulkan.driver(?loader); }
+
+    var device: B.Device;
+    if (driver.enumerate(driver.context) == 0)    { ret UNAVAILABLE; }
+    if (!driver.open(driver.context, 0, ?device)) { ret 4; }
+    fin { B.close(?device); }
+
+    var threads: usize = 0;
+    if (!gpu) { threads = cpu.threads(?device); }
+
+    var i: usize = 0;
+    for (i < CASE_COUNT) {
+        val c: *Case = ?CASES[i];
+        i = i + 1;
+        if (c.half && !gpu) { cnt; }
+
+        var precision: str = "single";
+        if (c.half) { precision = "half"; }
+        print.printf("{{\"case\": \"{}\", \"precision\": \"{}\", \"device\": \"{}\", \"threads\": {}", c.name, precision, label, threads);
+        val done: u1 = run(?device, c, runs);
+        print.printf("}}\n");
+        if (!done) {
+            print.eprintlnf("compare: {} in {} failed", c.name, precision);
+            ret 5;
+        }
+    }
+    ret 0;
+}

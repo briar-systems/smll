@@ -6,7 +6,7 @@
 
 Each demo keeps downloads in its own `out/data/` directory so Mach skips them when copying local dependencies. If you already downloaded weights into a demo's `data/` directory, move it to `out/data/` there before running the demo. The fetch scripts can recreate this cache after cleaning the output directory.
 
-Run from the checkout root with Mach 8.20.3 or newer and the dependencies pinned in each manifest.
+Run from the checkout root with Mach 8.21.0 or newer, which the Vulkan backend needs, and the dependencies pinned in each manifest.
 
 ```sh
 mach dep pull .
@@ -83,6 +83,7 @@ The demos use local path dependencies. Repeat their dependency pulls after editi
 - [Embed](../demo/embed/src/main.mach) searches text by meaning with all-MiniLM-L6-v2 from its published weights. `fetch.sh` downloads the weights, dimensions and vocabulary, the program turns the 60 passages of `corpus.txt` or the lines of any file into unit vectors and lists the five closest to each query, and `--check` requires Hugging Face's token ids exactly and its vectors and similarities within 0.0001 on 14 sentences chosen to exercise the tokenizer. [Details](../demo/embed/README.md).
 - [ResNet](../demo/resnet/src/main.mach) classifies images with ResNet-18 from the ImageNet weights timm publishes. `fetch.sh` downloads the weights and the class names, the program reads binary PPM images and prints the five likeliest classes of each, and `--check` requires PyTorch's five likeliest classes in PyTorch's order with scores within 0.001 on three images and times a batch of 16. [Details](../demo/resnet/README.md).
 - [Bench](../demo/bench/src/main.mach) times products, elementwise chains, axis reductions and MLP and convolutional training steps on one CPU thread and on many, in single and double precision. It is a local tool: build it with `mach build demo/bench --profile release` and run `out/linux-x86_64/release/bin/bench` from `demo/bench`, with `--threads n`, `--runs n`, `--only text` to select cases by name and `--large` for 2048 products.
+- [Compare](../demo/compare/src/main.mach) runs the same products and training steps in SMLL and, through [compare.py](../demo/compare/compare.py), in PyTorch. Both compute their inputs and weights from one formula, and the script reports a time only where both results agree. No other demo needs PyTorch. See [the commands and results](devices.md#against-pytorch).
 
 ## Reference results
 

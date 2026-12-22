@@ -30,14 +30,37 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 
 ## Performance
 
+### Against PyTorch
+
+[The comparison](../demo/compare/compare.py) runs the same work in SMLL and PyTorch, on inputs and starting weights both compute from one formula. It first checks that both results agree, elements and norm of each product, and the first five losses and the updated weights of each training step. A case that differs is an error and gets no time.
+
+```sh
+mach dep pull demo/compare
+mach build demo/compare --profile release
+uv run demo/compare/compare.py
+```
+
+[uv](https://docs.astral.sh/uv/) fetches the PyTorch build the script names into an environment of its own. The script prints the least, median and greatest time of 100 runs after a warmup, and writes every time to `demo/compare/out/compare.json` with the versions and the hardware. Run it while the machine does nothing else.
+
+Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL after 0.2.0 (7bbef06), Mach 8.21.0 and PyTorch 2.16. The script ran three times on an idle machine, and each figure is the middle one of its three medians:
+
+| Workload | Precision | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
+| --- | --- | --- | --- | --- | --- |
+| 1024 by 1024 product | `single` | 3.4 | 2.9 | 0.67 | 0.23 |
+| 1024 by 1024 product | `half` | | | 0.21 | 0.10 |
+| 2048 by 2048 product | `single` | 25 | 22 | 2.8 | 1.6 |
+| 2048 by 2048 product | `half` | | | 0.99 | 0.45 |
+| Perceptron training step, 256 rows | `single` | 4.2 | 1.2 | 1.0 | 0.63 |
+| Convolutional training step, 128 images | `single` | 7.2 | 4.4 | 2.6 | 1.2 |
+
+Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
+
+### Earlier runs
+
 The following tables record an earlier revision running on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER. They predate activation and row kernel fusion, device-local tensor copies and streaming causal attention. The comparison used PyTorch 2.16 with matching model sizes. To measure your own build, run the [CPU benchmark](../demo/bench/src/main.mach) or the [Vulkan demo](../demo/vulkan/src/main.mach).
 
 | Workload | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
-| 1024 by 1024 product, single precision | 4.6 ms | 3.1 ms | 0.56 ms | 0.28 ms |
-| 2048 by 2048 product, single precision | 34 ms | 23 ms | 2.8 ms | 2.0 ms |
-| MNIST perceptron, one epoch | 1.1 s | 0.74 s | 0.80 s | 0.35 s |
-| MNIST convolutional network, one epoch | 10.6 s | 4.9 s | 3.6 s | 0.54 s |
 | MNIST residual network, one epoch | 18.7 s | 5.0 s | 6.2 s | 1.9 s |
 | MNIST diffusion U-Net, one epoch | 205 s | 47 s | 61 s | 5.0 s |
 | Character transformer, one training step | 77 ms | 52 ms | 25 ms | 7.9 ms |

@@ -26,7 +26,7 @@ Read the [XOR source](demo/xor/src/main.mach) or follow [one training step](doc/
 | Generate and fine-tune text | [Shakespeare](demo/shakespeare) · [SmolLM2](demo/chat) · [LoRA](demo/finetune) |
 | Work with images | [ResNet](demo/resnet) · [Diffusion](demo/diffusion) |
 | Search text or transcribe speech | [Sentence embeddings](demo/embed) · [Whisper](demo/whisper) |
-| Measure performance | [CPU](demo/bench) · [Vulkan](demo/vulkan) |
+| Measure performance | [CPU](demo/bench) · [Vulkan](demo/vulkan) · [Against PyTorch](demo/compare) |
 
 [Setup, downloads and run commands](doc/examples.md)
 
