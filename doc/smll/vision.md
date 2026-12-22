@@ -20,8 +20,10 @@ Source: [`src/vision.mach`](../../src/vision.mach)
 | [`flatten`](#flatten) | merge the channel and spatial axes into one feature axis, in channel, row, column order |
 | [`conv2d`](#conv2d) | apply cross-correlation over zero-padded images, every filter reading every channel, without bias |
 | [`grouped_conv2d`](#grouped_conv2d) | apply cross-correlation over zero-padded images whose channels are split into groups, without bias |
+| [`biased_conv2d`](#biased_conv2d) | apply cross-correlation as grouped_conv2d does and add a bias to every output channel, in one pass where the device can |
 | [`reversible`](#reversible) | whether a transposed placement has positive strides and extras within PyTorch's bound |
 | [`conv_transpose2d`](#conv_transpose2d) | spread every pixel through the filters and add what overlaps, the transpose of grouped_conv2d, without bias |
+| [`biased_conv_transpose2d`](#biased_conv_transpose2d) | spread every pixel as conv_transpose2d does and add a bias to every output channel, in one pass where the device can |
 | [`avg_pool2d`](#avg_pool2d) | average the windows of each channel, counting the zeros of the border as PyTorch does by default |
 | [`max_pool2d`](#max_pool2d) | take the maximum of the windows of each channel, splitting the gradient evenly among tied pixels |
 
@@ -198,6 +200,26 @@ channel is a depthwise convolution
 | `p` | strides, zero padding and gaps between filter taps |
 | **returns** | image batch with one channel per filter or nil on failure |
 
+### biased_conv2d
+
+```mach
+pub fun biased_conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, bias: *Tensor, groups: usize, p: Placement) *Tensor
+```
+
+apply cross-correlation as grouped_conv2d does and add a bias to every output channel, in one pass where the device can
+
+under autocast the bias keeps its precision and joins the sums before they round to the narrow output
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input image batch |
+| `kernel` | filters shaped [output channels, input channels / groups, height, width] |
+| `bias` | terms shaped [output channels], or nil for none |
+| `groups` | positive number of groups, dividing both channel counts |
+| `p` | strides, zero padding and gaps between filter taps |
+| **returns** | image batch with one channel per filter or nil on failure |
+
 ### reversible
 
 ```mach
@@ -230,6 +252,24 @@ which without extras is the smallest image whose convolution under the same plac
 | `groups` | positive number of groups, dividing the input channels |
 | `p` | placement of the reversed convolution and the rows and columns added beyond it |
 | **returns** | image batch with kernel.dims[1] times groups channels, a view on devices that crop a stored border, or nil on failure |
+
+### biased_conv_transpose2d
+
+```mach
+pub fun biased_conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, bias: *Tensor, groups: usize, p: Transposition) *Tensor
+```
+
+spread every pixel as conv_transpose2d does and add a bias to every output channel, in one pass where the device can
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input image batch |
+| `kernel` | filters shaped [input channels, output channels / groups, height, width] |
+| `bias` | terms shaped [output channels], or nil for none |
+| `groups` | positive number of groups, dividing the input channels |
+| `p` | placement of the reversed convolution and the rows and columns added beyond it |
+| **returns** | image batch as conv_transpose2d gives it, or nil on failure |
 
 ### avg_pool2d
 

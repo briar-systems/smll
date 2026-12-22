@@ -15,7 +15,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
 | [`Convolution`](#convolution) | `rec` | how filters meet images in the three convolution commands, which share this one relation |
 | [`Softmax`](#softmax) | `rec` | how a softmax reads a row of scores: element k has probability exp(scale * a[k] + b[k]) over the sum of these |
-| [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
+| [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
 | [`Driver`](#driver) | `rec` | application-supplied factory, independent of the device lifetime |
@@ -41,6 +41,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
 | [`convolves`](#convolves) | whether a device runs all three convolution commands with outputs of a precision |
 | [`pools`](#pools) | whether a device runs both pooling commands with outputs of a precision |
+| [`biases`](#biases) | whether a device adds a bias in the commands of an operation with outputs of a precision |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
@@ -350,6 +351,7 @@ pub rec Command {
     a:       View;
     b:       View;
     y:       View;
+    bias:    View;
     dims:    [RANK]usize;
     inner:   usize;
     epsilon: f64;
@@ -363,7 +365,15 @@ pub rec Command {
 }
 ```
 
-one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y
+one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y
+
+the bias is an operand of its own, and a command without one names no buffer for it. it is one more term of the
+contraction: it joins the sum once, before alpha, and is stored in any real precision. a device that divides a
+contraction gives it to exactly one part, and one that keeps partial sums apart adds it where they are joined. only
+commands whose operation the device biases carry one, see biases, and submit refuses any other
+
+a convolution takes one term for each channel of the image or output it writes, bias.strides[1] apart, and its other
+strides are zero. a range of those channels moves the offset of the bias with that of y. conv_filter takes none
 
 for scatter the output space is [1, 1, segments, columns] and b holds the plan
 [rows of each segment | segment starts, one more than segments | source rows in segment order].
@@ -379,7 +389,8 @@ for softmax and a contiguous row for softmax_grad. entropy emits one scalar per 
 emit inner contiguous values
 
 the strides of every view of a convolution or pooling command walk that operand's own four axes in the order
-Convolution lists them, and dims are the extents of the operand it writes. y shares no element with a or b
+Convolution lists them, those of the bias the axes of y, and dims are the extents of the operand it writes. y shares
+no element with a, b or the bias
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -387,6 +398,7 @@ Convolution lists them, and dims are the extents of the operand it writes. y sha
 | `a` | `View` | first input |
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
+| `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
 | `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
 | `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
@@ -424,6 +436,7 @@ device buffer capacity in bytes, including size class rounding
 pub rec Device {
     context:     ptr;
     supports:    fun(ptr, Operation, DType) u1;
+    biases:      fun(ptr, Operation, DType) u1;
     allocate:    fun(ptr, *std.allocator.Allocator, *Buffer) u1;
     release:     fun(ptr, *Buffer);
     transfer:    fun(ptr, *Buffer, usize, ptr, usize, u1) u1;
@@ -445,6 +458,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | :--- | :--- | :--- |
 | `context` | `ptr` | backend-owned state |
 | `supports` | `fun(ptr, Operation, DType) u1` | capability query for an operation and output precision |
+| `biases` | `fun(ptr, Operation, DType) u1` | whether commands of a supported operation and output precision may carry a bias, nil when none may |
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
 | `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
@@ -734,6 +748,21 @@ the two are one capability, so a forward pass that uses one can rely on the othe
 | `dtype` | output precision |
 | **returns** | zero when either is missing |
 
+### biases
+
+```mach
+pub fun biases(d: *Device, op: Operation, dtype: DType) u1
+```
+
+whether a device adds a bias in the commands of an operation with outputs of a precision
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `op` | requested operation |
+| `dtype` | output precision |
+| **returns** | zero where the operation is unsupported or takes no bias, which then has to be added by a command of its own |
+
 ### count
 
 ```mach
@@ -799,7 +828,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, foreign buffers or dispatch failure |
 
 ### transfer
 

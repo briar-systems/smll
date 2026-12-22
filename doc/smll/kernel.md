@@ -19,6 +19,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
 | [`convolve`](#convolve) | one of the three convolution commands, y = alpha * op(a, b) + beta * y |
+| [`biased_convolve`](#biased_convolve) | a convolution command that adds a term to every channel it writes, y = alpha * (op(a, b) + bias) + beta * y |
 | [`pool_max`](#pool_max) | y = alpha * greatest pixel of every window + beta * y |
 | [`pool_max_grad`](#pool_max_grad) | y = alpha * gradient of the image under pool_max + beta * y, each window's gradient divided evenly among its ties |
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
@@ -188,6 +189,26 @@ filters read beyond the image are zeros, so nothing about the border is checked 
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
+### biased_convolve
+
+```mach
+pub fun biased_convolve(op: smll.backend.Operation, y: *Tensor, a: *Tensor, b: *Tensor, bias: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+```
+
+a convolution command that adds a term to every channel it writes, y = alpha * (op(a, b) + bias) + beta * y
+
+| Parameter | |
+| :--- | :--- |
+| `op` | conv_output or conv_image, or any of the three without a bias |
+| `y` | destination view as convolve takes it |
+| `a` | first operand as convolve takes it |
+| `b` | second operand as convolve takes it |
+| `bias` | terms shaped [channels of y, 1, 1], apart in storage from y, or nil for none |
+| `shape` | relation of the three operands |
+| `alpha` | scale of the result with its bias |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero as convolve or for a bias backend.biases denies the operation |
 
 ### pool_max
 
