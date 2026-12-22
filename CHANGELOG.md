@@ -9,9 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Commands may carry up to three extra outputs in `backend.Command.more`, fixed per operation by `backend.extra_outputs`, and `backend.Operation.adam` updates parameters and both moments in one pass or checks them without writing tensors against a sticky `int32` flag in `more[2]`, parameterized by `backend.Adam`. A backend without the operation keeps working unchanged ([#49](https://github.com/briar-systems/smll/issues/49)).
+
 ### Changed
 
 - A step with `opt.clip` set measures the norm of the gradients in one pass over each instead of six, and leaves gradients within the limit as they are. The optimizer's part of a step of SmolLM2-135M takes 508 ms instead of 723 on the CPU and 85 ms instead of 106 on an RTX 2080 SUPER ([#49](https://github.com/briar-systems/smll/issues/49)).
+- `optim.step` runs Adam and AdamW through the fused `Operation.adam` command on the CPU with no extra memory. On SmolLM2-135M in `single` on a Ryzen AI MAX+ 395, the optimizer's part of a step drops from 537.5 ms to 52.5 ms unclipped and from 522.9 ms to 68.0 ms with `opt.clip` set, and end-to-end steps drop from 753.9 ms to 217.0 ms and from 747.1 ms to 220.2 ms ([#49](https://github.com/briar-systems/smll/issues/49)).
 
 ### Fixed
 

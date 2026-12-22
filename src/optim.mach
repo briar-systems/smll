@@ -166,6 +166,7 @@ pub tag Clip: u8 {
 # peak:     largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it
 # norm:     sum of the squares of all gradients
 # spare:    scalar the peak is computed through
+# status:   int32 scalar flag raised by fused Adam/AdamW overflow checks, nil when unfused
 pub rec Optimizer {
     model:    *Model;
     method:   Method;
@@ -182,6 +183,7 @@ pub rec Optimizer {
     peak:     *Tensor;
     norm:     *Tensor;
     spare:    *Tensor;
+    status:   *Tensor;
 }
 
 # shared update settings copied to selected parameters
@@ -324,6 +326,12 @@ fun bounded(clip: Clip) u1 {
     ret 1;
 }
 
+fun fused(o: *Optimizer) u1 {
+    if (!(sel o.method.adam || sel o.method.adamw)) { ret 0; }
+    val d: *B.Device = o.memory.device;
+    ret d.supports(d.context, B.Operation.adam{}, o.memory.dtype) && d.supports(d.context, B.Operation.fill{}, B.DType.int32{});
+}
+
 fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
     var flat: usize   = like.count;
     val part: *Tensor = T.slice(t, scratch, 0, 0, flat);
@@ -377,7 +385,8 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     o.peak  = T.blank(?o.memory, nil, 0, 0);
     o.norm  = T.blank(?o.memory, nil, 0, 0);
     o.spare = T.zeros(?o.memory, nil, 0, 0);
-    if (o.spare == nil) {
+    if (fused(o)) { o.status = T.blank_as(?o.memory, nil, 0, 0, B.DType.int32{}); }
+    if (o.spare == nil || (fused(o) && o.status == nil)) {
         dnit(o);
         ret 0;
     }
@@ -730,14 +739,109 @@ pub fun scaled_step(o: *Optimizer, s: *Scaler) Update {
     ret result;
 }
 
+fun adam_params(o: *Optimizer, s: *State, base: f64, scale: f64, out: *B.Adam) u1 {
+    val step:   f64    = (s.steps + 1)::f64;
+    var method: Method = o.method;
+    var lr:     f64    = base;
+    if (s.group.factor != 0.0) {
+        method = s.group.method;
+        lr     = base * s.group.factor;
+        if (!finite(lr)) { ret 0; }
+    }
+
+    var c:         Adam = Adam{};
+    var decoupled: u1   = 0;
+    if (sel method.adam) { c = method.adam; }
+    or (sel method.adamw) {
+        c         = method.adamw;
+        decoupled = 1;
+    }
+
+    var penalty: f64 = c.decay;
+    var keep:    f64 = 1.0;
+    if (decoupled) {
+        penalty = 0.0;
+        keep    = 1.0 - lr * c.decay;
+    }
+
+    val root:  f64 = F.sqrt_f64(1.0 - S.pow_f64(c.beta2, step));
+    val alpha: f64 = lr * root / (1.0 - S.pow_f64(c.beta1, step));
+    @out = B.Adam{scale: scale, penalty: penalty, keep: keep, beta1: c.beta1, beta2: c.beta2, step: alpha,
+        epsilon: c.epsilon * root, round: s.param.value.store.buffer.dtype};
+    ret 1;
+}
+
+fun submit_adam(value: *Tensor, s: *State, g: *Tensor, params: *B.Adam, flag: *Tensor) u1 {
+    var c: B.Command = B.command(B.Operation.adam{});
+    c.dims    = [B.RANK]usize{1, 1, 1, value.count};
+    c.y       = B.View{buffer: value.store.buffer, offset: value.offset, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.a       = B.View{buffer: g.store.buffer, offset: g.offset, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.more[0] = B.View{buffer: s.slots[0].store.buffer, offset: s.slots[0].offset, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.more[1] = B.View{buffer: s.slots[1].store.buffer, offset: s.slots[1].offset, strides: [B.RANK]usize{0, 0, 0, 1}};
+    if (flag != nil) {
+        c.more[2] = B.View{buffer: flag.store.buffer, offset: flag.offset};
+    }
+    c.adam = params;
+    ret B.submit(?c);
+}
+
+fun attempt_fused(o: *Optimizer, lr: f64, scale: f64) Update {
+    if (!K.fill(o.status, 0.0)) { ret Update.failed{}; }
+
+    var s: *State = o.first;
+    for (s != nil) {
+        val g: *Tensor = T.gradient(s.param.value);
+        if (g != nil) {
+            val x:     *Tensor = s.param.value;
+            var value: *Tensor = x;
+            if (s.master != nil) {
+                value = s.master;
+                if (current(s) == x && !copy(value, x, 1.0, 0.0)) { ret Update.failed{}; }
+            }
+            var params: B.Adam;
+            if (!adam_params(o, s, lr, scale, ?params) || !submit_adam(value, s, g, ?params, o.status)) {
+                ret Update.failed{};
+            }
+        }
+        s = s.next;
+    }
+    val status: f64 = T.get(o.status, 0);
+    if (!sel o.memory.failure.ok) { ret Update.failed{}; }
+    if (status != 0.0)            { ret Update.skipped{}; }
+
+    s = o.first;
+    for (s != nil) {
+        val g: *Tensor = T.gradient(s.param.value);
+        if (g != nil) {
+            val x:     *Tensor = s.param.value;
+            var value: *Tensor = x;
+            if (s.master != nil) { value = s.master; }
+            var params: B.Adam;
+            if (!adam_params(o, s, lr, scale, ?params) || !submit_adam(value, s, g, ?params, nil)) {
+                ret Update.failed{};
+            }
+            if (value != x && !copy(x, value, 1.0, 0.0)) { ret Update.failed{}; }
+            s.steps         = s.steps + 1;
+            x.store.version = x.store.version + 1;
+            s.version       = x.store.version;
+        }
+        s = s.next;
+    }
+    o.steps = o.steps + 1;
+    ret Update.applied{};
+}
+
 fun attempt(o: *Optimizer) Update {
     if (o.count != o.model.count || !(o.rate > 0.0) || !finite(o.rate) || !bounded(o.clip)) { ret Update.failed{}; }
 
-    # every proposal is computed and checked on the device before anything changes
     val lr:    f64 = rate(o);
     var scale: f64 = 1.0;
-    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0) || !measure(o, ?scale)) { ret Update.failed{}; }
-    if (!finite(scale))                                                      { ret Update.skipped{}; }
+    if (!measure(o, ?scale))         { ret Update.failed{}; }
+    if (!finite(scale))              { ret Update.skipped{}; }
+    if (o.status != nil && fused(o)) { ret attempt_fused(o, lr, scale); }
+
+    # every proposal is computed and checked on the device before anything changes
+    if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0)) { ret Update.failed{}; }
 
     var s: *State = o.first;
     for (s != nil) {
@@ -1365,5 +1469,230 @@ test clip_squares_again_only_out_of_range {
         if (cases[i][2] == 0.0 && (counts.product != 2 || counts.div != 1)) { ret 30 + i::i32; }
         if (F.abs_f64(T.get(p.value, 0) / cases[i][3] + 1.0) > 0.000001)    { ret 40 + i::i32; }
         i = i + 1;
+    }
+}
+
+#[testing]
+rec AdamSpy {
+    cmds: usize;
+    adam: usize;
+}
+
+#[testing]
+fun spy_adam_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *AdamSpy = context;
+    spy.cmds = spy.cmds + 1;
+    if (sel c.op.adam) { spy.adam = spy.adam + 1; }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+fun plain_supports(context: ptr, op: B.Operation, dtype: B.DType) u1 {
+    if (sel op.adam) { ret 0; }
+    ret cpu.HOST.supports(nil, op, dtype);
+}
+
+#[testing]
+fun tensors_near(x: *Tensor, y: *Tensor, n: usize, tol: f64) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        val a: f64 = T.get(x, i);
+        val b: f64 = T.get(y, i);
+        if (!(F.abs_f64(a - b) <= tol * (1.0 + F.abs_f64(b)))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun check_fused_dtype(dtype: B.DType, want_cmds: usize, param_tol: f64, state_tol: f64) i32 {
+    var spy:   AdamSpy;
+    var fused: B.Device = cpu.HOST;
+    fused.context  = ?spy;
+    fused.dispatch = spy_adam_dispatch;
+    fused.memory   = B.Memory{};
+    fused.users    = 0;
+
+    var plain: B.Device = cpu.HOST;
+    plain.supports = plain_supports;
+    plain.memory   = B.Memory{};
+    plain.users    = 0;
+
+    var fm: Model;
+    var pm: Model;
+    if (!nn.init(?fm, 1) || !nn.place(?fm, ?fused, dtype)) { ret 1; }
+    fin { nn.dnit(?fm); }
+    if (!nn.init(?pm, 1) || !nn.place(?pm, ?plain, dtype)) { ret 2; }
+    fin { nn.dnit(?pm); }
+
+    val n:    usize      = 4;
+    var dims: [1]usize   = [1]usize{n};
+    val fa:   *Parameter = nn.parameter(?fm, "a", ?dims[0], 1);
+    val fb:   *Parameter = nn.parameter(?fm, "b", ?dims[0], 1);
+    val pa:   *Parameter = nn.parameter(?pm, "a", ?dims[0], 1);
+    val pb:   *Parameter = nn.parameter(?pm, "b", ?dims[0], 1);
+    if (fb == nil || pb == nil) { ret 3; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val av: f64 = 0.25 + (i::f64) * 0.5;
+        val bv: f64 = -1.0 + (i::f64) * 0.375;
+        T.write(fa.value, i, av);
+        T.write(pa.value, i, av);
+        T.write(fb.value, i, bv);
+        T.write(pb.value, i, bv);
+        i = i + 1;
+    }
+
+    var fo: Optimizer;
+    var po: Optimizer;
+    if (!init(?fo, ?fm, adamw(ADAMW_DECAY), 0.01)) { ret 4; }
+    fin { dnit(?fo); }
+    if (!init(?po, ?pm, adamw(ADAMW_DECAY), 0.01)) { ret 5; }
+    fin { dnit(?po); }
+    fo.clip = Clip.norm{1.0};
+    po.clip = Clip.norm{1.0};
+
+    # two clipped steps so scale != 1.0, bias correction, m and v are all exercised
+    var s: usize = 0;
+    for (s < 2) {
+        var ga: f64 = 0.75;
+        var gb: f64 = -0.5;
+        if (s == 1) {
+            ga = -0.375;
+            gb = 0.875;
+        }
+        zero_grad(?fm);
+        zero_grad(?pm);
+        if (!seed(fa, ga) || !seed(fb, gb) || !seed(pa, ga) || !seed(pb, gb)) { ret 6; }
+
+        spy = AdamSpy{};
+        if (!step(?fo))                             { ret 7; }
+        if (spy.cmds != want_cmds || spy.adam != 4) { ret 8; }
+        if (!step(?po))                             { ret 9; }
+        s = s + 1;
+    }
+
+    if (!tensors_near(fa.value, pa.value, n, param_tol))                             { ret 10; }
+    if (!tensors_near(fb.value, pb.value, n, param_tol))                             { ret 11; }
+    if (!tensors_near(current(fo.first), current(po.first), n, state_tol))           { ret 12; }
+    if (!tensors_near(current(fo.first.next), current(po.first.next), n, state_tol)) { ret 13; }
+    if (!tensors_near(fo.first.slots[0], po.first.slots[0], n, state_tol))           { ret 14; }
+    if (!tensors_near(fo.first.slots[1], po.first.slots[1], n, state_tol))           { ret 15; }
+    if (!tensors_near(fo.first.next.slots[0], po.first.next.slots[0], n, state_tol)) { ret 16; }
+    if (!tensors_near(fo.first.next.slots[1], po.first.next.slots[1], n, state_tol)) { ret 17; }
+    ret 0;
+}
+
+test fused_adam_matches_unfused_and_rolls_back {
+    var rc: i32 = check_fused_dtype(B.DType.double{}, 8, 1.0e-12, 1.0e-12);
+    if (rc != 0) { ret 10 + rc; }
+    rc = check_fused_dtype(B.DType.single{}, 8, 1.0e-5, 1.0e-5);
+    if (rc != 0) { ret 30 + rc; }
+    rc = check_fused_dtype(B.DType.half{}, 10, 1.0e-2, 1.0e-5);
+    if (rc != 0) { ret 50 + rc; }
+    rc = check_fused_dtype(B.DType.bfloat{}, 10, 2.0e-2, 1.0e-5);
+    if (rc != 0) { ret 80 + rc; }
+
+    # narrow half rollback when the second parameter overflows on rounding, plus T.write override + skip + apply
+    var spy:   AdamSpy;
+    var fused: B.Device = cpu.HOST;
+    fused.context  = ?spy;
+    fused.dispatch = spy_adam_dispatch;
+    fused.memory   = B.Memory{};
+    fused.users    = 0;
+
+    var plain: B.Device = cpu.HOST;
+    plain.supports = plain_supports;
+    plain.memory   = B.Memory{};
+    plain.users    = 0;
+
+    var fm: Model;
+    var pm: Model;
+    if (!nn.init(?fm, 1) || !nn.place(?fm, ?fused, B.DType.half{})) { ret 1; }
+    fin { nn.dnit(?fm); }
+    if (!nn.init(?pm, 1) || !nn.place(?pm, ?plain, B.DType.half{})) { ret 2; }
+    fin { nn.dnit(?pm); }
+
+    val fa: *Parameter = nn.parameter(?fm, "a", nil, 0);
+    val fb: *Parameter = nn.parameter(?fm, "b", nil, 0);
+    val pa: *Parameter = nn.parameter(?pm, "a", nil, 0);
+    val pb: *Parameter = nn.parameter(?pm, "b", nil, 0);
+    if (fb == nil || pb == nil) { ret 3; }
+
+    T.write(fa.value, 0, 1.0);
+    T.write(pa.value, 0, 1.0);
+    T.write(fb.value, 0, HALF_MAX);
+    T.write(pb.value, 0, HALF_MAX);
+
+    var fo: Optimizer;
+    var po: Optimizer;
+    if (!init(?fo, ?fm, adam(), 32.0)) { ret 4; }
+    fin { dnit(?fo); }
+    if (!init(?po, ?pm, adam(), 32.0)) { ret 5; }
+    fin { dnit(?po); }
+
+    # first step overflows half on the second parameter (65504 + ~32 = 65536) and must roll back cleanly
+    if (!seed(fa, 1.0) || !seed(fb, -1.0) || !seed(pa, 1.0) || !seed(pb, -1.0)) { ret 6; }
+    spy = AdamSpy{};
+    val skipped1: Update = attempt(?fo);
+    val pskip1:   Update = attempt(?po);
+    if (!sel skipped1.skipped || !sel pskip1.skipped)                                       { ret 100; }
+    if (spy.adam < 2)                                                                       { ret 101; }
+    if (fo.steps != 0 || po.steps != 0)                                                     { ret 102; }
+    if (T.get(fa.value, 0) != 1.0 || T.get(fb.value, 0) != HALF_MAX)                        { ret 103; }
+    if (T.get(fo.first.master, 0) != 1.0 || T.get(fo.first.next.master, 0) != HALF_MAX)     { ret 104; }
+    if (T.get(fo.first.slots[0], 0) != 0.0 || T.get(fo.first.slots[1], 0) != 0.0)           { ret 105; }
+    if (T.get(fo.first.next.slots[0], 0) != 0.0 || T.get(fo.first.next.slots[1], 0) != 0.0) { ret 106; }
+
+    # normal applied step so master diverges from initial value
+    zero_grad(?fm);
+    zero_grad(?pm);
+    if (!seed(fa, 1.0) || !seed(fb, 1.0) || !seed(pa, 1.0) || !seed(pb, 1.0)) { ret 107; }
+    val app1:  Update = attempt(?fo);
+    val papp1: Update = attempt(?po);
+    if (!sel app1.applied || !sel papp1.applied) { ret 108; }
+
+    # direct T.write override, followed by a skipped step (override must be preserved), then an applied step
+    T.write(fa.value, 0, 42.0);
+    T.write(pa.value, 0, 42.0);
+    T.write(fb.value, 0, HALF_MAX);
+    T.write(pb.value, 0, HALF_MAX);
+    val steps_before:    u64 = fo.steps;
+    val s0_steps_before: u64 = fo.first.steps;
+    val s1_steps_before: u64 = fo.first.next.steps;
+    val m0_before:       f64 = T.get(fo.first.slots[0], 0);
+    val v0_before:       f64 = T.get(fo.first.slots[1], 0);
+    val m1_before:       f64 = T.get(fo.first.next.slots[0], 0);
+    val v1_before:       f64 = T.get(fo.first.next.slots[1], 0);
+
+    zero_grad(?fm);
+    zero_grad(?pm);
+    if (!seed(fa, 1.0) || !seed(fb, -10.0) || !seed(pa, 1.0) || !seed(pb, -10.0)) { ret 109; }
+    val skipped2: Update = attempt(?fo);
+    val pskip2:   Update = attempt(?po);
+    if (!sel skipped2.skipped || !sel pskip2.skipped)                                         { ret 110; }
+    if (fo.steps != steps_before)                                                             { ret 111; }
+    if (T.get(fa.value, 0) != 42.0 || T.get(fb.value, 0) != HALF_MAX)                         { ret 112; }
+    if (current(fo.first) != fa.value || current(fo.first.next) != fb.value)                  { ret 113; }
+    if (T.get(fo.first.slots[0], 0) != m0_before || T.get(fo.first.slots[1], 0) != v0_before) { ret 114; }
+    if (fo.first.steps != s0_steps_before || fo.first.next.steps != s1_steps_before)          { ret 123; }
+    if (T.get(fo.first.next.slots[0], 0) != m1_before || T.get(fo.first.next.slots[1], 0) != v1_before) {
+        ret 124;
+    }
+
+    zero_grad(?fm);
+    zero_grad(?pm);
+    if (!seed(fa, 1.0) || !seed(fb, 1.0) || !seed(pa, 1.0) || !seed(pb, 1.0)) { ret 115; }
+    val app2:  Update = attempt(?fo);
+    val papp2: Update = attempt(?po);
+    if (!sel app2.applied || !sel papp2.applied)                                  { ret 116; }
+    if (!tensors_near(fa.value, pa.value, 1, 1.0e-2))                             { ret 117; }
+    if (!tensors_near(fb.value, pb.value, 1, 1.0e-2))                             { ret 118; }
+    if (!tensors_near(current(fo.first), current(po.first), 1, 1.0e-5))           { ret 119; }
+    if (!tensors_near(current(fo.first.next), current(po.first.next), 1, 1.0e-5)) { ret 120; }
+    if (T.get(fa.value, 0) < 0.0 || T.get(fa.value, 0) > 42.0)                    { ret 121; }
+    if (current(fo.first) != fo.first.master || current(fo.first.next) != fo.first.next.master) {
+        ret 122;
     }
 }
