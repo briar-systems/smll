@@ -23,7 +23,7 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`covers`](#covers) | whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output share one real precision, and copies between binary32 and a 16-bit format |
+| [`covers`](#covers) | whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output share one real precision, copies of 16-bit elements into binary32, and plain copies of binary32 into 16 bits |
 | [`evaluate`](#evaluate) | evaluate a command this module covers |
 
 ---
@@ -37,7 +37,7 @@ pub fun covers(c: *smll.backend.Command) u1
 ```
 
 whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output
-share one real precision, and copies between binary32 and a 16-bit format
+share one real precision, copies of 16-bit elements into binary32, and plain copies of binary32 into 16 bits
 
 | Parameter | |
 | :--- | :--- |
