@@ -36,9 +36,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
-| [`state_bytes`](#state_bytes) | host bytes needed by save and restore for count positions of a session, in its own precision |
-| [`save`](#save) | copy the keys, values and token ids of count held positions starting at first into host memory |
-| [`restore`](#restore) | copy the keys, values and token ids of count positions from host memory into a session starting at first |
+| [`state_bytes`](#state_bytes) | host bytes that save fills and restore reads for a number of positions |
+| [`save`](#save) | copy the token ids, keys and values of a range of positions to host memory |
+| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model and precision |
 
 ---
 
@@ -475,13 +475,13 @@ the session compares ids with the tokens it holds and computes only what follows
 pub fun state_bytes(s: *Session, count: usize) usize
 ```
 
-host bytes needed by save and restore for count positions of a session, in its own precision
+host bytes that save fills and restore reads for a number of positions
 
 | Parameter | |
 | :--- | :--- |
 | `s` | open session |
-| `count` | number of positions |
-| **returns** | byte count across every layer's keys and values, or zero when s is invalid or the product overflows |
+| `count` | positions, at most s.capacity |
+| **returns** | bytes of their keys and values in every block, in the precision of the session |
 
 ### save
 
@@ -489,17 +489,17 @@ host bytes needed by save and restore for count positions of a session, in its o
 pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, size: usize) u1
 ```
 
-copy the keys, values and token ids of count held positions starting at first into host memory
+copy the token ids, keys and values of a range of positions to host memory
 
-each layer writes count key rows followed by count value rows in the session's precision, so size must be at least state_bytes(s, count). invalid arguments fail with T.Error.bounds and leave the session unchanged
+every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds
 
 | Parameter | |
 | :--- | :--- |
 | `s` | open session |
-| `first` | first held position to save |
-| `count` | positive number of positions, with first + count at most s.seen |
+| `first` | first position |
+| `count` | positive number of positions, first + count at most s.seen |
 | `ids` | receives count token ids |
-| `out` | receives the keys and values |
+| `out` | receives state_bytes(s, count) bytes |
 | `size` | bytes writable at out |
 | **returns** | one on success, zero with the failure on s.work |
 
@@ -509,17 +509,17 @@ each layer writes count key rows followed by count value rows in the session's p
 pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1
 ```
 
-copy the keys, values and token ids of count positions from host memory into a session starting at first
+continue a session from the token ids, keys and values that save copied from one of the same model and precision
 
-data holds count key rows followed by count value rows per layer in the session's precision, with size at least state_bytes(s, count). s.seen becomes first + count, discarding any positions past the restored range. invalid arguments fail with T.Error.bounds and change nothing; a failed transfer leaves positions 0..first held
+the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. later ones are dropped. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
 
 | Parameter | |
 | :--- | :--- |
 | `s` | open session |
-| `first` | position to restore at, at most s.seen |
-| `count` | positive number of positions, with first + count at most s.capacity |
-| `ids` | count token ids below the vocabulary |
-| `data` | keys and values to upload |
+| `first` | position of the first id, at most s.seen |
+| `count` | positive number of positions, first + count at most s.capacity |
+| `ids` | count token ids |
+| `data` | state_bytes(s, count) bytes that save wrote |
 | `size` | bytes readable at data |
 | **returns** | one on success, zero with the failure on s.work |
 
