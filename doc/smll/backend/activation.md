@@ -29,6 +29,12 @@ Source: [`src/backend/activation.mach`](../../../src/backend/activation.mach)
 | `ROOT_HALF` | `Real` | `0.7071067811865476` | normal distribution argument scale |
 | `ERF_SLOPE` | `Real` | `1.1283791670955126` | derivative of erf at zero |
 | `NORMAL_PEAK` | `Real` | `0.3989422804014327` | standard normal density at zero |
+| `REACH` | `Real` | `0.3275911` | Abramowitz and Stegun 7.1.26, evaluated in the arithmetic precision of the device |
+| `FIRST` | `Real` | `0.254829592` |  |
+| `SECOND` | `Real` | `-0.284496736` |  |
+| `THIRD` | `Real` | `1.421413741` |  |
+| `FOURTH` | `Real` | `-1.453152027` |  |
+| `FIFTH` | `Real` | `1.061405429` |  |
 
 ## Types
 

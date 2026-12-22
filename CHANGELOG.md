@@ -22,6 +22,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - Batch normalization by running statistics scales and shifts its input in one pass and returns a dense tensor, which takes a fifth to a quarter off a ResNet-18 pass on the CPU. Results can differ from earlier versions by rounding ([#56](https://github.com/briar-systems/smll/issues/56)).
 - Casts between `single` and 16-bit storage run in vector lanes on the CPU, many times faster than before.
 - `nn.softmax`, attention and sparse cross-entropy compute whole rows of probabilities in vector lanes on the CPU. A 512-token prompt of SmolLM2-135M takes about a third less time on 16 threads. Results can differ from earlier versions by rounding ([#50](https://github.com/briar-systems/smll/issues/50)).
+- The exponential, activations, their gradients and RMS and layer normalization run in vector lanes on the CPU, eight to twenty times faster in `single`. A 512-token prompt of SmolLM2-135M takes a fifth fewer cycles. Results can differ from earlier versions by a few units in the last place ([#68](https://github.com/briar-systems/smll/issues/68)).
 
 ## [0.1.0] - 2026-12-21
 

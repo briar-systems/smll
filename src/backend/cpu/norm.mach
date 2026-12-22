@@ -1,0 +1,237 @@
+# rows normalized to a root mean square of one, or to a mean of zero and a variance of one, in vector lanes
+#
+# a row belongs to one thread, and is computed in binary32, or in binary64 for a binary64 output. sums add up in a fixed
+# number of lanes over a span and the spans add up in binary64, so neither the split over threads nor the processor shows
+# in a result. a row whose squares leave the range of binary32 is computed in binary64 whatever its output
+
+use B: smll.backend;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use F: std.math.float;
+#[testing]
+use std.memory;
+use std.types.size.usize;
+
+# elements of a row computed at a time, a multiple of every lane count and few enough that rounding errors in the sum of a
+# lane stay small. a row within one span is read once
+val SPAN: usize = 1024;
+
+# elements of the shortest row worth a vector
+val LEAST: usize = 8;
+
+# mean squares, with epsilon added, and sums of squares between which binary32 loses nothing
+val SMALLEST: f64 = 1.0e-30;
+val LARGEST:  f64 = 1.0e37;
+
+# working space every row of a command shares
+# ---
+# z:     a span of distances from the center, then of results
+# other: a span of gains or previous outputs
+rec Space[T] {
+    z:     [SPAN]T;
+    other: [SPAN]T;
+}
+
+# whether a command is evaluated here, which takes operands no wider than the precision it is computed in and rows that
+# fill a vector
+# ---
+# c:   validated command
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    if (!sel c.op.rms && !sel c.op.layer) { ret 0; }
+    if (c.inner < LEAST)                  { ret 0; }
+    ret B.real(c.y.buffer.dtype) && stage.fits(c, ?c.a) && stage.fits(c, ?c.b);
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# mean of a row
+#[inline("always")]
+fun mean[T, V, L](c: *B.Command, a: usize, s: *Space[T]) f64 {
+    val z:    *T    = ?s.z[0];
+    var all:  f64   = 0.0;
+    var from: usize = 0;
+    for (from < c.inner) {
+        val n: usize = least(c.inner - from, SPAN);
+        stage.gather[T](?c.a, a + from, 1, n, z);
+        stage.pad[T, V](z, n, 0.0);
+
+        var sum: V     = vector.each[T, V](0.0);
+        var i:   usize = 0;
+        for (i < n) {
+            sum = sum + z[i, $length_of(V)]::V;
+            i   = i + $length_of(V);
+        }
+        all  = all + vector.total[T, V, L](sum);
+        from = from + n;
+    }
+    ret all / c.inner::f64;
+}
+
+# leave n distances of a row from a center in the space
+#[inline("always")]
+fun distances[T, V, L](c: *B.Command, a: usize, n: usize, center: T, s: *Space[T]) {
+    val z:   *T    = ?s.z[0];
+    val mid: V     = vector.each[T, V](center);
+    var i:   usize = 0;
+    stage.gather[T](?c.a, a, 1, n, z);
+    stage.pad[T, V](z, n, center);
+    for (sel c.op.layer && i < n) {
+        z[i, $length_of(V)] = (z[i, $length_of(V)]::V - mid)::L;
+        i                   = i + $length_of(V);
+    }
+}
+
+# one row, unless its squares leave the range of the lanes
+# ---
+# ret: zero where nothing was written
+#[inline("always")]
+fun row[T, V, L](c: *B.Command, r: stage.Row, s: *Space[T]) u1 {
+    val z:      *T  = ?s.z[0];
+    val count:  f64 = c.inner::f64;
+    var center: T   = 0.0;
+    if (sel c.op.layer) { center = mean[T, V, L](c, r.a, s)::T; }
+
+    # the center is rounded, so the distances from it have a small mean of their own
+    var squares: f64   = 0.0;
+    var drift:   f64   = 0.0;
+    var from:    usize = 0;
+    for (from < c.inner) {
+        val n: usize = least(c.inner - from, SPAN);
+        distances[T, V, L](c, r.a + from, n, center, s);
+
+        var square: V     = vector.each[T, V](0.0);
+        var sum:    V     = vector.each[T, V](0.0);
+        var i:      usize = 0;
+        for (i < n) {
+            val v: V = z[i, $length_of(V)]::V;
+            square = square + v * v;
+            sum    = sum + v;
+            i      = i + $length_of(V);
+        }
+        squares = squares + vector.total[T, V, L](square);
+        drift   = drift + vector.total[T, V, L](sum);
+        from    = from + n;
+    }
+
+    if (sel c.op.layer) { drift = drift / count; }
+    or                  { drift = 0.0; }
+    val spread: f64 = squares / count - drift * drift + c.epsilon;
+    if ($size_of(T) != $size_of(f64) && !(squares < LARGEST && spread > SMALLEST)) { ret 0; }
+
+    val offset: V  = vector.each[T, V](drift::T);
+    val factor: V  = vector.each[T, V]((c.alpha / F.sqrt_f64(spread))::T);
+    val gain:   *T = ?s.other[0];
+    from = 0;
+    for (from < c.inner) {
+        val n: usize = least(c.inner - from, SPAN);
+        if (c.inner > SPAN) { distances[T, V, L](c, r.a + from, n, center, s); }
+        stage.gather[T](?c.b, r.b + from, 1, n, gain);
+        stage.pad[T, V](gain, n, 0.0);
+
+        var i: usize = 0;
+        for (i < n) {
+            z[i, $length_of(V)] = ((z[i, $length_of(V)]::V - offset) * factor * gain[i, $length_of(V)]::V)::L;
+            i                   = i + $length_of(V);
+        }
+        stage.settle[T, V, L](c, r.y + from, n, z, gain);
+        from = from + n;
+    }
+    ret 1;
+}
+
+# one row of any range
+#[cold]
+fun extreme(c: *B.Command, r: stage.Row) {
+    var s: Space[f64];
+    row[f64, f64x4, [4]f64](c, r, ?s);
+}
+
+#[inline("always")]
+fun rows[T, V, L](c: *B.Command) {
+    var s:  Space[T];
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val r: stage.Row = stage.place(c, i0, i1, i2);
+                if (!row[T, V, L](c, r, ?s)) { extreme(c, r); }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command) {
+        rows[f32, f32x8, [8]f32](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command) {
+        rows[f64, f64x4, [4]f64](c);
+    }
+}
+
+# evaluate every output of a command
+# ---
+# c: command covers accepts
+pub fun evaluate(c: *B.Command) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c); }
+            or          { wide_single(c); }
+            ret;
+        }
+    }
+    if (double) { rows[f64, f64x4, [4]f64](c); }
+    or          { rows[f32, f32x8, [8]f32](c); }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[testing]
+    val SAMPLES: usize = 333;
+
+    test avx2_changes_no_bit {
+        if (!vector.wide()) { ret 77; }
+
+        var x:  [SAMPLES]f64;
+        var y0: [SAMPLES]f64;
+        var y1: [SAMPLES]f64;
+        var k:  usize = 0;
+        for (k < 4) {
+            var dtype: B.DType = B.DType.double{};
+            if (k % 2 == 1) { dtype = B.DType.single{}; }
+            var from: B.Buffer = B.Buffer{dtype: dtype, mapped: ?x[0], bytes: SAMPLES * $size_of(f64)};
+            var wide: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y0[0], bytes: SAMPLES * $size_of(f64)};
+            var base: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y1[0], bytes: SAMPLES * $size_of(f64)};
+            var i:    usize    = 0;
+            for (i < SAMPLES) {
+                B.store(dtype, ?x[0], i, (i::f64 - 170.0) * 0.137);
+                i = i + 1;
+            }
+
+            var c: B.Command = B.command(B.Operation.rms{});
+            if (k >= 2) { c.op = B.Operation.layer{}; }
+            c.inner = SAMPLES;
+            c.a     = B.View{buffer: ?from, step: 1};
+            c.b     = c.a;
+            c.y     = B.View{buffer: ?wide};
+            evaluate(?c);
+            c.y.buffer = ?base;
+            if (sel dtype.double)                                           { rows[f64, f64x4, [4]f64](?c); }
+            or                                                              { rows[f32, f32x8, [8]f32](?c); }
+            if (!memory.raw_equal(?y0[0], ?y1[0], SAMPLES * $size_of(f64))) { ret (1 + k)::i32; }
+            k = k + 1;
+        }
+    }
+}

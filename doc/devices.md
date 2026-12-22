@@ -4,7 +4,7 @@
 
 ## Devices
 
-CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. `half` and `bfloat` operands are widened to binary32 while they are packed, never as a whole copy. Every output sums its contraction in fixed blocks, so products also match across thread counts. A product with fewer than four rows or columns, such as one token through a layer, skips the packing and reads its operands in place. Convolutions and both of their gradients run through the same register tiles, reading the image where it lies and packing only the strip of it a tile needs, and a depthwise convolution of `single` or `double` reads both operands in place. Products and convolutions that write 16-bit storage hold their sums in binary32 until the contraction ends and round each output once. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous rows of any real precision run in vector lanes that reproduce the scalar reference bit for bit, and so do copies between `single` and 16-bit storage. The affine command, which scales and shifts by a pair for each row or element, computes in binary32 for outputs up to that precision. So do softmax, its gradient and sparse cross-entropy over rows of eight elements or more, with a vector exponential. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](smll/backend.md) is shared by the [CPU implementation](../src/backend/cpu.mach) and the [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan). The latter is a separate package, so only its consumers pull Vulkan bindings and compile shaders.
+CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. `half` and `bfloat` operands are widened to binary32 while they are packed, never as a whole copy. Every output sums its contraction in fixed blocks, so products also match across thread counts. A product with fewer than four rows or columns, such as one token through a layer, skips the packing and reads its operands in place. Convolutions and both of their gradients run through the same register tiles, reading the image where it lies and packing only the strip of it a tile needs, and a depthwise convolution of `single` or `double` reads both operands in place. Products and convolutions that write 16-bit storage hold their sums in binary32 until the contraction ends and round each output once. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous rows of any real precision run in vector lanes that reproduce the scalar reference bit for bit, and so do copies between `single` and 16-bit storage. The affine command, which scales and shifts by a pair for each row or element, computes in binary32 for outputs up to that precision. So do the exponential, the activations and their gradients, and over rows of eight elements or more RMS and layer normalization, softmax, its gradient and sparse cross-entropy. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](smll/backend.md) is shared by the [CPU implementation](../src/backend/cpu.mach) and the [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan). The latter is a separate package, so only its consumers pull Vulkan bindings and compile shaders.
 
 1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
 2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
@@ -103,6 +103,31 @@ Softmax used to be a maximum, two subtractions, two exponentials, a sum and a lo
 | Training step, 4 sequences of 512 | 1.86 billion | 1.31 billion | 124 ms | 84 ms |
 
 The Vulkan backend has neither command yet and computes softmax as before.
+
+### Activations and normalization on the CPU
+
+The exponential, `sigmoid`, `tanh`, `silu`, `gelu`, `erf`, `gelu_erf` and their gradients are computed in vector lanes, in binary64 for `double` outputs and in binary32 for all others, and so are RMS and layer normalization. Results are the same for any number of threads, with and without AVX2. This is the largest error found, in units in the last place, over at least 16 million arguments in binary32 and 12 million in binary64. They were compared with the exact value of each formula in 113-bit arithmetic.
+
+| Function | `single` | `double` |
+| --- | --- | --- |
+| `exp` | 1.0 | 1.0 |
+| `sigmoid` | 2.7 | 2.7 |
+| `tanh` | 2.5 | 2.5 |
+| `silu` | 3.5 | 3.5 |
+| `gelu` | 3.7 | 3.6 |
+| `gelu_erf` | 9.2 | 8.4 |
+| gradient of `erf` | 2.4 | 1.7 |
+
+`erf` and the other gradients pass through or close to zero where their terms cancel, so their error is measured against one, or against the value where it is larger. It is at most 4.2 units for `erf` and 2.5 for the gradients. For normalized rows in `single` it was at most 1.8 units against the binary64 reference, over 400 random rows of each of six widths. Where the logistic function or the normal distribution inside an activation falls below the least normal number, near -87 for `silu` and -10 for `gelu` in `single`, only the absolute error stays that small.
+
+Before and after, both built with Mach 8.20.4 and run in turn. Cycles are user cycles on one thread, the median of five runs, and times are the best of three. The training step is for a transformer of the size in `demo/shakespeare`.
+
+| Workload | Cycles before | Cycles after | 1 thread before | 1 thread after | 16 threads before | 16 threads after |
+| --- | --- | --- | --- | --- | --- | --- |
+| SmolLM2-135M, prompt of 512 tokens | 6.68 billion | 5.29 billion | 1,946 ms | 1,552 ms | 331 ms | 291 ms |
+| SmolLM2-135M, one token after it | 99.7 million | 97.9 million | 28.1 ms | 27.4 ms | 27.9 ms | 27.1 ms |
+| GPT-2, 512 tokens | 5.25 billion | 4.13 billion | 1,522 ms | 1,211 ms | 231 ms | 202 ms |
+| Training step, 32 sequences of 64 | | | 324 ms | 201 ms | 61 ms | 49 ms |
 
 ### Packed weights
 
