@@ -28,13 +28,13 @@ Images are binary PPM files, which any image tool writes, so the program needs n
 
 ## Checking against PyTorch
 
-`--check` builds three synthetic images, the same ones `reference.py` gave PyTorch, and fails unless the five likeliest classes of each are PyTorch's in PyTorch's order with scores within 0.001. The inputs are identical to the last bit, so this compares the networks alone. The largest score difference on either device is 0.000003. It then times a batch of 16 images.
+`--check` builds three synthetic images, the same ones `reference.py` gave PyTorch, and fails unless the five likeliest classes of each are PyTorch's in PyTorch's order with scores within 0.001. The inputs are identical to the last bit, so this compares the networks alone. It does this twice, for the network as it was loaded and with every batch normalization folded into the convolution before it by `resnet.fold`, which is how the demo classifies images. The largest score difference on either device is 0.000003. After each comparison it times a batch of 16 images.
 
 | | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
 | 16 images | 266 ms | 130 ms | 26 ms | 8.3 ms |
 
-Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. PyTorch's convolutions are cuDNN's and MKL's. SMLL's are a kernel over its matrix product's register tiles on the CPU, and kernels of their own on Vulkan.
+Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER with the network as it was loaded. PyTorch's convolutions are cuDNN's and MKL's. SMLL's are a kernel over its matrix product's register tiles on the CPU, and kernels of their own on Vulkan.
 
 `python demo/resnet/reference.py` regenerates `reference.json` from `out/data/model.safetensors`. It needs `torch`, `timm` and `safetensors` and uses no network.
 

@@ -58,6 +58,9 @@ Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
 | [`convolve`](#convolve) | slide the filters over zero-padded images and add each filter's bias to its channel |
 | [`conv_transpose2d`](#conv_transpose2d) | register a transposed convolution with weights and bias uniform within one over the square root of the fan-in PyTorch gives it, the outputs of one group times the filter area |
 | [`convolve_transposed`](#convolve_transposed) | spread every pixel through the filters, crop the border and add each output channel's bias |
+| [`fold_conv2d`](#fold_conv2d) | fold a batch normalization into the convolution before it, for inference by the running statistics |
+| [`fold_conv_transpose2d`](#fold_conv_transpose2d) | fold a batch normalization into the transposed convolution before it, as fold_conv2d does |
+| [`fold_conv1d`](#fold_conv1d) | fold a batch normalization into the convolution over sequences before it, as fold_conv2d does |
 | [`mse`](#mse) | average the squared residuals |
 | [`l1`](#l1) | average the absolute residuals, with zero slope where a residual vanishes |
 | [`smooth_l1`](#smooth_l1) | average residuals that are quadratic below beta and linear above it, continuous in value and slope |
@@ -135,6 +138,7 @@ pub rec Parameter {
     name:      *u8;
     trainable: u1;
     fixed:     u1;
+    folded:    u64;
     next:      *Parameter;
 }
 ```
@@ -147,6 +151,7 @@ one named persistent tensor shared across forward passes
 | `name` | `*u8` | unique key used by safetensors, owned by the model |
 | `trainable` | `u1` | whether optimizers update it and backward fills its gradient |
 | `fixed` | `u1` | registered as a buffer, which thaw leaves alone |
+| `folded` | `u64` | one past the version of the value a fold left, or zero for a tensor no fold changed |
 | `next` | `*Parameter` | next registered tensor or nil |
 
 ### Lora
@@ -209,6 +214,7 @@ pub rec BatchNorm {
     epsilon:  f64;
     axis:     usize;
     frozen:   u1;
+    folded:   u1;
 }
 ```
 
@@ -224,6 +230,7 @@ per-feature normalization with batch statistics in training and running statisti
 | `epsilon` | `f64` | positive stabilizer added to variance |
 | `axis` | `usize` | feature axis of the inputs |
 | `frozen` | `u1` | set to normalize by the running statistics on a training tape too and leave them unchanged, as when a pretrained network is fine-tuned on batches too small or too different to re-estimate them |
+| `folded` | `u1` | whether the convolution before it has taken over the layer, which then passes its input through |
 
 ### Conv1d
 
@@ -233,6 +240,7 @@ pub rec Conv1d {
     bias:    *Parameter;
     stride:  usize;
     padding: usize;
+    folded:  u1;
 }
 ```
 
@@ -244,6 +252,7 @@ cross-correlation of sequences shaped [batch, channels, length] with learned fil
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `stride` | `usize` | positive step between the positions a filter is applied at |
 | `padding` | `usize` | zeros added before and after each sequence |
+| `folded` | `u1` | whether the layer has taken over a normalization |
 
 ### Conv2d
 
@@ -253,6 +262,7 @@ pub rec Conv2d {
     bias:      *Parameter;
     placement: smll.vision.Placement;
     groups:    usize;
+    folded:    u1;
 }
 ```
 
@@ -264,6 +274,7 @@ cross-correlation of images shaped [batch, channels, height, width] with learned
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `placement` | `smll.vision.Placement` | strides, zero border and gaps of the filters |
 | `groups` | `usize` | positive number of channel groups, each read by its own run of filters |
+| `folded` | `u1` | whether the layer has taken over a normalization |
 
 ### ConvTranspose2d
 
@@ -273,6 +284,7 @@ pub rec ConvTranspose2d {
     bias:   *Parameter;
     spread: smll.vision.Transposition;
     groups: usize;
+    folded: u1;
 }
 ```
 
@@ -284,6 +296,7 @@ transposed cross-correlation spreading every pixel through learned filters, in P
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `spread` | `smll.vision.Transposition` | placement of the reversed convolution and the rows and columns added beyond it |
 | `groups` | `usize` | positive number of channel groups, each spread by its own run of filters |
+| `folded` | `u1` | whether the layer has taken over a normalization |
 
 ### LayerNorm
 
@@ -742,7 +755,8 @@ register batch normalization with unit scale, zero shift, zero running mean and 
 pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor
 ```
 
-normalize each feature, updating running statistics on training tapes
+normalize each feature, updating running statistics on training tapes. a folded layer returns its input, and fails with
+a configuration error on a training tape
 
 | Parameter | |
 | :--- | :--- |
@@ -881,6 +895,53 @@ spread every pixel through the filters, crop the border and add each output chan
 | `layer` | layer owned by a live model |
 | `x` | images shaped [batch, inputs, height, width] |
 | **returns** | images shaped [batch, outputs, rows, columns] or nil on failure |
+
+### fold_conv2d
+
+```mach
+pub fun fold_conv2d(layer: *Conv2d, norm: *BatchNorm) u1
+```
+
+fold a batch normalization into the convolution before it, for inference by the running statistics
+
+call it once the weights are loaded. the pair then computes what it did up to rounding, and running it on a training
+tape, or after something else wrote its weights, fails. neither layer may serve anywhere else. a filter, bias or
+normalization that is already folded is refused, and another layer that shares one fails when it runs, instead of
+computing something else
+
+| Parameter | |
+| :--- | :--- |
+| `layer` | convolution whose result only norm reads |
+| `norm` | normalization over the channels of the result |
+| **returns** | one on success, or zero with the pair unchanged and the error on the memory of its model. it is a configuration error where a tensor is folded already, a shape error where the features differ, and a domain error where a folded value is too large for the precision of the weights. after a backend error the pair may be written in part, and then it fails when it runs |
+
+### fold_conv_transpose2d
+
+```mach
+pub fun fold_conv_transpose2d(layer: *ConvTranspose2d, norm: *BatchNorm) u1
+```
+
+fold a batch normalization into the transposed convolution before it, as fold_conv2d does
+
+| Parameter | |
+| :--- | :--- |
+| `layer` | transposed convolution whose result only norm reads |
+| `norm` | normalization over the channels of the result |
+| **returns** | one on success, or zero with the pair unchanged and the error on the memory of its model |
+
+### fold_conv1d
+
+```mach
+pub fun fold_conv1d(layer: *Conv1d, norm: *BatchNorm) u1
+```
+
+fold a batch normalization into the convolution over sequences before it, as fold_conv2d does
+
+| Parameter | |
+| :--- | :--- |
+| `layer` | convolution whose result only norm reads |
+| `norm` | normalization over the channels of the result |
+| **returns** | one on success, or zero with the pair unchanged and the error on the memory of its model |
 
 ### mse
 

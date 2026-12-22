@@ -63,6 +63,8 @@ val scores: *T.Tensor = resnet.logits(?tape, net, images);
 
 On a training tape the network trains like any other. `resnet.freeze_statistics(net, 1)` keeps every batch normalization on its running statistics while it does, the usual way to fine-tune published weights on small batches, and `layer.frozen` does the same for one `nn.BatchNorm`. On an inference tape each block rewinds the tape behind it, so a pass holds one block's intermediates at a time.
 
+For inference call `resnet.fold(net)` once the weights are loaded. It moves the scale of every batch normalization into the filters of the convolution before it and the shift into that convolution's bias, so the network computes the same scores up to rounding in fewer passes over its images. A folded network fails with a configuration error on a training tape, and with a stale error once something else has written its weights, so to train it or to load other weights build it again. A file saved from a folded network loads into one that is not folded and computes the same there. `nn.fold_conv2d`, `nn.fold_conv1d` and `nn.fold_conv_transpose2d` do this for one convolution and the `nn.BatchNorm` after it.
+
 ## Sentence encoders
 
 `smll.models.bert` is the encoder of BERT, MiniLM and the sentence-embedding models built on them: token, position and segment vectors, then blocks of bidirectional attention and an exact-GELU perceptron, each normalized after it is added to its input.
