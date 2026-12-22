@@ -6,6 +6,9 @@ use std.types.size.usize;
 # axes in one command. kernel splits leading axes of higher-rank work into several commands
 pub val RANK: usize = 4;
 
+# extra output views beyond y in one multi-output command, fixed per operation (see extra_outputs)
+pub val MORE: usize = 3;
+
 val BFLOAT_SHIFT:   u32 = 16;
 val BFLOAT_HALF:    u32 = 0x7fff;
 val BFLOAT_QUIET:   u32 = 0x40;
@@ -74,6 +77,7 @@ pub tag DType: u8 {
 # softmax_grad:  a * (b - sum of a * b along the row), the gradient of scores with probabilities a from a gradient b
 # pool_max:      greatest pixel of every window over an image in a, see Convolution
 # pool_max_grad: gradient of the image in a from a gradient b of its greatest pixels
+# adam:          fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2]
 pub tag Operation: u8 {
     fill;
     copy;
@@ -120,6 +124,7 @@ pub tag Operation: u8 {
     softmax_grad;
     pool_max;
     pool_max_grad;
+    adam;
 }
 
 # whether an operation consumes complete dense rows of width inner
@@ -165,10 +170,19 @@ pub fun pooling(op: Operation) u1 {
 # whether a kernel requires floating-point storage for its output
 # ---
 # op:  requested operation
-# ret: true for the fused floating-point activations, row operations, packed products, convolutions, pooling and affine
+# ret: true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine and adam
 pub fun floating_only(op: Operation) u1 {
     ret sel op.silu || sel op.gelu || sel op.erf || sel op.gelu_erf || activation_gradient(op) || rowwise(op) || sel op.adaptive || packed(op) ||
-        convolution(op) || pooling(op) || sel op.affine;
+        convolution(op) || pooling(op) || sel op.affine || sel op.adam;
+}
+
+# number of extra output views in Command.more used by an operation
+# ---
+# op:  requested operation
+# ret: fixed count of additional views beyond y, zero for single-output operations
+pub fun extra_outputs(op: Operation) usize {
+    if (sel op.adam) { ret MORE; }
+    ret 0;
 }
 
 # storage shared by every view and parameter binding
@@ -322,6 +336,30 @@ pub rec Softmax {
     visible: usize;
 }
 
+# fused Adam/AdamW step parameters, valid until dispatch returns
+#
+# adam ignores alpha, beta, b and bias. y, m (more[0]) and v (more[1]) share single or double precision and use
+# normal strides over dims; a is a real tensor no wider than y
+# ---
+# scale:   factor applied to the incoming gradient
+# penalty: L2 weight decay added into the effective gradient
+# keep:    multiplicative shrinkage kept on the parameter before the update
+# beta1:   first moment decay
+# beta2:   second moment decay
+# step:    bias-corrected step size subtracted from the parameter
+# epsilon: bias-corrected stabilizer added to the root of the second moment
+# round:   real precision checked for overflow in check mode
+pub rec Adam {
+    scale:   f64;
+    penalty: f64;
+    keep:    f64;
+    beta1:   f64;
+    beta2:   f64;
+    step:    f64;
+    epsilon: f64;
+    round:   DType;
+}
+
 # one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y
 #
 # the bias is an operand of its own, and a command without one names no buffer for it. it is one more term of the
@@ -354,6 +392,10 @@ pub rec Softmax {
 # b:       second input or index plan, unused by unary operations
 # y:       output, addressing each element at most once
 # bias:    terms added to the result of the operation over the output coordinates, without a buffer for none
+# more:    extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam,
+#          more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never
+#          cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched;
+#          unused slots carry no buffer
 # dims:    output extents, leading axes padded with one
 # inner:   contraction, reduction, segment-plan length or width of a dense row
 # epsilon: stabilizer inside the root for normalization or outside for adaptive updates
@@ -364,12 +406,14 @@ pub rec Softmax {
 # window:  tap offsets for a window copy over [channels, batch, rows, columns]
 # shape:   relation of the operands of a convolution or pooling, valid until dispatch returns
 # softmax: what a softmax does to its scores, valid until dispatch returns
+# adam:    fused Adam/AdamW step parameters (alpha and beta ignored), valid until dispatch returns
 pub rec Command {
     op:      Operation;
     a:       View;
     b:       View;
     y:       View;
     bias:    View;
+    more:    [MORE]View;
     dims:    [RANK]usize;
     inner:   usize;
     epsilon: f64;
@@ -380,6 +424,7 @@ pub rec Command {
     window:  *Window;
     shape:   *Convolution;
     softmax: *Softmax;
+    adam:    *Adam;
 }
 
 # device buffer capacity in bytes, including size class rounding
@@ -685,13 +730,19 @@ fun copies(c: *Command) u1 {
 # enqueue a command only when every operand resides on the destination device
 # ---
 # c:   operation with validated extents and offsets
-# ret: one on submission, zero for unavailable operations, a bias the device does not add, foreign buffers or dispatch
-#      failure
+# ret: one on submission, zero for unavailable operations, a bias the device does not add, unexpected extra outputs,
+#      foreign buffers or dispatch failure
 pub fun submit(c: *Command) u1 {
     val d: *Device = c.y.buffer.device;
     if (c.a.buffer != nil && c.a.buffer.device != d)                                               { ret 0; }
     if (c.b.buffer != nil && c.b.buffer.device != d)                                               { ret 0; }
     if (c.bias.buffer != nil && (c.bias.buffer.device != d || !biases(d, c.op, c.y.buffer.dtype))) { ret 0; }
+    val extras: usize = extra_outputs(c.op);
+    var i:      usize = 0;
+    for (i < MORE) {
+        if (c.more[i].buffer != nil && (i >= extras || c.more[i].buffer.device != d)) { ret 0; }
+        i = i + 1;
+    }
     if (!d.supports(d.context, c.op, c.y.buffer.dtype)) {
         if (sel c.op.windows) { ret copies(c); }
         ret 0;

@@ -14,6 +14,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | Module | |
 | :--- | :--- |
 | [`activation`](activation.md) | the exponential, activations and their gradients in vector lanes over any strides |
+| [`adam`](adam.md) | fused Adam/AdamW updates and overflow checks over strided rank-four spaces |
 | [`affine`](affine.md) | rows of a * b + b', in vector lanes over any strides |
 | [`conv`](conv.md) | convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand |
 | [`dot`](dot.md) | sums of products whose outputs share neither operand, such as the dot products of matching rows, in vector lanes over any strides |

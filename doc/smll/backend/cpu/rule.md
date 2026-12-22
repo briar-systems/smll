@@ -29,7 +29,7 @@ whether an operation writes one output per coordinate from one element of each o
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | zero for products, convolutions, pooling, reductions, indexed operations and affine |
+| **returns** | zero for products, convolutions, pooling, reductions, indexed operations, affine and adam |
 
 ### paired
 

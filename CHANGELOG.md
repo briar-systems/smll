@@ -9,9 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- Commands may carry up to three extra outputs in `backend.Command.more`, fixed per operation by `backend.extra_outputs`, and `backend.Operation.adam` updates parameters and both moments in one pass or checks them without writing tensors against a sticky `int32` flag in `more[2]`, parameterized by `backend.Adam`. `kernel.adam` submits it over dense tensors. A backend without the operation keeps working unchanged ([#49](https://github.com/briar-systems/smll/issues/49)).
+
 ### Changed
 
 - A step with `opt.clip` set measures the norm of the gradients in one pass over each instead of six, and leaves gradients within the limit as they are. The optimizer's part of a step of SmolLM2-135M takes 508 ms instead of 723 on the CPU and 85 ms instead of 106 on an RTX 2080 SUPER ([#49](https://github.com/briar-systems/smll/issues/49)).
+- `optim.step` runs Adam and AdamW through `kernel.adam` on the CPU and skips allocating the unused proposal and gradient scratch buffers. On SmolLM2-135M in `single` on a Ryzen AI MAX+ 395, optimizer peak memory drops from 1,566 MiB to 1,134 MiB, the optimizer's part of a step drops from 537.5 ms to 53.8 ms unclipped and from 522.9 ms to 74.9 ms with `opt.clip` set, and total step time drops from 718.6 ms to 215.8 ms and from 686.2 ms to 249.0 ms ([#49](https://github.com/briar-systems/smll/issues/49)).
 - The backward rule of `nn.cross_entropy` writes into the gradient of the logits a few rows at a time, where it held two more buffers of their size. The peak of a checkpointed LoRA step of SmolLM2-135M falls from 940 to 780 MiB, and from 588 to 428 MiB with `bfloat` weights and autocast. Gradients keep their bits ([#106](https://github.com/briar-systems/smll/issues/106)).
 
 ### Fixed
