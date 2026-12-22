@@ -217,6 +217,7 @@ pub rec Optimizer {
     peak:     *Tensor;
     norm:     *Tensor;
     spare:    *Tensor;
+    status:   *Tensor;
 }
 ```
 
@@ -239,6 +240,7 @@ optimizer state tied to a fixed parameter registry
 | `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it |
 | `norm` | `*Tensor` | sum of the squares of all gradients |
 | `spare` | `*Tensor` | scalar the peak is computed through |
+| `status` | `*Tensor` | int32 scalar flag raised by fused Adam/AdamW overflow checks, nil when unfused |
 
 ### Group
 

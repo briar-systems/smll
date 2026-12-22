@@ -15,6 +15,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
 | [`Convolution`](#convolution) | `rec` | how filters meet images in the three convolution commands, which share this one relation |
 | [`Softmax`](#softmax) | `rec` | how a softmax reads a row of scores: element k has probability exp(scale * a[k] + b[k]) over the sum of these |
+| [`Adam`](#adam) | `rec` | fused Adam/AdamW step parameters, valid until dispatch returns |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
@@ -28,6 +29,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`convolution`](#convolution-1) | identify the commands that relate an image, a filter bank and an output |
 | [`pooling`](#pooling) | identify the commands that take the greatest pixel of windows, and its gradient |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
+| [`extra_outputs`](#extra_outputs) | number of extra output views in Command.more used by an operation |
 | [`image_dims`](#image_dims) | shape of the image a convolution relates |
 | [`filter_dims`](#filter_dims) | shape of the filter bank a convolution relates |
 | [`output_dims`](#output_dims) | shape of the output a convolution relates |
@@ -56,6 +58,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `RANK` | `usize` | `4` | axes in one command |
+| `MORE` | `usize` | `3` | extra output views beyond y in one multi-output command, fixed per operation (see extra_outputs) |
 
 ## Types
 
@@ -130,6 +133,7 @@ pub tag Operation: u8 {
     softmax_grad;
     pool_max;
     pool_max_grad;
+    adam;
 }
 ```
 
@@ -182,6 +186,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `softmax_grad` |  | a * (b - sum of a * b along the row), the gradient of scores with probabilities a from a gradient b |
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
+| `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
 
 ### Buffer
 
@@ -343,6 +348,37 @@ negative infinity has no distribution and is nan
 | `scale` | `f64` | factor of the scores |
 | `visible` | `usize` | elements the first row of each matrix sees, at least one, and every row after it sees one more. inner lets every row see all of them |
 
+### Adam
+
+```mach
+pub rec Adam {
+    scale:   f64;
+    penalty: f64;
+    keep:    f64;
+    beta1:   f64;
+    beta2:   f64;
+    step:    f64;
+    epsilon: f64;
+    round:   DType;
+}
+```
+
+fused Adam/AdamW step parameters, valid until dispatch returns
+
+adam ignores alpha, beta, b and bias. y, m (more[0]) and v (more[1]) share single or double precision and use
+normal strides over dims; a is a real tensor no wider than y
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scale` | `f64` | factor applied to the incoming gradient |
+| `penalty` | `f64` | L2 weight decay added into the effective gradient |
+| `keep` | `f64` | multiplicative shrinkage kept on the parameter before the update |
+| `beta1` | `f64` | first moment decay |
+| `beta2` | `f64` | second moment decay |
+| `step` | `f64` | bias-corrected step size subtracted from the parameter |
+| `epsilon` | `f64` | bias-corrected stabilizer added to the root of the second moment |
+| `round` | `DType` | real precision checked for overflow in check mode |
+
 ### Command
 
 ```mach
@@ -352,6 +388,7 @@ pub rec Command {
     b:       View;
     y:       View;
     bias:    View;
+    more:    [MORE]View;
     dims:    [RANK]usize;
     inner:   usize;
     epsilon: f64;
@@ -362,6 +399,7 @@ pub rec Command {
     window:  *Window;
     shape:   *Convolution;
     softmax: *Softmax;
+    adam:    *Adam;
 }
 ```
 
@@ -399,6 +437,7 @@ no element with a, b or the bias
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
+| `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched; unused slots carry no buffer |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
 | `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
 | `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
@@ -409,6 +448,7 @@ no element with a, b or the bias
 | `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
 | `shape` | `*Convolution` | relation of the operands of a convolution or pooling, valid until dispatch returns |
 | `softmax` | `*Softmax` | what a softmax does to its scores, valid until dispatch returns |
+| `adam` | `*Adam` | fused Adam/AdamW step parameters (alpha and beta ignored), valid until dispatch returns |
 
 ### Memory
 
@@ -565,7 +605,20 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling and affine |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine and adam |
+
+### extra_outputs
+
+```mach
+pub fun extra_outputs(op: Operation) usize
+```
+
+number of extra output views in Command.more used by an operation
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | fixed count of additional views beyond y, zero for single-output operations |
 
 ### image_dims
 
@@ -828,7 +881,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, unexpected extra outputs, foreign buffers or dispatch failure |
 
 ### transfer
 

@@ -1,0 +1,324 @@
+# fused Adam/AdamW updates and overflow checks over strided rank-four spaces
+#
+# updates run in binary32 for single storage and binary64 for double storage, widening 16-bit gradients a stage at a time
+
+use B: smll.backend;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use F:  std.math.float;
+use SF: std.simd.floats;
+use std.types.size.usize;
+
+# elements widened through the staging buffers at a time
+val STAGE: usize = 256;
+
+# bit masks and overflow ceilings matching IEEE-754 ties-to-even rounding into each target precision
+val F32_MAG:    u32 = 0x7fffffff;
+val F32_INF:    f32 = (0x7f800000u32):~f32;
+val F32_HALF:   f32 = (0x477ff000u32):~f32;
+val F32_BFLOAT: f32 = (0x7f7f8000u32):~f32;
+
+val F64_MAG:    u64 = 0x7fffffffffffffff;
+val F64_INF:    f64 = (0x7ff0000000000000u64):~f64;
+val F64_HALF:   f64 = (0x40effe0000000000u64):~f64;
+val F64_BFLOAT: f64 = (0x47efeffff0000000u64):~f64;
+val F64_SINGLE: f64 = (0x47effffff0000000u64):~f64;
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[expect("vector.scalarize")]
+    #[intrinsic("mirl", "ir", "fsqrt")]
+    fun sqrt_f32x8(x: f32x8) f32x8;
+
+    #[expect("vector.scalarize")]
+    #[intrinsic("mirl", "ir", "fsqrt")]
+    fun sqrt_f64x4(x: f64x4) f64x4;
+}
+
+# step scalars rounded to the working precision after computing (1 - beta) in binary64
+rec Coeffs[T] {
+    scale:        T;
+    penalty:      T;
+    keep:         T;
+    beta1:        T;
+    one_minus_b1: T;
+    beta2:        T;
+    one_minus_b2: T;
+    step:         T;
+    epsilon:      T;
+}
+
+rec Update[V] {
+    w: V;
+    m: V;
+    v: V;
+}
+
+# staging buffers shared across rows when operands are strided or narrower than T
+rec Space[T] {
+    y: [STAGE]T;
+    m: [STAGE]T;
+    v: [STAGE]T;
+    g: [STAGE]T;
+}
+
+# whether a command is evaluated here
+# ---
+# c:   validated command
+# ret: one for adam commands in single or double precision
+pub fun covers(c: *B.Command) u1 {
+    ret sel c.op.adam && (sel c.y.buffer.dtype.single || sel c.y.buffer.dtype.double);
+}
+
+#[inline("always")]
+fun coeffs[T](p: *B.Adam) Coeffs[T] {
+    ret Coeffs[T]{
+        scale:        p.scale::T,
+        penalty:      p.penalty::T,
+        keep:         p.keep::T,
+        beta1:        p.beta1::T,
+        one_minus_b1: (1.0 - p.beta1)::T,
+        beta2:        p.beta2::T,
+        one_minus_b2: (1.0 - p.beta2)::T,
+        step:         p.step::T,
+        epsilon:      p.epsilon::T,
+    };
+}
+
+#[inline("always")]
+fun mag_mask[T, Uint]() Uint {
+    $if ($size_of(T) == 4) { ret F32_MAG::Uint; }
+    $or                    { ret F64_MAG::Uint; }
+}
+
+#[inline("always")]
+fun inf_limit[T]() T {
+    $if ($size_of(T) == 4) { ret F32_INF::T; }
+    $or                    { ret F64_INF::T; }
+}
+
+#[inline("always")]
+fun w_limit[T](round: B.DType) T {
+    $if ($size_of(T) == 4) {
+        if (sel round.half)   { ret F32_HALF::T; }
+        if (sel round.bfloat) { ret F32_BFLOAT::T; }
+        ret F32_INF::T;
+    }
+    $or {
+        if (sel round.half)   { ret F64_HALF::T; }
+        if (sel round.bfloat) { ret F64_BFLOAT::T; }
+        if (sel round.single) { ret F64_SINGLE::T; }
+        ret F64_INF::T;
+    }
+}
+
+#[inline("always")]
+fun root[T, V](x: V) V {
+    $if ($size_of(V) == $size_of(T)) {
+        $if ($size_of(T) == 4) { ret F.sqrt_f32(x); }
+        $or                    { ret F.sqrt_f64(x); }
+    }
+    $or {
+        $if ($mach.build.arch == $mach.arch.x86_64) {
+            $if ($size_of(T) == 4 && $length_of(V) == 8) { ret sqrt_f32x8(x); }
+            $or ($size_of(T) == 8 && $length_of(V) == 4) { ret sqrt_f64x4(x); }
+            $or ($size_of(T) == 4)                       { ret SF.sqrt_f32x4(x); }
+            $or                                          { ret SF.sqrt_f64x2(x); }
+        }
+        $or {
+            $if ($size_of(T) == 4) { ret SF.sqrt_f32x4(x); }
+            $or                    { ret SF.sqrt_f64x2(x); }
+        }
+    }
+}
+
+#[inline("always")]
+fun broadcast[T, V](k: *Coeffs[T]) Coeffs[V] {
+    ret Coeffs[V]{
+        scale:        vector.each[T, V](k.scale),
+        penalty:      vector.each[T, V](k.penalty),
+        keep:         vector.each[T, V](k.keep),
+        beta1:        vector.each[T, V](k.beta1),
+        one_minus_b1: vector.each[T, V](k.one_minus_b1),
+        beta2:        vector.each[T, V](k.beta2),
+        one_minus_b2: vector.each[T, V](k.one_minus_b2),
+        step:         vector.each[T, V](k.step),
+        epsilon:      vector.each[T, V](k.epsilon),
+    };
+}
+
+#[inline("always")]
+fun step[T, V](x0: V, m0: V, v0: V, g0: V, k: *Coeffs[V]) Update[V] {
+    val eff: V = k.scale * g0 + k.penalty * x0;
+    val m1:  V = k.one_minus_b1 * eff + k.beta1 * m0;
+    val v1:  V = k.one_minus_b2 * (eff * eff) + k.beta2 * v0;
+    val w1:  V = k.keep * x0 - k.step * m1 / (root[T, V](v1) + k.epsilon);
+    ret Update[V]{w: w1, m: m1, v: v1};
+}
+
+#[inline("always")]
+fun place_view(v: *B.View, i0: usize, i1: usize, i2: usize) usize {
+    ret v.offset + i0 * v.strides[0] + i1 * v.strides[1] + i2 * v.strides[2];
+}
+
+#[inline("always")]
+fun compute_update[T, V, L](y: *T, m: *T, v: *T, g: *T, k: *Coeffs[T], n: usize) {
+    var i: usize = 0;
+    if (n >= $length_of(L)) {
+        val kv: Coeffs[V] = broadcast[T, V](k);
+        for (i + $length_of(L) <= n) {
+            val u: Update[V] = step[T, V](y[i, $length_of(L)]::V, m[i, $length_of(L)]::V,
+                v[i, $length_of(L)]::V, g[i, $length_of(L)]::V, ?kv);
+            y[i, $length_of(L)] = u.w::L;
+            m[i, $length_of(L)] = u.m::L;
+            v[i, $length_of(L)] = u.v::L;
+            i                   = i + $length_of(L);
+        }
+    }
+    for (i < n) {
+        val u: Update[T] = step[T, T](y[i], m[i], v[i], g[i], k);
+        y[i] = u.w;
+        m[i] = u.m;
+        v[i] = u.v;
+        i    = i + 1;
+    }
+}
+
+#[inline("always")]
+fun compute_check[T, V, L, U, Uint, Ul](y: *T, m: *T, v: *T, g: *T, k: *Coeffs[T], w_lim: T, n: usize) u1 {
+    val mag: Uint  = mag_mask[T, Uint]();
+    val inf: T     = inf_limit[T]();
+    var i:   usize = 0;
+    if (n >= $length_of(L)) {
+        val kv:       Coeffs[V] = broadcast[T, V](k);
+        val mag_v:    U         = vector.each[Uint, U](mag);
+        val inf_v:    V         = vector.each[T, V](inf);
+        val w_lim_v:  V         = vector.each[T, V](w_lim);
+        val all_ones: Uint      = ~(0::Uint);
+        var ok_v:     U         = vector.each[Uint, U](all_ones);
+        for (i + $length_of(L) <= n) {
+            val u: Update[V] = step[T, V](y[i, $length_of(L)]::V, m[i, $length_of(L)]::V,
+                v[i, $length_of(L)]::V, g[i, $length_of(L)]::V, ?kv);
+            ok_v = ok_v & ((u.m:~U & mag_v):~V < inf_v) & ((u.v:~U & mag_v):~V < inf_v) & ((u.w:~U & mag_v):~V < w_lim_v);
+            i    = i + $length_of(L);
+        }
+        val lanes: Ul    = ok_v::Ul;
+        var lane:  usize = 0;
+        for (lane < $length_of(V)) {
+            if (lanes[lane] != all_ones) { ret 1; }
+            lane = lane + 1;
+        }
+    }
+    for (i < n) {
+        val u:  Update[T] = step[T, T](y[i], m[i], v[i], g[i], k);
+        val bm: Uint      = u.m:~Uint & mag;
+        val bv: Uint      = u.v:~Uint & mag;
+        val bw: Uint      = u.w:~Uint & mag;
+        if (!(bm:~T < inf && bv:~T < inf && bw:~T < w_lim)) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[inline("always")]
+fun raise_flag(c: *B.Command) {
+    val flags: *i32 = c.more[2].buffer.mapped;
+    flags[c.more[2].offset] = 1;
+}
+
+#[inline("always")]
+fun rows[T, V, L, U, Uint, Ul](c: *B.Command) {
+    val k:        Coeffs[T] = coeffs[T](c.adam);
+    val checking: u1        = c.more[2].buffer != nil;
+    val w_lim:    T         = w_limit[T](c.adam.round);
+    val direct:   u1        = stage.native[T](c.a.buffer.dtype) && c.y.strides[3] == 1 && c.a.strides[3] == 1 &&
+        c.more[0].strides[3] == 1 && c.more[1].strides[3] == 1;
+    val y_data: *T    = c.y.buffer.mapped;
+    val m_data: *T    = c.more[0].buffer.mapped;
+    val v_data: *T    = c.more[1].buffer.mapped;
+    val g_data: *T    = c.a.buffer.mapped;
+    val sy:     usize = c.y.strides[3];
+    val sm:     usize = c.more[0].strides[3];
+    val sv:     usize = c.more[1].strides[3];
+    val sg:     usize = c.a.strides[3];
+    var s:      Space[T];
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val yo: usize = place_view(?c.y, i0, i1, i2);
+                val mo: usize = place_view(?c.more[0], i0, i1, i2);
+                val vo: usize = place_view(?c.more[1], i0, i1, i2);
+                val go: usize = place_view(?c.a, i0, i1, i2);
+                if (direct) {
+                    if (checking) {
+                        if (compute_check[T, V, L, U, Uint, Ul](?y_data[yo], ?m_data[mo], ?v_data[vo], ?g_data[go], ?k, w_lim, c.dims[3])) {
+                            raise_flag(c);
+                            ret;
+                        }
+                    }
+                    or {
+                        compute_update[T, V, L](?y_data[yo], ?m_data[mo], ?v_data[vo], ?g_data[go], ?k, c.dims[3]);
+                    }
+                }
+                or {
+                    var i: usize = 0;
+                    for (i < c.dims[3]) {
+                        var n: usize = c.dims[3] - i;
+                        if (n > STAGE) { n = STAGE; }
+                        stage.gather[T](?c.y, yo + i * sy, sy, n, ?s.y[0]);
+                        stage.gather[T](?c.more[0], mo + i * sm, sm, n, ?s.m[0]);
+                        stage.gather[T](?c.more[1], vo + i * sv, sv, n, ?s.v[0]);
+                        stage.gather[T](?c.a, go + i * sg, sg, n, ?s.g[0]);
+                        if (checking) {
+                            if (compute_check[T, V, L, U, Uint, Ul](?s.y[0], ?s.m[0], ?s.v[0], ?s.g[0], ?k, w_lim, n)) {
+                                raise_flag(c);
+                                ret;
+                            }
+                        }
+                        or {
+                            compute_update[T, V, L](?s.y[0], ?s.m[0], ?s.v[0], ?s.g[0], ?k, n);
+                            stage.spread[T](?c.y, yo + i * sy, sy, n, ?s.y[0]);
+                            stage.spread[T](?c.more[0], mo + i * sm, sm, n, ?s.m[0]);
+                            stage.spread[T](?c.more[1], vo + i * sv, sv, n, ?s.v[0]);
+                        }
+                        i = i + n;
+                    }
+                }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command) {
+        rows[f32, f32x8, [8]f32, u32x8, u32, [8]u32](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command) {
+        rows[f64, f64x4, [4]f64, u64x4, u64, [4]u64](c);
+    }
+}
+
+# evaluate every element of a validated adam command
+# ---
+# c: command covers accepts
+pub fun evaluate(c: *B.Command) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c); }
+            or          { wide_single(c); }
+            ret;
+        }
+    }
+    if (double) { rows[f64, f64x2, [2]f64, u64x2, u64, [2]u64](c); }
+    or          { rows[f32, f32x4, [4]f32, u32x4, u32, [4]u32](c); }
+}
