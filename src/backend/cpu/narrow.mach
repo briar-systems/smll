@@ -1,0 +1,450 @@
+# 16-bit storage behind kernels that compute in binary32
+#
+# packing copies the bits of an operand into the end of the space its panel takes, then widens the panel in place, so
+# no more of the operand is ever held in binary32 than one panel. a contraction into 16-bit outputs sums in a hold of
+# binary32 elements, which starts from the previous outputs and is rounded into them once, after the last contraction
+# block
+#
+# every element of a row is converted by the same operations wherever it lies, so results do not depend on how a caller
+# splits a row
+
+use B: smll.backend;
+use smll.backend.cpu.vector;
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.types.error.err;
+#[testing]
+use std.types.result.res;
+use std.types.size.usize;
+
+# elements converted together
+val LANES: usize = 8;
+
+# elements of a strided row gathered or scattered at a time
+val STAGE: usize = 64;
+
+# fields of a binary16
+val HALF_MAGNITUDE: u32 = 0x7fff;
+val HALF_SIGN:      u32 = 0x8000;
+val HALF_EXPONENT:  u32 = 0x7c00;
+val HALF_NAN:       u32 = 0x7e00;
+val HALF_MANTISSA:  u32 = 0x03ff;
+val HALF_SHIFT:     u32 = 13;                    # bits of a binary32 mantissa a binary16 lacks
+val HALF_SCALE:     f32 = (0x77800000u32):~f32;  # two to the 112, between the exponent biases
+val HALF_BEYOND:    f32 = 65536.0;
+
+# fields of a binary32, whose upper half is a bfloat
+val MAGNITUDE:      u32 = 0x7fffffff;
+val EXPONENT:       u32 = 0x7f800000;
+val TWICE_EXPONENT: u32 = 0xff000000;
+val QUIET:          u32 = 0x00400000;
+val BFLOAT_SHIFT:   u32 = 16;
+val BFLOAT_HALF:    u32 = 0x7fff;
+
+# whether storage is one of the 16-bit formats
+# ---
+# dtype: element representation
+# ret:   one for half and bfloat
+pub fun stored(dtype: B.DType) u1 {
+    ret sel dtype.half || sel dtype.bfloat;
+}
+
+# binary32 values of binary16 lanes, exactly. the scale also renormalizes subnormals
+#[inline("always")]
+fun from_half[U, V](x: U) V {
+    val value:   V = ((x & vector.each[u32, U](HALF_MAGNITUDE)) << HALF_SHIFT):~V * vector.each[f32, V](HALF_SCALE);
+    val special: U = (value >= vector.each[f32, V](HALF_BEYOND)) & vector.each[u32, U](EXPONENT);
+    ret (value:~U | special | (x & vector.each[u32, U](HALF_SIGN)) << BFLOAT_SHIFT):~V;
+}
+
+# neighbouring elements of any storage as lanes of the precision they are computed in
+# ---
+# [S]:  f16 for half, u16 for bfloat, or the lanes' own type
+# [V]:  vector of eight or four binary32 lanes, or any vector of S
+# from: first element
+# ret:  one element to a lane
+#[inline("always")]
+pub fun lanes[S, V](from: *S) V {
+    $if ($type_of(from[0]) == f16 || $type_of(from[0]) == u16) {
+        val bits: *u16 = from::ptr;
+        $if ($length_of(V) == 8) {
+            val wide: u32x8 = bits[0, 8]::u16x8::u32x8;
+            $if ($type_of(from[0]) == f16) { ret from_half[u32x8, V](wide); }
+            $or                            { ret (wide << BFLOAT_SHIFT):~V; }
+        }
+        $or {
+            val slim: u32x4 = bits[0, 4]::u16x4::u32x4;
+            $if ($type_of(from[0]) == f16) { ret from_half[u32x4, V](slim); }
+            $or                            { ret (slim << BFLOAT_SHIFT):~V; }
+        }
+    }
+    $or { ret from[0, $length_of(V)]::V; }
+}
+
+# one element as lanes widens it
+# ---
+# [S]:  f16 for half, u16 for bfloat, or T
+# [T]:  precision it is computed in
+# from: the element
+# ret:  its value
+#[inline("always")]
+pub fun element[S, T](from: *S) T {
+    $if ($type_of(from[0]) == u16) { ret (from[0]::u32 << BFLOAT_SHIFT):~f32::T; }
+    $or                            { ret from[0]::T; }
+}
+
+#[inline("always")]
+fun choose(mask: u32x8, a: u32x8, b: u32x8) u32x8 {
+    ret a & mask | b & ~mask;
+}
+
+# binary16 nearest to each lane, ties to even, in the low bits. a sum with a power of two that leaves the binary16
+# mantissa at the end of its own rounds there, which no subnormal, overflow or carry escapes
+#[inline("always")]
+fun to_half(x: f32x8) u32x8 {
+    val bits:   u32x8 = x:~u32x8;
+    val twice:  u32x8 = bits << 1;
+    val least:  u32x8 = vector.each[u32, u32x8](0x71000000);
+    val top:    u32x8 = twice & vector.each[u32, u32x8](TWICE_EXPONENT);
+    val power:  u32x8 = (choose(top > least, top, least) >> 1) + vector.each[u32, u32x8](0x07800000);
+    val size:   f32x8 = (bits & vector.each[u32, u32x8](MAGNITUDE)):~f32x8;
+    val scaled: f32x8 = size * vector.each[f32, f32x8](HALF_SCALE) * vector.each[f32, f32x8]((0x08800000u32):~f32);
+    val sum:    u32x8 = (power:~f32x8 + scaled):~u32x8;
+    val value:  u32x8 = ((sum >> HALF_SHIFT) & vector.each[u32, u32x8](HALF_EXPONENT)) + (sum & vector.each[u32, u32x8](0x0fff));
+    val nan:    u32x8 = twice > vector.each[u32, u32x8](TWICE_EXPONENT);
+    val kept:   u32x8 = (bits >> HALF_SHIFT) & vector.each[u32, u32x8](HALF_MANTISSA) | vector.each[u32, u32x8](HALF_NAN);
+    ret (bits >> BFLOAT_SHIFT) & vector.each[u32, u32x8](HALF_SIGN) | choose(nan, kept, value);
+}
+
+# bfloat nearest to each lane, ties to even, in the low bits
+#[inline("always")]
+fun to_bfloat(x: f32x8) u32x8 {
+    val bits:  u32x8 = x:~u32x8;
+    val odd:   u32x8 = (bits >> BFLOAT_SHIFT) & vector.each[u32, u32x8](1);
+    val value: u32x8 = bits + vector.each[u32, u32x8](BFLOAT_HALF) + odd;
+    val nan:   u32x8 = (bits & vector.each[u32, u32x8](MAGNITUDE)) > vector.each[u32, u32x8](EXPONENT);
+    ret choose(nan, bits | vector.each[u32, u32x8](QUIET), value) >> BFLOAT_SHIFT;
+}
+
+# widen neighbouring elements front to back, so bits that end where to ends are read before they are written over
+#[inline("always")]
+fun widen_row[S](from: *S, n: usize, to: *f32) {
+    var i: usize = 0;
+    for (i + LANES <= n) {
+        to[i, LANES] = lanes[S, f32x8](?from[i])::[LANES]f32;
+        i            = i + LANES;
+    }
+    if (i == n) { ret; }
+
+    var last: [LANES]S;
+    var l:    usize = 0;
+    for (i + l < n) {
+        last[l] = from[i + l];
+        l       = l + 1;
+    }
+    val values: [LANES]f32 = lanes[S, f32x8](?last[0])::[LANES]f32;
+    l = 0;
+    for (i + l < n) {
+        to[i + l] = values[l];
+        l         = l + 1;
+    }
+}
+
+# round some of LANES neighbouring elements. they are stored a lane at a time, since vectors do not narrow
+#[inline("always")]
+fun round_lanes[S](from: *f32, count: usize, to: *S) {
+    val out:  *u16 = to::ptr;
+    var last: [LANES]u32;
+    $if ($type_of(to[0]) == f16) { last = to_half(from[0, LANES]::f32x8)::[LANES]u32; }
+    $or                          { last = to_bfloat(from[0, LANES]::f32x8)::[LANES]u32; }
+
+    var l: usize = 0;
+    for (l < count) {
+        out[l] = last[l]::u16;
+        l      = l + 1;
+    }
+}
+
+#[inline("always")]
+fun round_row[S](from: *f32, n: usize, to: *S) {
+    var i: usize = 0;
+    for (i + LANES <= n) {
+        round_lanes[S](?from[i], LANES, ?to[i]);
+        i = i + LANES;
+    }
+    if (i == n) { ret; }
+
+    var last: [LANES]f32;
+    var l:    usize = 0;
+    for (i + l < n) {
+        last[l] = from[i + l];
+        l       = l + 1;
+    }
+    round_lanes[S](?last[0], n - i, ?to[i]);
+}
+
+# read as read does, inside a kernel that has chosen its vector unit
+# ---
+# [S]:  f16 for half or u16 for bfloat
+# from: first element
+# by:   elements between neighbours
+# n:    element count
+# to:   binary32 elements
+#[inline("always")]
+pub fun read_row[S](from: *S, by: usize, n: usize, to: *f32) {
+    if (by == 1) {
+        widen_row[S](from, n, to);
+        ret;
+    }
+
+    var stage: [STAGE]S;
+    var i:     usize = 0;
+    for (i < n) {
+        var l: usize = 0;
+        for (l < STAGE && i + l < n) {
+            stage[l] = from[(i + l) * by];
+            l        = l + 1;
+        }
+        widen_row[S](?stage[0], l, ?to[i]);
+        i = i + l;
+    }
+}
+
+# write as write does, inside a kernel that has chosen its vector unit
+# ---
+# [S]:  f16 for half or u16 for bfloat
+# from: binary32 elements
+# n:    element count
+# to:   first element
+# by:   elements between neighbours
+#[inline("always")]
+pub fun write_row[S](from: *f32, n: usize, to: *S, by: usize) {
+    if (by == 1) {
+        round_row[S](from, n, to);
+        ret;
+    }
+
+    var stage: [STAGE]S;
+    var i:     usize = 0;
+    for (i < n) {
+        var count: usize = n - i;
+        if (count > STAGE) { count = STAGE; }
+        round_row[S](?from[i], count, ?stage[0]);
+        var l: usize = 0;
+        for (l < count) {
+            to[(i + l) * by] = stage[l];
+            l                = l + 1;
+        }
+        i = i + count;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_read_half(from: ptr, by: usize, n: usize, to: *f32) {
+        read_row[f16](from, by, n, to);
+    }
+
+    #[extension("avx2")]
+    fun wide_read_bfloat(from: ptr, by: usize, n: usize, to: *f32) {
+        read_row[u16](from, by, n, to);
+    }
+
+    #[extension("avx2")]
+    fun wide_write_half(from: *f32, n: usize, to: ptr, by: usize) {
+        write_row[f16](from, n, to, by);
+    }
+
+    #[extension("avx2")]
+    fun wide_write_bfloat(from: *f32, n: usize, to: ptr, by: usize) {
+        write_row[u16](from, n, to, by);
+    }
+}
+
+fun portable_read(dtype: B.DType, from: ptr, by: usize, n: usize, to: *f32) {
+    if (sel dtype.half) { read_row[f16](from, by, n, to); }
+    or                  { read_row[u16](from, by, n, to); }
+}
+
+fun portable_write(dtype: B.DType, from: *f32, n: usize, to: ptr, by: usize) {
+    if (sel dtype.half) { write_row[f16](from, n, to, by); }
+    or                  { write_row[u16](from, n, to, by); }
+}
+
+# read a row of 16-bit storage
+# ---
+# dtype: half or bfloat
+# from:  first element
+# by:    elements between neighbours
+# n:     element count
+# to:    binary32 elements, which may end where the row does
+pub fun read(dtype: B.DType, from: ptr, by: usize, n: usize, to: *f32) {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (sel dtype.half) { wide_read_half(from, by, n, to); }
+            or                  { wide_read_bfloat(from, by, n, to); }
+            ret;
+        }
+    }
+    portable_read(dtype, from, by, n, to);
+}
+
+# round a row into 16-bit storage, to nearest with ties to even
+# ---
+# dtype: half or bfloat
+# from:  binary32 elements apart from the row
+# n:     element count
+# to:    first element
+# by:    elements between neighbours
+pub fun write(dtype: B.DType, from: *f32, n: usize, to: ptr, by: usize) {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (sel dtype.half) { wide_write_half(from, n, to, by); }
+            or                  { wide_write_bfloat(from, n, to, by); }
+            ret;
+        }
+    }
+    portable_write(dtype, from, n, to, by);
+}
+
+# where the bits of n elements go before widen makes a panel of them, which is the panel itself for storage of its own
+# precision
+# ---
+# [T]:   precision of the panel
+# dtype: representation of the bits, no wider than T
+# panel: space for n elements of T
+# n:     element count
+# ret:   first of the bits, which end where the panel does
+pub fun bits[T](dtype: B.DType, panel: *T, n: usize) ptr {
+    val bytes: *u8 = panel::ptr;
+    ret ?bytes[n * ($size_of(T) - B.size(dtype))];
+}
+
+# turn the bits of a panel into its elements in place
+# ---
+# [T]:   precision of the panel
+# dtype: representation of the bits, no wider than T
+# panel: panel whose bits lie where bits says
+# n:     element count
+pub fun widen[T](dtype: B.DType, panel: *T, n: usize) {
+    if (B.size(dtype) == $size_of(T)) { ret; }
+
+    val from: ptr = bits[T](dtype, panel, n);
+    $if ($type_of(panel[0]) == f32) { read(dtype, from, 1, n, panel); }
+    $or {
+        var i: usize = 0;
+        for (i < n) {
+            panel[i] = B.load(dtype, from, i)::T;
+            i        = i + 1;
+        }
+    }
+}
+
+#[testing]
+val PATTERNS: usize = 65536;
+
+# distances from the bits of a 16-bit value to binary32 bits about it, with the halfway points to the next value
+#[testing]
+val ABOUT: [6]u32 = [6]u32{0, 1, 0x0fff, 0x1000, 0x1001, 0x8000};
+
+# whether a panel holds every 16-bit value in turn as the reference reads it
+#[testing]
+fun enumerated(dtype: B.DType, panel: *f32, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        var x:    u16 = i::u16;
+        val want: f64 = B.load(dtype, ?x, 0);
+        val got:  f64 = panel[i]::f64;
+        if (got:~u64 != want:~u64 && (got == got || want == want)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# every 16-bit value widens in place as the reference reads it, and binary32 values about each round as it writes them
+test conversions_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    # one element past the last whole vector
+    val n:      usize              = PATTERNS + 1;
+    val panels: res[*f32, A.Error] = A.allocate[f32](?alloc, n);
+    val rows:   res[*u16, A.Error] = A.allocate[u16](?alloc, 3 * n);
+    if (sel panels.err) { ret 2; }
+    if (sel rows.err)   { ret 2; }
+    val panel: *f32 = panels.ok;
+    val row:   *u16 = rows.ok;
+    fin {
+        A.deallocate[f32](?alloc, panel, n);
+        A.deallocate[u16](?alloc, row, 3 * n);
+    }
+
+    var dtypes: [2]B.DType = [2]B.DType{B.DType.half{}, B.DType.bfloat{}};
+    var d:      usize      = 0;
+    for (d < 2) {
+        val dtype: B.DType = dtypes[d];
+        val raw:   *u16    = bits[f32](dtype, panel, n);
+        var i:     usize   = 0;
+        for (i < n) {
+            raw[i]     = i::u16;
+            row[3 * i] = i::u16;
+            i          = i + 1;
+        }
+        widen[f32](dtype, panel, n);
+        if (!enumerated(dtype, panel, n)) { ret 3; }
+
+        # the kernels of a processor without avx2, over another copy
+        i = 0;
+        for (i < n) {
+            raw[i] = i::u16;
+            i      = i + 1;
+        }
+        portable_read(dtype, raw, 1, n, panel);
+        if (!enumerated(dtype, panel, n)) { ret 4; }
+
+        # the same through a strided row
+        read(dtype, row, 3, n, panel);
+        if (!enumerated(dtype, panel, n)) { ret 5; }
+
+        var k: usize = 0;
+        for (k < 2 * $length_of(ABOUT)) {
+            read(dtype, row, 3, n, panel);
+            i = 0;
+            for (i < n) {
+                val from: u32 = panel[i]:~u32;
+                val by:   u32 = ABOUT[k / 2];
+                if (k % 2 == 0) { panel[i] = (from + by):~f32; }
+                or              { panel[i] = (from - by):~f32; }
+                i = i + 1;
+            }
+            write(dtype, panel, n, ?row[1], 3);
+            i = 0;
+            for (i < n) {
+                var want: u16;
+                B.store(dtype, ?want, 0, panel[i]::f64);
+                if (row[3 * i + 1] != want) { ret 6; }
+                i = i + 1;
+            }
+            if (k % 4 < 2) { write(dtype, panel, n, row, 1); }
+            or             { portable_write(dtype, panel, n, row, 1); }
+            i = 0;
+            for (i < PATTERNS) {
+                var want: u16;
+                B.store(dtype, ?want, 0, panel[i]::f64);
+                if (row[i] != want) { ret 7; }
+                i = i + 1;
+            }
+            i = 0;
+            for (i < n) {
+                row[3 * i] = i::u16;
+                i          = i + 1;
+            }
+            k = k + 1;
+        }
+        d = d + 1;
+    }
+}

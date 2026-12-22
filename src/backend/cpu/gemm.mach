@@ -8,9 +8,15 @@
 # a product with fewer rows or columns than a register tile, such as one row through a layer, is computed in
 # place when its inner loops walk contiguous memory, since packing would cost as much as the product
 #
+# binary32 products take 16-bit operands, which are widened as they are packed or read, and 16-bit outputs, whose sums
+# are held in binary32 until the contraction ends and are rounded once
+#
 # smll.backend.cpu.conv packs convolutions for the same register tiles, so the kernels, the packing loops and the
 # loops over contiguous memory are public
 
+use B: smll.backend;
+use smll.backend.cpu.narrow;
+use smll.backend.cpu.vector;
 #[testing]
 use A: std.allocator;
 #[testing]
@@ -20,10 +26,6 @@ use std.types.error.err;
 #[testing]
 use std.types.result.res;
 use std.types.size.usize;
-
-$if ($mach.build.arch == $mach.arch.x86_64) {
-    use std.system.cpu;
-}
 
 # contraction block, so a packed right micro-panel stays in the 32 KiB L1 data cache
 val SINGLE_DEPTH: usize = 256;
@@ -59,11 +61,24 @@ val DOUBLE_SCRATCH: usize = (BLOCK_ROWS + BLOCK_COLS) * DOUBLE_DEPTH * DOUBLE_BY
 
 # bytes of packing space one thread needs for either precision
 $if (SINGLE_SCRATCH > DOUBLE_SCRATCH) {
-    pub val SCRATCH: usize = SINGLE_SCRATCH;
+    val PACKING: usize = SINGLE_SCRATCH;
 }
 $or {
-    pub val SCRATCH: usize = DOUBLE_SCRATCH;
+    val PACKING: usize = DOUBLE_SCRATCH;
 }
+
+# rows of 16-bit outputs held in binary32 at a time, enough that each block of them hardly repeats the packing of the
+# right operand
+val HOLD_ROWS: usize = 4 * BLOCK_ROWS;
+
+# binary32 sums of 16-bit outputs one thread holds
+pub val HOLD: usize = HOLD_ROWS * BLOCK_COLS;
+
+# bytes one thread needs, for packing and then for held sums
+pub val SCRATCH: usize = PACKING + HOLD * SINGLE_BYTES;
+
+# elements of a 16-bit left operand a product computed in place widens at a time, which stay in the L1 data cache
+val SPAN: usize = 4096;
 
 # least rows a caller should split off, so a region holds whole register tiles
 pub val ROW_UNIT: usize = TILE_ROWS;
@@ -87,6 +102,9 @@ pub val COLUMN_UNIT: usize = TILE_VECTORS * WIDE_SINGLE_LANES;
 # y_col:   distance between columns of y
 # alpha:   scale of the product
 # beta:    scale of the previous output, zero to overwrite without reading
+# a_type:  representation of a
+# b_type:  representation of b
+# y_type:  representation of y
 pub rec Product {
     m:       usize;
     n:       usize;
@@ -102,6 +120,9 @@ pub rec Product {
     y_col:   usize;
     alpha:   f64;
     beta:    f64;
+    a_type:  B.DType;
+    b_type:  B.DType;
+    y_type:  B.DType;
 }
 
 # rows and columns of the output one call computes
@@ -475,23 +496,12 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     }
 }
 
-# whether the processor runs the wide kernels
-# ---
-# ret: one with avx2 and fma
-pub fun wide() u1 {
-    $if ($mach.build.arch == $mach.arch.x86_64) {
-        val have: cpu.Features = cpu.features();
-        ret have.avx2 && have.fma;
-    }
-    ret 0;
-}
-
 # register tiles for binary32, eight lanes to a vector where the processor has them, otherwise four
 # ---
 # ret: tiles every call on this processor shares
 pub fun single_kernel() Kernel[f32] {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (wide()) {
+        if (vector.wide()) {
             ret Kernel[f32]{rows: TILE_ROWS, lanes: WIDE_SINGLE_LANES, depth: SINGLE_DEPTH,
                 tiles: [TILE_VECTORS]fun(*f32, *f32, usize, *f32){wide_single_1, wide_single_2, wide_single_3}};
         }
@@ -505,7 +515,7 @@ pub fun single_kernel() Kernel[f32] {
 # ret: tiles every call on this processor shares
 pub fun double_kernel() Kernel[f64] {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (wide()) {
+        if (vector.wide()) {
             ret Kernel[f64]{rows: TILE_ROWS, lanes: WIDE_DOUBLE_LANES, depth: DOUBLE_DEPTH,
                 tiles: [TILE_VECTORS]fun(*f64, *f64, usize, *f64){wide_double_1, wide_double_2, wide_double_3}};
         }
@@ -517,24 +527,31 @@ pub fun double_kernel() Kernel[f64] {
 # strands of an operand's memory handled together when they lie apart, so their reads advance side by side
 pub val STRANDS: usize = 4;
 
-# copy STRANDS neighbouring elements in vectors
+# copy STRANDS neighbouring elements at once
 # ---
-# [T]:  binary32 or binary64
+# [T]:  binary32 or binary64, or u16 for the bits of a 16-bit format
 # to:   destination
 # from: source, which may not overlap it
 #[inline("always")]
 pub fun group[T](to: *T, from: *T) {
     $if ($type_of(to[0]) == f32) { to[0, 4] = from[0, 4]::f32x4::[4]f32; }
+    $or ($type_of(to[0]) == u16) { to[0, 4] = from[0, 4]::u16x4::[4]u16; }
     $or {
         to[0, 2] = from[0, 2]::f64x2::[2]f64;
         to[2, 2] = from[2, 2]::f64x2::[2]f64;
     }
 }
 
-# store STRANDS separate elements side by side in vectors
+# store STRANDS separate elements side by side
 #[inline("always")]
 fun gathered[T](to: *T, a: *T, b: *T, c: *T, d: *T) {
     $if ($type_of(to[0]) == f32) { to[0, 4] = f32x4{a[0], b[0], c[0], d[0]}::[4]f32; }
+    $or ($type_of(to[0]) == u16) {
+        to[0] = a[0];
+        to[1] = b[0];
+        to[2] = c[0];
+        to[3] = d[0];
+    }
     $or {
         to[0, 2] = f64x2{a[0], b[0]}::[2]f64;
         to[2, 2] = f64x2{c[0], d[0]}::[2]f64;
@@ -609,6 +626,40 @@ pub fun interleave[T](src: *T, between: usize, along: i64, strands: usize, width
     }
 }
 
+# lay strands of an operand of any precision into a panel as interleave does, ready for narrow.widen
+# ---
+# [T]:     precision of the panel
+# dtype:   representation of the operand, no wider than T
+# data:    storage of the operand
+# first:   first element of the first strand
+# between: elements between neighbouring strands
+# along:   elements between the steps of a strand, negative to walk it backwards
+# strands: strands to lay
+# width:   elements between the steps in the panel
+# length:  steps to lay
+# panel:   panel the strands belong to
+# n:       elements of the panel
+# at:      element of the panel that takes the first element
+pub fun lay[T](dtype: B.DType, data: ptr, first: usize, between: usize, along: i64, strands: usize, width: usize, length: usize, panel: *T, n: usize,
+    at: usize) {
+    val out: ptr = narrow.bits[T](dtype, panel, n);
+    if (narrow.stored(dtype)) {
+        val from: *u16 = data;
+        val to:   *u16 = out;
+        interleave[u16](?from[first], between, along, strands, width, length, ?to[at]);
+    }
+    or (sel dtype.double) {
+        val from: *f64 = data;
+        val to:   *f64 = out;
+        interleave[f64](?from[first], between, along, strands, width, length, ?to[at]);
+    }
+    or {
+        val from: *f32 = data;
+        val to:   *f32 = out;
+        interleave[f32](?from[first], between, along, strands, width, length, ?to[at]);
+    }
+}
+
 # zero strands of a micro-panel that no operand fills
 # ---
 # [T]:     element type
@@ -643,25 +694,27 @@ pub fun tile_width[T](s: *Kernel[T], j: usize, count: usize) usize {
 
 # copy a depth block of columns into one micro-panel per tile, depth-major, the micro-panel of column j at j times length
 fun pack_right[T](p: *Product, s: *Kernel[T], depth: usize, length: usize, col: usize, count: usize, out: *T) {
-    val b: *T    = p.b;
     var j: usize = 0;
     for (j < count) {
         val width: usize = tile_width[T](s, j, count);
         val used:  usize = least(width, count - j);
-        interleave[T](?b[depth * p.b_depth + (col + j) * p.b_col], p.b_col, p.b_depth::i64, used, width, length, ?out[j * length]);
-        blank[T](width - used, width, length, ?out[j * length + used]);
+        val panel: *T    = ?out[j * length];
+        lay[T](p.b_type, p.b, depth * p.b_depth + (col + j) * p.b_col, p.b_col, p.b_depth::i64, used, width, length, panel, width * length, 0);
+        narrow.widen[T](p.b_type, panel, width * length);
+        blank[T](width - used, width, length, ?panel[used]);
         j = j + width;
     }
 }
 
 # copy a depth block of rows into micro-panels of rows rows, depth-major, zero past the last row
 fun pack_left[T](p: *Product, s: *Kernel[T], row: usize, count: usize, depth: usize, length: usize, out: *T) {
-    val a: *T    = p.a;
     var i: usize = 0;
     for (i < count) {
-        val used: usize = least(s.rows, count - i);
-        interleave[T](?a[depth * p.a_depth + (row + i) * p.a_row], p.a_row, p.a_depth::i64, used, s.rows, length, ?out[i * length]);
-        blank[T](s.rows - used, s.rows, length, ?out[i * length + used]);
+        val used:  usize = least(s.rows, count - i);
+        val panel: *T    = ?out[i * length];
+        lay[T](p.a_type, p.a, depth * p.a_depth + (row + i) * p.a_row, p.a_row, p.a_depth::i64, used, s.rows, length, panel, s.rows * length, 0);
+        narrow.widen[T](p.a_type, panel, s.rows * length);
+        blank[T](s.rows - used, s.rows, length, ?panel[used]);
         i = i + s.rows;
     }
 }
@@ -791,6 +844,8 @@ fun exchanged(p: *Product) Product {
     q.b_col   = p.a_row;
     q.y_row   = p.y_col;
     q.y_col   = p.y_row;
+    q.a_type  = p.b_type;
+    q.b_type  = p.a_type;
     ret q;
 }
 
@@ -811,6 +866,7 @@ fun slim(p: *Product) u1 {
 
 # y = y + scale * b over n contiguous elements, each computed alike whether a vector or the tail holds it
 # ---
+# [S]:   storage of b, as narrow.lanes names it
 # [T]:   element type
 # [V]:   vector of T
 # [L]:   array of the lanes of V
@@ -819,7 +875,7 @@ fun slim(p: *Product) u1 {
 # scale: factor of every element
 # n:     element count
 #[inline("always")]
-fun accumulate[T, V, L](y: *T, b: *T, scale: T, n: usize) {
+fun accumulate[S, T, V, L](y: *T, b: *S, scale: T, n: usize) {
     val lanes:  usize = $length_of(V);
     var spread: L;
     var l:      usize = 0;
@@ -831,17 +887,18 @@ fun accumulate[T, V, L](y: *T, b: *T, scale: T, n: usize) {
 
     var j: usize = 0;
     for (j + lanes <= n) {
-        y[j, $length_of(V)] = (y[j, $length_of(V)]::V + s * b[j, $length_of(V)]::V)::L;
+        y[j, $length_of(V)] = (y[j, $length_of(V)]::V + s * narrow.lanes[S, V](?b[j]))::L;
         j                   = j + lanes;
     }
     for (j < n) {
-        y[j] = y[j] + scale * b[j];
+        y[j] = y[j] + scale * narrow.element[S, T](?b[j]);
         j    = j + 1;
     }
 }
 
 # sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone
 # ---
+# [S]: storage of b, as narrow.lanes names it
 # [T]: element type
 # [V]: vector of T
 # [L]: array of the lanes of V
@@ -850,7 +907,7 @@ fun accumulate[T, V, L](y: *T, b: *T, scale: T, n: usize) {
 # n:   element count
 # ret: the sum, zero when n is zero
 #[inline("always")]
-pub fun dot[T, V, L](a: *T, b: *T, n: usize) T {
+pub fun dot[S, T, V, L](a: *T, b: *S, n: usize) T {
     val lanes: usize = $length_of(V);
     var s0:    V;
     var s1:    V;
@@ -859,14 +916,14 @@ pub fun dot[T, V, L](a: *T, b: *T, n: usize) T {
 
     var d: usize = 0;
     for (d + 4 * lanes <= n) {
-        s0 = s0 + a[d, $length_of(V)]::V * b[d, $length_of(V)]::V;
-        s1 = s1 + a[d + lanes, $length_of(V)]::V * b[d + lanes, $length_of(V)]::V;
-        s2 = s2 + a[d + 2 * lanes, $length_of(V)]::V * b[d + 2 * lanes, $length_of(V)]::V;
-        s3 = s3 + a[d + 3 * lanes, $length_of(V)]::V * b[d + 3 * lanes, $length_of(V)]::V;
+        s0 = s0 + a[d, $length_of(V)]::V * narrow.lanes[S, V](?b[d]);
+        s1 = s1 + a[d + lanes, $length_of(V)]::V * narrow.lanes[S, V](?b[d + lanes]);
+        s2 = s2 + a[d + 2 * lanes, $length_of(V)]::V * narrow.lanes[S, V](?b[d + 2 * lanes]);
+        s3 = s3 + a[d + 3 * lanes, $length_of(V)]::V * narrow.lanes[S, V](?b[d + 3 * lanes]);
         d  = d + 4 * lanes;
     }
     for (d + lanes <= n) {
-        s0 = s0 + a[d, $length_of(V)]::V * b[d, $length_of(V)]::V;
+        s0 = s0 + a[d, $length_of(V)]::V * narrow.lanes[S, V](?b[d]);
         d  = d + lanes;
     }
 
@@ -878,90 +935,111 @@ pub fun dot[T, V, L](a: *T, b: *T, n: usize) T {
         l     = l + 1;
     }
     for (d < n) {
-        total = total + a[d] * b[d];
+        total = total + a[d] * narrow.element[S, T](?b[d]);
         d     = d + 1;
     }
     ret total;
 }
 
-# one region of a slim product, read straight from its operands
+# one region of a slim product, read straight from its operands. a 16-bit left operand is widened a span at a time into
+# scratch, and the output takes what each span adds in order
 #[inline("always")]
-fun thin[T, V, L](p: *Product, r: *Region) {
-    val a:     *T = p.a;
-    val b:     *T = p.b;
-    val y:     *T = p.y;
-    val alpha: T  = p.alpha::T;
-    val beta:  T  = p.beta::T;
+fun thin[S, T, V, L](p: *Product, r: *Region, scratch: ptr) {
+    val a:     *T    = p.a;
+    val b:     *S    = p.b;
+    val y:     *T    = p.y;
+    val alpha: T     = p.alpha::T;
+    val beta:  T     = p.beta::T;
+    var span:  usize = p.k;
+    if (narrow.stored(p.a_type)) { span = SPAN; }
 
     var i: usize = r.row;
     for (i < r.row + r.rows) {
-        if (rowwise(p)) {
-            val out: *T    = ?y[i * p.y_row + r.col];
-            var j:   usize = 0;
-            for (j < r.cols) {
-                if (p.beta == 0.0) { out[j] = 0.0::T; }
-                or                 { out[j] = beta * out[j]; }
-                j = j + 1;
+        var from: usize = 0;
+        for {
+            val n:    usize = least(span, p.k - from);
+            var row:  *T    = scratch;
+            var step: usize = 1;
+            if (narrow.stored(p.a_type)) {
+                val bits: *u16 = p.a;
+                narrow.read(p.a_type, ?bits[i * p.a_row + from * p.a_depth], p.a_depth, n, scratch);
+            }
+            or {
+                row  = ?a[i * p.a_row];
+                step = p.a_depth;
             }
 
-            var d: usize = 0;
-            for (d < p.k) {
-                accumulate[T, V, L](out, ?b[d * p.b_depth + r.col], alpha * a[i * p.a_row + d * p.a_depth], r.cols);
-                d = d + 1;
+            if (rowwise(p)) {
+                val out: *T    = ?y[i * p.y_row + r.col];
+                var j:   usize = 0;
+                for (from == 0 && j < r.cols) {
+                    if (p.beta == 0.0) { out[j] = 0.0::T; }
+                    or                 { out[j] = beta * out[j]; }
+                    j = j + 1;
+                }
+
+                var d: usize = 0;
+                for (d < n) {
+                    accumulate[S, T, V, L](out, ?b[(from + d) * p.b_depth + r.col], alpha * row[d * step], r.cols);
+                    d = d + 1;
+                }
             }
-        }
-        or {
-            var j: usize = r.col;
-            for (j < r.col + r.cols) {
-                val at:    usize = i * p.y_row + j * p.y_col;
-                var value: T     = alpha * dot[T, V, L](?a[i * p.a_row], ?b[j * p.b_col], p.k);
-                if (p.beta != 0.0) { value = value + beta * y[at]; }
-                y[at] = value;
-                j     = j + 1;
+            or {
+                var j: usize = r.col;
+                for (j < r.col + r.cols) {
+                    val at:    usize = i * p.y_row + j * p.y_col;
+                    var value: T     = alpha * dot[S, T, V, L](row, ?b[j * p.b_col + from], n);
+                    if (from != 0)     { value = value + y[at]; }
+                    or (p.beta != 0.0) { value = value + beta * y[at]; }
+                    y[at] = value;
+                    j     = j + 1;
+                }
             }
+            from = from + n;
+            if (from == p.k) { brk; }
         }
         i = i + 1;
     }
 }
 
-fun portable_single_thin(p: *Product, r: *Region) {
-    thin[f32, f32x4, [4]f32](p, r);
-}
-
-fun portable_double_thin(p: *Product, r: *Region) {
-    thin[f64, f64x2, [2]f64](p, r);
+# a slim binary32 product whose right operand is stored in any precision up to its own
+#[inline("always")]
+fun thin_single[V, L](p: *Product, r: *Region, scratch: ptr) {
+    if (sel p.b_type.half)   { thin[f16, f32, V, L](p, r, scratch); }
+    or (sel p.b_type.bfloat) { thin[u16, f32, V, L](p, r, scratch); }
+    or                       { thin[f32, f32, V, L](p, r, scratch); }
 }
 
 $if ($mach.build.arch == $mach.arch.x86_64) {
     #[extension("avx2", "fma")]
-    fun wide_single_thin(p: *Product, r: *Region) {
-        thin[f32, f32x8, [8]f32](p, r);
+    fun wide_single_thin(p: *Product, r: *Region, scratch: ptr) {
+        thin_single[f32x8, [8]f32](p, r, scratch);
     }
 
     #[extension("avx2", "fma")]
     fun wide_double_thin(p: *Product, r: *Region) {
-        thin[f64, f64x4, [4]f64](p, r);
+        thin[f64, f64, f64x4, [4]f64](p, r, nil);
     }
 }
 
-fun single_thin(p: *Product, r: *Region) {
+fun single_thin(p: *Product, r: *Region, scratch: ptr) {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (wide()) {
-            wide_single_thin(p, r);
+        if (vector.wide()) {
+            wide_single_thin(p, r, scratch);
             ret;
         }
     }
-    portable_single_thin(p, r);
+    thin_single[f32x4, [4]f32](p, r, scratch);
 }
 
 fun double_thin(p: *Product, r: *Region) {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (wide()) {
+        if (vector.wide()) {
             wide_double_thin(p, r);
             ret;
         }
     }
-    portable_double_thin(p, r);
+    thin[f64, f64, f64x2, [2]f64](p, r, nil);
 }
 
 # the slim form of a product and the matching region, when the product or its exchange has one
@@ -975,21 +1053,106 @@ fun slimmed(p: *Product, r: *Region, q: *Product, s: *Region) u1 {
     ret slim(q);
 }
 
-# compute one region of a binary32 product
-# ---
-# p:       product over binary32 storage
-# r:       rows and columns to write, disjoint from any other region computed concurrently
-# scratch: SCRATCH bytes private to the caller, aligned to a cache line
-pub fun single(p: *Product, r: *Region, scratch: ptr) {
+# one region of a product with binary32 outputs
+fun summed(p: *Product, r: *Region, scratch: ptr) {
     var q: Product;
     var s: Region;
     if (slimmed(p, r, ?q, ?s)) {
-        single_thin(?q, ?s);
+        single_thin(?q, ?s, scratch);
         ret;
     }
 
     var k: Kernel[f32] = single_kernel();
     blocked[f32](p, r, ?k, scratch);
+}
+
+# lay the outputs of a product out as hold does, cols to a row, which decides whether it is computed in place
+fun dense(p: *Product, cols: usize) {
+    p.y_row  = cols;
+    p.y_col  = 1;
+    p.y_type = B.DType.single{};
+}
+
+# a product with 16-bit outputs as one that sums a region of them in binary32, starting from what they hold
+# ---
+# p:   product over 16-bit outputs
+# r:   region to hold
+# to:  dense row-major space for its sums
+# ret: product to compute over the same region, before round
+pub fun hold(p: *Product, r: *Region, to: *f32) Product {
+    val y: *u16  = p.y;
+    var i: usize = 0;
+    for (i < r.rows && p.beta != 0.0) {
+        narrow.read(p.y_type, ?y[(r.row + i) * p.y_row + r.col * p.y_col], p.y_col, r.cols, ?to[i * r.cols]);
+        i = i + 1;
+    }
+
+    var q: Product = @p;
+    q.y = ?to[-((r.row * r.cols + r.col)::i64)];
+    dense(?q, r.cols);
+    ret q;
+}
+
+# round the held sums of a region into the 16-bit outputs of a product, once its contraction is complete
+# ---
+# p:    product over 16-bit outputs
+# r:    region hold was given
+# from: its sums
+pub fun round(p: *Product, r: *Region, from: *f32) {
+    val y: *u16  = p.y;
+    var i: usize = 0;
+    for (i < r.rows) {
+        narrow.write(p.y_type, ?from[i * r.cols], r.cols, ?y[(r.row + i) * p.y_row + r.col * p.y_col], p.y_col);
+        i = i + 1;
+    }
+}
+
+# space for HOLD sums in the scratch of one thread
+# ---
+# scratch: SCRATCH bytes
+# ret:     the sums, apart from the packing space
+pub fun sums_of(scratch: ptr) *f32 {
+    val bytes: *u8 = scratch;
+    ret (?bytes[PACKING])::ptr;
+}
+
+# compute one region of a binary32 product
+# ---
+# p:       product over binary32 or 16-bit storage
+# r:       rows and columns to write, disjoint from any other region computed concurrently
+# scratch: SCRATCH bytes private to the caller, aligned to a cache line
+pub fun single(p: *Product, r: *Region, scratch: ptr) {
+    if (!narrow.stored(p.y_type)) {
+        summed(p, r, scratch);
+        ret;
+    }
+
+    # a slim product holds long lines, since nothing is packed for a block of them
+    var rows: usize = HOLD_ROWS;
+    var cols: usize = BLOCK_COLS;
+    if (p.m < TILE_ROWS) {
+        rows = TILE_ROWS;
+        cols = HOLD / TILE_ROWS;
+    }
+    or (p.n < TILE_ROWS) {
+        rows = HOLD / TILE_ROWS;
+        cols = TILE_ROWS;
+    }
+
+    val sums: *f32   = sums_of(scratch);
+    var part: Region = Region{row: r.row};
+    for (part.row < r.row + r.rows) {
+        part.rows = least(rows, r.row + r.rows - part.row);
+        part.col  = r.col;
+        for (part.col < r.col + r.cols) {
+            part.cols = least(cols, r.col + r.cols - part.col);
+            var q: Product = hold(p, ?part, sums);
+            summed(?q, ?part, scratch);
+            round(p, ?part, sums);
+            part.col = part.col + part.cols;
+        }
+        part.row = part.row + part.rows;
+    }
 }
 
 # compute one region of a binary64 product
@@ -1011,12 +1174,12 @@ pub fun double(p: *Product, r: *Region, scratch: ptr) {
 
 # one contraction block of a product as a product that writes the block's sums alone, row-major and unscaled
 fun layer[T](p: *Product, depth: usize, length: usize, out: *T) Product {
-    val a: *T      = p.a;
-    val b: *T      = p.b;
+    val a: *u8     = p.a;
+    val b: *u8     = p.b;
     var q: Product = @p;
     q.k     = length;
-    q.a     = ?a[depth * p.a_depth];
-    q.b     = ?b[depth * p.b_depth];
+    q.a     = ?a[depth * p.a_depth * B.size(p.a_type)];
+    q.b     = ?b[depth * p.b_depth * B.size(p.b_type)];
     q.y     = out;
     q.y_row = p.n;
     q.y_col = 1;
@@ -1027,10 +1190,12 @@ fun layer[T](p: *Product, depth: usize, length: usize, out: *T) Product {
 
 # contraction blocks of a product, or zero when it is computed in place, which has no blocks to separate
 fun depths[T](p: *Product, s: *Kernel[T]) usize {
-    var all:  Region = Region{rows: p.m, cols: p.n};
+    var all:  Region  = Region{rows: p.m, cols: p.n};
+    var held: Product = @p;
     var q:    Product;
     var part: Region;
-    if (slimmed(p, ?all, ?q, ?part)) { ret 0; }
+    if (narrow.stored(p.y_type))         { dense(?held, p.n); }
+    if (slimmed(?held, ?all, ?q, ?part)) { ret 0; }
     ret (p.k + s.depth - 1) / s.depth;
 }
 
@@ -1057,7 +1222,7 @@ fun settle[T](p: *Product, from: *T, first: usize, count: usize) {
 
 # contraction blocks of a binary32 product whose sums may be computed apart and settled in order
 # ---
-# p:   product over binary32 storage
+# p:   product over binary32 or 16-bit storage
 # ret: number of blocks, zero for a product computed in place
 pub fun single_depths(p: *Product) usize {
     var k: Kernel[f32] = single_kernel();
@@ -1075,7 +1240,7 @@ pub fun double_depths(p: *Product) usize {
 
 # compute the sums of some contraction blocks of a binary32 product without touching its output
 # ---
-# p:       product over binary32 storage with single_depths blocks
+# p:       product over binary32 or 16-bit storage with single_depths blocks
 # first:   first block
 # count:   number of blocks
 # scratch: SCRATCH bytes private to the caller, aligned to a cache line
@@ -1099,7 +1264,7 @@ pub fun double_sums(p: *Product, first: usize, count: usize, scratch: ptr, out: 
 
 # blend block sums into the output of a binary32 product. settling every block once, in order, equals the whole region
 # ---
-# p:     product over binary32 storage
+# p:     product over binary32 outputs, or the one hold makes of 16-bit ones
 # from:  sums written by single_sums for the same blocks
 # first: first block
 # count: number of blocks
@@ -1165,7 +1330,7 @@ fun fresh[T](a: *A.Allocator, n: usize, salt: usize) *T {
 # a product over one of TEST_LAYOUTS layouts computed whole and as four regions, which must agree bit for bit, and
 # against sums accumulated in binary64
 #[testing]
-fun settles[T](multiply: fun(*Product, *Region, ptr), layout: usize, tolerance: f64) i32 {
+fun settles[T](multiply: fun(*Product, *Region, ptr), dtype: B.DType, layout: usize, tolerance: f64) i32 {
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 1; }
@@ -1208,6 +1373,9 @@ fun settles[T](multiply: fun(*Product, *Region, ptr), layout: usize, tolerance: 
         p.alpha = -1.5;
     }
 
+    p.a_type = dtype;
+    p.b_type = dtype;
+    p.y_type = dtype;
     var all: Region = Region{rows: m, cols: n};
     p.y = whole;
     multiply(?p, ?all, ?TEST_SCRATCH[0]);
@@ -1270,7 +1438,7 @@ val TEST_DOUBLE_TOLERANCE: f64 = 0.000000000001;
 test single__regions_agree_in_every_layout {
     var layout: usize = 0;
     for (layout < TEST_LAYOUTS) {
-        val code: i32 = settles[f32](single, layout, TEST_SINGLE_TOLERANCE);
+        val code: i32 = settles[f32](single, B.DType.single{}, layout, TEST_SINGLE_TOLERANCE);
         if (code != 0) { ret code + 10 * layout::i32; }
         layout = layout + 1;
     }
@@ -1279,7 +1447,7 @@ test single__regions_agree_in_every_layout {
 test double__regions_agree_in_every_layout {
     var layout: usize = 0;
     for (layout < TEST_LAYOUTS) {
-        val code: i32 = settles[f64](double, layout, TEST_DOUBLE_TOLERANCE);
+        val code: i32 = settles[f64](double, B.DType.double{}, layout, TEST_DOUBLE_TOLERANCE);
         if (code != 0) { ret code + 10 * layout::i32; }
         layout = layout + 1;
     }
