@@ -13,6 +13,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
+| [`Convolution`](#convolution) | `rec` | how filters meet images in the three convolution commands, which share this one relation |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
@@ -23,7 +24,11 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`rowwise`](#rowwise) | whether an operation consumes complete dense rows of width inner |
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
 | [`packed`](#packed) | identify products whose second operand holds packed weights |
+| [`convolution`](#convolution-1) | identify the commands that relate an image, a filter bank and an output |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
+| [`image_dims`](#image_dims) | shape of the image a convolution relates |
+| [`filter_dims`](#filter_dims) | shape of the filter bank a convolution relates |
+| [`output_dims`](#output_dims) | shape of the output a convolution relates |
 | [`reset_peaks`](#reset_peaks) | begin a new measurement window without changing the buffers |
 | [`size`](#size) | bytes per element of a representation |
 | [`real`](#real) | whether a representation holds real numbers |
@@ -32,6 +37,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
 | [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
+| [`convolves`](#convolves) | whether a device runs all three convolution commands with outputs of a precision |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
@@ -112,6 +118,9 @@ pub tag Operation: u8 {
     adaptive;
     q4;
     q8;
+    conv_output;
+    conv_image;
+    conv_filter;
 }
 ```
 
@@ -156,6 +165,9 @@ operations understood by the device dispatcher. a and b address elements at each
 | `adaptive` |  | a / (sqrt(b) + epsilon), with the usual output blend |
 | `q4` |  | product with packed four-bit weight rows in b |
 | `q8` |  | product with packed eight-bit weight rows in b |
+| `conv_output` |  | output channels from an image in a and filters in b, see Convolution |
+| `conv_image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
+| `conv_filter` |  | gradient of the filters from an image in a and an output in b |
 
 ### Buffer
 
@@ -227,6 +239,66 @@ offsets between successive copies of a sliding window, in elements
 | `yy` | `usize` | output row advance |
 | `yx` | `usize` | output column advance |
 
+### Convolution
+
+```mach
+pub rec Convolution {
+    batch:    usize;
+    groups:   usize;
+    inputs:   usize;
+    outputs:  usize;
+    height:   usize;
+    width:    usize;
+    taps_y:   usize;
+    taps_x:   usize;
+    rows:     usize;
+    cols:     usize;
+    stride_y: usize;
+    stride_x: usize;
+    pitch_y:  usize;
+    pitch_x:  usize;
+    top:      usize;
+    left:     usize;
+}
+```
+
+how filters meet images in the three convolution commands, which share this one relation
+
+the three operands always have these shapes, whichever of them a command writes:
+  image:  [batch, groups * inputs, height, width]
+  filter: [groups * outputs, inputs, taps_y, taps_x]
+  output: [batch, groups * outputs, rows, cols]
+group g joins filters g * outputs + o and image channels g * inputs + i. tap (v, u) of the filter at output pixel
+(r, c) falls on image row r * stride_y + v * pitch_y - top and column c * stride_x + u * pitch_x - left.
+conv_output sums tap times pixel over i, v and u, conv_image over o and every (r, c, v, u) that falls on the pixel,
+and conv_filter over the batch, r and c, so each gradient is the exact transpose of the output in that operand
+
+a tap that falls outside the image reads zero and contributes nothing. the border is therefore never stored, its
+lower and right sides follow from the extents, and windows need neither cover the image nor touch it. a range of
+batches, groups, filters, channels, rows, columns or taps is a convolution again, with moved offsets and either a
+smaller top and left or a shorter image, which is how a device splits work too large for one submission
+
+a sequence is an image of height one. every extent, stride and pitch is positive
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `batch` | `usize` | images |
+| `groups` | `usize` | separate groups of channels, one per channel for a depthwise convolution |
+| `inputs` | `usize` | image channels each group reads |
+| `outputs` | `usize` | filters in each group |
+| `height` | `usize` | image rows |
+| `width` | `usize` | image columns |
+| `taps_y` | `usize` | filter rows |
+| `taps_x` | `usize` | filter columns |
+| `rows` | `usize` | output rows |
+| `cols` | `usize` | output columns |
+| `stride_y` | `usize` | image rows between neighbouring output rows |
+| `stride_x` | `usize` | image columns between neighbouring output columns |
+| `pitch_y` | `usize` | image rows between neighbouring filter rows |
+| `pitch_x` | `usize` | image columns between neighbouring filter columns |
+| `top` | `usize` | rows of zeros above the image |
+| `left` | `usize` | columns of zeros before the image |
+
 ### Command
 
 ```mach
@@ -243,6 +315,7 @@ pub rec Command {
     unary:   fun(f64) f64;
     binary:  fun(f64, f64) f64;
     window:  *Window;
+    shape:   *Convolution;
 }
 ```
 
@@ -260,6 +333,9 @@ rowwise commands use [1, 1, rows, 1] and one contiguous input row of inner value
 stride 2 advances between rows. b is a shared gain vector for normalization or one int32 index per
 row for entropy. entropy emits one scalar per row, the other row operations emit inner values
 
+the strides of every view of a convolution command walk that operand's own four axes in the order Convolution
+lists them, and dims are the extents of the operand it writes. y shares no element with a or b
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `op` | `Operation` | requested operation |
@@ -274,6 +350,7 @@ row for entropy. entropy emits one scalar per row, the other row operations emit
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
 | `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
+| `shape` | `*Convolution` | relation of the operands of a convolution, valid until dispatch returns |
 
 ### Memory
 
@@ -391,6 +468,19 @@ identify products whose second operand holds packed weights
 | `op` | requested operation |
 | **returns** | one for q4 and q8 |
 
+### convolution
+
+```mach
+pub fun convolution(op: Operation) u1
+```
+
+identify the commands that relate an image, a filter bank and an output
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | one for the three operations Convolution describes |
+
 ### floating_only
 
 ```mach
@@ -402,7 +492,46 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations and packed products |
+| **returns** | true for the fused floating-point activations, row operations, packed products and convolutions |
+
+### image_dims
+
+```mach
+pub fun image_dims(s: *Convolution) [RANK]usize
+```
+
+shape of the image a convolution relates
+
+| Parameter | |
+| :--- | :--- |
+| `s` | convolution |
+| **returns** | batch, channels, rows and columns |
+
+### filter_dims
+
+```mach
+pub fun filter_dims(s: *Convolution) [RANK]usize
+```
+
+shape of the filter bank a convolution relates
+
+| Parameter | |
+| :--- | :--- |
+| `s` | convolution |
+| **returns** | filters, channels each one reads, rows and columns |
+
+### output_dims
+
+```mach
+pub fun output_dims(s: *Convolution) [RANK]usize
+```
+
+shape of the output a convolution relates
+
+| Parameter | |
+| :--- | :--- |
+| `s` | convolution |
+| **returns** | batch, filters, rows and columns |
 
 ### reset_peaks
 
@@ -513,6 +642,22 @@ a command for one operation with unit scale that overwrites its output
 | :--- | :--- |
 | `op` | requested operation |
 | **returns** | command whose views and extents the caller fills in |
+
+### convolves
+
+```mach
+pub fun convolves(d: *Device, dtype: DType) u1
+```
+
+whether a device runs all three convolution commands with outputs of a precision
+
+the three are one capability, since the gradient of each of them is the other two
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `dtype` | output precision |
+| **returns** | zero when any of them is missing |
 
 ### count
 

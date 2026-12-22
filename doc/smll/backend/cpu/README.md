@@ -13,6 +13,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 
 | Module | |
 | :--- | :--- |
+| [`conv`](conv.md) | convolutions in binary32 and binary64 over a pool of threads, and the scalar reference for every other precision |
 | [`gemm`](gemm.md) | packed, cache-blocked matrix products in binary32 and binary64 |
 | [`lanes`](lanes.md) | rows of binary32 and binary64 elements at any strides, several outputs at a time where a row is contiguous |
 | [`packed`](packed.md) | packing weights, and products of dense activation rows with packed ones, decoding each block where it is used |

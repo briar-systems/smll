@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
+| [`convolve`](#convolve) | one of the three convolution commands, y = alpha * op(a, b) + beta * y |
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
 | [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
 
@@ -108,6 +109,28 @@ batched matrix product y = alpha * a b + beta * y over broadcast leading axes
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes |
+
+### convolve
+
+```mach
+pub fun convolve(op: smll.backend.Operation, y: *Tensor, a: *Tensor, b: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+```
+
+one of the three convolution commands, y = alpha * op(a, b) + beta * y
+
+the shape names the extents of all three operands, and each tensor must have exactly those. rows and columns the
+filters read beyond the image are zeros, so nothing about the border is checked against the image
+
+| Parameter | |
+| :--- | :--- |
+| `op` | conv_output, conv_image or conv_filter |
+| `y` | destination view, an output, image or filter bank in turn, apart in storage from both operands |
+| `a` | image, or the output for conv_image |
+| `b` | filter bank, or the output for conv_filter |
+| `shape` | relation of the three operands |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
 
 ### gather
 
