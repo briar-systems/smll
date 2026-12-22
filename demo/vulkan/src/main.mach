@@ -62,10 +62,12 @@ val CROSSING:      usize = 600;
 val LONG_ROW:      usize = 2085;
 
 # a derivative below the smallest positive binary16 value, normal once scaled
-val TINY_GRADIENT:    f64 = 1.0 / 67108864.0;
-val LOSS_SCALE:       f64 = 8192.0;
-val MIXED_RATE:       f64 = 1.0 / 4096.0;
-val MASTER_TOLERANCE: f64 = 0.000002;
+val TINY_GRADIENT:    f64   = 1.0 / 67108864.0;
+val LOSS_SCALE:       f64   = 8192.0;
+val MIXED_RATE:       f64   = 1.0 / 4096.0;
+val MASTER_TOLERANCE: f64   = 0.000002;
+val ADAM_TOLERANCE:   f64   = 0.000001;
+val VERDICTS:         usize = 7;
 
 # binary16 and bfloat16 results may differ from the host by one unit of the storage after rounding binary32 instead of binary64
 val HALF_TOLERANCE:   f64 = 0.002;
@@ -476,6 +478,88 @@ fun narrow(d: *B.Device, dtype: B.DType, tolerance: f64, label: *u8) u1 {
     if (!exact("narrow gather", h, ops.gather(h, table, rows), ops.gather(g, gt, grows))) { ret 0; }
     ret within("narrow scatter", h, ops.scatter_rows(h, ops.gather(h, table, rows), rows, VOCAB),
         ops.scatter_rows(g, ops.gather(g, gt, grows), grows, VOCAB), tolerance);
+}
+
+# one state of a weight that an Adam check reads
+# ---
+# value:   weight, which an update without a step leaves as it is
+# moment:  first moment, which it keeps
+# round:   precision the weight is stored in afterwards
+# refused: whether the check raises its flag
+rec Verdict {
+    value:   f64;
+    moment:  f64;
+    round:   B.DType;
+    refused: u1;
+}
+
+# the fused Adam command updates as on the host from gradients of every width, and its check finds what is not finite
+# or overflows when stored, and writes nothing but the flag
+fun adam(d: *B.Device) u1 {
+    if (!d.supports(d.context, B.Operation.adam{}, B.DType.single{})) { ret 1; }
+
+    var p: Pair;
+    if (!open(?p, d)) { ret 0; }
+    fin { close(?p); }
+    val h: *T.Tape = ?p.host;
+    val g: *T.Tape = ?p.gpu;
+
+    var n:      usize      = LONG;
+    var dtypes: [3]B.DType = [3]B.DType{B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var rule:   B.Adam     = B.Adam{scale: 0.75, penalty: 0.02, keep: 0.999, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 0.00000001, round: B.DType.single{}};
+    var i:      usize      = 0;
+    for (i < 3) {
+        var here:  [4]*T.Tensor;
+        var there: [4]*T.Tensor;
+        var k:     usize = 0;
+        for (k < 4) {
+            here[k] = pattern(h, ?n, 1, 0);
+            if (k == 2) { here[k] = ops.mul(h, here[k], here[k]); }
+            there[k] = T.transfer(g, here[k], 0);
+            k        = k + 1;
+        }
+        val slope:  *T.Tensor = ops.cast(h, here[3], dtypes[i]);
+        val gslope: *T.Tensor = ops.cast(g, there[3], dtypes[i]);
+        if (slope == nil || gslope == nil || !K.adam(here[0], here[1], here[2], slope, nil, ?rule) ||
+            !K.adam(there[0], there[1], there[2], gslope, nil, ?rule)) { ret 0; }
+        if (!within("Adam weights", h, here[0], there[0], ADAM_TOLERANCE) || !within("Adam first moments", h, here[1], there[1], ADAM_TOLERANCE) ||
+            !within("Adam second moments", h, here[2], there[2], ADAM_TOLERANCE)) { ret 0; }
+        i = i + 1;
+    }
+
+    val infinite: f64               = (0x7ff0000000000000u64):~f64;
+    var cases:    [VERDICTS]Verdict = [VERDICTS]Verdict{
+        Verdict{value: 1.0, round: B.DType.single{}},
+        Verdict{value: 65504.0, round: B.DType.half{}},
+        Verdict{value: -65520.0, round: B.DType.half{}, refused: 1},
+        Verdict{value: ((0x7f7f7fffu32):~f32)::f64, round: B.DType.bfloat{}},
+        Verdict{value: ((0x7f7f8000u32):~f32)::f64, round: B.DType.bfloat{}, refused: 1},
+        Verdict{value: infinite - infinite, round: B.DType.single{}, refused: 1},
+        Verdict{value: 1.0, moment: infinite, round: B.DType.single{}, refused: 1}
+    };
+    var still: B.Adam = B.Adam{scale: 1.0, keep: 1.0, beta1: 1.0, beta2: 1.0, epsilon: 1.0};
+    i = 0;
+    for (i < VERDICTS) {
+        val c:     *Verdict  = ?cases[i];
+        val value: *T.Tensor = T.zeros(g, ?n, 1, 0);
+        val first: *T.Tensor = T.zeros(g, ?n, 1, 0);
+        val rest:  *T.Tensor = T.zeros(g, ?n, 1, 0);
+        val flag:  *T.Tensor = T.blank_as(g, nil, 0, 0, B.DType.int32{});
+        if (flag == nil || !K.fill(flag, 0.0)) { ret 0; }
+        T.write(value, n - 1, c.value);
+        T.write(first, n - 1, c.moment);
+        still.round = c.round;
+
+        # a passing check after it leaves the flag as it is
+        if (!K.adam(value, first, rest, rest, flag, ?still) || !K.adam(rest, rest, rest, rest, flag, ?still)) { ret 0; }
+        val kept: u1 = T.get(value, n - 1):~u64 == c.value:~u64 || c.value != c.value;
+        if (T.get(flag, 0) != c.refused::u8::f64 || !kept || T.get(first, n - 1) != c.moment || T.get(value, 0) != 0.0) {
+            print.eprintlnf("Adam check {}: flag {}, weight {}", i, T.get(flag, 0), T.get(value, n - 1));
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret sel g.failure.ok;
 }
 
 # compare scaled training on the device to unscaled single precision on the host
@@ -2268,6 +2352,7 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!integers(?first))                                                                    { ret 8; }
     if (!precisions(?first))                                                                  { ret 9; }
     if (!callbacks(?first))                                                                   { ret 10; }
+    if (!adam(?first))                                                                        { ret 23; }
     if (!mixed_training(?first))                                                              { ret 14; }
     if (!training(?first))                                                                    { ret 11; }
     if (!packed(?first))                                                                      { ret 15; }
