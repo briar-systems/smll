@@ -13,6 +13,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 
 | Module | |
 | :--- | :--- |
+| [`affine`](affine.md) | rows of a * b + b', in vector lanes over any strides |
 | [`conv`](conv.md) | convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand |
 | [`gemm`](gemm.md) | packed, cache-blocked matrix products in binary32 and binary64 |
 | [`lanes`](lanes.md) | rows of real elements at any strides, several outputs at a time where a row is contiguous |

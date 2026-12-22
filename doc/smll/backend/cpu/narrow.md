@@ -19,6 +19,7 @@ Uses types from [`smll.backend`](../../backend.md).
 | Functions | |
 | :--- | :--- |
 | [`stored`](#stored) | whether storage is one of the 16-bit formats |
+| [`fits_single`](#fits_single) | whether binary32 kernels compute with storage |
 | [`lanes`](#lanes) | neighbouring elements of any storage as lanes of the precision they are computed in |
 | [`element`](#element) | one element as lanes widens it |
 | [`put`](#put) | round one value into storage as the reference does |
@@ -45,6 +46,19 @@ whether storage is one of the 16-bit formats
 | :--- | :--- |
 | `dtype` | element representation |
 | **returns** | one for half and bfloat |
+
+### fits_single
+
+```mach
+pub fun fits_single(dtype: smll.backend.DType) u1
+```
+
+whether binary32 kernels compute with storage
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | element representation |
+| **returns** | one for single, half and bfloat |
 
 ### lanes
 

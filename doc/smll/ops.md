@@ -33,6 +33,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`sub`](#sub) | subtract the right operand from the left with broadcasting |
 | [`mul`](#mul) | multiply corresponding elements with broadcasting |
 | [`div`](#div) | divide the left operand by the right with broadcasting |
+| [`affine`](#affine) | scale and shift a tensor, x * scale + shift, reading and writing it once where the device has the command |
 | [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
 | [`sum`](#sum) | sum all elements |
@@ -340,6 +341,22 @@ divide the left operand by the right with broadcasting
 | `a` | left operand |
 | `b` | right operand |
 | **returns** | dense tensor or nil on failure |
+
+### affine
+
+```mach
+pub fun affine(t: *Tape, x: *Tensor, scale: *Tensor, shift: *Tensor) *Tensor
+```
+
+scale and shift a tensor, x * scale + shift, reading and writing it once where the device has the command
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor on this tape |
+| `scale` | factors whose shape broadcasts to that of x |
+| `shift` | terms of the same shape as scale |
+| **returns** | dense tensor shaped like x or nil on failure |
 
 ### operand
 

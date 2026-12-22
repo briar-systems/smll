@@ -10,7 +10,7 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`elementwise`](#elementwise) | whether an operation writes one output per coordinate from the operands at that coordinate |
+| [`elementwise`](#elementwise) | whether an operation writes one output per coordinate from one element of each operand there |
 | [`paired`](#paired) | whether an elementwise operation reads its second operand |
 | [`value`](#value) | the value of an elementwise operation before it is scaled and stored |
 
@@ -24,12 +24,12 @@ Uses types from [`smll.backend`](../../backend.md).
 pub fun elementwise(op: smll.backend.Operation) u1
 ```
 
-whether an operation writes one output per coordinate from the operands at that coordinate
+whether an operation writes one output per coordinate from one element of each operand there
 
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | zero for products, convolutions, reductions and indexed operations |
+| **returns** | zero for products, convolutions, reductions, indexed operations and affine |
 
 ### paired
 
