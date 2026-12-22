@@ -456,7 +456,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 
-ids is compared against the token ids held at 0..s.seen. computation starts after the shared prefix, clamped to at most count - 1 so at least one token is scored, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. count may be from 1 to s.capacity (including count \<= s.seen). ids == nil, scores == nil, count == 0, count > s.capacity, or any ids[i] >= vocabulary fails with T.Error.bounds before changing session state (after clearing any stale s.work.failure). s.seen is cut to the shared prefix before running the pass, so a failed pass preserves the shared prefix
+the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
 
 | Parameter | |
 | :--- | :--- |
