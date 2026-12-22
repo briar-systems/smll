@@ -20,7 +20,7 @@ Uses types from [`smll.gguf`](../gguf.md), [`smll.models.llama`](llama.md), [`sm
 ### read_gguf
 
 ```mach
-pub fun read_gguf(f: *smll.gguf.File, out: *smll.models.llama.Config) u1
+pub fun read_gguf(f: *smll.gguf.File, out: *smll.models.llama.Config) err[smll.gguf.Error]
 ```
 
 read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts,
@@ -30,12 +30,12 @@ sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on fail
 | :--- | :--- |
 | `f` | opened GGUF v3 file |
 | `out` | receives the dimensions |
-| **returns** | one on success, zero on missing metadata, mismatched types, or unsupported settings |
+| **returns** | ok on success, or the gguf.Error reason on failure |
 
 ### load_gguf
 
 ```mach
-pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.gguf.File) u1
+pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.gguf.File) err[smll.gguf.Error]
 ```
 
 validate and load all Llama weights from an opened GGUF v3 file into a dense model built by llama.build,
@@ -51,5 +51,5 @@ leave some parameters replaced, so reload before use; the source file must not b
 | `m` | model owning l, with no extra parameters |
 | `l` | dense Llama registered on m |
 | `f` | opened GGUF v3 file |
-| **returns** | one on success, zero on failure |
+| **returns** | ok on success, or the gguf.Error reason on failure |
 

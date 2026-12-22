@@ -124,14 +124,17 @@ if (sel opened.err) { ret 0; }
 fin { gguf.dnit(?file); }
 
 var shape: llama.Config;
-if (!llama_gguf.read_gguf(?file, ?shape)) { ret 0; }
+val meta: err[gguf.Error] = llama_gguf.read_gguf(?file, ?shape);
+if (sel meta.err) { ret 0; }
 
 if (!nn.defer(?model)) { ret 0; }
 val net: *llama.Llama = llama.build(?model, shape);
-if (net == nil || !llama_gguf.load_gguf(?model, net, ?file)) { ret 0; }
+if (net == nil) { ret 0; }
+val loaded: err[gguf.Error] = llama_gguf.load_gguf(?model, net, ?file);
+if (sel loaded.err) { ret 0; }
 ```
 
-`smll.gguf` streams GGUF v3 files and buffers with positioned reads, recognizes all 20 standard GGML tensor types (refusing unsupported ones by name), and loads `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` weights with always-checked finite and conversion validation. `llama_gguf.read_gguf` and `llama_gguf.load_gguf` load Llama models (rejecting unsupported settings, extra tensors, and already-packed models), unpermuting rotary rows in `attn_q` and `attn_k`. Call `load_gguf` before `llama.adapt`. Quantized GGUF tensors load dense in the model's precision, and `llama.pack` can pack the result; `Q4_0` followed by `llama.pack` rounds twice, because GGUF uses codes `-8` to `7` under a binary16 scale and SMLL uses `-7` to `7` under a binary32 scale. Packing straight from GGUF blocks is separate work. Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can leave some parameters replaced, so load again before use; source files must not be modified in place during the call.
+`smll.gguf` streams GGUF v3 files and buffers with positioned reads, recognizes all 20 standard GGML tensor types (refusing unsupported ones with `gguf.Error.unsupported_dtype`, printable via `gguf.dtype_name`), and loads `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, and `Q4_1` weights. Quantized checks always verify scale (and minimum for `Q4_1`) finiteness, and check every dequantized value when loading into `half` or `int32`. `llama_gguf.read_gguf` and `llama_gguf.load_gguf` return `err[gguf.Error]` so callers can inspect the exact failure (including `unsupported_dtype` and `nonfinite`), reject unsupported settings, extra tensors, and already-packed models, and unpermute rotary rows in `attn_q` and `attn_k`. Call `load_gguf` before `llama.adapt`. Quantized GGUF tensors load dense in the model's precision, and `llama.pack` can pack the result; `Q4_0` and `Q4_1` followed by `llama.pack` round twice, because GGUF uses four-bit codes under binary16 block parameters (plus a block minimum for `Q4_1`) and SMLL uses `-7` to `7` under a binary32 scale. Packing straight from GGUF blocks is separate work. Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can leave some parameters replaced, so load again before use; source files must not be modified in place during the call.
 
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Version 2 stores each tensor in its original precision and reads version 1 weights. Recreate the same architecture in the same order before loading.
 
