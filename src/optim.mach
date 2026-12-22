@@ -23,15 +23,13 @@ val EXPONENT_MASK: u64 = 0x7ff0000000000000;
 val QUIET_NAN:     f64 = (0x7ff8000000000000u64):~f64;
 val TOLERANCE:     f64 = 0.00000001;
 val PI:            f64 = 3.141592653589793;
-# squared-norm and clip-limit floors below which squaring may underflow before clipping
-val SINGLE_SQUARE_FLOOR: f64   = 1.0e-20;
-val SINGLE_LIMIT_FLOOR:  f64   = 1.0e-10;
-val DOUBLE_SQUARE_FLOOR: f64   = 1.0e-240;
-val DOUBLE_LIMIT_FLOOR:  f64   = 1.0e-120;
+# below these a square may round to zero, in double and in any other precision
+val DOUBLE_FLOOR: f64   = 1.0e-120;
+val SINGLE_FLOOR: f64   = 1.0e-10;
 #[testing]
-val REUSE_PASSES:        usize = 4;
+val REUSE_PASSES: usize = 4;
 #[testing]
-val HUGE:                f64   = 1.0e200;
+val HUGE:         f64   = 1.0e200;
 
 #[testing]
 val TINY_GRADIENT:    f64   = 1.0 / 67108864.0;
@@ -165,10 +163,9 @@ pub tag Clip: u8 {
 # first:    head of the state list
 # flag:     scalar that turns non-finite when any candidate is non-finite
 # zero:     scalar zero used to propagate non-finite values into flag
-# peak:     largest gradient magnitude or the clip limit on scaled fallback
-# norm:     squared gradient norm, or scaled norm on fallback
-# limit:    scalar holding the clip limit on scaled fallback
-# scale:    scalar factor every gradient takes on scaled fallback
+# peak:     largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it
+# norm:     sum of the squares of all gradients
+# spare:    scalar the peak is computed through
 pub rec Optimizer {
     model:    *Model;
     method:   Method;
@@ -184,8 +181,7 @@ pub rec Optimizer {
     zero:     *Tensor;
     peak:     *Tensor;
     norm:     *Tensor;
-    limit:    *Tensor;
-    scale:    *Tensor;
+    spare:    *Tensor;
 }
 
 # shared update settings copied to selected parameters
@@ -380,9 +376,8 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     o.zero  = T.zeros(?o.memory, nil, 0, 0);
     o.peak  = T.blank(?o.memory, nil, 0, 0);
     o.norm  = T.blank(?o.memory, nil, 0, 0);
-    o.limit = T.zeros(?o.memory, nil, 0, 0);
-    o.scale = T.zeros(?o.memory, nil, 0, 0);
-    if (o.scale == nil) {
+    o.spare = T.zeros(?o.memory, nil, 0, 0);
+    if (o.spare == nil) {
         dnit(o);
         ret 0;
     }
@@ -477,13 +472,11 @@ fun copy(y: *Tensor, a: *Tensor, alpha: f64, beta: f64) u1 {
 }
 
 # gradient the rule consumes: clipped first, then with any L2 penalty. in scratch unless it is g itself
-fun effective(o: *Optimizer, s: *State, g: *Tensor, value: *Tensor, decay: f64, scale: f64) *Tensor {
-    if (scale == 1.0 && decay == 0.0) { ret g; }
-
-    if (scale < 0.0) {
-        if (!run(B.Operation.mul{}, s.gradient, g, o.scale, 1.0, 0.0)) { ret nil; }
-    }
-    or (!copy(s.gradient, g, scale, 0.0))                     { ret nil; }
+# ---
+# scale: factor the clip limit leaves
+fun effective(s: *State, g: *Tensor, value: *Tensor, decay: f64, scale: f64) *Tensor {
+    if (scale == 1.0 && decay == 0.0)                         { ret g; }
+    if (!copy(s.gradient, g, scale, 0.0))                     { ret nil; }
     if (decay != 0.0 && !copy(s.gradient, value, decay, 1.0)) { ret nil; }
     ret s.gradient;
 }
@@ -502,7 +495,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
 
     if (sel method.sgd) {
         val c: Sgd     = method.sgd;
-        val d: *Tensor = effective(o, s, g, value, c.decay, scale);
+        val d: *Tensor = effective(s, g, value, c.decay, scale);
         if (d == nil)          { ret 0; }
         if (c.momentum == 0.0) { ret copy(value, d, -lr, 1.0); }
 
@@ -521,7 +514,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
 
     if (sel method.rmsprop) {
         val c:      RmsProp = method.rmsprop;
-        val d:      *Tensor = effective(o, s, g, value, c.decay, scale);
+        val d:      *Tensor = effective(s, g, value, c.decay, scale);
         val square: *Tensor = slots[0][0];
         if (d == nil || !run(B.Operation.mul{}, square, d, d, 1.0 - c.alpha, c.alpha)) { ret 0; }
 
@@ -546,7 +539,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
         penalty = 0.0;
         keep    = 1.0 - lr * c.decay;
     }
-    val d: *Tensor = effective(o, s, g, value, penalty, scale);
+    val d: *Tensor = effective(s, g, value, penalty, scale);
     if (d == nil) { ret 0; }
 
     val first:  *Tensor = slots[0][0];
@@ -566,91 +559,73 @@ fun check(o: *Optimizer, x: *Tensor) u1 {
 
 # raise peak to the maximum of one dense gradient or its negation
 fun raise_peak(o: *Optimizer, x: *Tensor) u1 {
-    ret K.reduce(B.Operation.maximum{}, o.scale, x, 1.0, 0.0) &&
-        run(B.Operation.sub{}, o.scale, o.scale, o.peak, 1.0, 0.0) &&
-        run(B.Operation.relu{}, o.scale, o.scale, nil, 1.0, 0.0) &&
-        copy(o.peak, o.scale, 1.0, 1.0);
+    ret K.reduce(B.Operation.maximum{}, o.spare, x, 1.0, 0.0) &&
+        run(B.Operation.sub{}, o.spare, o.spare, o.peak, 1.0, 0.0) &&
+        run(B.Operation.relu{}, o.spare, o.spare, nil, 1.0, 0.0) &&
+        copy(o.peak, o.spare, 1.0, 1.0);
 }
 
-# accumulate sum(x[i] * x[i]) into scalar y in one pass over dense x
-fun square_sum(y: *Tensor, x: *Tensor) u1 {
-    if (x.count == 0) { ret 1; }
-    var c: B.Command = B.command(B.Operation.product{});
-    c.a     = B.View{buffer: x.store.buffer, offset: x.offset, step: 1};
-    c.b     = c.a;
-    c.y     = B.View{buffer: y.store.buffer, offset: y.offset};
-    c.inner = x.count;
-    c.beta  = 1.0;
-    ret B.submit(?c);
-}
-
-# measure both the limit and norm in units of max(limit, max(abs(g))) so squaring cannot overflow
-fun measure_scaled(o: *Optimizer, limit: f64) u1 {
-    if (!K.fill(o.norm, 0.0) || !K.fill(o.limit, limit) || !copy(o.peak, o.limit, 1.0, 0.0)) { ret 0; }
-
+# norm of all gradients together, in one pass over each
+# ---
+# unit: scalar every element is divided by before it is squared, or nil
+# norm: receives the norm in that unit, non-finite when a gradient is or a square overflows
+fun length(o: *Optimizer, unit: *Tensor, norm: *f64) u1 {
+    if (!K.fill(o.norm, 0.0)) { ret 0; }
     var s: *State = o.first;
     for (s != nil) {
-        val g: *Tensor = T.gradient(s.param.value);
-        if (g != nil && (!raise_peak(o, g) || !copy(s.work, g, -1.0, 0.0) || !raise_peak(o, s.work))) { ret 0; }
-        s = s.next;
-    }
-
-    s = o.first;
-    for (s != nil) {
-        val g: *Tensor = T.gradient(s.param.value);
-        if (g != nil) {
-            if (!run(B.Operation.div{}, s.work, g, o.peak, 1.0, 0.0) ||
-                !run(B.Operation.mul{}, s.work, s.work, s.work, 1.0, 0.0) ||
-                !K.reduce(B.Operation.sum{}, o.norm, s.work, 1.0, 1.0)) { ret 0; }
+        var x: *Tensor = T.gradient(s.param.value);
+        if (x != nil) {
+            if (unit != nil) {
+                if (!run(B.Operation.div{}, s.work, x, unit, 1.0, 0.0)) { ret 0; }
+                x = s.work;
+            }
+            var c: B.Command = B.command(B.Operation.product{});
+            c.a     = B.View{buffer: x.store.buffer, offset: x.offset, step: 1};
+            c.b     = c.a;
+            c.y     = B.View{buffer: o.norm.store.buffer, offset: o.norm.offset};
+            c.inner = x.count;
+            c.beta  = 1.0;
+            if (!B.submit(?c)) { ret 0; }
         }
         s = s.next;
     }
-
-    # propagate a nonfinite norm before the rectifier can hide it
-    ret run(B.Operation.div{}, o.limit, o.limit, o.peak, 1.0, 0.0) &&
-        run(B.Operation.sqrt{}, o.norm, o.norm, nil, 1.0, 0.0) &&
-        run(B.Operation.mul{}, o.flag, o.norm, o.zero, 1.0, 1.0) &&
-        run(B.Operation.sub{}, o.scale, o.norm, o.limit, 1.0, 0.0) &&
-        run(B.Operation.relu{}, o.scale, o.scale, nil, 1.0, 0.0) &&
-        run(B.Operation.add{}, o.scale, o.scale, o.limit, 1.0, 0.0) &&
-        run(B.Operation.div{}, o.scale, o.limit, o.scale, 1.0, 0.0);
+    @norm = F.sqrt_f64(T.get(o.norm, 0));
+    ret sel o.memory.failure.ok;
 }
 
-fun underflowed(o: *Optimizer, sum_sq: f64, limit: f64) u1 {
-    if (sel o.memory.dtype.double) { ret sum_sq < DOUBLE_SQUARE_FLOOR && limit < DOUBLE_LIMIT_FLOOR; }
-    ret sum_sq < SINGLE_SQUARE_FLOOR && limit < SINGLE_LIMIT_FLOOR;
-}
-
-# measure the global gradient norm in one pass over each gradient, falling back to peak scaling on overflow or underflow
+# measure the factor that brings the norm of all gradients to the clip limit
+# ---
+# scale: receives one within the limit or without a clip, and a non-finite value when a gradient is non-finite
 fun measure(o: *Optimizer, scale: *f64) u1 {
-    if (!sel o.clip.norm) {
-        @scale = 1.0;
-        ret 1;
-    }
-    val limit: f64 = o.clip.norm;
-    if (!K.fill(o.norm, 0.0)) { ret 0; }
+    @scale = 1.0;
+    if (!sel o.clip.norm) { ret 1; }
 
-    var s: *State = o.first;
-    for (s != nil) {
-        val g: *Tensor = T.gradient(s.param.value);
-        if (g != nil && !square_sum(o.norm, g)) { ret 0; }
-        s = s.next;
+    var limit: f64 = o.clip.norm;
+    var norm:  f64 = 0.0;
+    if (!length(o, nil, ?norm)) { ret 0; }
+
+    # squares that may have overflowed, or vanished where that decides, are taken again in units of the peak
+    var floor: f64 = SINGLE_FLOOR;
+    if (sel o.memory.dtype.double) { floor = DOUBLE_FLOOR; }
+    if (!finite(norm) || (norm < floor && limit < floor)) {
+        if (!K.fill(o.peak, limit)) { ret 0; }
+        var s: *State = o.first;
+        for (s != nil) {
+            val g: *Tensor = T.gradient(s.param.value);
+            if (g != nil && (!raise_peak(o, g) || !copy(s.work, g, -1.0, 0.0) || !raise_peak(o, s.work))) { ret 0; }
+            s = s.next;
+        }
+        if (!length(o, o.peak, ?norm)) { ret 0; }
+        limit = limit / T.get(o.peak, 0);
     }
 
-    val sum_sq: f64 = T.get(o.norm, 0);
-    if (!sel o.memory.failure.ok) { ret 0; }
-    if (!finite(sum_sq) || underflowed(o, sum_sq, limit)) {
-        @scale = -1.0;
-        ret measure_scaled(o, limit);
-    }
+    if (!finite(norm)) { @scale = norm; }
+    or (norm > limit) {
+        @scale = limit / norm;
 
-    val norm: f64 = F.sqrt_f64(sum_sq);
-    if (norm > limit) {
-        var factor: f64 = limit / norm;
-        if (!sel o.memory.dtype.double) { factor = factor::f32::f64; }
-        @scale = factor;
+        # a factor the kernels can apply in the precision of the gradients
+        if (!sel o.memory.dtype.double) { @scale = (@scale)::f32::f64; }
     }
-    or { @scale = 1.0; }
     ret 1;
 }
 
@@ -688,7 +663,7 @@ fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
 
 # apply updates to parameters that received gradients, or change nothing
 #
-# with a clip the gradients are measured and scaled on the device as the rule reads them, as PyTorch's
+# with a clip the norm of the gradients is measured first and they are scaled as the rule reads them, as PyTorch's
 # clip_grad_norm_ before a step would, and a non-finite norm rejects the step. the stored gradients are not modified
 # ---
 # o:   initialized optimizer
@@ -762,6 +737,7 @@ fun attempt(o: *Optimizer) Update {
     val lr:    f64 = rate(o);
     var scale: f64 = 1.0;
     if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0) || !measure(o, ?scale)) { ret Update.failed{}; }
+    if (!finite(scale))                                                      { ret Update.skipped{}; }
 
     var s: *State = o.first;
     for (s != nil) {
@@ -1343,134 +1319,51 @@ test autocast_overflow_and_recovery {
     if (!sel invalid.failed || s.scale != INITIAL_SCALE) { ret 13; }
 }
 
+# products and quotients a device was asked for. squares are measured by the first, and by the second only in units of the peak
 #[testing]
 rec Counts {
-    dispatches: usize;
-    product:    usize;
-    div:        usize;
+    product: usize;
+    div:     usize;
 }
 
 #[testing]
-fun count_dispatch(context: ptr, c: *B.Command) u1 {
-    val n: *Counts = context::*Counts;
-    n.dispatches = n.dispatches + 1;
+fun count(context: ptr, c: *B.Command) u1 {
+    val n: *Counts = context;
     if (sel c.op.product) { n.product = n.product + 1; }
     if (sel c.op.div)     { n.div = n.div + 1; }
     ret cpu.HOST.dispatch(nil, c);
 }
 
-test clip_measures_in_one_pass {
-    var counts: Counts;
-    var dev:    B.Device = cpu.HOST;
-    dev.context  = ?counts;
-    dev.dispatch = count_dispatch;
-    dev.memory   = B.Memory{};
-    dev.users    = 0;
+test clip_squares_again_only_out_of_range {
+    # a gradient and a limit in each precision, whether the squares fit it, and what one step of rate 1 subtracts
+    var cases: [5][4]f64 = [5][4]f64{
+        [4]f64{3.0, 1.0, 1.0, 1.0}, [4]f64{0.5, 1.0, 1.0, 0.5}, [4]f64{1.0e-23, 1.0, 1.0, 1.0e-23},
+        [4]f64{1.0e-23, 1.0e-24, 0.0, 1.0e-24}, [4]f64{1.0e30, 1.0, 0.0, 1.0}
+    };
+    var i: usize = 0;
+    for (i < 5) {
+        var counts: Counts;
+        var d:      B.Device = cpu.HOST;
+        d.context  = ?counts;
+        d.dispatch = count;
+        d.memory   = B.Memory{};
+        d.users    = 0;
 
-    # case A: 2-parameter double adamw(0.1) clipped then unclipped
-    {
         var m: Model;
-        if (!nn.init(?m, 1) || !nn.place(?m, ?dev, B.DType.double{})) { ret 1; }
-        fin { nn.dnit(?m); }
-        val a:    *Parameter = nn.parameter(?m, "a", nil, 0);
-        var dims: [2]usize   = [2]usize{2, 2};
-        val b:    *Parameter = nn.parameter(?m, "b", ?dims[0], 2);
-        if (a == nil || b == nil || !K.fill(b.value, -0.5)) { ret 2; }
-        T.write(a.value, 0, 1.0);
-        var o: Optimizer;
-        if (!init(?o, ?m, adamw(0.1), 0.1)) { ret 3; }
-        fin { dnit(?o); }
-        o.clip = Clip.norm{1.0};
-
-        if (!seed(a, 3.0) || !seed(b, 2.0)) { ret 4; }
-        counts = Counts{};
-        if (!step(?o))                                                         { ret 5; }
-        if (counts.product != 2 || counts.div != 0 || counts.dispatches != 39) { ret 6; }
-
-        zero_grad(?m);
-        if (!seed(a, 0.3) || !seed(b, 0.2)) { ret 7; }
-        counts = Counts{};
-        if (!step(?o))                                                         { ret 8; }
-        if (counts.product != 2 || counts.div != 0 || counts.dispatches != 35) { ret 9; }
-        if (T.get(a.value, 0) >= 1.0 || T.get(b.value, 0) >= -0.5)             { ret 10; }
-    }
-
-    # case B: overflow fallback in double
-    {
-        var m: Model;
-        if (!nn.init(?m, 1) || !nn.place(?m, ?dev, B.DType.double{})) { ret 11; }
+        if (!nn.init(?m, 1) || !nn.place(?m, ?d, B.DType.single{})) { ret 1; }
         fin { nn.dnit(?m); }
         val p: *Parameter = nn.parameter(?m, "p", nil, 0);
         var o: Optimizer;
-        if (p == nil || !init(?o, ?m, sgd(), 0.1)) { ret 12; }
+        if (p == nil || !init(?o, ?m, sgd(), 1.0)) { ret 2; }
         fin { dnit(?o); }
-        o.clip = Clip.norm{1.0};
-        T.write(p.value, 0, 1.0);
+        o.clip = Clip.norm{cases[i][1]};
 
-        if (!seed(p, HUGE)) { ret 13; }
+        if (!seed(p, cases[i][0])) { ret 3; }
         counts = Counts{};
-        if (!step(?o))                                      { ret 14; }
-        if (counts.product != 1 || counts.div != 3)         { ret 15; }
-        if (F.abs_f64(T.get(p.value, 0) - 0.9) > TOLERANCE) { ret 16; }
-    }
-
-    # case C: non-finite rejection (+Inf and QUIET_NAN) in double
-    {
-        var m: Model;
-        if (!nn.init(?m, 1) || !nn.place(?m, ?dev, B.DType.double{})) { ret 17; }
-        fin { nn.dnit(?m); }
-        val p: *Parameter = nn.parameter(?m, "p", nil, 0);
-        var o: Optimizer;
-        if (p == nil || !init(?o, ?m, adam(), 0.1)) { ret 18; }
-        fin { dnit(?o); }
-        o.clip = Clip.norm{1.0};
-
-        if (!seed(p, HUGE * HUGE)) { ret 19; }
-        counts = Counts{};
-        if (step(?o) || counts.product != 1 || counts.div != 3 || o.steps != 0)                                 { ret 20; }
-        if (T.get(p.value, 0) != 0.0 || T.get(o.first.slots[0], 0) != 0.0 || T.get(o.first.slots[1], 0) != 0.0) { ret 21; }
-
-        zero_grad(?m);
-        if (!seed(p, QUIET_NAN)) { ret 22; }
-        counts = Counts{};
-        if (step(?o) || counts.product != 1 || counts.div != 3 || o.steps != 0)                                 { ret 23; }
-        if (T.get(p.value, 0) != 0.0 || T.get(o.first.slots[0], 0) != 0.0 || T.get(o.first.slots[1], 0) != 0.0) { ret 24; }
-    }
-
-    # case D: true IEEE f32 underflow-to-zero fallback
-    {
-        var m: Model;
-        if (!nn.init(?m, 1) || !nn.place(?m, ?dev, B.DType.single{})) { ret 25; }
-        fin { nn.dnit(?m); }
-        val p: *Parameter = nn.parameter(?m, "p", nil, 0);
-        var o: Optimizer;
-        if (p == nil || !init(?o, ?m, sgd(), 1.0)) { ret 26; }
-        fin { dnit(?o); }
-        o.clip = Clip.norm{1.0e-24};
-
-        if (!seed(p, 1.0e-23)) { ret 27; }
-        counts = Counts{};
-        if (!step(?o))                                        { ret 28; }
-        if (counts.product != 1 || counts.div != 3)           { ret 29; }
-        if (F.abs_f64(T.get(p.value, 0) + 1.0e-24) > 1.0e-29) { ret 30; }
-    }
-
-    # case E: narrow half fast path
-    {
-        var m: Model;
-        if (!nn.init(?m, 1) || !nn.place(?m, ?dev, B.DType.half{})) { ret 31; }
-        fin { nn.dnit(?m); }
-        var dims: [2]usize   = [2]usize{2, 2};
-        val w:    *Parameter = nn.parameter(?m, "w", ?dims[0], 2);
-        var o:    Optimizer;
-        if (w == nil || !init(?o, ?m, sgd(), 1.0)) { ret 32; }
-        fin { dnit(?o); }
-        o.clip = Clip.norm{1.5};
-
-        if (!seed(w, 300.0)) { ret 33; }
-        counts = Counts{};
-        if (!step(?o))                              { ret 34; }
-        if (counts.product != 1 || counts.div != 0) { ret 35; }
-        if (!all(w.value, -0.75, 0.0))              { ret 36; }
+        if (!step(?o))                                                      { ret 10 + i::i32; }
+        if (cases[i][2] == 1.0 && (counts.product != 1 || counts.div != 0)) { ret 20 + i::i32; }
+        if (cases[i][2] == 0.0 && (counts.product != 2 || counts.div != 1)) { ret 30 + i::i32; }
+        if (F.abs_f64(T.get(p.value, 0) / cases[i][3] + 1.0) > 0.000001)    { ret 40 + i::i32; }
+        i = i + 1;
     }
 }

@@ -11,7 +11,11 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
-- `optim.step` measures a clipped gradient norm in one dot-product pass per gradient and skips gradient scaling when the norm is within the limit, falling back to the peak-scaled pass on overflow, non-finite values or tiny limits that risk underflow, with no extra optimizer memory. On SmolLM2-135M with AdamW and `Clip.norm{1.0}` (64-token batch), optimizer time falls from 723 to 508 ms on CPU (`single`, −30%), from 106 to 85 ms on Vulkan (`single`, −20%), and from 116 to 95 ms on Vulkan (`half`, −18%). Results can differ from earlier versions by rounding ([#49](https://github.com/briar-systems/smll/issues/49)).
+- A step with `opt.clip` set measures the norm of the gradients in one pass over each instead of six, and leaves gradients within the limit as they are. The optimizer's part of a step of SmolLM2-135M takes 508 ms instead of 723 on the CPU and 85 ms instead of 106 on an RTX 2080 SUPER ([#49](https://github.com/briar-systems/smll/issues/49)).
+
+### Fixed
+
+- A product of one long row and one long column on the CPU adds up in `double`. Over 28 million equal elements in `single` it came out 0.7 percent low ([#49](https://github.com/briar-systems/smll/issues/49)).
 
 ## [0.3.0] - 2026-12-22
 

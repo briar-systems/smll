@@ -216,8 +216,7 @@ pub rec Optimizer {
     zero:     *Tensor;
     peak:     *Tensor;
     norm:     *Tensor;
-    limit:    *Tensor;
-    scale:    *Tensor;
+    spare:    *Tensor;
 }
 ```
 
@@ -237,10 +236,9 @@ optimizer state tied to a fixed parameter registry
 | `first` | `*State` | head of the state list |
 | `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
-| `peak` | `*Tensor` | largest gradient magnitude or the clip limit on scaled fallback |
-| `norm` | `*Tensor` | squared gradient norm, or scaled norm on fallback |
-| `limit` | `*Tensor` | scalar holding the clip limit on scaled fallback |
-| `scale` | `*Tensor` | scalar factor every gradient takes on scaled fallback |
+| `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it |
+| `norm` | `*Tensor` | sum of the squares of all gradients |
+| `spare` | `*Tensor` | scalar the peak is computed through |
 
 ### Group
 
@@ -499,7 +497,7 @@ pub fun step(o: *Optimizer) u1
 
 apply updates to parameters that received gradients, or change nothing
 
-with a clip the gradients are measured and scaled on the device as the rule reads them, as PyTorch's
+with a clip the norm of the gradients is measured first and they are scaled as the rule reads them, as PyTorch's
 clip_grad_norm_ before a step would, and a non-finite norm rejects the step. the stored gradients are not modified
 
 | Parameter | |
