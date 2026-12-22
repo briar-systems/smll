@@ -1,5 +1,5 @@
-# reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
-# and typed rows for binary32 and binary64 elementwise work and reductions, in vector lanes where a row is contiguous
+# reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for products
+# and typed rows for elementwise work and reductions, in vector lanes where a row is contiguous
 #
 # HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 # splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
@@ -10,6 +10,7 @@ use B: smll.backend;
 use smll.backend.cpu.conv;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
+use smll.backend.cpu.narrow;
 use smll.backend.cpu.packed;
 use smll.backend.cpu.pool;
 use smll.backend.cpu.rule;
@@ -90,7 +91,6 @@ rec Tiling {
 
 # one batch of a product split along its contraction, a round of blocks at a time
 # ---
-# c:       packable product
 # p:       the batch as a matrix product
 # scratch: packing space by thread index
 # sums:    space for the sums of every block of the round, in order
@@ -98,7 +98,6 @@ rec Tiling {
 # blocks:  contraction blocks in the round
 # parts:   parts sharing the round
 rec Stretch {
-    c:       *B.Command;
     p:       gemm.Product;
     scratch: *u8;
     sums:    *u8;
@@ -314,10 +313,9 @@ fun evaluate(c: *B.Command) {
     }
 }
 
-fun same(a: B.DType, b: B.DType) u1 {
-    if (sel a.single) { ret sel b.single; }
-    if (sel a.double) { ret sel b.double; }
-    ret 0;
+# whether a kernel computes in binary32 what storage holds
+fun fits_single(dtype: B.DType) u1 {
+    ret sel dtype.single || narrow.stored(dtype);
 }
 
 # output axis along which only the left operand moves
@@ -332,11 +330,16 @@ fun cols_axis(c: *B.Command) usize {
     ret 2;
 }
 
-# a product over binary32 or binary64 storage whose last two axes are a matrix product, batched over the first two
+# whether binary32 kernels compute a product, of operands and outputs no wider
+fun in_single(c: *B.Command) u1 {
+    ret fits_single(c.a.buffer.dtype) && fits_single(c.b.buffer.dtype) && fits_single(c.y.buffer.dtype);
+}
+
+# a product over binary64 storage, or over any narrower, whose last two axes are a matrix product, batched over the first two
 fun packable(c: *B.Command) u1 {
-    val dtype: B.DType = c.y.buffer.dtype;
-    if (!sel c.op.product || !(sel dtype.single || sel dtype.double))     { ret 0; }
-    if (!same(c.a.buffer.dtype, dtype) || !same(c.b.buffer.dtype, dtype)) { ret 0; }
+    if (!sel c.op.product) { ret 0; }
+    val double: u1 = sel c.a.buffer.dtype.double && sel c.b.buffer.dtype.double && sel c.y.buffer.dtype.double;
+    if (!double && !in_single(c)) { ret 0; }
     ret (c.a.strides[3] == 0 && c.b.strides[2] == 0) || (c.a.strides[2] == 0 && c.b.strides[3] == 0);
 }
 
@@ -349,7 +352,8 @@ fun element_at(v: *B.View, index: usize) ptr {
 fun matrices(c: *B.Command, i0: usize, i1: usize) gemm.Product {
     val m: usize        = rows_axis(c);
     val n: usize        = cols_axis(c);
-    var p: gemm.Product = gemm.Product{m: c.dims[m], n: c.dims[n], k: c.inner, alpha: c.alpha, beta: c.beta};
+    var p: gemm.Product = gemm.Product{m: c.dims[m], n: c.dims[n], k: c.inner, alpha: c.alpha, beta: c.beta, a_type: c.a.buffer.dtype,
+        b_type: c.b.buffer.dtype, y_type: c.y.buffer.dtype};
     p.a       = element_at(?c.a, c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1]);
     p.a_row   = c.a.strides[m];
     p.a_depth = c.a.step;
@@ -362,25 +366,31 @@ fun matrices(c: *B.Command, i0: usize, i1: usize) gemm.Product {
     ret p;
 }
 
-fun multiply(c: *B.Command, p: *gemm.Product, r: *gemm.Region, scratch: ptr) {
-    if (sel c.y.buffer.dtype.single) { gemm.single(p, r, scratch); }
-    or                               { gemm.double(p, r, scratch); }
+fun multiply(p: *gemm.Product, r: *gemm.Region, scratch: ptr) {
+    if (sel p.y_type.double) { gemm.double(p, r, scratch); }
+    or                       { gemm.single(p, r, scratch); }
 }
 
 # contraction blocks whose sums may be computed apart, zero for a product computed in place
-fun depths(c: *B.Command, p: *gemm.Product) usize {
-    if (sel c.y.buffer.dtype.single) { ret gemm.single_depths(p); }
-    ret gemm.double_depths(p);
+fun depths(p: *gemm.Product) usize {
+    if (sel p.y_type.double) { ret gemm.double_depths(p); }
+    ret gemm.single_depths(p);
 }
 
-fun sums(c: *B.Command, p: *gemm.Product, first: usize, count: usize, scratch: ptr, out: ptr) {
-    if (sel c.y.buffer.dtype.single) { gemm.single_sums(p, first, count, scratch, out); }
-    or                               { gemm.double_sums(p, first, count, scratch, out); }
+fun sums(p: *gemm.Product, first: usize, count: usize, scratch: ptr, out: ptr) {
+    if (sel p.y_type.double) { gemm.double_sums(p, first, count, scratch, out); }
+    or                       { gemm.single_sums(p, first, count, scratch, out); }
 }
 
-fun settle(c: *B.Command, p: *gemm.Product, from: ptr, first: usize, count: usize) {
-    if (sel c.y.buffer.dtype.single) { gemm.single_settle(p, from, first, count); }
-    or                               { gemm.double_settle(p, from, first, count); }
+fun settle(p: *gemm.Product, from: ptr, first: usize, count: usize) {
+    if (sel p.y_type.double) { gemm.double_settle(p, from, first, count); }
+    or                       { gemm.single_settle(p, from, first, count); }
+}
+
+# bytes the sums of one contraction block take
+fun matrix(p: *gemm.Product) usize {
+    if (sel p.y_type.double) { ret p.m * p.n * $size_of(f64); }
+    ret p.m * p.n * $size_of(f32);
 }
 
 fun product(c: *B.Command, scratch: ptr) {
@@ -390,7 +400,7 @@ fun product(c: *B.Command, scratch: ptr) {
         for (i1 < c.dims[1]) {
             var p: gemm.Product = matrices(c, i0, i1);
             var r: gemm.Region  = gemm.Region{rows: p.m, cols: p.n};
-            multiply(c, ?p, ?r, scratch);
+            multiply(?p, ?r, scratch);
             i1 = i1 + 1;
         }
         i0 = i0 + 1;
@@ -529,7 +539,7 @@ fun tile(context: ptr, index: usize, thread: usize) {
     var r: gemm.Region  = gemm.Region{row: block / t.down * t.rows, col: block % t.down * t.cols};
     r.rows = least(t.rows, p.m - r.row);
     r.cols = least(t.cols, p.n - r.col);
-    multiply(c, ?p, ?r, scratch_of(t.scratch, thread));
+    multiply(?p, ?r, scratch_of(t.scratch, thread));
 }
 
 # halve the larger block until every part has a few, keeping whole register tiles
@@ -561,14 +571,21 @@ fun stretch(context: ptr, index: usize, thread: usize) {
     val s:    *Stretch = context;
     val low:  usize    = s.blocks * index / s.parts;
     val high: usize    = s.blocks * (index + 1) / s.parts;
-    val each: usize    = s.p.m * s.p.n * B.size(s.c.y.buffer.dtype);
-    sums(s.c, ?s.p, s.first + low, high - low, scratch_of(s.scratch, thread), ?s.sums[low * each]);
+    sums(?s.p, s.first + low, high - low, scratch_of(s.scratch, thread), ?s.sums[low * matrix(?s.p)]);
 }
 
-# contraction blocks one round of a product split along its contraction holds, zero for a product computed in place
+# matrices of sums 16-bit outputs hold through every round of a shared contraction
+fun kept(p: *gemm.Product) usize {
+    if (narrow.stored(p.y_type)) { ret 1; }
+    ret 0;
+}
+
+# contraction blocks one round of a product split along its contraction takes, zero for a product computed in place
 fun round_blocks(x: *Context, c: *B.Command) usize {
-    var p: gemm.Product = matrices(c, 0, 0);
-    ret least(depths(c, ?p), x.room / (p.m * p.n * B.size(c.y.buffer.dtype)));
+    var p:    gemm.Product = matrices(c, 0, 0);
+    val room: usize        = x.room / matrix(?p);
+    if (room <= kept(?p)) { ret 0; }
+    ret least(depths(?p), room - kept(?p));
 }
 
 # share the contraction blocks of each batch a round at a time, then settle each round's sums in order on this thread
@@ -577,17 +594,22 @@ fun deep(x: *Context, c: *B.Command, parts: usize, round: usize) {
     for (i0 < c.dims[0]) {
         var i1: usize = 0;
         for (i1 < c.dims[1]) {
-            var s:     Stretch = Stretch{c: c, p: matrices(c, i0, i1), scratch: x.scratch, sums: x.sums};
-            val total: usize   = depths(c, ?s.p);
+            var p:     gemm.Product = matrices(c, i0, i1);
+            var all:   gemm.Region  = gemm.Region{rows: p.m, cols: p.n};
+            var s:     Stretch      = Stretch{p: p, scratch: x.scratch, sums: ?x.sums[kept(?p) * matrix(?p)]};
+            val total: usize        = depths(?p);
+            val held:  *f32         = x.sums::ptr;
+            if (narrow.stored(p.y_type)) { s.p = gemm.hold(?p, ?all, held); }
             for (s.first < total) {
                 s.blocks = least(round, total - s.first);
                 s.parts  = least(parts, s.blocks);
 
                 var job: pool.Job = pool.Job{context: ?s, run: stretch, parts: s.parts};
                 pool.execute(?x.workers, ?job);
-                settle(c, ?s.p, s.sums, s.first, s.blocks);
+                settle(?s.p, s.sums, s.first, s.blocks);
                 s.first = s.first + s.blocks;
             }
+            if (narrow.stored(p.y_type)) { gemm.round(?p, ?all, held); }
             i1 = i1 + 1;
         }
         i0 = i0 + 1;
@@ -801,6 +823,12 @@ val SINGLE_PRODUCT_TOLERANCE: f64   = 0.0001;
 #[testing]
 val DOUBLE_PRODUCT_TOLERANCE: f64   = 0.000000000001;
 
+# about one unit in the last place, since a sum in binary32 may fall on the other side of a halfway point
+#[testing]
+val HALF_PRODUCT_TOLERANCE:   f64 = 0.0009765625;
+#[testing]
+val BFLOAT_PRODUCT_TOLERANCE: f64 = 0.0078125;
+
 #[testing]
 fun filled(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
     var b: B.Buffer = B.Buffer{dtype: dtype, bytes: n * B.size(dtype)};
@@ -861,6 +889,40 @@ fun near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize, tolerance: f6
         i = i + 1;
     }
     ret 1;
+}
+
+# whole numbers so small that every sum of their products is exact in binary32
+#[testing]
+fun whole(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
+    var b: B.Buffer = B.Buffer{dtype: dtype, bytes: n * B.size(dtype)};
+    if (!allocate(nil, a, ?b)) { ret b; }
+
+    var i: usize = 0;
+    for (i < n) {
+        B.store(dtype, b.mapped, i, ((i * VALUE_PRIME + salt) % 23)::f64 - 11.0);
+        i = i + 1;
+    }
+    ret b;
+}
+
+# run a command over whole numbers on one thread, on several and by the reference from equal outputs, and compare the
+# bytes. its sums are exact in binary32 in every order, so 16-bit outputs agree only when they are rounded once
+#[testing]
+fun settles_once(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    var y: [3]B.Buffer = [3]B.Buffer{whole(a, dtype, n, 1), whole(a, dtype, n, 1), whole(a, dtype, n, 1)};
+    fin {
+        c.y.buffer = nil;
+        release(nil, ?y[0]);
+        release(nil, ?y[1]);
+        release(nil, ?y[2]);
+    }
+    c.y.buffer = ?y[0];
+    if (!run(nil, c)) { ret 0; }
+    c.y.buffer = ?y[1];
+    if (!run(d.context, c)) { ret 0; }
+    c.y.buffer = ?y[2];
+    if (!scalar(nil, c)) { ret 0; }
+    ret memory.raw_equal(y[0].mapped, y[1].mapped, y[0].bytes) && memory.raw_equal(y[0].mapped, y[2].mapped, y[0].bytes);
 }
 
 test split_products_match {
@@ -1111,6 +1173,143 @@ test deep_products_match {
     if (!near(?c, ?alloc, B.DType.single{}, rows * DEEP_COLS, SINGLE_PRODUCT_TOLERANCE)) { ret 14; }
 }
 
+# extents of a product and which of its operands and output lie transposed in storage
+#[testing]
+rec Matrices {
+    m:     usize;
+    k:     usize;
+    n:     usize;
+    left:  u1;
+    right: u1;
+    out:   u1;
+    deep:  u1;
+}
+
+#[testing]
+fun matrix_product(s: *Matrices) B.Command {
+    var c: B.Command = B.command(B.Operation.product{});
+    c.inner = s.k;
+    c.dims  = [B.RANK]usize{1, 1, s.m, s.n};
+
+    var a_row: usize = s.k;
+    var b_col: usize = 1;
+    c.a.step = 1;
+    c.b.step = s.n;
+    if (s.left) {
+        a_row    = 1;
+        c.a.step = s.m;
+    }
+    if (s.right) {
+        b_col    = s.k;
+        c.b.step = 1;
+    }
+    c.a.strides = [B.RANK]usize{0, 0, a_row, 0};
+    c.b.strides = [B.RANK]usize{0, 0, 0, b_col};
+    c.y.strides = [B.RANK]usize{0, 0, s.n, 1};
+    if (s.out) {
+        c.dims      = [B.RANK]usize{1, 1, s.n, s.m};
+        c.a.strides = [B.RANK]usize{0, 0, 0, a_row};
+        c.b.strides = [B.RANK]usize{0, 0, b_col, 0};
+        c.y.strides = [B.RANK]usize{0, 0, 1, s.n};
+    }
+    ret c;
+}
+
+#[testing]
+val MATRICES:   usize = 9;
+#[testing]
+val PRECISIONS: usize = 5;
+
+# products of 16-bit operands or outputs widen as they pack or read and round once
+test narrow_products_match {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    var shapes: [MATRICES]Matrices = [MATRICES]Matrices{
+        # partial register tiles over two contraction blocks, then with every operand transposed
+        Matrices{m: 131, k: 301, n: 97},
+        Matrices{m: 97, k: 301, n: 131, left: 1, right: 1, out: 1},
+        # more rows than one hold of sums
+        Matrices{m: 389, k: 259, n: 25},
+        # shared along the contraction
+        Matrices{m: 14, k: 15001, n: 25, right: 1, deep: 1},
+        # one row, along rows of the right operand and along its columns, past one span of the left
+        Matrices{m: 1, k: 1031, n: 2053},
+        Matrices{m: 1, k: 4501, n: 517, right: 1},
+        # the same exchanged, and three rows
+        Matrices{m: 2053, k: 1031, n: 1, left: 1},
+        Matrices{m: 517, k: 4501, n: 1},
+        Matrices{m: 3, k: 4501, n: 131, left: 1, out: 1}
+    };
+    val single: B.DType                = B.DType.single{};
+    val half:   B.DType                = B.DType.half{};
+    val bfloat: B.DType                = B.DType.bfloat{};
+    var types:  [PRECISIONS][3]B.DType = [PRECISIONS][3]B.DType{[3]B.DType{single, half, single}, [3]B.DType{bfloat, single, single},
+        [3]B.DType{bfloat, bfloat, bfloat}, [3]B.DType{half, half, half}, [3]B.DType{single, bfloat, half}};
+
+    var i: usize = 0;
+    for (i < MATRICES * PRECISIONS) {
+        val s:     *Matrices   = ?shapes[i / PRECISIONS];
+        val t:     *[3]B.DType = ?types[i % PRECISIONS];
+        val code:  i32         = (10 + i)::i32;
+        var c:     B.Command   = matrix_product(s);
+        var left:  B.Buffer    = whole(?alloc, t[0][0], s.m * s.k, 2);
+        var right: B.Buffer    = whole(?alloc, t[0][1], s.k * s.n, 3);
+        fin {
+            release(nil, ?left);
+            release(nil, ?right);
+        }
+        c.a.buffer = ?left;
+        c.b.buffer = ?right;
+        if (s.deep && stretched(?device, ?c, t[0][2]) == 0)         { ret 3; }
+        if (!settles_once(?c, ?device, ?alloc, t[0][2], s.m * s.n)) { ret code; }
+
+        # blended into what the output held
+        c.alpha = 0.5;
+        c.beta  = 2.0;
+        if (!settles_once(?c, ?device, ?alloc, t[0][2], s.m * s.n)) { ret code + 50; }
+        i = i + 1;
+    }
+
+    # rows whose 16-bit outputs lie apart are held side by side and computed in place on any thread count
+    var few:   Matrices  = Matrices{m: 3, k: 60001, n: 29};
+    var thin:  B.Command = matrix_product(?few);
+    var three: B.Buffer  = filled(?alloc, bfloat, few.m * few.k, 2);
+    var taps:  B.Buffer  = filled(?alloc, half, few.k * few.n, 3);
+    fin {
+        release(nil, ?three);
+        release(nil, ?taps);
+    }
+    thin.a.buffer  = ?three;
+    thin.b.buffer  = ?taps;
+    thin.y.strides = [B.RANK]usize{0, 0, 1, few.m};
+    if (stretched(?device, ?thin, half) != 0)                 { ret 8; }
+    if (!agrees(?thin, ?device, ?alloc, half, few.m * few.n)) { ret 9; }
+
+    # sums that binary32 rounds stay close to those of binary64
+    val m:     usize     = 131;
+    val k:     usize     = 301;
+    val n:     usize     = 97;
+    var c:     B.Command = matrix_product(?shapes[0]);
+    var left:  B.Buffer  = filled(?alloc, half, m * k, 2);
+    var right: B.Buffer  = filled(?alloc, half, k * n, 3);
+    fin {
+        release(nil, ?left);
+        release(nil, ?right);
+    }
+    c.a.buffer = ?left;
+    c.b.buffer = ?right;
+    if (!agrees(?c, ?device, ?alloc, half, m * n))                  { ret 4; }
+    if (!near(?c, ?alloc, single, m * n, SINGLE_PRODUCT_TOLERANCE)) { ret 5; }
+    if (!near(?c, ?alloc, half, m * n, HALF_PRODUCT_TOLERANCE))     { ret 6; }
+    if (!near(?c, ?alloc, bfloat, m * n, BFLOAT_PRODUCT_TOLERANCE)) { ret 7; }
+}
+
 # products thinner than a register tile are read in place and still match the reference on any thread count
 test slim_products_match {
     var device: B.Device;
@@ -1302,6 +1501,9 @@ fun exact(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
     ret memory.raw_equal(lanes_out.mapped, reference.mapped, lanes_out.bytes);
 }
 
+#[testing]
+val REAL_TYPES: usize = 4;
+
 test lanes_match_reference {
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
@@ -1312,10 +1514,10 @@ test lanes_match_reference {
     val cols: usize          = 37;
     var ops:  [9]B.Operation = [9]B.Operation{B.Operation.fill{}, B.Operation.copy{}, B.Operation.relu{}, B.Operation.step{},
         B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.maximum{}};
-    var dtypes: [2]B.DType = [2]B.DType{B.DType.single{}, B.DType.double{}};
+    var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
 
     var d: usize = 0;
-    for (d < 2) {
+    for (d < REAL_TYPES) {
         val dtype: B.DType  = dtypes[d];
         var x:     B.Buffer = filled(?alloc, dtype, rows * cols, 10);
         var w:     B.Buffer = filled(?alloc, dtype, rows * cols, 11);
@@ -1445,12 +1647,12 @@ test typed_rows_match_reference {
         B.Operation.sigmoid{}, B.Operation.tanh{}, B.Operation.exp{}, B.Operation.log{}, B.Operation.unary{}, B.Operation.binary{}};
 
     # overwrite, exact and inexact scales, accumulation, negation and a full blend
-    var alphas: [ROW_BLENDS]f64 = [ROW_BLENDS]f64{1.0, 0.5, 0.3, 1.0, -1.0, -1.5};
-    var betas:  [ROW_BLENDS]f64 = [ROW_BLENDS]f64{0.0, 0.0, 0.0, 1.0, 0.0, 0.7};
-    var dtypes: [2]B.DType      = [2]B.DType{B.DType.single{}, B.DType.double{}};
+    var alphas: [ROW_BLENDS]f64     = [ROW_BLENDS]f64{1.0, 0.5, 0.3, 1.0, -1.0, -1.5};
+    var betas:  [ROW_BLENDS]f64     = [ROW_BLENDS]f64{0.0, 0.0, 0.0, 1.0, 0.0, 0.7};
+    var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
 
     var d: usize = 0;
-    for (d < 2) {
+    for (d < REAL_TYPES) {
         val dtype: B.DType  = dtypes[d];
         var x:     B.Buffer = filled(?alloc, dtype, n, 10);
         var w:     B.Buffer = filled(?alloc, dtype, n, 11);
@@ -1499,16 +1701,16 @@ test strided_reductions_match_reference {
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 1; }
 
-    val rows:   usize          = 7;
-    val cols:   usize          = 37;
-    val n:      usize          = rows * cols;
-    var ops:    [2]B.Operation = [2]B.Operation{B.Operation.sum{}, B.Operation.maximum{}};
-    var alphas: [4]f64         = [4]f64{1.0, 0.3, 1.0, -1.5};
-    var betas:  [4]f64         = [4]f64{0.0, 0.0, 1.0, 0.7};
-    var dtypes: [2]B.DType     = [2]B.DType{B.DType.single{}, B.DType.double{}};
+    val rows:   usize               = 7;
+    val cols:   usize               = 37;
+    val n:      usize               = rows * cols;
+    var ops:    [2]B.Operation      = [2]B.Operation{B.Operation.sum{}, B.Operation.maximum{}};
+    var alphas: [4]f64              = [4]f64{1.0, 0.3, 1.0, -1.5};
+    var betas:  [4]f64              = [4]f64{0.0, 0.0, 1.0, 0.7};
+    var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
 
     var d: usize = 0;
-    for (d < 2) {
+    for (d < REAL_TYPES) {
         val dtype: B.DType  = dtypes[d];
         var x:     B.Buffer = filled(?alloc, dtype, n, 10);
         fin { release(nil, ?x); }
@@ -1528,34 +1730,153 @@ test strided_reductions_match_reference {
                 c.inner = cols;
                 c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
                 c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
-                if (!exact(?c, ?alloc, dtype, n)) { ret (2 + d)::i32; }
+                if (!exact(?c, ?alloc, dtype, n)) { ret (50 + d)::i32; }
 
                 # the same into every fifth output
                 c.y = B.View{strides: [B.RANK]usize{0, 0, 0, 5}};
-                if (!exact(?c, ?alloc, dtype, n)) { ret (4 + d)::i32; }
+                if (!exact(?c, ?alloc, dtype, n)) { ret (20 + d)::i32; }
 
                 # down columns into every third output
                 c.dims  = [B.RANK]usize{1, 1, 1, cols};
                 c.inner = rows;
                 c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
                 c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 3}};
-                if (!exact(?c, ?alloc, dtype, n)) { ret (6 + d)::i32; }
+                if (!exact(?c, ?alloc, dtype, n)) { ret (30 + d)::i32; }
 
                 # down columns, one output per row of the output space
                 c.dims = [B.RANK]usize{1, 1, cols, 1};
                 c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 1, 0}, step: cols};
                 c.y    = B.View{strides: [B.RANK]usize{0, 0, 2, 0}};
-                if (!exact(?c, ?alloc, dtype, n)) { ret (8 + d)::i32; }
+                if (!exact(?c, ?alloc, dtype, n)) { ret (40 + d)::i32; }
 
                 # one output over the whole buffer
                 c.dims  = [B.RANK]usize{1, 1, 1, 1};
                 c.inner = n;
                 c.a     = B.View{buffer: ?x, step: 1};
                 c.y     = B.View{offset: 11};
-                if (!exact(?c, ?alloc, dtype, n)) { ret (10 + d)::i32; }
+                if (!exact(?c, ?alloc, dtype, n)) { ret (50 + d)::i32; }
                 blend = blend + 1;
             }
             i = i + 1;
+        }
+        d = d + 1;
+    }
+}
+
+# 16-bit values where rounding turns: zeros, the ends of the subnormals and normals, halfway cases, infinities and nan
+#[testing]
+val EDGES:    usize      = 14;
+#[testing]
+val HALVES:   [EDGES]u16 = [EDGES]u16{0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x0401, 0x3800, 0x3c01, 0x4200, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00};
+#[testing]
+val BFLOATS:  [EDGES]u16 = [EDGES]u16{0x0000, 0x8000, 0x0001, 0x007f, 0x0080, 0x0081, 0x3f00, 0x3f81, 0x4040, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc0};
+#[testing]
+val SIDE:     usize      = 256;
+#[testing]
+val UNARY:    usize      = 4;
+#[testing]
+val PAIRED:   usize      = 5;
+#[testing]
+val SHUFFLES: [4]usize   = [4]usize{1, 7919, 40503, 65535};
+
+# exact, but where both results are nan their payloads may differ, since either operand of an addition may give it and a
+# copy keeps a signalling one
+#[testing]
+fun exact_or_nan(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    var fast: B.Buffer = filled(a, dtype, n, 1);
+    var slow: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?fast);
+        release(nil, ?slow);
+    }
+    c.y.buffer = ?fast;
+    if (!lanes.covers(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?slow;
+    if (!scalar(nil, c)) { ret 0; }
+
+    val x: *u16  = fast.mapped;
+    val y: *u16  = slow.mapped;
+    var i: usize = 0;
+    for (i < n) {
+        val got:  f64 = B.load(dtype, x, i);
+        val want: f64 = B.load(dtype, y, i);
+        if (x[i] != y[i] && (got == got || want == want)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# rows of every 16-bit value against the scalar reference bit for bit, alone, with every edge, and with other values in
+# several orders, stored, scaled by half, added to and blended
+test narrow_rows_match_over_every_value {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val n:   usize          = SIDE * SIDE;
+    val ops: [9]B.Operation = [9]B.Operation{B.Operation.copy{}, B.Operation.relu{}, B.Operation.step{}, B.Operation.sqrt{},
+        B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.weight{}};
+    val alphas: [4]f64     = [4]f64{1.0, 0.5, 1.0, -0.3};
+    val betas:  [4]f64     = [4]f64{0.0, 0.0, 1.0, 0.7};
+    val dtypes: [2]B.DType = [2]B.DType{B.DType.half{}, B.DType.bfloat{}};
+
+    var d: usize = 0;
+    for (d < 2) {
+        val dtype: B.DType  = dtypes[d];
+        var x:     B.Buffer = filled(?alloc, dtype, n, 1);
+        var w:     B.Buffer = filled(?alloc, dtype, n, 1);
+        fin {
+            release(nil, ?x);
+            release(nil, ?w);
+        }
+        val every: *u16  = x.mapped;
+        val other: *u16  = w.mapped;
+        var i:     usize = 0;
+        for (i < n) {
+            every[i] = i::u16;
+            i        = i + 1;
+        }
+
+        var c: B.Command = B.command(B.Operation.copy{});
+        c.dims = [B.RANK]usize{1, 1, SIDE, SIDE};
+        c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, SIDE, 1}};
+        c.y    = B.View{strides: [B.RANK]usize{0, 0, SIDE, 1}};
+        i      = 0;
+        for (i < UNARY * 4) {
+            c.op    = ops[i / 4];
+            c.alpha = alphas[i % 4];
+            c.beta  = betas[i % 4];
+            if (!exact_or_nan(?c, ?alloc, dtype, n)) { ret (10 + 100 * d + i)::i32; }
+            i = i + 1;
+        }
+
+        # what a fill stores may lie halfway between two values only before binary32 rounds it
+        c.op    = B.Operation.fill{};
+        c.alpha = 1.0 + 0.00048828125;
+        c.beta  = 0.0;
+        if (!exact(?c, ?alloc, dtype, n)) { ret 2; }
+        c.alpha = 1.0 + 0.00048828125 + 0.000000000001;
+        if (!exact(?c, ?alloc, dtype, n)) { ret 3; }
+
+        var k: usize = 0;
+        for (k < EDGES + $length_of(SHUFFLES)) {
+            i = 0;
+            for (i < n) {
+                if (k >= EDGES)     { other[i] = (i * SHUFFLES[k - EDGES] + k)::u16; }
+                or (sel dtype.half) { other[i] = HALVES[k]; }
+                or                  { other[i] = BFLOATS[k]; }
+                i = i + 1;
+            }
+            c.b = B.View{buffer: ?w, strides: [B.RANK]usize{0, 0, SIDE, 1}};
+            i   = 0;
+            for (i < 2 * PAIRED) {
+                c.op    = ops[UNARY + i / 2];
+                c.alpha = alphas[3 * (i % 2)];
+                c.beta  = betas[3 * (i % 2)];
+                if (!exact_or_nan(?c, ?alloc, dtype, n)) { ret (40 + 100 * d + i)::i32; }
+                i = i + 1;
+            }
+            k = k + 1;
         }
         d = d + 1;
     }
@@ -1674,22 +1995,7 @@ fun strides_of(dims: [B.RANK]usize, reversed: u1) [B.RANK]usize {
     ret [B.RANK]usize{dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1};
 }
 
-# whole numbers so small that every sum of their products is exact in binary32
-#[testing]
-fun whole(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
-    var b: B.Buffer = B.Buffer{dtype: dtype, bytes: n * B.size(dtype)};
-    if (!allocate(nil, a, ?b)) { ret b; }
-
-    var i: usize = 0;
-    for (i < n) {
-        B.store(dtype, b.mapped, i, ((i * VALUE_PRIME + salt) % 23)::f64 - 11.0);
-        i = i + 1;
-    }
-    ret b;
-}
-
-# run one convolution command on one thread, on several and by the reference from equal outputs, whose sums are exact
-# in every order, and compare the bytes
+# one convolution command over whole numbers
 #[testing]
 fun convolves(k: *Relation, d: *B.Device, a: *A.Allocator, op: B.Operation, operands: B.DType, dtype: B.DType) u1 {
     var s:      B.Convolution = k.shape;
@@ -1712,26 +2018,17 @@ fun convolves(k: *Relation, d: *B.Device, a: *A.Allocator, op: B.Operation, oper
         c.dims = filter;
     }
 
-    val n: usize       = B.count(?c);
-    var x: B.Buffer    = whole(a, operands, first[0] * first[1] * first[2] * first[3], 2);
-    var w: B.Buffer    = whole(a, operands, second[0] * second[1] * second[2] * second[3], 3);
-    var y: [3]B.Buffer = [3]B.Buffer{whole(a, dtype, n, 1), whole(a, dtype, n, 1), whole(a, dtype, n, 1)};
+    val n: usize    = B.count(?c);
+    var x: B.Buffer = whole(a, operands, first[0] * first[1] * first[2] * first[3], 2);
+    var w: B.Buffer = whole(a, operands, second[0] * second[1] * second[2] * second[3], 3);
     fin {
         release(nil, ?x);
         release(nil, ?w);
-        release(nil, ?y[0]);
-        release(nil, ?y[1]);
-        release(nil, ?y[2]);
     }
     c.a = B.View{buffer: ?x, strides: strides_of(first, k.apart)};
     c.b = B.View{buffer: ?w, strides: strides_of(second, k.apart)};
-    c.y = B.View{buffer: ?y[0], strides: strides_of(c.dims, k.apart)};
-    if (!run(nil, ?c)) { ret 0; }
-    c.y.buffer = ?y[1];
-    if (!run(d.context, ?c)) { ret 0; }
-    c.y.buffer = ?y[2];
-    if (!scalar(nil, ?c)) { ret 0; }
-    ret memory.raw_equal(y[0].mapped, y[1].mapped, y[0].bytes) && memory.raw_equal(y[0].mapped, y[2].mapped, y[0].bytes);
+    c.y = B.View{strides: strides_of(c.dims, k.apart)};
+    ret settles_once(?c, d, a, dtype, n);
 }
 
 #[testing]
@@ -1794,10 +2091,11 @@ test convolutions_match {
         if (!convolves(k, ?device, ?alloc, op, B.DType.single{}, B.DType.single{})) { ret code; }
         if (!convolves(k, ?device, ?alloc, op, B.DType.double{}, B.DType.double{})) { ret code + 50; }
 
-        # narrower operands widen as they are packed, and a 16-bit output is the reference itself
+        # narrower operands widen as they are packed, and 16-bit outputs round once
+        if (!convolves(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 100; }
         if (!k.large) {
-            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{}))   { ret code + 100; }
-            if (!convolves(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 150; }
+            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{})) { ret code + 150; }
+            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.half{}))   { ret code + 200; }
         }
         i = i + 1;
     }

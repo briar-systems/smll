@@ -2,7 +2,7 @@
 
 # smll.backend.cpu.conv
 
-convolutions in binary32 and binary64 over a pool of threads, and the scalar reference for every other precision
+convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand
 
 the three commands are one correlation with its operands exchanged. a Sweep slides taps over a source: the filters
 over the image for the output, the output over the image for the filters, and the filters over the output for the
@@ -13,6 +13,9 @@ a sweep packs each strip of its source straight into the micro-panel of a regist
 of fixed depth, in order, as smll.backend.cpu.gemm does. results depend on neither the tiles nor the threads that
 compute them. a sweep with fewer maps than a register tile has rows, as every depthwise one, reads its operands in
 place a line at a time
+
+operands narrower than the sums are widened as they are packed. 16-bit outputs hold their sums in binary32 from the
+first contraction block to the last, as gemm does, and are rounded once
 
 Source: [`src/backend/cpu/conv.mach`](../../../../src/backend/cpu/conv.mach)
 
@@ -59,10 +62,8 @@ threads and working memory convolutions borrow from a device
 pub fun run(c: *smll.backend.Command, r: *Resources)
 ```
 
-run a convolution command, splitting a large one over the threads of a device
-
-binary32 and binary64 outputs take the vector kernels, which widen narrower operands as they pack them. 16-bit
-outputs, and binary32 outputs of binary64 operands, are evaluated by the reference
+run a convolution command, splitting a large one over the threads of a device. narrower outputs of binary64 operands
+are evaluated by the reference
 
 | Parameter | |
 | :--- | :--- |

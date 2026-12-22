@@ -1,4 +1,4 @@
-# convolutions in binary32 and binary64 over a pool of threads, and the scalar reference for every other precision
+# convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand
 #
 # the three commands are one correlation with its operands exchanged. a Sweep slides taps over a source: the filters
 # over the image for the output, the output over the image for the filters, and the filters over the output for the
@@ -9,10 +9,15 @@
 # of fixed depth, in order, as smll.backend.cpu.gemm does. results depend on neither the tiles nor the threads that
 # compute them. a sweep with fewer maps than a register tile has rows, as every depthwise one, reads its operands in
 # place a line at a time
+#
+# operands narrower than the sums are widened as they are packed. 16-bit outputs hold their sums in binary32 from the
+# first contraction block to the last, as gemm does, and are rounded once
 
 use B: smll.backend;
 use smll.backend.cpu.gemm;
+use smll.backend.cpu.narrow;
 use smll.backend.cpu.pool;
+use smll.backend.cpu.vector;
 use std.types.size.usize;
 
 # most columns in one block of outputs, which packs its taps once
@@ -36,15 +41,18 @@ val RECURRENCES: usize = 4;
 # least sums worth one thread's part of settling a round
 val SETTLE_GRAIN: usize = 32768;
 
+# packs the bits of the source one run of columns reads, as pack_run does
+def Pack: fun(*Sweep, *Run, usize, usize, usize, ptr);
+
 # the kernels a packed sweep runs in one precision
 # ---
 # [T]:     element type
 # product: register tiles of the matrix product
-# pack:    packs the source one run of columns reads, as pack_run does
+# pack:    packs the source, by its storage
 # store:   settles a tile of sums into the output, as store does
 rec Kernel[T] {
     product: gemm.Kernel[T];
-    pack:    fun(*Sweep, *Run, usize, usize, usize, u1, *T);
+    pack:    Pack;
     store:   fun(*Sweep, *Run, usize, *T, usize, usize, usize, u1);
 }
 
@@ -158,7 +166,8 @@ rec Block {
 # one sweep of a command shared between threads
 # ---
 # resources: threads and working memory
-# single:    whether the output is binary32 and not binary64
+# single:    whether the sums are binary32 and not binary64
+# output:    representation of the output
 # sweep:     sweep of the first group
 # groups:    groups, each a sweep like the first
 # out:       bytes between the outputs of neighbouring groups
@@ -176,6 +185,7 @@ rec Block {
 rec Plan {
     resources: *Resources;
     single:    u1;
+    output:    B.DType;
     sweep:     Sweep;
     groups:    usize;
     out:       usize;
@@ -209,12 +219,6 @@ fun least(a: usize, b: usize) usize {
 
 fun ceiling(n: usize, unit: usize) usize {
     ret (n + unit - 1) / unit;
-}
-
-fun same(a: B.DType, b: B.DType) u1 {
-    if (sel a.single) { ret sel b.single; }
-    if (sel a.double) { ret sel b.double; }
-    ret 0;
 }
 
 #[inline("always")]
@@ -274,7 +278,7 @@ fun plan(c: *B.Command, r: *Resources, at_y: usize, at_x: usize) Plan {
     val b: *[B.RANK]usize = ?c.b.strides;
     val y: *[B.RANK]usize = ?c.y.strides;
 
-    var p: Plan = Plan{resources: r, single: sel c.y.buffer.dtype.single, groups: k.groups};
+    var p: Plan = Plan{resources: r, single: !sel c.y.buffer.dtype.double, output: c.y.buffer.dtype, groups: k.groups};
     p.sweep = Sweep{alpha: c.alpha, beta: c.beta, out: element_at(?c.y, c.y.offset)};
     val s: *Sweep = ?p.sweep;
 
@@ -355,27 +359,10 @@ fun grouped(p: *Plan, group: usize) Sweep {
     ret s;
 }
 
-# lay strands of a view side by side as gemm.interleave does, converting an operand of another precision
-fun lay[T](v: *B.View, first: usize, between: usize, along: i64, strands: usize, width: usize, length: usize, out: *T, native: u1) {
-    if (native) {
-        val data: *T = v.buffer.mapped;
-        gemm.interleave[T](?data[first], between, along, strands, width, length, out);
-        ret;
-    }
-
-    var q: usize = 0;
-    for (q < length) {
-        var l: usize = 0;
-        for (l < strands) {
-            out[q * width + l] = B.load(v.buffer.dtype, v.buffer.mapped, (first::i64 + q::i64 * along)::usize + l * between)::T;
-            l                  = l + 1;
-        }
-        q = q + 1;
-    }
-}
-
 # pack a block of the contraction for some maps into micro-panels of rows maps, zero past the last map
-fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, length: usize, native: u1, out: *T) {
+fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, length: usize, out: *T) {
+    val dtype: B.DType = s.taps.buffer.dtype;
+
     # taps contiguous in storage are one long line
     var channels: usize = s.channels;
     var taps_y:   usize = s.taps_y;
@@ -393,7 +380,6 @@ fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, 
     for (i < maps) {
         val used:  usize = least(rows, maps - i);
         val panel: *T    = ?out[i * length];
-        gemm.blank[T](rows - used, rows, length, ?panel[used]);
 
         var channel: usize = depth / (taps_y * taps_x);
         var v:       usize = depth / taps_x % taps_y;
@@ -403,7 +389,7 @@ fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, 
             val n:  usize = least(taps_x - u, length - q);
             val at: usize = s.taps.offset + (map + i) * s.taps.strides[0] + channel * s.taps.strides[1] + v * s.taps.strides[2] +
                 u * s.taps.strides[3];
-            lay[T](?s.taps, at, s.taps.strides[0], s.taps.strides[3]::i64, used, rows, n, ?panel[q * rows], native);
+            gemm.lay[T](dtype, s.taps.buffer.mapped, at, s.taps.strides[0], s.taps.strides[3]::i64, used, rows, n, panel, rows * length, q * rows);
             q = q + n;
             u = 0;
             v = v + 1;
@@ -412,6 +398,8 @@ fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, 
                 channel = channel + 1;
             }
         }
+        narrow.widen[T](dtype, panel, rows * length);
+        gemm.blank[T](rows - used, rows, length, ?panel[used]);
         i = i + rows;
     }
 }
@@ -488,16 +476,15 @@ fun follow[T, V, L](to: *T, width: usize, from: *T, along: i64, count: usize, n:
 # pack a run over n taps in a row, under each of which all of it falls on the source
 #[inline("always")]
 #[param("to", "apart")]
-fun pack_whole[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, width: usize, n: usize, native: u1, to: *T) {
+fun pack_whole[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, width: usize, n: usize, to: *T) {
     val by:    usize = s.across.step::usize * s.source.strides[3];
     val along: i64   = s.across.pitch * s.source.strides[3]::i64;
     val first: usize = line + at::usize * s.source.strides[3];
-    if (!native || (by != 1 && n >= gemm.STRANDS)) {
-        lay[T](?s.source, first, by, along, r.count, width, n, to, native);
+    val data:  *T    = s.source.buffer.mapped;
+    if (by != 1 && n >= gemm.STRANDS) {
+        gemm.interleave[T](?data[first], by, along, r.count, width, n, to);
         ret;
     }
-
-    val data: *T = s.source.buffer.mapped;
     if (by == 1 && r.count >= $length_of(L)) {
         follow[T, V, L](to, width, ?data[first], along, r.count, n);
         ret;
@@ -517,7 +504,7 @@ fun pack_whole[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, width: usize, 
 # pack a run under one tap that leaves part of it beside the source
 #[inline("always")]
 #[param("to", "apart")]
-fun pack_part[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, native: u1, to: *T) {
+fun pack_part[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, to: *T) {
     var lo: usize;
     var hi: usize;
     within(at, s.across.step, r.count, s.width, ?lo, ?hi);
@@ -532,8 +519,7 @@ fun pack_part[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, native: u1, to:
     val by:    usize = s.across.step::usize * s.source.strides[3];
     val first: usize = line + (at + lo::i64 * s.across.step)::usize * s.source.strides[3];
     val data:  *T    = s.source.buffer.mapped;
-    if (native) { lanes_from[T, V, L](?to[lo], ?data[first], by, hi - lo); }
-    or          { lay[T](?s.source, first, by, 0, hi - lo, r.count, 1, ?to[lo], 0); }
+    lanes_from[T, V, L](?to[lo], ?data[first], by, hi - lo);
 }
 
 # pack a run as pack_run does under a few taps that recur in many channels, one tap over every channel of the block at a
@@ -592,11 +578,12 @@ fun pack_channels[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, lengt
 }
 
 # pack the source one run of columns reads over a block of the contraction into its lanes, zero where it falls outside,
-# following each line of taps. what it leaves in the lanes after the run is unspecified
+# following each line of taps. what it leaves in the lanes after the run is unspecified. T is the storage of the source,
+# or u16 for the bits of a 16-bit one
 #[inline("always")]
 #[param("out", "apart")]
-fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *T) {
-    if (native && s.taps_y * s.taps_x * RECURRENCES <= length) {
+fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: *T) {
+    if (s.taps_y * s.taps_x * RECURRENCES <= length) {
         pack_channels[T, V, L](s, r, width, depth, length, out);
         ret;
     }
@@ -630,11 +617,11 @@ fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: us
                 val at:  i64   = left + tap::i64 * s.across.pitch;
                 if (tap >= from && tap < to) {
                     val whole: usize = least(to - tap, n - t);
-                    pack_whole[T, V, L](s, r, at, line, width, whole, native, ?step[t * width]);
+                    pack_whole[T, V, L](s, r, at, line, width, whole, ?step[t * width]);
                     t = t + whole;
                     cnt;
                 }
-                pack_part[T, V, L](s, r, at, line, native, ?step[t * width]);
+                pack_part[T, V, L](s, r, at, line, ?step[t * width]);
                 t = t + 1;
             }
         }
@@ -650,15 +637,18 @@ fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: us
 
 $if ($mach.build.arch == $mach.arch.x86_64) {
     #[extension("avx2")]
-    #[param("out", "apart")]
-    fun wide_single_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *f32) {
-        pack_run[f32, f32x8, [8]f32](s, r, width, depth, length, native, out);
+    fun wide_narrow_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+        pack_run[u16, u16x8, [8]u16](s, r, width, depth, length, out);
     }
 
     #[extension("avx2")]
-    #[param("out", "apart")]
-    fun wide_double_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *f64) {
-        pack_run[f64, f64x4, [4]f64](s, r, width, depth, length, native, out);
+    fun wide_single_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+        pack_run[f32, f32x8, [8]f32](s, r, width, depth, length, out);
+    }
+
+    #[extension("avx2")]
+    fun wide_double_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+        pack_run[f64, f64x4, [4]f64](s, r, width, depth, length, out);
     }
 
     #[extension("avx2")]
@@ -672,21 +662,49 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
     }
 }
 
-# the widest kernels this processor runs
-fun single_kernel() Kernel[f32] {
-    $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (gemm.wide()) { ret Kernel[f32]{product: gemm.single_kernel(), pack: wide_single_run, store: wide_single_store}; }
-    }
-    ret Kernel[f32]{product: gemm.single_kernel(), pack: pack_run[f32, f32x4, [4]f32],
-        store: store[f32, f32x4, [4]f32]};
+fun narrow_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+    pack_run[u16, u16x4, [4]u16](s, r, width, depth, length, out);
 }
 
-fun double_kernel() Kernel[f64] {
+fun single_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+    pack_run[f32, f32x4, [4]f32](s, r, width, depth, length, out);
+}
+
+fun double_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: ptr) {
+    pack_run[f64, f64x2, [2]f64](s, r, width, depth, length, out);
+}
+
+# pack_run over a source of some storage
+fun packer(dtype: B.DType, wide: u1) Pack {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (gemm.wide()) { ret Kernel[f64]{product: gemm.double_kernel(), pack: wide_double_run, store: wide_double_store}; }
+        if (wide) {
+            if (narrow.stored(dtype)) { ret wide_narrow_run; }
+            if (sel dtype.double)     { ret wide_double_run; }
+            ret wide_single_run;
+        }
     }
-    ret Kernel[f64]{product: gemm.double_kernel(), pack: pack_run[f64, f64x2, [2]f64],
-        store: store[f64, f64x2, [2]f64]};
+    if (narrow.stored(dtype)) { ret narrow_run; }
+    if (sel dtype.double)     { ret double_run; }
+    ret single_run;
+}
+
+# the widest kernels this processor runs for the source of a sweep
+fun single_kernel(s: *Sweep) Kernel[f32] {
+    val wide: u1          = vector.wide();
+    var k:    Kernel[f32] = Kernel[f32]{product: gemm.single_kernel(), pack: packer(s.source.buffer.dtype, wide), store: store[f32, f32x4, [4]f32]};
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide) { k.store = wide_single_store; }
+    }
+    ret k;
+}
+
+fun double_kernel(s: *Sweep) Kernel[f64] {
+    val wide: u1          = vector.wide();
+    var k:    Kernel[f64] = Kernel[f64]{product: gemm.double_kernel(), pack: packer(s.source.buffer.dtype, wide), store: store[f64, f64x2, [2]f64]};
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (wide) { k.store = wide_double_store; }
+    }
+    ret k;
 }
 
 # terms in one block of the contraction, which is shared out evenly over as few blocks as the kernel's depth allows
@@ -695,16 +713,18 @@ fun block_depth[T](s: *Sweep, k: *Kernel[T]) usize {
 }
 
 # pack the columns one register tile computes over a block of the contraction
-fun pack_strip[T](s: *Sweep, k: *Kernel[T], column: usize, count: usize, width: usize, depth: usize, length: usize, native: u1, out: *T) {
+fun pack_strip[T](s: *Sweep, k: *Kernel[T], column: usize, count: usize, width: usize, depth: usize, length: usize, out: *T) {
     var runs: [gemm.COLUMN_UNIT]Run;
     val n:    usize = split(s.rows, s.cols, column, count, ?runs[0]);
+    val bits: ptr   = narrow.bits[T](s.source.buffer.dtype, out, width * length);
 
     # each run may spill into the lanes after it
     var i: usize = 0;
     for (i < n) {
-        k.pack(s, ?runs[i], width, depth, length, native, out);
+        k.pack(s, ?runs[i], width, depth, length, bits);
         i = i + 1;
     }
+    narrow.widen[T](s.source.buffer.dtype, out, width * length);
     gemm.blank[T](width - count, width, length, ?out[count]);
 }
 
@@ -713,7 +733,7 @@ fun pack_strip[T](s: *Sweep, k: *Kernel[T], column: usize, count: usize, width: 
 fun store[T, V, L](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map: usize, maps: usize, first: u1) {
     val lanes: usize = $length_of(L);
     val out:   *T    = s.out;
-    val alpha: V     = each[T, V](s.alpha::T);
+    val alpha: V     = vector.each[T, V](s.alpha::T);
     val whole: u1    = s.strides[3] == 1 && (!first || s.beta == 0.0);
     var m:     usize = 0;
     for (m < maps) {
@@ -741,17 +761,15 @@ fun store[T, V, L](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map:
 # a few maps keep their taps packed while strips of the source pass through the L1 cache one at a time. more maps than
 # fit the L2 cache instead share a block of packed strips, and take turns with their taps
 # ---
-# [T]:           binary32 or binary64
-# s:             sweep
-# b:             block of its outputs
-# k:             kernels
-# native_taps:   whether the taps are stored as T
-# native_source: whether the source is stored as T
-# depth:         first term of the contraction block
-# first:         whether the block replaces the output, scaled by beta, and not only adds to it
-# taps:          packed taps of the contraction block from the first map of the sweep, or nil to pack them here
-# scratch:       gemm.SCRATCH bytes of packing space
-fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], native_taps: u1, native_source: u1, depth: usize, first: u1, taps: *T, scratch: ptr) {
+# [T]:     binary32 or binary64
+# s:       sweep whose output is stored as T
+# b:       block of its outputs
+# k:       kernels
+# depth:   first term of the contraction block
+# first:   whether the block replaces the output, scaled by beta, and not only adds to it
+# taps:    packed taps of the contraction block from the first map of the sweep, or nil to pack them here
+# scratch: gemm.SCRATCH bytes of packing space
+fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], depth: usize, first: u1, taps: *T, scratch: ptr) {
     val length: usize = least(block_depth[T](s, k), terms(s) - depth);
     val own:    *T    = scratch;
     val right:  *T    = ?own[gemm.BLOCK_ROWS * k.product.depth];
@@ -767,7 +785,7 @@ fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], native_taps: u1, native_source
         var j:    usize = 0;
         for (j < cols) {
             val width: usize = gemm.tile_width[T](?k.product, j, cols);
-            pack_strip[T](s, k, b.column + col + j, least(width, cols - j), width, depth, length, native_source, ?right[j * length]);
+            pack_strip[T](s, k, b.column + col + j, least(width, cols - j), width, depth, length, ?right[j * length]);
             j = j + width;
         }
 
@@ -776,7 +794,7 @@ fun layer[T](s: *Sweep, b: *Block, k: *Kernel[T], native_taps: u1, native_source
             val maps: usize = least(gemm.BLOCK_ROWS, b.maps - map);
             var left: *T    = own;
             if (taps != nil)       { left = ?taps[(b.map + map) * length]; }
-            or (turns || col == 0) { pack_taps[T](s, b.map + map, maps, k.product.rows, depth, length, native_taps, left); }
+            or (turns || col == 0) { pack_taps[T](s, b.map + map, maps, k.product.rows, depth, length, left); }
 
             j = 0;
             for (j < cols) {
@@ -801,34 +819,87 @@ fun panels[T](s: *Sweep, k: *Kernel[T]) usize {
     ret ceiling(s.maps, gemm.ROW_UNIT) * gemm.ROW_UNIT * block_depth[T](s, k);
 }
 
-# one block of the outputs of a group over the contraction blocks of a round
-fun packed[T](p: *Plan, group: usize, b: *Block, k: *Kernel[T], dtype: B.DType, scratch: ptr) {
+# a sweep over 16-bit outputs as one that sums a block of them in binary32
+# ---
+# s:   sweep
+# b:   block of its outputs
+# to:  dense space for the sums, a row of columns after another
+# ret: sweep that writes the sums where the outputs of the block would go
+fun hold(s: *Sweep, b: *Block, to: *f32) Sweep {
+    var h: Sweep = @s;
+    h.out     = ?to[-((b.map * b.columns + b.column)::i64)];
+    h.strides = [B.RANK]usize{s.rows * s.cols, b.columns, s.cols, 1};
+    ret h;
+}
+
+# move a block of 16-bit outputs into the sums hold makes of them, or round the sums into them
+# ---
+# dtype: representation of the outputs
+# s:     sweep over them
+# h:     what hold made of it
+# b:     block that lies in what h holds
+# back:  whether to round the sums and not to read the outputs
+fun exchange(dtype: B.DType, s: *Sweep, h: *Sweep, b: *Block, back: u1) {
+    val out:  *u16 = s.out;
+    val sums: *f32 = h.out;
+
+    # columns contiguous in the output go together
+    var line: usize = s.cols;
+    if (s.strides[2] == s.cols * s.strides[3]) {
+        line = s.rows * s.cols;
+        if (s.strides[0] == line * s.strides[3]) { line = columns(s); }
+    }
+
+    var map: usize = b.map;
+    for (map < b.map + b.maps) {
+        var at: usize = b.column;
+        for (at < b.column + b.columns) {
+            val n:     usize = least(line - at % line, b.column + b.columns - at);
+            val image: usize = at / s.cols / s.rows;
+            val row:   usize = at / s.cols % s.rows;
+            val col:   usize = at % s.cols;
+            val from:  *f32  = ?sums[image * h.strides[0] + map * h.strides[1] + row * h.strides[2] + col];
+            val to:    *u16  = ?out[image * s.strides[0] + map * s.strides[1] + row * s.strides[2] + col * s.strides[3]];
+            if (back) { narrow.write(dtype, from, n, to, s.strides[3]); }
+            or        { narrow.read(dtype, to, s.strides[3], n, from); }
+            at = at + n;
+        }
+        map = map + 1;
+    }
+}
+
+# one block of the outputs of a group over the contraction blocks of a round, which are all of them for 16-bit outputs
+fun packed[T](p: *Plan, group: usize, b: *Block, k: *Kernel[T], scratch: ptr) {
     var s:    Sweep = grouped(p, group);
+    var h:    Sweep = s;
+    val held: u1    = narrow.stored(p.output);
+    if (held)                  { h = hold(?s, b, gemm.sums_of(scratch)); }
+    if (held && s.beta != 0.0) { exchange(p.output, ?s, ?h, b, 0); }
+
     val from: *T    = p.packed;
     var i:    usize = 0;
     for (i < p.blocks) {
         var taps: *T = nil;
         if (from != nil) { taps = ?from[(group * p.blocks + i) * panels[T](?s, k)]; }
-        layer[T](?s, b, k, same(s.taps.buffer.dtype, dtype), same(s.source.buffer.dtype, dtype), (p.first + i) * block_depth[T](?s, k),
-            p.first + i == 0, taps, scratch);
+        layer[T](?h, b, k, (p.first + i) * block_depth[T](?s, k), p.first + i == 0, taps, scratch);
         i = i + 1;
     }
+    if (held) { exchange(p.output, ?s, ?h, b, 1); }
 }
 
 # pack the taps of one chunk of the maps of a group for one contraction block of a round, where packed reads them
-fun share[T](p: *Plan, index: usize, k: *Kernel[T], dtype: B.DType) {
+fun share[T](p: *Plan, index: usize, k: *Kernel[T]) {
     val chunks: usize = ceiling(p.sweep.maps, gemm.BLOCK_ROWS);
     val map:    usize = index % chunks * gemm.BLOCK_ROWS;
     var s:      Sweep = grouped(p, index / chunks / p.blocks);
     val depth:  usize = (p.first + index / chunks % p.blocks) * block_depth[T](?s, k);
     val length: usize = least(block_depth[T](?s, k), terms(?s) - depth);
     val to:     *T    = p.packed;
-    pack_taps[T](?s, map, least(gemm.BLOCK_ROWS, s.maps - map), k.product.rows, depth, length, same(s.taps.buffer.dtype, dtype),
-        ?to[index / chunks * panels[T](?s, k) + map * length]);
+    pack_taps[T](?s, map, least(gemm.BLOCK_ROWS, s.maps - map), k.product.rows, depth, length, ?to[index / chunks * panels[T](?s, k) + map * length]);
 }
 
 # the sums of every output over count contraction blocks from block first, one dense matrix of maps by columns after another
-fun sums[T](s: *Sweep, k: *Kernel[T], dtype: B.DType, first: usize, count: usize, scratch: ptr, out: *T) {
+fun sums[T](s: *Sweep, k: *Kernel[T], first: usize, count: usize, scratch: ptr, out: *T) {
     var all:  Block = Block{maps: s.maps, columns: columns(s)};
     var bare: Sweep = @s;
     bare.strides = [B.RANK]usize{s.rows * s.cols, all.columns, s.cols, 1};
@@ -838,7 +909,7 @@ fun sums[T](s: *Sweep, k: *Kernel[T], dtype: B.DType, first: usize, count: usize
     var i: usize = 0;
     for (i < count) {
         bare.out = ?out[i * all.maps * all.columns];
-        layer[T](?bare, ?all, k, same(s.taps.buffer.dtype, dtype), same(s.source.buffer.dtype, dtype), (first + i) * block_depth[T](s, k), 1, nil, scratch);
+        layer[T](?bare, ?all, k, (first + i) * block_depth[T](s, k), 1, nil, scratch);
         i = i + 1;
     }
 }
@@ -858,19 +929,27 @@ fun strips(s: *Sweep) usize {
 # last:  one past the last strip
 fun settle[T](p: *Plan, k: *Kernel[T], from: *T, first: usize, last: usize) {
     var s:     Sweep = grouped(p, p.group);
+    var h:     Sweep = s;
     val total: usize = columns(?s);
     val each:  usize = ceiling(total, gemm.COLUMN_UNIT);
+    var all:   Block = Block{maps: s.maps, columns: total};
+    val held:  u1    = narrow.stored(p.output);
+    if (held) { h = hold(?s, ?all, p.resources.sums); }
     var runs:  [gemm.COLUMN_UNIT]Run;
     var strip: usize = first;
     for (strip < last) {
         val map:    usize = strip / each;
         val column: usize = strip % each * gemm.COLUMN_UNIT;
-        val n:      usize = split_output(?s, column, least(gemm.COLUMN_UNIT, total - column), ?runs[0]);
-        var i:      usize = 0;
+        var b:      Block = Block{map: map, maps: 1, column: column, columns: least(gemm.COLUMN_UNIT, total - column)};
+        val n:      usize = split_output(?h, column, b.columns, ?runs[0]);
+        if (held && s.beta != 0.0 && p.first == 0) { exchange(p.output, ?s, ?h, ?b, 0); }
+
+        var i: usize = 0;
         for (i < p.blocks) {
-            k.store(?s, ?runs[0], n, ?from[(i * s.maps + map) * total + column], gemm.COLUMN_UNIT, map, 1, p.first + i == 0);
+            k.store(?h, ?runs[0], n, ?from[(i * s.maps + map) * total + column], gemm.COLUMN_UNIT, map, 1, p.first + i == 0);
             i = i + 1;
         }
+        if (held && p.first + p.blocks == depths(p)) { exchange(p.output, ?s, ?h, ?b, 1); }
         strip = strip + 1;
     }
 }
@@ -878,7 +957,7 @@ fun settle[T](p: *Plan, k: *Kernel[T], from: *T, first: usize, last: usize) {
 # sum of a[d] * b[d] over n elements at any strides
 #[inline("always")]
 fun dot_line[T, V, L](a: *T, by: usize, b: *T, along: i64, n: usize) T {
-    if (by == 1 && along == 1 && n >= $length_of(L)) { ret gemm.dot[T, V, L](a, b, n); }
+    if (by == 1 && along == 1 && n >= $length_of(L)) { ret gemm.dot[T, T, V, L](a, b, n); }
 
     var total: T     = 0.0::T;
     var d:     usize = 0;
@@ -902,14 +981,6 @@ rec Line {
     row:    usize;
     top:    usize;
     bottom: usize;
-}
-
-# one value in every lane
-#[inline("always")]
-fun each[T, V](x: T) V {
-    $if ($length_of(V) == 8) { ret V{x, x, x, x, x, x, x, x}; }
-    $or ($length_of(V) == 4) { ret V{x, x, x, x}; }
-    $or                      { ret V{x, x}; }
 }
 
 # elements a distance apart
@@ -954,7 +1025,7 @@ fun vector_sums[T, V, L](s: *Sweep, l: *Line, j: usize) L {
             var u:    usize = 0;
             for (u < n) {
                 val x:     *T = ?line[u::i64 * along];
-                val scale: V  = each[T, V](tap[v * under + u * next]);
+                val scale: V  = vector.each[T, V](tap[v * under + u * next]);
                 if (by == 1) { sum = sum + scale * x[0, $length_of(L)]::V; }
                 or           { sum = sum + scale * spaced[T, V](x, by); }
                 u = u + 1;
@@ -1056,7 +1127,7 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
 
 fun in_place(s: *Sweep, single: u1, first: usize, last: usize) {
     $if ($mach.build.arch == $mach.arch.x86_64) {
-        if (gemm.wide()) {
+        if (vector.wide()) {
             if (single) { wide_single_lines(s, first, last); }
             or          { wide_double_lines(s, first, last); }
             ret;
@@ -1064,6 +1135,26 @@ fun in_place(s: *Sweep, single: u1, first: usize, last: usize) {
     }
     if (single) { lines[f32, f32x4, [4]f32](s, first, last); }
     or          { lines[f64, f64x2, [2]f64](s, first, last); }
+}
+
+# lines of 16-bit outputs no tap falls on, counted as lines counts them, which only scales what they held
+fun rescale(dtype: B.DType, s: *Sweep, first: usize, last: usize) {
+    val out:  *u16  = s.out;
+    var none: [gemm.COLUMN_UNIT]f32;
+    var held: [gemm.COLUMN_UNIT]f32;
+    var line: usize = first;
+    for (line < last) {
+        val to: *u16  = ?out[line / s.rows / s.maps * s.strides[0] + line / s.rows % s.maps * s.strides[1] + line % s.rows * s.strides[2]];
+        var j:  usize = 0;
+        for (j < s.cols) {
+            val n: usize = least(gemm.COLUMN_UNIT, s.cols - j);
+            narrow.read(dtype, ?to[j * s.strides[3]], s.strides[3], n, ?held[0]);
+            gemm.settle_row[f32](?held[0], 1, ?none[0], n, s.alpha, s.beta, 1);
+            narrow.write(dtype, ?held[0], n, ?to[j * s.strides[3]], s.strides[3]);
+            j = j + n;
+        }
+        line = line + 1;
+    }
 }
 
 fun scratch_of(r: *Resources, thread: usize) ptr {
@@ -1104,7 +1195,8 @@ fun lines_part(context: ptr, index: usize, thread: usize) {
     for (line < last) {
         var s:   Sweep = grouped(p, line / each);
         val end: usize = least(each, last - line / each * each);
-        in_place(?s, p.single, line % each, end);
+        if (narrow.stored(p.output)) { rescale(p.output, ?s, line % each, end); }
+        or                           { in_place(?s, p.single, line % each, end); }
         line = line / each * each + end;
     }
 }
@@ -1118,24 +1210,24 @@ fun block_part(context: ptr, index: usize, thread: usize) {
     b.columns = least(p.columns, columns(?p.sweep) - b.column);
 
     if (p.single) {
-        var k: Kernel[f32] = single_kernel();
-        packed[f32](p, group, ?b, ?k, B.DType.single{}, scratch_of(p.resources, thread));
+        var k: Kernel[f32] = single_kernel(?p.sweep);
+        packed[f32](p, group, ?b, ?k, scratch_of(p.resources, thread));
     }
     or {
-        var k: Kernel[f64] = double_kernel();
-        packed[f64](p, group, ?b, ?k, B.DType.double{}, scratch_of(p.resources, thread));
+        var k: Kernel[f64] = double_kernel(?p.sweep);
+        packed[f64](p, group, ?b, ?k, scratch_of(p.resources, thread));
     }
 }
 
 fun taps_part(context: ptr, index: usize, thread: usize) {
     val p: *Plan = context;
     if (p.single) {
-        var k: Kernel[f32] = single_kernel();
-        share[f32](p, index, ?k, B.DType.single{});
+        var k: Kernel[f32] = single_kernel(?p.sweep);
+        share[f32](p, index, ?k);
     }
     or {
-        var k: Kernel[f64] = double_kernel();
-        share[f64](p, index, ?k, B.DType.double{});
+        var k: Kernel[f64] = double_kernel(?p.sweep);
+        share[f64](p, index, ?k);
     }
 }
 
@@ -1145,12 +1237,14 @@ fun settle_part(context: ptr, index: usize, thread: usize) {
     val first: usize = total * index / p.parts;
     val last:  usize = total * (index + 1) / p.parts;
     if (p.single) {
-        var k: Kernel[f32] = single_kernel();
-        settle[f32](p, ?k, p.resources.sums, first, last);
+        var k:    Kernel[f32] = single_kernel(?p.sweep);
+        val from: *f32        = p.resources.sums;
+        settle[f32](p, ?k, ?from[kept(p) * matrix(p)], first, last);
     }
     or {
-        var k: Kernel[f64] = double_kernel();
-        settle[f64](p, ?k, p.resources.sums, first, last);
+        var k:    Kernel[f64] = double_kernel(?p.sweep);
+        val from: *f64        = p.resources.sums;
+        settle[f64](p, ?k, ?from[kept(p) * matrix(p)], first, last);
     }
 }
 
@@ -1160,22 +1254,28 @@ fun sums_part(context: ptr, index: usize, thread: usize) {
     var s:    Sweep = grouped(p, p.group);
     val low:  usize = p.blocks * index / p.parts;
     val high: usize = p.blocks * (index + 1) / p.parts;
-    val at:   usize = low * matrix(p);
+    val at:   usize = (kept(p) + low) * matrix(p);
     if (p.single) {
-        var k:   Kernel[f32] = single_kernel();
+        var k:   Kernel[f32] = single_kernel(?p.sweep);
         val out: *f32        = p.resources.sums;
-        sums[f32](?s, ?k, B.DType.single{}, p.first + low, high - low, scratch_of(p.resources, thread), ?out[at]);
+        sums[f32](?s, ?k, p.first + low, high - low, scratch_of(p.resources, thread), ?out[at]);
     }
     or {
-        var k:   Kernel[f64] = double_kernel();
+        var k:   Kernel[f64] = double_kernel(?p.sweep);
         val out: *f64        = p.resources.sums;
-        sums[f64](?s, ?k, B.DType.double{}, p.first + low, high - low, scratch_of(p.resources, thread), ?out[at]);
+        sums[f64](?s, ?k, p.first + low, high - low, scratch_of(p.resources, thread), ?out[at]);
     }
 }
 
 # elements the sums of one contraction block of a group take
 fun matrix(p: *Plan) usize {
     ret p.sweep.maps * columns(?p.sweep);
+}
+
+# matrices of sums 16-bit outputs hold through every round of a shared contraction
+fun kept(p: *Plan) usize {
+    if (narrow.stored(p.output)) { ret 1; }
+    ret 0;
 }
 
 # contraction blocks of the sweep of a group
@@ -1188,25 +1288,31 @@ fun depths(p: *Plan) usize {
     ret ceiling(terms(?p.sweep), k.depth);
 }
 
-# contraction blocks a round takes when each fills some elements of the shared working memory, in as few even rounds as
-# fit, or zero when not one does
-fun holds(p: *Plan, elements: usize) usize {
+# contraction blocks a round takes when each fills some elements of the shared working memory after others are set aside,
+# in as few even rounds as fit, or zero when not one does
+fun holds(p: *Plan, elements: usize, aside: usize) usize {
     var size: usize = $size_of(f64);
     if (p.single) { size = $size_of(f32); }
     val total: usize = depths(p);
-    val held:  usize = least(total, p.resources.room / size / elements);
-    if (held == 0) { ret 0; }
-    ret ceiling(total, ceiling(total, held));
+    val fits:  usize = p.resources.room / size / elements;
+    if (fits <= aside) { ret 0; }
+    ret ceiling(total, ceiling(total, least(total, fits - aside)));
 }
 
-# contraction blocks whose taps one round holds packed for every group
+# contraction blocks whose taps one round holds packed for every group. 16-bit outputs hold their sums in the scratch of
+# a thread, which only lasts a round, so they take every block in one or none
 fun held_taps(p: *Plan) usize {
+    var held: usize = 0;
     if (p.single) {
-        var k: Kernel[f32] = single_kernel();
-        ret holds(p, p.groups * panels[f32](?p.sweep, ?k));
+        var k: Kernel[f32] = single_kernel(?p.sweep);
+        held = holds(p, p.groups * panels[f32](?p.sweep, ?k), 0);
     }
-    var k: Kernel[f64] = double_kernel();
-    ret holds(p, p.groups * panels[f64](?p.sweep, ?k));
+    or {
+        var k: Kernel[f64] = double_kernel(?p.sweep);
+        held = holds(p, p.groups * panels[f64](?p.sweep, ?k), 0);
+    }
+    if (narrow.stored(p.output) && held != depths(p)) { ret 0; }
+    ret held;
 }
 
 # halve the blocks of columns, down to a least number, then of maps, until every part has a few, keeping whole register
@@ -1216,6 +1322,7 @@ fun tile(p: *Plan, parts: usize, shortest: usize) {
     val total: usize  = columns(s);
     p.maps    = s.maps;
     p.columns = least(BLOCK_COLUMNS, total);
+    if (narrow.stored(p.output)) { p.maps = least(s.maps, gemm.HOLD / p.columns / gemm.ROW_UNIT * gemm.ROW_UNIT); }
     for {
         p.across = ceiling(s.maps, p.maps);
         p.along  = ceiling(total, p.columns);
@@ -1275,14 +1382,20 @@ fun tiled(p: *Plan, held: usize) {
     }
 }
 
+# whether both operands and the output are stored in the precision of the sums
+fun native(p: *Plan) u1 {
+    val taps:   B.DType = p.sweep.taps.buffer.dtype;
+    val source: B.DType = p.sweep.source.buffer.dtype;
+    if (p.single) { ret sel taps.single && sel source.single && sel p.output.single; }
+    ret sel taps.double && sel source.double;
+}
+
 fun compute(p: *Plan) {
-    val s:      *Sweep  = ?p.sweep;
-    val parts:  usize   = portions(p.resources, p.groups * s.maps * columns(s) * terms(s), GRAIN);
-    val dtype:  B.DType = s.taps.buffer.dtype;
-    val native: u1      = same(dtype, s.source.buffer.dtype) && sel dtype.single == p.single;
+    val s:     *Sweep = ?p.sweep;
+    val parts: usize  = portions(p.resources, p.groups * s.maps * columns(s) * terms(s), GRAIN);
 
     # positions no tap falls on are only scaled, which reads neither operand
-    if (terms(s) == 0 || (native && s.maps < gemm.ROW_UNIT)) {
+    if (terms(s) == 0 || (native(p) && s.maps < gemm.ROW_UNIT)) {
         p.parts = least(parts, p.groups * s.images * s.maps * s.rows);
         execute(p.resources, p, lines_part, p.parts);
         ret;
@@ -1296,7 +1409,7 @@ fun compute(p: *Plan) {
     }
 
     val taps:     usize = held_taps(p);
-    val sums:     usize = holds(p, matrix(p));
+    val sums:     usize = holds(p, matrix(p), kept(p));
     var shortest: usize = PRIVATE_COLUMNS;
     if (taps != 0) { shortest = SHARED_COLUMNS; }
     tile(p, parts, shortest);
@@ -1319,18 +1432,15 @@ pub fun shares(k: *B.Convolution, threads: usize) usize {
     ret least(products(k) / k.stride_y / k.stride_x / GRAIN, threads);
 }
 
-# whether an output keeps the precision of a kernel, which computes sums no narrower than the operands
+# whether the kernels compute a command, whose sums are no narrower than the operands: binary64 for binary64 outputs, and
+# otherwise binary32
 fun covers(c: *B.Command) u1 {
-    val dtype: B.DType = c.y.buffer.dtype;
-    if (sel dtype.double)  { ret 1; }
-    if (!sel dtype.single) { ret 0; }
+    if (sel c.y.buffer.dtype.double) { ret 1; }
     ret !sel c.a.buffer.dtype.double && !sel c.b.buffer.dtype.double;
 }
 
-# run a convolution command, splitting a large one over the threads of a device
-#
-# binary32 and binary64 outputs take the vector kernels, which widen narrower operands as they pack them. 16-bit
-# outputs, and binary32 outputs of binary64 operands, are evaluated by the reference
+# run a convolution command, splitting a large one over the threads of a device. narrower outputs of binary64 operands
+# are evaluated by the reference
 # ---
 # c: validated convolution command
 # r: threads and working memory, used by nothing else until this returns

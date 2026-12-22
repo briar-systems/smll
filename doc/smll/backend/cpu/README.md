@@ -2,8 +2,8 @@
 
 # smll.backend.cpu
 
-reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for binary32 and binary64 products
-and typed rows for binary32 and binary64 elementwise work and reductions, in vector lanes where a row is contiguous
+reference host device. every operation runs over strided rank-four spaces, with packed register-tiled kernels for products
+and typed rows for elementwise work and reductions, in vector lanes where a row is contiguous
 
 HOST runs every command on the calling thread. a device opened through a driver owns a pool of workers and
 splits large commands over disjoint ranges of the output space, so each output is computed exactly as on HOST.
@@ -13,10 +13,12 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 
 | Module | |
 | :--- | :--- |
-| [`conv`](conv.md) | convolutions in binary32 and binary64 over a pool of threads, and the scalar reference for every other precision |
+| [`conv`](conv.md) | convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand |
 | [`gemm`](gemm.md) | packed, cache-blocked matrix products in binary32 and binary64 |
-| [`lanes`](lanes.md) | rows of binary32 and binary64 elements at any strides, several outputs at a time where a row is contiguous |
+| [`lanes`](lanes.md) | rows of real elements at any strides, several outputs at a time where a row is contiguous |
+| [`narrow`](narrow.md) | 16-bit storage behind kernels that compute in binary32 |
 | [`packed`](packed.md) | packing weights, and products of dense activation rows with packed ones, decoding each block where it is used |
 | [`pool`](pool.md) | persistent worker threads that share one job at a time with the thread that submits it |
 | [`rule`](rule.md) | scalar rules of the elementwise operations in binary64, the one definition the reference path and the typed rows share |
+| [`vector`](vector.md) | what the kernels of a CPU device share about its vector units |
 
