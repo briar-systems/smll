@@ -22,6 +22,8 @@ use std.types.string.str_equals;
 
 #[testing]
 use smll.autograd;
+#[testing]
+use smll.backend.cpu;
 
 val ATTENTION_TILE: usize = 128;
 val ONLINE_STATE:   usize = 3;
@@ -488,16 +490,46 @@ pub fun batch_norm(m: *Model, name: *u8, features: usize, axis: usize, momentum:
     ret layer;
 }
 
-# normalize each feature, updating running statistics on training tapes
-# ---
-# t:     tape owning the result and any saved gradients
-# layer: layer owned by a live model
-# x:     input with the layer's feature axis
-# ret:   normalized tensor of the input shape or nil on failure
-pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
-    if (layer == nil || !T.valid(t, x))                                         { ret T.fail(t, T.Error.configuration{}); }
-    if (layer.axis >= x.rank || x.dims[layer.axis] != layer.weight.value.count) { ret T.fail(t, T.Error.shape{}); }
+# a parameter or buffer on a tape, widened to the precision of the tape where it is stored in less
+fun widened(t: *Tape, p: *Parameter) *Tensor {
+    val x: *Tensor = T.bind(t, p.value);
+    if (x == nil || B.size(x.store.buffer.dtype) >= B.size(t.dtype)) { ret x; }
+    ret O.cast(t, x, t.dtype);
+}
 
+# the one scale and shift for each feature that normalizing by the running statistics comes to
+#
+# they are computed no narrower than binary32, since rounding them to 16 bits would show in every output
+fun folded(t: *Tape, layer: *BatchNorm, scale: **Tensor, shift: **Tensor) u1 {
+    val dtype: B.DType = t.dtype;
+    t.dtype = B.accumulation(dtype);
+    fin { t.dtype = dtype; }
+
+    val spread: *Tensor = O.sqrt(t, O.add(t, widened(t, layer.variance), O.constant(t, layer.epsilon)));
+    @scale = O.div(t, widened(t, layer.weight), spread);
+    @shift = O.sub(t, widened(t, layer.bias), O.mul(t, widened(t, layer.mean), @scale));
+    ret @shift != nil;
+}
+
+# normalize by the running statistics, reading the input in the order it is stored
+fun normalize_running(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
+    var scale: *Tensor;
+    var shift: *Tensor;
+    if (!folded(t, layer, ?scale, ?shift)) { ret nil; }
+
+    # a feature broadcasts over every axis after its own
+    var dims: [T.MAX_RANK]usize;
+    var i:    usize = 1;
+    dims[0] = scale.count;
+    for (i < x.rank - layer.axis) {
+        dims[i] = 1;
+        i       = i + 1;
+    }
+    ret O.affine(t, x, T.reshape(t, scale, ?dims[0], i), T.reshape(t, shift, ?dims[0], i));
+}
+
+# normalize by the statistics of the batch and move the running ones towards them
+fun normalize_batch(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
     # features move to the last axis and every other axis flattens into rows
     val last:  usize    = x.rank - 1;
     val moved: *Tensor  = T.transpose(t, x, layer.axis, last);
@@ -508,36 +540,42 @@ pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
     val rows: *Tensor = T.reshape(t, dense, ?shape[0], 2);
     if (rows == nil) { ret nil; }
 
-    var center: *Tensor;
-    var spread: *Tensor;
-    if (t.training && !layer.frozen) {
-        val mean: *Tensor = O.mean_axis(t, rows, 0);
-        center = O.sub(t, rows, mean);
-        val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), 0);
-        spread = O.sqrt(t, O.add(t, variance, O.constant(t, layer.epsilon)));
-        if (spread == nil) { ret nil; }
+    val mean:     *Tensor = O.mean_axis(t, rows, 0);
+    val center:   *Tensor = O.sub(t, rows, mean);
+    val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), 0);
+    val spread:   *Tensor = O.sqrt(t, O.add(t, variance, O.constant(t, layer.epsilon)));
+    if (spread == nil) { ret nil; }
 
-        # running variance uses the unbiased estimate, as PyTorch does
-        val keep:       f64 = 1.0 - layer.momentum;
-        var correction: f64 = 1.0;
-        if (shape[0] > 1) { correction = shape[0]::f64 / (shape[0] - 1)::f64; }
-        if (!K.pointwise(B.Operation.copy{}, layer.mean.value, mean, nil, layer.momentum, keep, nil, nil) ||
-            !K.pointwise(B.Operation.copy{}, layer.variance.value, variance, nil, layer.momentum * correction, keep, nil, nil)) {
-            ret T.fail(t, T.Error.backend{});
-        }
-        layer.mean.value.store.version     = layer.mean.value.store.version + 1;
-        layer.variance.value.store.version = layer.variance.value.store.version + 1;
+    # running variance uses the unbiased estimate, as PyTorch does
+    val keep:       f64 = 1.0 - layer.momentum;
+    var correction: f64 = 1.0;
+    if (shape[0] > 1) { correction = shape[0]::f64 / (shape[0] - 1)::f64; }
+    if (!K.pointwise(B.Operation.copy{}, layer.mean.value, mean, nil, layer.momentum, keep, nil, nil) ||
+        !K.pointwise(B.Operation.copy{}, layer.variance.value, variance, nil, layer.momentum * correction, keep, nil, nil)) {
+        ret T.fail(t, T.Error.backend{});
     }
-    or {
-        center = O.sub(t, rows, T.bind(t, layer.mean.value));
-        spread = O.sqrt(t, O.add(t, T.bind(t, layer.variance.value), O.constant(t, layer.epsilon)));
-    }
+    layer.mean.value.store.version     = layer.mean.value.store.version + 1;
+    layer.variance.value.store.version = layer.variance.value.store.version + 1;
 
     val scaled: *Tensor = O.add(t, O.mul(t, O.div(t, center, spread), T.bind(t, layer.weight.value)), T.bind(t, layer.bias.value));
     if (scaled == nil) { ret nil; }
 
     val restored: *Tensor = T.reshape(t, scaled, moved.dims, moved.rank);
     ret T.transpose(t, restored, layer.axis, last);
+}
+
+# normalize each feature, updating running statistics on training tapes
+# ---
+# t:     tape owning the result and any saved gradients
+# layer: layer owned by a live model
+# x:     input with the layer's feature axis
+# ret:   normalized tensor of the input shape or nil on failure
+pub fun normalize(t: *Tape, layer: *BatchNorm, x: *Tensor) *Tensor {
+    if (layer == nil || !T.valid(t, x))                                         { ret T.fail(t, T.Error.configuration{}); }
+    if (layer.axis >= x.rank || x.dims[layer.axis] != layer.weight.value.count) { ret T.fail(t, T.Error.shape{}); }
+
+    if (t.training && !layer.frozen) { ret normalize_batch(t, layer, x); }
+    ret normalize_running(t, layer, x);
 }
 
 # register filters and, when the layer takes one, a bias per output, uniform within one over the square root of the
@@ -2301,6 +2339,95 @@ test batch_statistics {
     if (T.get(layer.mean.value, 1) != 2.0 || T.get(layer.variance.value, 1) != 4.5)        { ret 10; }
     if (!autograd.backward(?t, O.sum(?t, held)) || T.gradient(layer.weight.value) == nil)  { ret 11; }
     if (F.abs_f64(T.get(T.gradient(again), 3) - 1.0 / F.sqrt_f64(4.5 + 0.00001)) > 0.0001) { ret 12; }
+}
+
+# the CPU before it had the affine command
+#[testing]
+fun without_affine(context: ptr, op: B.Operation, dtype: B.DType) u1 {
+    ret !sel op.affine && cpu.HOST.supports(context, op, dtype);
+}
+
+# normalize an input by running statistics and compare with the definition in binary64, relative to the terms it sums
+#[testing]
+fun normalizes(d: *B.Device, dtype: B.DType, dims: *usize, rank: usize, axis: usize, turned: u1, tolerance: f64) u1 {
+    var m: Model;
+    if (!init(?m, 1)) { ret 0; }
+    fin { dnit(?m); }
+    if (!place(?m, d, dtype)) { ret 0; }
+    val layer: *BatchNorm = batch_norm(?m, "bn", dims[axis], axis, 0.1, 0.00001);
+    if (layer == nil) { ret 0; }
+
+    var i: usize = 0;
+    for (i < dims[axis]) {
+        val at: f64 = i::f64;
+        T.write(layer.weight.value, i, 1.5 - 0.7 * at);
+        T.write(layer.bias.value, i, 0.4 * at - 0.9);
+        T.write(layer.mean.value, i, 3.0 - at);
+        T.write(layer.variance.value, i, 0.2 + 0.9 * at);
+        i = i + 1;
+    }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+    t.dtype = dtype;
+    if (!T.place(?t, d)) { ret 0; }
+
+    # turned, the input is a view of storage in another order
+    if (turned) {
+        val n: usize = dims[0];
+        dims[0]        = dims[rank - 1];
+        dims[rank - 1] = n;
+    }
+    var x: *Tensor = T.zeros(?t, dims, rank, 0);
+    if (x == nil) { ret 0; }
+    i = 0;
+    for (i < x.count) {
+        T.write(x, i, 4.0 * S.sin_f64(1.7 * i::f64));
+        i = i + 1;
+    }
+    if (turned) { x = T.transpose(?t, x, 0, rank - 1); }
+
+    val y: *Tensor = normalize(?t, layer, x);
+    if (y == nil || !T.dense(y) || y.rank != rank || y.count != x.count) { ret 0; }
+
+    var after: usize = 1;
+    i = axis + 1;
+    for (i < rank) {
+        after = after * x.dims[i];
+        i     = i + 1;
+    }
+    i = 0;
+    for (i < x.count) {
+        val k:     usize = i / after % x.dims[axis];
+        val scale: f64   = T.get(layer.weight.value, k) / F.sqrt_f64(T.get(layer.variance.value, k) + 0.00001);
+        val term:  f64   = T.get(x, i) * scale;
+        val shift: f64   = T.get(layer.bias.value, k) - T.get(layer.mean.value, k) * scale;
+        if (!(F.abs_f64(T.get(y, i) - (term + shift)) <= tolerance * (1.0 + F.abs_f64(term) + F.abs_f64(shift)))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test running_statistics {
+    var device: B.Device = cpu.HOST;
+    device.supports = without_affine;
+    var devices:    [2]*B.Device = [2]*B.Device{?cpu.HOST, ?device};
+    var dtypes:     [4]B.DType   = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var tolerances: [4]f64       = [4]f64{0.000000000000001, 0.000000476837158203125, 0.0009765625, 0.0078125};
+
+    var i: usize = 0;
+    for (i < 8) {
+        val d:         *B.Device = devices[i / 4];
+        val dtype:     B.DType   = dtypes[i % 4];
+        val tolerance: f64       = tolerances[i % 4];
+        var images:    [4]usize  = [4]usize{3, 5, 2, 19};
+        var rows:      [2]usize  = [2]usize{7, 5};
+        if (!normalizes(d, dtype, ?images[0], 4, 1, 0, tolerance)) { ret (10 + i)::i32; }
+        if (!normalizes(d, dtype, ?images[0], 4, 1, 1, tolerance)) { ret (20 + i)::i32; }
+        if (!normalizes(d, dtype, ?rows[0], 2, 1, 0, tolerance))   { ret (30 + i)::i32; }
+        i = i + 1;
+    }
 }
 
 test embedding_rows {
