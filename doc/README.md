@@ -9,6 +9,7 @@
 | Manage memory | [Tape ownership](training.md#ownership-and-failure) · [Checkpointing](training.md#gradient-checkpointing) |
 | Prepare inputs | [Datasets](models.md#data) · [Text and tokenizers](models.md#text) |
 | Load a pretrained model | [Images](models.md#image-models) · [Sentence encoders](models.md#sentence-encoders) · [Speech](models.md#speech) · [Language models](models.md#language-models) |
+| Run a model in less memory | [INT8 and INT4 weights](quantization.md) · [Measurements](devices.md#packed-weights) |
 | Save or resume training | [Weight files and checkpoints](models.md#saving-weights) |
 | Choose a device | [CPU and Vulkan](devices.md) · [Benchmarks](devices.md#performance) · [Limits](devices.md#limits) |
 

@@ -59,6 +59,82 @@ Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27
 
 In those runs, a full 135M training step used 6.4 GB of device memory, or 4.5 GB with gradient checkpointing. The PyTorch run used 2.9 GB. Training 1.7B adapters used 5.2 GB in SMLL and 5.0 GB in PyTorch. The MNIST timings include input preparation and uploads for SMLL, while PyTorch used data already on the device.
 
+### Packed weights
+
+[INT8 and INT4 weights](quantization.md) against the same dense models, measured with Mach 8.20.1 on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER with driver 620.85.02. The machine was shared with other work, so each time is the best of several runs after a warm-up, and differences of a few percent mean nothing. Packing and warm-up are not part of the timed runs.
+
+SmolLM2 on Vulkan with 16-bit weights, `--device vulkan --dtype bfloat`:
+
+| Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 135M | dense | 269 MB | 373 MB | 408 MB | | 92 ms | 54 |
+| | INT8 | 176 MB | 281 MB | 315 MB | 0.4 s | 92 ms | 58 |
+| | INT4 | 123 MB | 228 MB | 262 MB | 0.4 s | 92 ms | 60 |
+| 360M | dense | 724 MB | 830 MB | 887 MB | | 166 ms | 39 |
+| | INT8 | 448 MB | 555 MB | 612 MB | 1.1 s | 167 ms | 48 |
+| | INT4 | 291 MB | 398 MB | 455 MB | 1.0 s | 165 ms | 49 |
+| 1.7B | dense | 3423 MB | 3809 MB | 3824 MB | | 461 ms | 16 |
+| | INT8 | 2013 MB | 2400 MB | 2415 MB | 5.2 s | 459 ms | 37 |
+| | INT4 | 1208 MB | 1594 MB | 1610 MB | 8.3 s | 458 ms | 36 |
+
+On the CPU with binary32 weights, `--device cpu --dtype single`. Other programs used more of the processor during these runs:
+
+| Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 135M | dense | 538 MB | 643 MB | 677 MB | | 641 ms | 30 |
+| | INT8 | 233 MB | 337 MB | 371 MB | 0.4 s | 868 ms | 45 |
+| | INT4 | 180 MB | 284 MB | 318 MB | 0.4 s | 743 ms | 51 |
+| 360M | dense | 1447 MB | 1554 MB | 1611 MB | | 1372 ms | 13 |
+| | INT8 | 543 MB | 650 MB | 707 MB | 1.1 s | 1691 ms | 24 |
+| | INT4 | 386 MB | 492 MB | 549 MB | 0.9 s | 1853 ms | 25 |
+
+Tokens a second are for 64 tokens after the 512-token prompt. The packing time starts from a dense model already on the same device. From the host to the GPU, loading and packing 1.7B together took 6 to 9 seconds in the chat demo.
+
+Quality on two texts, scored in windows of 512 tokens with a stride of 256. Perplexity is lower for a better model. The logit error is the root mean square difference from the dense model over the first 128 tokens of the Shakespeare text. The table was measured on Vulkan. The CPU gives the same Shakespeare perplexity to three decimals for the two models that ran there.
+
+| Model | Projections | Perplexity, [training guide](training.md) | Perplexity, Shakespeare | Logit error |
+| --- | --- | --- | --- | --- |
+| 135M | dense | 29.80 | 34.13 | |
+| | INT8 | 29.79 | 34.22 | 0.14 |
+| | INT4 | 36.52 | 44.38 | 2.57 |
+| 360M | dense | 20.92 | 23.70 | |
+| | INT8 | 20.94 | 23.75 | 0.10 |
+| | INT4 | 24.24 | 28.60 | 1.19 |
+| 1.7B | dense | 16.33 | 4.15 | |
+| | INT8 | 16.36 | 4.13 | 0.21 |
+| | INT4 | 18.39 | 9.91 | 1.63 |
+
+INT8 stays within 0.5% of dense everywhere. INT4 raises perplexity by 13% to 23% on the guide, which the models have not seen. The dense 1.7B model has clearly memorized the opening of Shakespeare, and INT4 loses much of that recall.
+
+A single projection, for one row of activations and a batch. Matrices are outputs by inputs:
+
+| Device and matrix | Rows | Dense | INT8 | INT4 |
+| --- | --- | --- | --- | --- |
+| CPU, 8192 by 4096 | 1 | 1.84 ms | 0.52 ms | 0.49 ms |
+| | 64 | 11.2 ms | 14.1 ms | 13.8 ms |
+| Vulkan, 8192 by 2048 | 1 | 388 us | 122 us | 104 us |
+| | 256 | 1569 us | 1746 us | 1731 us |
+| Vulkan, 2048 by 8192 | 1 | 541 us | 136 us | 122 us |
+| | 256 | 2671 us | 2882 us | 2868 us |
+| Vulkan, 960 by 960 | 1 | 53 us | 44 us | 44 us |
+| | 256 | 257 us | 270 us | 267 us |
+
+Packing does not always pay:
+
+- Batches of many rows run up to 26% slower on the CPU and up to 16% slower on Vulkan, at 16 rows of the smallest matrix. Prompts on the CPU took 16% to 35% longer in the runs above. On Vulkan they took the same time.
+- On a 135M model on Vulkan the products are too small a part of each token for packing to help much.
+- Packing a large model takes longer than loading it dense, so a short run can finish later overall.
+- INT4 is hardly faster than INT8. Choose it for memory.
+
+To repeat these, [download the models](../demo/chat/README.md) and build with `--profile release`. The Shakespeare text is the first 8,192 bytes of the file `demo/shakespeare/fetch.sh` downloads, and the guide text the first 8,192 bytes of `doc/training.md` at commit `bae4cf3`.
+
+```sh
+mach run demo/eval --profile release -- --device vulkan --dtype bfloat --dir demo/chat/out/data/1.7B --text text.txt --decode 64 --runs 5 --pack int8
+mach run demo/bench --profile release -- --only token --runs 9
+mach run demo/bench --profile release -- --only prompt --runs 9
+mach run demo/vulkan --profile release -- bench
+```
+
 ## Limits
 
 - SiLU, both GELU variants and erf each use one elementwise kernel per direction. First-order backward writes directly into the input gradient. Higher derivatives use differentiable operations. General elementwise fusion is still missing.

@@ -8,6 +8,7 @@ use B: smll.backend;
 use smll.backend.cpu;
 use smll.models.llama;
 use smll.nn;
+use smll.quant;
 use smll.safetensors;
 use smll.sample;
 use T: smll.tensor;
@@ -23,6 +24,7 @@ use std.collections.vector.Vector;
 use fs: std.filesystem;
 use std.io.writer;
 use std.io.writer.WriteError;
+use F: std.math.float;
 use std.print;
 use std.text.parse;
 use std.types.bool.false;
@@ -38,6 +40,9 @@ val DEFAULT_CONTEXT: usize = 512;
 val DEFAULT_STRIDE:  usize = 256;
 val DEFAULT_DECODE:  usize = 16;
 val DEFAULT_RUNS:    usize = 3;
+
+# positions whose scores a packed model is compared with its source at
+val COMPARED: usize = 128;
 
 val SEED:       u64   = 1;
 val NS_PER_MS:  f64   = 1000000.0;
@@ -83,9 +88,12 @@ val FLAG_RUNS: std_args.Flag = std_args.Flag{long: "runs", short: 'r', value: "n
 val FLAG_JSON: std_args.Flag = std_args.Flag{long: "json", short: 0, value: nil, repeat: false, negatable: false,
     help: "emit a single JSON object to stdout"};
 
-val FLAG_COUNT: usize                      = 9;
+val FLAG_PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'q', value: "int8|int4", repeat: false, negatable: false,
+    help: "pack the projections of every block and report the logit error"};
+
+val FLAG_COUNT: usize                      = 10;
 val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{
-    ?FLAG_DEVICE, ?FLAG_DTYPE, ?FLAG_DIR, ?FLAG_TEXT, ?FLAG_CONTEXT, ?FLAG_STRIDE, ?FLAG_DECODE, ?FLAG_RUNS, ?FLAG_JSON,
+    ?FLAG_DEVICE, ?FLAG_DTYPE, ?FLAG_DIR, ?FLAG_TEXT, ?FLAG_CONTEXT, ?FLAG_STRIDE, ?FLAG_DECODE, ?FLAG_RUNS, ?FLAG_JSON, ?FLAG_PACK,
 };
 
 val ROOT: std_args.Command = std_args.Command{
@@ -107,12 +115,20 @@ rec Options {
     decode:     usize;
     runs:       usize;
     json:       u1;
+    pack:       u1;
+    format:     quant.Format;
 }
 
-# collected evaluation results
+# collected evaluation results. packing time and logit error are zero for a dense model
 rec Report {
     device:              *u8;
     dtype:               *u8;
+    threads:             usize;
+    projections:         *u8;
+    weight_bytes:        usize;
+    pack_ms:             f64;
+    logit_rms_error:     f64;
+    logit_max_error:     f64;
     perplexity:          f64;
     mean_nll:            f64;
     scored_tokens:       usize;
@@ -204,6 +220,12 @@ fun parse_options(line: *std_args.Parsed, opts: *Options) u1 {
         if (!parse_dtype(opts.dtype_name, ?opts.stored)) {
             ret refuse("invalid --dtype (expected single, half, or bfloat)");
         }
+    }
+
+    opts.pack = std_args.given(line, ?FLAG_PACK);
+    if (opts.pack) {
+        if (str_equals(std_args.value(line, ?FLAG_PACK), "int4"))  { opts.format = quant.Format.int4{}; }
+        or (!str_equals(std_args.value(line, ?FLAG_PACK), "int8")) { ret refuse("invalid --pack (expected int8 or int4)"); }
     }
 
     if (!std_args.given(line, ?FLAG_DIR)) { ret refuse("--dir is required"); }
@@ -392,6 +414,70 @@ fun measure_throughput(
     ret 1;
 }
 
+# load a dense model into an initialized nn.Model
+fun load_dense(m: *nn.Model, device: *B.Device, stored: B.DType, cfg: llama.Config, file: *u8) *llama.Llama {
+    if (!nn.place(m, device, stored) || !nn.defer(m)) { ret nil; }
+    val net: *llama.Llama = llama.build(m, cfg);
+    if (net == nil || !safetensors.load(m, file)) { ret nil; }
+    ret net;
+}
+
+# scores after every one of count tokens
+fun score(device: *B.Device, compute: B.DType, net: *llama.Llama, ids: *usize, count: usize, out: *f64) u1 {
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 0; }
+    fin { T.dnit(?tape); }
+    if (!T.place(?tape, device)) { ret 0; }
+    tape.dtype = compute;
+
+    val y: *T.Tensor = llama.logits(?tape, net, T.indices(?tape, ids, count), 1);
+    ret y != nil && T.download(y, out, y.count);
+}
+
+# load the model on the device, pack it into m there and measure how far its scores moved. the source is gone on return
+fun load_packed(alloc: *A.Allocator, m: *nn.Model, device: *B.Device, opts: *Options, cfg: llama.Config, file: *u8, ids: *usize, total: usize, r: *Report) *llama.Llama {
+    var count: usize = total;
+    if (count > COMPARED) { count = COMPARED; }
+    val size:    usize              = count * cfg.vocabulary;
+    val buffers: res[*f64, A.Error] = A.allocate[f64](alloc, 2 * size);
+    if (sel buffers.err) { ret nil; }
+    fin { A.deallocate[f64](alloc, buffers.ok, 2 * size); }
+    val dense:   *f64    = buffers.ok;
+    val packed:  *f64    = ?dense[size];
+    val compute: B.DType = B.accumulation(opts.stored);
+
+    var net: *llama.Llama;
+    {
+        var source: nn.Model;
+        if (!nn.init(?source, SEED)) { ret nil; }
+        fin { nn.dnit(?source); }
+        val from: *llama.Llama = load_dense(?source, device, opts.stored, cfg, file);
+        if (from == nil || !score(device, compute, from, ids, count, dense)) { ret nil; }
+
+        if (!nn.place(m, device, opts.stored) || !B.sync(device)) { ret nil; }
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) { ret nil; }
+        net = llama.pack(m, from, opts.format);
+        if (net == nil || !B.sync(device)) { ret nil; }
+        val took: time.Elapsed = time.elapsed(start.ok);
+        if (sel took.err) { ret nil; }
+        r.pack_ms = took.ok::f64 / NS_PER_MS;
+    }
+    if (!score(device, compute, net, ids, count, packed)) { ret nil; }
+
+    var squares: f64   = 0.0;
+    var i:       usize = 0;
+    for (i < size) {
+        val gap: f64 = packed[i] - dense[i];
+        squares = squares + gap * gap;
+        if (gap > r.logit_max_error)  { r.logit_max_error = gap; }
+        if (-gap > r.logit_max_error) { r.logit_max_error = -gap; }
+        i = i + 1;
+    }
+    r.logit_rms_error = F.sqrt_f64(squares / size::f64);
+    ret net;
+}
+
 fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report) u1 {
     var cfg_path:    [PATH_BYTES]u8;
     var model_path:  [PATH_BYTES]u8;
@@ -412,11 +498,6 @@ fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report
     var model: nn.Model;
     if (!nn.init(?model, SEED)) { ret fail("model init"); }
     fin { nn.dnit(?model); }
-    if (!nn.place(?model, device, opts.stored) || !nn.defer(?model)) { ret fail("model place"); }
-
-    val net: *llama.Llama = llama.build(?model, cfg);
-    if (net == nil)                            { ret fail("model build"); }
-    if (!safetensors.load(?model, model_file)) { ret fail("load model.safetensors"); }
 
     var words: tokenizer.Tokenizer;
     if (!tokenizer.load(?words, vocab_file, merges_file)) { ret fail("load tokenizer"); }
@@ -438,7 +519,12 @@ fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report
 
     if (ids.len < 2) { ret refuse("tokenized text must have at least 2 tokens"); }
 
-    val compute: B.DType = B.accumulation(opts.stored);
+    val compute: B.DType      = B.accumulation(opts.stored);
+    var net:     *llama.Llama = nil;
+    if (opts.pack)  { net = load_packed(alloc, ?model, device, opts, cfg, model_file, ids.data, ids.len, r); }
+    or              { net = load_dense(?model, device, opts.stored, cfg, model_file); }
+    if (net == nil) { ret fail("load model.safetensors"); }
+    r.weight_bytes = llama.bytes(net);
 
     # reset memory peaks after model load and tokenization
     B.reset_peaks(?device.memory);
@@ -473,6 +559,18 @@ fun write_json_report(w: *writer.Writer, r: *Report) err[WriteError] {
     if (sel e_device.err) { ret e_device; }
     val e_dtype: err[WriteError] = ndjson.field_str(?o, "dtype", r.dtype);
     if (sel e_dtype.err) { ret e_dtype; }
+    val e_threads: err[WriteError] = ndjson.field_i64(?o, "threads", r.threads::i64);
+    if (sel e_threads.err) { ret e_threads; }
+    val e_proj: err[WriteError] = ndjson.field_str(?o, "projections", r.projections);
+    if (sel e_proj.err) { ret e_proj; }
+    val e_weights: err[WriteError] = ndjson.field_i64(?o, "weight_bytes", r.weight_bytes::i64);
+    if (sel e_weights.err) { ret e_weights; }
+    val e_pack: err[WriteError] = json_f64(?o, "pack_ms", r.pack_ms);
+    if (sel e_pack.err) { ret e_pack; }
+    val e_rms: err[WriteError] = json_f64(?o, "logit_rms_error", r.logit_rms_error);
+    if (sel e_rms.err) { ret e_rms; }
+    val e_max: err[WriteError] = json_f64(?o, "logit_max_error", r.logit_max_error);
+    if (sel e_max.err) { ret e_max; }
     val e_ppl: err[WriteError] = json_f64(?o, "perplexity", r.perplexity);
     if (sel e_ppl.err) { ret e_ppl; }
     val e_nll: err[WriteError] = json_f64(?o, "mean_nll", r.mean_nll);
@@ -512,7 +610,9 @@ fun print_json(r: *Report) u1 {
 }
 
 fun print_human(r: *Report) {
-    print.printlnf("device={} dtype={}", r.device, r.dtype);
+    print.printlnf("device={} threads={} dtype={} projections={}", r.device, r.threads, r.dtype, r.projections);
+    print.printlnf("weights: {} bytes, packed in {} ms", r.weight_bytes, r.pack_ms);
+    print.printlnf("logit error against dense: rms={} max={}", r.logit_rms_error, r.logit_max_error);
     print.printlnf("perplexity: {} (mean_nll={} scored_tokens={})", r.perplexity, r.mean_nll, r.scored_tokens);
     print.printlnf("prefill: {} tokens in {} ms ({} tok/s)", r.prefill_tokens, r.prefill_ms, r.prefill_tok_s);
     print.printlnf("decode: {} tokens in {} ms ({} tok/s)", r.decode_tokens, r.decode_ms, r.decode_tok_s);
@@ -527,7 +627,7 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [--json]");
+        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [-q int8|int4] [--json]");
         ret 2;
     }
 
@@ -548,8 +648,12 @@ fun main(argc: i64, argv: **u8) i64 {
     fin { B.close(?device); }
 
     var r: Report;
-    r.device = opts.device;
-    r.dtype  = opts.dtype_name;
+    r.device  = opts.device;
+    r.dtype   = opts.dtype_name;
+    r.threads = 1;
+    if (str_equals(opts.device, "cpu")) { r.threads = cpu.threads(?device); }
+    r.projections = "dense";
+    if (opts.pack) { r.projections = std_args.value(?line, ?FLAG_PACK); }
 
     if (!run_model(?alloc, ?device, ?opts, ?r)) { ret 4; }
 
