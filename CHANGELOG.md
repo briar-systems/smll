@@ -11,6 +11,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Added
 
+- Device commands for a whole convolution and both of its gradients, with a CPU kernel that reads the image where it lies. A device without them still multiplies a matrix of patches ([#48](https://github.com/briar-systems/smll/issues/48)). The Vulkan backend has them from [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13).
 - `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
 
 ### Changed

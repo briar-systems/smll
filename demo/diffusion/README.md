@@ -51,4 +51,4 @@ Predicting the clean image instead of the noise is what makes four minutes enoug
 | --- | --- | --- | --- | --- |
 | One epoch, 469 steps of 128 images | 205 s | 47 s | 61 s | 5.0 s |
 
-Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER with the same network in PyTorch. The gap is convolution, which built a matrix of every patch an image holds before multiplying it when these were measured, and still does on Vulkan. The host and the GPU reach the same loss to eight digits after an epoch, 0.14680134.
+Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER with the same network in PyTorch. The gap is convolution, which built a matrix of every patch an image holds before multiplying it when these were measured. It is a command of its own on both devices now, which more than halves an epoch on Vulkan. The host and the GPU reach the same loss to eight digits after an epoch, 0.14680134.
