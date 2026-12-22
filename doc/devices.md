@@ -61,7 +61,7 @@ In those runs, a full 135M training step used 6.4 GB of device memory, or 4.5 GB
 
 ### Convolution on the CPU
 
-ResNet-18 over 16 images and the `cnn step` of the CPU benchmark, a training step of the MNIST convolutional network on 128 images, before and after convolution became a command of its own. Both sides were built with Mach 8.20.3 and run in turn on a Ryzen 7 5800X3D with 16 threads. Other programs used three to nine of them, so each time is the best of several runs.
+ResNet-18 over 16 images and the `cnn step` of the CPU benchmark, a training step of the MNIST convolutional network on 128 images, before and after convolution became a command of its own. Both sides were built with Mach 8.20.3 and run in turn on a Ryzen 7 5800X3D with 16 threads. Other programs were running, so each time is the best of several runs.
 
 | Workload | Threads | Patches and products | Convolution commands |
 | --- | --- | --- | --- |
