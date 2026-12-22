@@ -107,6 +107,10 @@ Pooling used to copy every window of the image before reducing it, and now reads
 
 Since [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13) the backend runs the convolution commands in kernels of their own. ResNet-18 over 16 images in `single`, with the normalization above and the upload of the images, takes 26 ms, where backend 0.1.1 takes 64 ms. Both are the best of six alternated runs on the same machine, built with Mach 8.20.4.
 
+### Pooling on Vulkan
+
+Since [smll-be-vulkan#21](https://github.com/briar-systems/smll-be-vulkan/pull/21) the backend also takes the maximum of windows, and its gradient, where the image lies. An epoch of the convolutional network of `demo/mnist` takes 1.5 s instead of 1.8 on an RTX 2080 SUPER. The first epoch builds the pipelines and takes 3.4 s instead of 3.1.
+
 ### Softmax in one command
 
 Softmax used to be a maximum, two subtractions, two exponentials, a sum and a logarithm, and attention added a scale, a mask and tiles of 128 keys, so mixing the values of a 512-token prompt took about 4,800 of its 5,600 commands. It now takes about 500. One command now scales, biases, limits and normalizes whole rows of scores, and one more computes their gradient. SmolLM2-135M in `single` and training steps of a transformer of the size in `demo/shakespeare`, before and after on the CPU. Both sides were built with Mach 8.20.4 and ran in turn on a shared machine, so cycles are the median of five runs and times the best of three. Cycles are user cycles on one thread.
