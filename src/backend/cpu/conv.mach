@@ -30,6 +30,9 @@ val BLOCKS_PER_THREAD: usize = 2;
 val GRAIN:           usize = 1048576;
 val REFERENCE_GRAIN: usize = 32768;
 
+# least times every tap recurs in a contraction block for the source to be packed a tap at a time
+val RECURRENCES: usize = 4;
+
 # least sums worth one thread's part of settling a round
 val SETTLE_GRAIN: usize = 32768;
 
@@ -198,6 +201,7 @@ rec Reference {
     parts: usize;
 }
 
+#[inline("always")]
 fun least(a: usize, b: usize) usize {
     if (a < b) { ret a; }
     ret b;
@@ -213,15 +217,18 @@ fun same(a: B.DType, b: B.DType) u1 {
     ret 0;
 }
 
+#[inline("always")]
 fun position(w: *Walk, p: usize, t: usize) i64 {
     ret p::i64 * w.step + t::i64 * w.pitch + w.origin;
 }
 
+#[inline("always")]
 fun inside(at: i64, limit: usize) u1 {
     ret at >= 0 && at < limit::i64;
 }
 
 # the taps or positions from lo to hi whose source position at + i * by lies below limit, which are neighbours
+#[inline("always")]
 fun within(at: i64, by: i64, count: usize, limit: usize, lo: *usize, hi: *usize) {
     @lo = 0;
     for (@lo < count && !inside(at + (@lo)::i64 * by, limit)) { @lo = @lo + 1; }
@@ -456,13 +463,127 @@ fun lanes_from[T, V, L](to: *T, from: *T, by: usize, n: usize) {
     }
 }
 
+# copy n steps of a run of neighbouring source elements, at least a vector of them, one vector of lanes after another.
+# the last vector steps back over lanes already copied
+#[inline("always")]
+#[param("to", "apart")]
+fun follow[T, V, L](to: *T, width: usize, from: *T, along: i64, count: usize, n: usize) {
+    val lanes: usize = $length_of(L);
+    var l:     usize = 0;
+    for (l < count) {
+        if (l + lanes > count) { l = count - lanes; }
+        var a: usize = l;
+        var b: i64   = l::i64;
+        var w: usize = 0;
+        for (w < n) {
+            to[a, $length_of(L)] = from[b, $length_of(L)]::V::L;
+            a                    = a + width;
+            b                    = b + along;
+            w                    = w + 1;
+        }
+        l = l + lanes;
+    }
+}
+
+# pack a run over n taps in a row, under each of which all of it falls on the source
+#[inline("always")]
+#[param("to", "apart")]
+fun pack_whole[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, width: usize, n: usize, native: u1, to: *T) {
+    val by:    usize = s.across.step::usize * s.source.strides[3];
+    val along: i64   = s.across.pitch * s.source.strides[3]::i64;
+    val first: usize = line + at::usize * s.source.strides[3];
+    if (!native || (by != 1 && n >= gemm.STRANDS)) {
+        lay[T](?s.source, first, by, along, r.count, width, n, to, native);
+        ret;
+    }
+
+    val data: *T = s.source.buffer.mapped;
+    if (by == 1 && r.count >= $length_of(L)) {
+        follow[T, V, L](to, width, ?data[first], along, r.count, n);
+        ret;
+    }
+
+    # a short run copies a whole group of lanes where the source goes on, since later runs pack the rest
+    val spare: u1    = by == 1 && r.count < gemm.STRANDS && r.lane + gemm.STRANDS <= width;
+    var u:     usize = 0;
+    for (u < n) {
+        val from: *T = ?data[first::i64 + u::i64 * along];
+        if (spare && at + u::i64 * s.across.pitch + gemm.STRANDS::i64 <= s.width::i64) { gemm.group[T](?to[u * width], from); }
+        or                                                                             { lanes_from[T, V, L](?to[u * width], from, by, r.count); }
+        u = u + 1;
+    }
+}
+
+# pack a run under one tap that leaves part of it beside the source
+#[inline("always")]
+#[param("to", "apart")]
+fun pack_part[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, native: u1, to: *T) {
+    var lo: usize;
+    var hi: usize;
+    within(at, s.across.step, r.count, s.width, ?lo, ?hi);
+    var l: usize = 0;
+    for (l < r.count) {
+        if (l == lo)     { l = hi; }
+        if (l < r.count) { to[l] = 0.0::T; }
+        l = l + 1;
+    }
+    if (lo == hi) { ret; }
+
+    val by:    usize = s.across.step::usize * s.source.strides[3];
+    val first: usize = line + (at + lo::i64 * s.across.step)::usize * s.source.strides[3];
+    val data:  *T    = s.source.buffer.mapped;
+    if (native) { lanes_from[T, V, L](?to[lo], ?data[first], by, hi - lo); }
+    or          { lay[T](?s.source, first, by, 0, hi - lo, r.count, 1, ?to[lo], 0); }
+}
+
+# pack a run as pack_run does under a few taps that recur in many channels, one tap over every channel of the block at a
+# time, since a tap leaves the same lanes beside the source in all of them
+#[inline("always")]
+#[param("out", "apart")]
+fun pack_channels[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, out: *T) {
+    val data: *T    = s.source.buffer.mapped;
+    val taps: usize = s.taps_y * s.taps_x;
+    val by:   usize = s.across.step::usize * s.source.strides[3];
+    var q:    usize = 0;
+    for (q < taps && q < length) {
+        # the steps q, q + taps and so on hold one tap of successive channels
+        val term: usize = depth + q;
+        val n:    usize = ceiling(length - q, taps);
+        val row:  i64   = position(?s.down, r.row, term / s.taps_x % s.taps_y);
+        val at:   i64   = position(?s.across, r.col, term % s.taps_x);
+        val to:   *T    = ?out[q * width + r.lane];
+        var lo:   usize = 0;
+        var hi:   usize = 0;
+        if (inside(row, s.height)) { within(at, s.across.step, r.count, s.width, ?lo, ?hi); }
+        gemm.blank[T](lo, taps * width, n, to);
+        gemm.blank[T](r.count - hi, taps * width, n, ?to[hi]);
+        if (lo < hi) {
+            val from: *T = ?data[s.source.offset + r.image * s.source.strides[0] + term / taps * s.source.strides[1] +
+                row::usize * s.source.strides[2] + (at + lo::i64 * s.across.step)::usize * s.source.strides[3]];
+            if (by == 1 && hi - lo >= $length_of(L)) {
+                follow[T, V, L](?to[lo], taps * width, from, s.source.strides[1]::i64, hi - lo, n);
+            }
+            or {
+                var c: usize = 0;
+                for (c < n) {
+                    lanes_from[T, V, L](?to[c * taps * width + lo], ?from[c * s.source.strides[1]], by, hi - lo);
+                    c = c + 1;
+                }
+            }
+        }
+        q = q + 1;
+    }
+}
+
 # pack the source one run of columns reads over a block of the contraction into its lanes, zero where it falls outside,
 # following each line of taps. what it leaves in the lanes after the run is unspecified
 #[inline("always")]
+#[param("out", "apart")]
 fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *T) {
-    val by:    usize = s.across.step::usize * s.source.strides[3];
-    val along: i64   = s.across.pitch * s.source.strides[3]::i64;
-    val data:  *T    = s.source.buffer.mapped;
+    if (native && s.taps_y * s.taps_x * RECURRENCES <= length) {
+        pack_channels[T, V, L](s, r, width, depth, length, out);
+        ret;
+    }
 
     # the taps under which both ends of the run fall inside, and so all of it
     var from:  usize;
@@ -474,57 +595,34 @@ fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: us
     if (start > from) { from = start; }
     if (end < to)     { to = end; }
 
+    val image:   usize = s.source.offset + r.image * s.source.strides[0];
+    val left:    i64   = position(?s.across, r.col, 0);
     var channel: usize = depth / (s.taps_y * s.taps_x);
     var v:       usize = depth / s.taps_x % s.taps_y;
     var u:       usize = depth % s.taps_x;
     var q:       usize = 0;
     for (q < length) {
-        val stop:  usize = u + least(s.taps_x - u, length - q);
-        val row:   i64   = position(?s.down, r.row, v);
-        val panel: *T    = ?out[q * width + r.lane];
-        if (!inside(row, s.height)) { gemm.blank[T](r.count, width, stop - u, panel); }
+        val n:    usize = least(s.taps_x - u, length - q);
+        val row:  i64   = position(?s.down, r.row, v);
+        val step: *T    = ?out[q * width + r.lane];
+        if (!inside(row, s.height)) { gemm.blank[T](r.count, width, n, step); }
         or {
-            val line: usize = s.source.offset + r.image * s.source.strides[0] + channel * s.source.strides[1] + row::usize * s.source.strides[2];
-            var t:    usize = u;
-            for (t < stop) {
-                val at: i64 = position(?s.across, r.col, t);
-                if (t >= from && t < to) {
-                    val n:    usize = least(to, stop) - t;
-                    val lead: usize = line + at::usize * s.source.strides[3];
-                    val step: *T    = ?panel[(t - u) * width];
-                    if (native && (by == 1 || n < gemm.STRANDS)) {
-                        # a short run copies a whole group of lanes where the source goes on, since later runs pack the rest
-                        val spare: u1    = by == 1 && r.count < gemm.STRANDS && r.lane + gemm.STRANDS <= width;
-                        var w:     usize = 0;
-                        for (w < n) {
-                            val source: *T = ?data[lead::i64 + w::i64 * along];
-                            if (spare && at + w::i64 * s.across.pitch + gemm.STRANDS::i64 <= s.width::i64) { gemm.group[T](?step[w * width], source); }
-                            or                                                                             { lanes_from[T, V, L](?step[w * width], source, by, r.count); }
-                            w = w + 1;
-                        }
-                    }
-                    or { lay[T](?s.source, lead, by, along, r.count, width, n, step, native); }
-                    t = t + n;
+            val line: usize = image + channel * s.source.strides[1] + row::usize * s.source.strides[2];
+            var t:    usize = 0;
+            for (t < n) {
+                val tap: usize = u + t;
+                val at:  i64   = left + tap::i64 * s.across.pitch;
+                if (tap >= from && tap < to) {
+                    val whole: usize = least(to - tap, n - t);
+                    pack_whole[T, V, L](s, r, at, line, width, whole, native, ?step[t * width]);
+                    t = t + whole;
                     cnt;
                 }
-
-                # part of the run lies beside the source
-                var lo: usize;
-                var hi: usize;
-                within(at, s.across.step, r.count, s.width, ?lo, ?hi);
-                val step: *T = ?panel[(t - u) * width];
-                gemm.blank[T](lo, width, 1, step);
-                gemm.blank[T](r.count - hi, width, 1, ?step[hi]);
-                if (lo < hi) {
-                    val first: usize = (at + lo::i64 * s.across.step)::usize;
-                    val lead:  usize = line + first * s.source.strides[3];
-                    if (native) { lanes_from[T, V, L](?step[lo], ?data[lead], by, hi - lo); }
-                    or          { lay[T](?s.source, lead, by, along, hi - lo, width, 1, ?step[lo], 0); }
-                }
+                pack_part[T, V, L](s, r, at, line, native, ?step[t * width]);
                 t = t + 1;
             }
         }
-        q = q + stop - u;
+        q = q + n;
         u = 0;
         v = v + 1;
         if (v == s.taps_y) {
@@ -536,11 +634,13 @@ fun pack_run[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, length: us
 
 $if ($mach.build.arch == $mach.arch.x86_64) {
     #[extension("avx2")]
+    #[param("out", "apart")]
     fun wide_single_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *f32) {
         pack_run[f32, f32x8, [8]f32](s, r, width, depth, length, native, out);
     }
 
     #[extension("avx2")]
+    #[param("out", "apart")]
     fun wide_double_run(s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *f64) {
         pack_run[f64, f64x4, [4]f64](s, r, width, depth, length, native, out);
     }
