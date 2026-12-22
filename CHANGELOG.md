@@ -12,6 +12,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Changed
 
 - A step with `opt.clip` set measures the norm of the gradients in one pass over each instead of six, and leaves gradients within the limit as they are. The optimizer's part of a step of SmolLM2-135M takes 508 ms instead of 723 on the CPU and 85 ms instead of 106 on an RTX 2080 SUPER ([#49](https://github.com/briar-systems/smll/issues/49)).
+- The backward rule of `nn.cross_entropy` writes into the gradient of the logits a few rows at a time, where it held two more buffers of their size. The peak of a checkpointed LoRA step of SmolLM2-135M falls from 940 to 780 MiB, and from 588 to 428 MiB with `bfloat` weights and autocast. Gradients keep their bits ([#106](https://github.com/briar-systems/smll/issues/106)).
 
 ### Fixed
 

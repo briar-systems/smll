@@ -66,6 +66,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
 | [`accumulate_affine`](#accumulate_affine) | add c * scale + shift to the gradient of x, in the one pass that writes it unless the backward pass is recorded |
+| [`accumulate_product`](#accumulate_product) | add the product of a contribution and a factor to a gradient without a buffer for the product |
 | [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
 | [`zip`](#zip) | apply a binary host rule with right-aligned broadcasting |
@@ -841,6 +842,20 @@ add c * scale + shift to the gradient of x, in the one pass that writes it unles
 | `c` | tensor of the shape of x on the tape of the backward pass |
 | `scale` | factors whose shape broadcasts to that of c |
 | `shift` | terms of the same shape as scale |
+
+### accumulate_product
+
+```mach
+pub fun accumulate_product(x: *Tensor, c: *Tensor, factor: *Tensor)
+```
+
+add the product of a contribution and a factor to a gradient without a buffer for the product
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor whose gradient grows |
+| `c` | contribution shaped like x, or nil after a failure |
+| `factor` | tensor spreading over x |
 
 ### merge_gradient
 
