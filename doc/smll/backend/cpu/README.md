@@ -15,7 +15,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | :--- | :--- |
 | [`gemm`](gemm.md) | packed, cache-blocked matrix products in binary32 and binary64 |
 | [`lanes`](lanes.md) | rows of binary32 and binary64 elements at any strides, several outputs at a time where a row is contiguous |
-| [`packed`](packed.md) | products of dense activation rows with packed weight rows, decoding each block of weights where it is used |
+| [`packed`](packed.md) | packing weights, and products of dense activation rows with packed ones, decoding each block where it is used |
 | [`pool`](pool.md) | persistent worker threads that share one job at a time with the thread that submits it |
 | [`rule`](rule.md) | scalar rules of the elementwise operations in binary64, the one definition the reference path and the typed rows share |
 
