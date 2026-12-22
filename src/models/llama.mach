@@ -31,6 +31,7 @@ use std.types.error.err;
 use std.types.string.str_equals;
 
 val MAX_ANGLE_PAIRS: usize = ~(0::usize) / $size_of(f64) / 2;
+val PREFILL_CHUNK:   usize = 512;
 
 # where a checkpoint names its blocks, and where PEFT names the adapters of the same blocks
 val ACTIVATION:     *u8 = "silu";
@@ -716,25 +717,42 @@ pub fun restart(s: *Session) {
     s.seen = 0;
 }
 
-# run the tokens ids[s.seen, count) and download the scores after the last of them
-fun pass(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
+# run the tokens ids[s.seen, count) in chunks of up to chunk tokens and download the scores after the last of them
+fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 {
     val t: *T.Tape = ?s.work;
     val l: *Llama  = s.model;
     T.reset(t);
+    if (!sel t.failure.ok) { ret 0; }
+    if (chunk == 0) {
+        T.fail(t, T.Error.configuration{});
+        ret 0;
+    }
 
-    val fresh: usize     = count - s.seen;
-    var dims:  [3]usize  = [3]usize{1, fresh, l.config.width};
-    val x:     *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, T.indices(t, ?ids[s.seen], fresh)), ?dims[0], 3);
-    val y:     *T.Tensor = blocks(t, l, x, s, s.seen);
-    val last:  *T.Tensor = head(t, l, T.slice(t, y, 1, fresh - 1, 1));
-    if (last == nil || !T.download(last, scores, l.config.vocabulary)) { ret 0; }
+    var at: usize = s.seen;
+    for (at < count) {
+        if (at > s.seen) {
+            T.reset(t);
+            if (!sel t.failure.ok) { ret 0; }
+        }
+        var step: usize = count - at;
+        if (step > chunk) { step = chunk; }
+        var dims: [3]usize  = [3]usize{1, step, l.config.width};
+        val x:    *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, T.indices(t, ?ids[at], step)), ?dims[0], 3);
+        val y:    *T.Tensor = blocks(t, l, x, s, at);
+        if (y == nil) { ret 0; }
+        if (at + step == count) {
+            val last: *T.Tensor = head(t, l, T.slice(t, y, 1, step - 1, 1));
+            if (last == nil || !T.download(last, scores, l.config.vocabulary)) { ret 0; }
+        }
+        at = at + step;
+    }
     s.seen = count;
     ret 1;
 }
 
 # feed a sequence the session has seen a prefix of and report the scores of the token that follows it
 #
-# only the tokens past the prefix are computed, in one causal pass per call. the tokens before s.seen must be the ones fed earlier
+# only the tokens past the prefix are computed, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. the tokens before s.seen must be the ones fed earlier
 # ---
 # s:      open session
 # ids:    count token ids below the vocabulary
@@ -747,7 +765,16 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
         ret 0;
     }
 
-    ret pass(s, ids, count, scores);
+    var i: usize = s.seen;
+    for (i < count) {
+        if (ids[i] >= s.model.config.vocabulary) {
+            T.fail(?s.work, T.Error.bounds{});
+            ret 0;
+        }
+        i = i + 1;
+    }
+
+    ret pass(s, ids, count, scores, PREFILL_CHUNK);
 }
 
 # the dimensions of a small model
@@ -1079,4 +1106,194 @@ test reads_config {
     val part: err[fs.FsError] = fs.write_bytes(file.ok.path, CONFIG_FILE, str_len(CONFIG_FILE) / 2, 0o600);
     if (sel part.err || read(?a, file.ok.path, ?c)) { ret 7; }
     if (read(?a, "/nonexistent/config.json", ?c))   { ret 8; }
+}
+
+#[testing]
+fun close_to(got: *f64, want: *f64, n: usize) u1 {
+    var j: usize = 0;
+    for (j < n) {
+        if (!(F.abs_f64(got[j] - want[j]) <= CHECK_TOLERANCE)) { ret 0; }
+        j = j + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun check_prefill(l: *Llama, ids: *usize, want: *f64, n: usize, chunk: usize) i32 {
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 1; }
+    fin { close(?s); }
+
+    var scores: [23]f64;
+    if (!pass(?s, ids, n, ?scores[0], chunk))           { ret 2; }
+    if (s.seen != n)                                    { ret 3; }
+    if (!close_to(?scores[0], ?want[(n - 1) * 23], 23)) { ret 4; }
+    ret 0;
+}
+
+test chunked_prefill_matches_logits {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var ids:  [SMALL_TOKENS]usize;
+    var want: [SMALL_TOKENS * 23]f64;
+    var i:    usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+    if (!T.download(logits(?t, l, T.indices(?t, ?ids[0], SMALL_TOKENS), 1), ?want[0], SMALL_TOKENS * 23)) { ret 4; }
+
+    var lengths: [5]usize = [5]usize{1, 3, 4, 6, 8};
+    var k:       usize    = 0;
+    for (k < 5) {
+        val status: i32 = check_prefill(l, ?ids[0], ?want[0], lengths[k], 3);
+        if (status != 0) { ret (9 + k * 4)::i32 + status; }
+        k = k + 1;
+    }
+
+    var scores: [23]f64;
+    {
+        var cont: Session;
+        if (!open(?cont, l, B.DType.double{}, SMALL_TOKENS)) { ret 30; }
+        fin { close(?cont); }
+
+        if (!pass(?cont, ?ids[0], 4, ?scores[0], 3))  { ret 31; }
+        if (cont.seen != 4)                           { ret 32; }
+        if (!close_to(?scores[0], ?want[3 * 23], 23)) { ret 33; }
+        if (!pass(?cont, ?ids[0], 8, ?scores[0], 3))  { ret 34; }
+        if (cont.seen != 8)                           { ret 35; }
+        if (!close_to(?scores[0], ?want[7 * 23], 23)) { ret 36; }
+    }
+
+    var peak_chunk3: usize = 0;
+    var peak_chunk8: usize = 0;
+    {
+        var s3: Session;
+        if (!open(?s3, l, B.DType.double{}, SMALL_TOKENS)) { ret 37; }
+        fin { close(?s3); }
+        B.reset_peaks(?s3.work.memory);
+        if (!pass(?s3, ?ids[0], SMALL_TOKENS, ?scores[0], 3) || s3.seen != SMALL_TOKENS) { ret 38; }
+        peak_chunk3 = s3.work.memory.peak_live;
+    }
+    {
+        var s8: Session;
+        if (!open(?s8, l, B.DType.double{}, SMALL_TOKENS)) { ret 39; }
+        fin { close(?s8); }
+        B.reset_peaks(?s8.work.memory);
+        if (!pass(?s8, ?ids[0], SMALL_TOKENS, ?scores[0], SMALL_TOKENS) || s8.seen != SMALL_TOKENS) { ret 40; }
+        peak_chunk8 = s8.work.memory.peak_live;
+    }
+    if (peak_chunk3 == 0 || !(peak_chunk3 < peak_chunk8)) { ret 41; }
+
+    var long_ids:   [PREFILL_CHUNK + 6]usize;
+    var want_last2: [2 * 23]f64;
+    i = 0;
+    for (i < PREFILL_CHUNK + 6) {
+        long_ids[i] = (5 * i + 2) % c.vocabulary;
+        i           = i + 1;
+    }
+
+    var t_long: T.Tape;
+    if (!T.init(?t_long, 0)) { ret 42; }
+    fin { T.dnit(?t_long); }
+    val full_logits: *T.Tensor = logits(?t_long, l, T.indices(?t_long, ?long_ids[0], PREFILL_CHUNK + 6), 1);
+    if (full_logits == nil)                                                                          { ret 43; }
+    if (!T.download(T.slice(?t_long, full_logits, 1, PREFILL_CHUNK + 4, 2), ?want_last2[0], 2 * 23)) { ret 44; }
+
+    var peak_517: usize = 0;
+    var peak_512: usize = 0;
+    {
+        var s_long: Session;
+        if (!open(?s_long, l, B.DType.double{}, PREFILL_CHUNK + 6)) { ret 45; }
+        fin { close(?s_long); }
+        B.reset_peaks(?s_long.work.memory);
+
+        if (!feed(?s_long, ?long_ids[0], PREFILL_CHUNK + 5, ?scores[0])) { ret 46; }
+        if (s_long.seen != PREFILL_CHUNK + 5)                            { ret 47; }
+        if (!close_to(?scores[0], ?want_last2[0], 23))                   { ret 48; }
+        peak_517 = s_long.work.memory.peak_live;
+
+        if (!feed(?s_long, ?long_ids[0], PREFILL_CHUNK + 6, ?scores[0])) { ret 49; }
+        if (s_long.seen != PREFILL_CHUNK + 6)                            { ret 50; }
+        if (!close_to(?scores[0], ?want_last2[23], 23))                  { ret 51; }
+    }
+    {
+        var s_one: Session;
+        if (!open(?s_one, l, B.DType.double{}, PREFILL_CHUNK + 6)) { ret 52; }
+        fin { close(?s_one); }
+        B.reset_peaks(?s_one.work.memory);
+
+        if (!feed(?s_one, ?long_ids[0], PREFILL_CHUNK, ?scores[0])) { ret 53; }
+        if (s_one.seen != PREFILL_CHUNK)                            { ret 54; }
+        peak_512 = s_one.work.memory.peak_live;
+    }
+    if (peak_517 == 0 || peak_512 == 0 || !(peak_517 <= peak_512)) { ret 55; }
+}
+
+test chunked_prefill_preserves_seen_on_error {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var ids:  [SMALL_TOKENS]usize;
+    var bad:  [SMALL_TOKENS]usize;
+    var want: [SMALL_TOKENS * 23]f64;
+    var i:    usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        bad[i] = ids[i];
+        i      = i + 1;
+    }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+    if (!T.download(logits(?t, l, T.indices(?t, ?ids[0], SMALL_TOKENS), 1), ?want[0], SMALL_TOKENS * 23)) { ret 4; }
+
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 5; }
+    fin { close(?s); }
+
+    var scores: [23]f64;
+    if (!feed(?s, ?ids[0], 2, ?scores[0]) || s.seen != 2) { ret 6; }
+
+    bad[6] = c.vocabulary;
+    if (feed(?s, ?bad[0], SMALL_TOKENS, ?scores[0])) { ret 7; }
+    if (!sel s.work.failure.bounds)                  { ret 8; }
+    if (s.seen != 2)                                 { ret 9; }
+
+    if (!feed(?s, ?ids[0], 4, ?scores[0]))        { ret 10; }
+    if (s.seen != 4)                              { ret 11; }
+    if (!close_to(?scores[0], ?want[3 * 23], 23)) { ret 12; }
+
+    restart(?s);
+    if (!feed(?s, ?ids[0], 2, ?scores[0]) || s.seen != 2) { ret 13; }
+
+    bad[6] = ids[6];
+    bad[5] = ~(0::usize);
+    if (pass(?s, ?bad[0], SMALL_TOKENS, ?scores[0], 3)) { ret 14; }
+    if (!sel s.work.failure.bounds)                     { ret 15; }
+    if (s.seen != 2)                                    { ret 16; }
+
+    if (pass(?s, ?ids[0], 4, ?scores[0], 0)) { ret 17; }
+    if (!sel s.work.failure.configuration)   { ret 18; }
+    if (s.seen != 2)                         { ret 19; }
+
+    if (!feed(?s, ?ids[0], 4, ?scores[0]))        { ret 20; }
+    if (s.seen != 4)                              { ret 21; }
+    if (!close_to(?scores[0], ?want[3 * 23], 23)) { ret 22; }
 }
