@@ -9,7 +9,7 @@ differentiates again when a backward pass records its own graph
 
 Source: [`src/ops.mach`](../../src/ops.mach)
 
-Uses types from [`smll.backend`](backend.md).
+Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -45,6 +45,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`mean_axis`](#mean_axis) | average along one dimension and keep that dimension at size one |
 | [`detach`](#detach) | share values without a gradient edge, so later operations treat them as constants |
 | [`attach`](#attach) | give a value computed without recording a reverse rule over the inputs it depends on |
+| [`attach_reading`](#attach_reading) | attach a rule that states whose values it reads, as tensor.record_reading takes it |
 | [`greater`](#greater) | one where a exceeds b, otherwise zero, as a constant mask with broadcasting |
 | [`sign`](#sign) | minus one, zero or one by the sign of each element, as a constant |
 | [`abs`](#abs) | take absolute values with zero derivative at the origin |
@@ -526,6 +527,25 @@ give a value computed without recording a reverse rule over the inputs it depend
 | `b` | optional second input |
 | `context` | state valid through backward |
 | `pull` | rule adding input gradients with differentiable operations |
+| **returns** | tracked copy of value when an input is tracked, otherwise value, or nil on failure |
+
+### attach_reading
+
+```mach
+pub fun attach_reading(t: *Tape, value: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node), reads: smll.tensor.Reads) *Tensor
+```
+
+attach a rule that states whose values it reads, as tensor.record_reading takes it
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `value` | untracked result, for example computed from detached inputs |
+| `a` | first input the rule differentiates |
+| `b` | optional second input |
+| `context` | state valid through backward. name every tensor in it that the rule reads through tensor.also_reads |
+| `pull` | rule adding input gradients with differentiable operations |
+| `reads` | which of the result, a and b the rule reads |
 | **returns** | tracked copy of value when an input is tracked, otherwise value, or nil on failure |
 
 ### greater
