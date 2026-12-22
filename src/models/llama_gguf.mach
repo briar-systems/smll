@@ -1,19 +1,17 @@
 # standalone GGUF v3 loader for Llama-style models using only the public llama and gguf APIs
 
+use B: smll.backend;
 use smll.gguf;
 use smll.models.llama;
 use smll.nn;
 use smll.optim;
+use smll.quant;
 use T: smll.tensor;
 use std.types.error.err;
 use std.types.size.usize;
 
 #[testing]
-use B: smll.backend;
-#[testing]
 use smll.backend.cpu;
-#[testing]
-use smll.quant;
 #[testing]
 use A: std.allocator;
 #[testing]
@@ -237,23 +235,30 @@ rec GgufSlotCtx {
     transfer: u1;
 }
 
-fun proj_dense_ready(p: *llama.Projection) u1 {
-    ret p.weight != nil && p.packed == nil;
+fun proj_ready(p: *llama.Projection, packed_count: *usize) u1 {
+    if (p.adapter != nil)                   { ret 0; }
+    if (p.weight != nil && p.packed == nil) { ret 1; }
+    if (p.weight == nil && p.packed != nil) {
+        @packed_count = @packed_count + 1;
+        ret 1;
+    }
+    ret 0;
 }
 
-fun llama_pointers_ready(l: *llama.Llama) u1 {
+fun llama_pointers_ready(l: *llama.Llama, packed_count: *usize) u1 {
     if (l.embed == nil || l.embed.table == nil || l.norm == nil || l.norm.weight == nil || l.blocks == nil) { ret 0; }
     if (l.config.untied && l.output.weight == nil)                                                          { ret 0; }
     var i: usize = 0;
     for (i < l.config.layers) {
         val b: *llama.Block = ?l.blocks[i];
         if (b.input_norm == nil || b.input_norm.weight == nil) { ret 0; }
-        if (!proj_dense_ready(?b.q) || !proj_dense_ready(?b.k) ||
-            !proj_dense_ready(?b.v) || !proj_dense_ready(?b.o)) {
+        if (!proj_ready(?b.q, packed_count) || !proj_ready(?b.k, packed_count) ||
+            !proj_ready(?b.v, packed_count) || !proj_ready(?b.o, packed_count)) {
             ret 0;
         }
         if (b.post_norm == nil || b.post_norm.weight == nil) { ret 0; }
-        if (!proj_dense_ready(?b.gate) || !proj_dense_ready(?b.up) || !proj_dense_ready(?b.down)) {
+        if (!proj_ready(?b.gate, packed_count) || !proj_ready(?b.up, packed_count) ||
+            !proj_ready(?b.down, packed_count)) {
             ret 0;
         }
         i = i + 1;
@@ -294,6 +299,41 @@ fun visit_gguf_block_slot(
     ret visit_gguf_slot(ctx, buf, param, rope_depth);
 }
 
+fun visit_gguf_proj_slot(
+    ctx: *GgufSlotCtx,
+    buf: *u8,
+    layer: usize,
+    suffix: *u8,
+    proj: *llama.Projection,
+    rows: usize,
+    cols: usize,
+    rope_depth: usize) err[gguf.Error] {
+    if (!block_tensor_name(buf, 64, layer, suffix)) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    if (proj.packed == nil) { ret visit_gguf_slot(ctx, buf, proj.weight, rope_depth); }
+
+    if (proj.packed.words == nil || proj.packed.words.tape != ?ctx.m.memory) {
+        ret err[gguf.Error].err{gguf.Error.foreign{}};
+    }
+    if (proj.packed.outputs != rows || proj.packed.inputs != cols) {
+        ret err[gguf.Error].err{gguf.Error.shape{}};
+    }
+    val info: *gguf.TensorInfo = gguf.tensor_find(ctx.f, buf);
+    if (info == nil) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    if (ctx.transfer) { ret gguf.pack_tensor(ctx.f, info, proj.packed, rope_depth); }
+
+    if (rope_depth > 0 && (rope_depth % 2 != 0 || rows % rope_depth != 0)) {
+        ret err[gguf.Error].err{gguf.Error.shape{}};
+    }
+    if ((info.dtype == gguf.Q8_0 || info.dtype == gguf.Q4_0 || info.dtype == gguf.Q4_1) && cols % 32 != 0) {
+        ret err[gguf.Error].err{gguf.Error.shape{}};
+    }
+    var dims: [2]usize = [2]usize{rows, cols};
+    ret gguf.validate_tensor_as(ctx.f, info, ?dims[0], 2, B.DType.single{});
+}
+
 fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[gguf.Error] {
     val ee: err[gguf.Error] = visit_gguf_slot(ctx, "token_embd.weight", l.embed.table, 0);
     if (sel ee.err) { ret ee; }
@@ -304,43 +344,47 @@ fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[g
         if (sel eo.err) { ret eo; }
     }
 
+    val width:    usize = l.config.width;
+    val narrow:   usize = depth * l.config.shared;
+    val hidden:   usize = l.config.hidden;
     var name_buf: [64]u8;
     var i:        usize = 0;
     for (i < l.config.layers) {
         val b:  *llama.Block    = ?l.blocks[i];
         val e0: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "attn_norm.weight", b.input_norm.weight, 0);
         if (sel e0.err) { ret e0; }
-        val e1: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "attn_q.weight", b.q.weight, depth);
+        val e1: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "attn_q.weight", ?b.q, width, width, depth);
         if (sel e1.err) { ret e1; }
-        val e2: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "attn_k.weight", b.k.weight, depth);
+        val e2: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "attn_k.weight", ?b.k, narrow, width, depth);
         if (sel e2.err) { ret e2; }
-        val e3: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "attn_v.weight", b.v.weight, 0);
+        val e3: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "attn_v.weight", ?b.v, narrow, width, 0);
         if (sel e3.err) { ret e3; }
-        val e4: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "attn_output.weight", b.o.weight, 0);
+        val e4: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "attn_output.weight", ?b.o, width, width, 0);
         if (sel e4.err) { ret e4; }
         val e5: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "ffn_norm.weight", b.post_norm.weight, 0);
         if (sel e5.err) { ret e5; }
-        val e6: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "ffn_gate.weight", b.gate.weight, 0);
+        val e6: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "ffn_gate.weight", ?b.gate, hidden, width, 0);
         if (sel e6.err) { ret e6; }
-        val e7: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "ffn_up.weight", b.up.weight, 0);
+        val e7: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "ffn_up.weight", ?b.up, hidden, width, 0);
         if (sel e7.err) { ret e7; }
-        val e8: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, "ffn_down.weight", b.down.weight, 0);
+        val e8: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, "ffn_down.weight", ?b.down, width, hidden, 0);
         if (sel e8.err) { ret e8; }
         i = i + 1;
     }
     ret err[gguf.Error].ok{};
 }
 
-# validate and load all Llama weights from an opened GGUF v3 file into a dense model built by llama.build,
-# unpermuting GGUF interleaved rotary rows in attn_q and attn_k. Always validates finiteness and destination
-# representability before writing; refuses already-packed models from llama.pack.
+# validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed
+# model from llama.build_packed, unpermuting GGUF interleaved rotary rows in attn_q and attn_k. Packed projections are
+# filled directly via gguf.pack_tensor without dense staging. Always validates finiteness and destination
+# representability before writing; refuses models with LoRA adapters or extra parameters.
 # Call before llama.adapt; clears deferred unloaded state via nn.loaded only once the whole load succeeds.
 # Matches structural dimensions and tied/untied mode (not exact f32/f64 equality on epsilon or theta).
 # Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can
 # leave some parameters replaced, so reload before use; the source file must not be modified in place during the call.
 # ---
 # m:   model owning l, with no extra parameters
-# l:   dense Llama registered on m
+# l:   dense or packed Llama registered on m
 # f:   opened GGUF v3 file
 # ret: ok on success, or the gguf.Error reason on failure
 pub fun load_gguf(m: *nn.Model, l: *llama.Llama, f: *gguf.File) err[gguf.Error] {
@@ -358,15 +402,18 @@ pub fun load_gguf(m: *nn.Model, l: *llama.Llama, f: *gguf.File) err[gguf.Error] 
         file_cfg.untied != l.config.untied) {
         ret err[gguf.Error].err{gguf.Error.shape{}};
     }
-    if (!llama_pointers_ready(l)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    var packed_projs: usize = 0;
+    if (!llama_pointers_ready(l, ?packed_projs)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
 
     val base_params: usize = 2 + l.config.untied::usize;
     val max_usize:   usize = ~(0::usize);
     if (l.config.layers > (max_usize - base_params) / 9) {
         ret err[gguf.Error].err{gguf.Error.overflow{}};
     }
-    val expected_params: usize = base_params + 9 * l.config.layers;
-    if (m.count != expected_params || f.tensor_count != expected_params) {
+    val expected_tensors: usize = base_params + 9 * l.config.layers;
+    if (packed_projs > expected_tensors) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+    val expected_params: usize = expected_tensors - packed_projs;
+    if (m.count != expected_params || f.tensor_count != expected_tensors) {
         ret err[gguf.Error].err{gguf.Error.shape{}};
     }
 
@@ -424,6 +471,7 @@ fun f32_round(x: f32) i32 {
 fun tbytes(dt: u32, n: usize) usize {
     if (dt == gguf.F32)  { ret n * 4; }
     if (dt == gguf.F16)  { ret n * 2; }
+    if (dt == gguf.BF16) { ret n * 2; }
     if (dt == gguf.Q8_0) { ret (n / GGUF_Q_BLOCK) * 34; }
     if (dt == gguf.Q4_0) { ret (n / GGUF_Q_BLOCK) * 18; }
     if (dt == gguf.Q4_1) { ret (n / GGUF_Q_BLOCK) * 20; }
@@ -440,15 +488,17 @@ fun aup(v: usize) usize {
 
 #[testing]
 fun encode_and_decode(src: *f32, n: usize, dt: u32, enc: *u8, dst: *B.Buffer) {
-    if (dt == gguf.F32 || dt == gguf.F16) {
+    if (dt == gguf.F32 || dt == gguf.F16 || dt == gguf.BF16) {
         var i: usize = 0;
         for (i < n) {
             var v: f64 = src[i]::f64;
-            if (dt == gguf.F16) {
+            if (dt == gguf.F16 || dt == gguf.BF16) {
+                var sdt: B.DType = B.DType.half{};
+                if (dt == gguf.BF16) { sdt = B.DType.bfloat{}; }
                 var hw: u16 = 0;
-                B.store(B.DType.half{}, ?hw, 0, v);
+                B.store(sdt, ?hw, 0, v);
                 if (enc != nil) { put_u16(?enc[i * 2], hw); }
-                v = B.load(B.DType.half{}, ?hw, 0);
+                v = B.load(sdt, ?hw, 0);
             }
             or (enc != nil) {
                 val b: u32 = src[i]:~u32;
@@ -1274,10 +1324,192 @@ test failed_load_preserves_unloaded_and_refuses_invalid {
     fin { nn.dnit(?om2); }
     val ol1: *llama.Llama = llama.build(?om1, tc);
     if (!gguf.is_err(load_gguf(?om2, ol1, ?vf)) || !all_unloaded(?om2) || !all_unloaded(?om1)) { ret 56; }
+    # foreign packed projection, adapted packed model, and Q4_K on build_packed
+    var pm1: nn.Model;
+    var pm2: nn.Model;
+    if (!nn.init(?pm1, 45) || !nn.init(?pm2, 46)) { ret 57; }
+    fin { nn.dnit(?pm1); }
+    fin { nn.dnit(?pm2); }
+    val pl1: *llama.Llama = llama.build_packed(?pm1, tc, quant.Format.int8{});
+    val pl2: *llama.Llama = llama.build_packed(?pm2, tc, quant.Format.int8{});
+    if (pl1 == nil || pl2 == nil) { ret 58; }
+    val saved_p: *quant.Matrix = pl2.blocks[0].q.packed;
+    pl2.blocks[0].q.packed = pl1.blocks[0].q.packed;
+    val fgn_err: err[gguf.Error] = load_gguf(?pm2, pl2, ?vf);
+    pl2.blocks[0].q.packed = saved_p;
+    if (!gguf.err_eq(fgn_err, gguf.Error.foreign{}) || !all_unloaded(?pm2) || !all_unloaded(?pm1)) { ret 59; }
+
+    var pam: nn.Model;
+    if (!nn.init(?pam, 47)) { ret 60; }
+    fin { nn.dnit(?pam); }
+    val pal: *llama.Llama = llama.build_packed(?pam, tc, quant.Format.int8{});
+    if (pal == nil || !llama.adapt(?pam, pal, llama.attention(), 2, 4.0) || !gguf.is_err(load_gguf(?pam, pal, ?vf)) || !all_unloaded(?pam)) { ret 61; }
+
+    var qpm: nn.Model;
+    if (!nn.init(?qpm, 48)) { ret 62; }
+    fin { nn.dnit(?qpm); }
+    val qpl: *llama.Llama = llama.build_packed(?qpm, qcfg, quant.Format.int8{});
+    if (qpl == nil || !gguf.err_eq(load_gguf(?qpm, qpl, ?qf), gguf.Error.unsupported_dtype{12}) || !all_unloaded(?qpm)) { ret 63; }
+}
+
+#[testing]
+fun patch_f32_tensor_first(a: *A.Allocator, src: *llama.Llama, name: *u8, v: f32, out: *gguf.Buf) u1 {
+    if (!build_gguf(a, src, sdef(gguf.F32), out)) { ret 0; }
+    var probe: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?probe, gguf.buf_bytes(out)))) {
+        gguf.buf_dnit(out);
+        ret 0;
+    }
+    val ti: *gguf.TensorInfo = gguf.tensor_find(?probe, name);
+    if (ti == nil) {
+        gguf.dnit(?probe);
+        gguf.buf_dnit(out);
+        ret 0;
+    }
+    val off:  usize = (probe.data_offset + ti.offset)::usize;
+    val bits: u32   = v:~u32;
+    gguf.dnit(?probe);
+    put_u16(?out.data[off], (bits & 0xffff)::u16);
+    put_u16(?out.data[off + 2], (bits >> 16)::u16);
+    ret 1;
+}
+
+#[testing]
+fun check_packed_load(a: *A.Allocator, cfg: llama.Config, md: u32, fmt: quant.Format, cmp_packed: u1, seed: u64) i32 {
+    var rm: nn.Model;
+    if (!nn.init(?rm, seed)) { ret 1; }
+    fin { nn.dnit(?rm); }
+    val rl: *llama.Llama = llama.build(?rm, cfg);
+
+    var buf: gguf.Buf;
+    if (!build_gguf(a, rl, sdef(md), ?buf)) { ret 2; }
+    fin { gguf.buf_dnit(?buf); }
+    var f: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?buf)))) { ret 3; }
+    fin { gguf.dnit(?f); }
+
+    var dm: nn.Model;
+    if (!nn.init(?dm, seed + 10) || !nn.defer(?dm)) { ret 4; }
+    fin { nn.dnit(?dm); }
+    val dl: *llama.Llama = llama.build(?dm, cfg);
+    if (gguf.is_err(load_gguf(?dm, dl, ?f))) { ret 5; }
+
     var pm: nn.Model;
-    nn.init(?pm, 45);
+    if (!nn.init(?pm, seed + 20)) { ret 6; }
     fin { nn.dnit(?pm); }
-    val pl: *llama.Llama = llama.pack(?pm, rt, quant.Format.int8{});
-    sent_op(?pm, 7.5, 1);
-    if (!gguf.is_err(load_gguf(?pm, pl, ?vf)) || !sent_op(?pm, 7.5, 0) || pm.deferred != 0) { ret 57; }
+    val pl: *llama.Llama = llama.build_packed(?pm, cfg, fmt);
+    if (pl == nil || gguf.is_err(load_gguf(?pm, pl, ?f)) || pm.deferred != 0) { ret 7; }
+
+    var ids: [6]usize = [6]usize{1, 4, 2, 7, 3, 5};
+    var bd:  f64      = 0.0;
+    var sd:  f64      = 0.0;
+    if (cmp_packed) {
+        var km: nn.Model;
+        if (!nn.init(?km, seed + 30)) { ret 8; }
+        fin { nn.dnit(?km); }
+        val kl: *llama.Llama = llama.pack(?km, dl, fmt);
+        if (kl == nil || !max_diffs(kl, pl, ?ids[0], ?bd, ?sd)) { ret 9; }
+        if (!(bd <= GGUF_F32_TOL) || !(sd <= GGUF_F32_TOL))     { ret 10; }
+        ret 0;
+    }
+    if (!max_diffs(dl, pl, ?ids[0], ?bd, ?sd))                { ret 11; }
+    if (!(bd <= GGUF_F32_TOL) || !(sd <= GGUF_F32_TOL))       { ret 12; }
+    if (sel fmt.int4 && !(llama.bytes(pl) < llama.bytes(dl))) { ret 13; }
+    ret 0;
+}
+
+test load_gguf_packed_matches_dense {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+
+    # tied (untied = 0) and untied (untied = 1): Q4_0 -> int4, Q8_0 -> int8, F32 -> int4
+    var u: usize = 0;
+    for (u < 2) {
+        val cfg:  llama.Config = test_cfg(u::u1);
+        val base: i32          = (u * 60)::i32;
+        val s1:   i32          = check_packed_load(?a, cfg, gguf.Q4_0, quant.Format.int4{}, 0, 10 + u::u64);
+        if (s1 != 0) { ret 2 + base + s1; }
+        val s2: i32 = check_packed_load(?a, cfg, gguf.Q8_0, quant.Format.int8{}, 0, 12 + u::u64);
+        if (s2 != 0) { ret 18 + base + s2; }
+        val s3: i32 = check_packed_load(?a, cfg, gguf.F32, quant.Format.int4{}, 1, 14 + u::u64);
+        if (s3 != 0) { ret 34 + base + s3; }
+        u = u + 1;
+    }
+
+    # adapt, refuse training tape, and refuse re-packing on a packed model
+    val cfg: llama.Config = test_cfg(0);
+    var rm:  nn.Model;
+    if (!nn.init(?rm, 70)) { ret 110; }
+    fin { nn.dnit(?rm); }
+    val rl: *llama.Llama = llama.build(?rm, cfg);
+    var pb: gguf.Buf;
+    if (!build_gguf(?a, rl, sdef(gguf.Q4_0), ?pb)) { ret 111; }
+    fin { gguf.buf_dnit(?pb); }
+    var pf: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?pf, gguf.buf_bytes(?pb)))) { ret 112; }
+    fin { gguf.dnit(?pf); }
+    var pm2: nn.Model;
+    if (!nn.init(?pm2, 71)) { ret 113; }
+    fin { nn.dnit(?pm2); }
+    val pl: *llama.Llama = llama.build_packed(?pm2, cfg, quant.Format.int4{});
+    if (pl == nil || gguf.is_err(load_gguf(?pm2, pl, ?pf))) { ret 114; }
+
+    var extra: nn.Model;
+    if (!nn.init(?extra, 72)) { ret 115; }
+    fin { nn.dnit(?extra); }
+    if (llama.adapt(?extra, pl, llama.attention(), 2, 4.0) != 1) { ret 116; }
+
+    var ids: [6]usize = [6]usize{1, 4, 2, 7, 3, 5};
+    var tr:  T.Tape;
+    if (!T.init(?tr, 1)) { ret 117; }
+    fin { T.dnit(?tr); }
+    if (llama.logits(?tr, pl, T.indices(?tr, ?ids[0], 6), 2) != nil || !sel tr.failure.configuration) { ret 118; }
+
+    var again: nn.Model;
+    if (!nn.init(?again, 73)) { ret 119; }
+    fin { nn.dnit(?again); }
+    if (llama.pack(?again, pl, quant.Format.int8{}) != nil || !sel again.memory.failure.configuration) { ret 120; }
+
+    # NaN scale in Q8_0 on build_packed fails with nonfinite and leaves all_unloaded
+    var o_nan: SynthOpts = sdef(gguf.Q8_0);
+    o_nan.bad_off  = 0;
+    o_nan.bad_bits = 0x7e00;
+    var nb: gguf.Buf;
+    if (!build_gguf(?a, rl, o_nan, ?nb)) { ret 121; }
+    fin { gguf.buf_dnit(?nb); }
+    var nf: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?nf, gguf.buf_bytes(?nb)))) { ret 122; }
+    fin { gguf.dnit(?nf); }
+    var nm: nn.Model;
+    if (!nn.init(?nm, 82)) { ret 123; }
+    fin { nn.dnit(?nm); }
+    val nl: *llama.Llama = llama.build_packed(?nm, cfg, quant.Format.int8{});
+    if (nl == nil || !gguf.err_eq(load_gguf(?nm, nl, ?nf), gguf.Error.nonfinite{}) || !all_unloaded(?nm)) { ret 124; }
+
+    # half-placed build_packed: F32 blk.0.attn_q.weight 70000.0 succeeds; token_embd.weight 70000.0 fails atomically
+    val ovf: f32 = 70000.0;
+    var qb:  gguf.Buf;
+    if (!patch_f32_tensor_first(?a, rl, "blk.0.attn_q.weight", ovf, ?qb)) { ret 125; }
+    fin { gguf.buf_dnit(?qb); }
+    var qf: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?qf, gguf.buf_bytes(?qb)))) { ret 126; }
+    fin { gguf.dnit(?qf); }
+    var hm_ok: nn.Model;
+    if (!nn.init(?hm_ok, 83) || !nn.place(?hm_ok, ?cpu.HOST, B.DType.half{})) { ret 127; }
+    fin { nn.dnit(?hm_ok); }
+    val hl_ok: *llama.Llama = llama.build_packed(?hm_ok, cfg, quant.Format.int8{});
+    if (hl_ok == nil || gguf.is_err(load_gguf(?hm_ok, hl_ok, ?qf)) || hm_ok.deferred != 0) { ret 128; }
+
+    var eb: gguf.Buf;
+    if (!patch_f32_tensor_first(?a, rl, "token_embd.weight", ovf, ?eb)) { ret 129; }
+    fin { gguf.buf_dnit(?eb); }
+    var ef: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?ef, gguf.buf_bytes(?eb)))) { ret 130; }
+    fin { gguf.dnit(?ef); }
+    var hm_bad: nn.Model;
+    if (!nn.init(?hm_bad, 84) || !nn.place(?hm_bad, ?cpu.HOST, B.DType.half{})) { ret 131; }
+    fin { nn.dnit(?hm_bad); }
+    val hl_bad: *llama.Llama = llama.build_packed(?hm_bad, cfg, quant.Format.int8{});
+    if (hl_bad == nil || !gguf.err_eq(load_gguf(?hm_bad, hl_bad, ?ef), gguf.Error.nonfinite{}) || !all_unloaded(?hm_bad)) { ret 132; }
 }

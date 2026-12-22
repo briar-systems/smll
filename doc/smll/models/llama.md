@@ -23,6 +23,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`valid`](#valid) | whether dimensions describe a model this module can build |
 | [`read`](#read) | read the dimensions from a Hugging Face config.json |
 | [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight |
+| [`build_packed`](#build_packed) | register a deferred inference model whose block projections are blank packed matrices filled by a loader |
 | [`pack`](#pack) | copy a model for inference with every projection of its blocks packed to eight or four bits |
 | [`bytes`](#bytes) | device storage of a model's weights, dense and packed, without gradients or sessions |
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
@@ -243,6 +244,21 @@ safetensors.load then fills it from a published model.safetensors
 | `m` | initialized model, placed where the parameters should live |
 | `c` | dimensions valid accepts |
 | **returns** | model owned by m, or nil with a configuration error on m's memory tape when the dimensions are refused |
+
+### build_packed
+
+```mach
+pub fun build_packed(m: *smll.nn.Model, c: Config, format: smll.quant.Format) *Llama
+```
+
+register a deferred inference model whose block projections are blank packed matrices filled by a loader
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model, placed where the dense and packed weights should live |
+| `c` | dimensions valid accepts |
+| `format` | packed code width for every block projection |
+| **returns** | model owned by m, or nil with a configuration error on m's memory tape when refused |
 
 ### pack
 

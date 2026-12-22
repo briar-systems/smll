@@ -6,7 +6,7 @@ fail-closed GGUF v3 reader with positioned tensor reads and strict validation ca
 
 Source: [`src/gguf.mach`](../../src/gguf.mach)
 
-Uses types from [`smll.payload`](payload.md), [`smll.tensor`](tensor.md).
+Uses types from [`smll.backend`](backend.md), [`smll.payload`](payload.md), [`smll.quant`](quant.md), [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -35,9 +35,11 @@ Uses types from [`smll.payload`](payload.md), [`smll.tensor`](tensor.md).
 | [`read_array_i32`](#read_array_i32) | read an INT32 metadata array into caller-provided buffer of exact length count |
 | [`read_array_f32`](#read_array_f32) | read a FLOAT32 metadata array into caller-provided buffer of exact length count |
 | [`tensor_find`](#tensor_find) | look up a tensor descriptor by exact name |
+| [`validate_tensor_as`](#validate_tensor_as) | validate tensor shape, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1), finiteness, and destination representability without a destination tensor |
 | [`validate_tensor`](#validate_tensor) | validate tensor shape, density, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1), finiteness, and destination representability pre-write |
 | [`transfer_tensor`](#transfer_tensor) | stream tensor data into x after validate_tensor |
 | [`transfer_tensor_rope_unpermute`](#transfer_tensor_rope_unpermute) | stream 2D tensor data into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor |
+| [`pack_tensor`](#pack_tensor) | stream a 2D GGUF tensor directly into an allocated quant.Matrix, unpermuting interleaved RoPE rows when head_dim > 0 |
 
 ---
 
@@ -349,6 +351,14 @@ pub fun tensor_find(f: *File, name: *u8) *TensorInfo
 
 look up a tensor descriptor by exact name
 
+### validate_tensor_as
+
+```mach
+pub fun validate_tensor_as(f: *File, info: *TensorInfo, dims: *usize, rank: usize, dst_dtype: smll.backend.DType) err[Error]
+```
+
+validate tensor shape, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1), finiteness, and destination representability without a destination tensor
+
 ### validate_tensor
 
 ```mach
@@ -372,4 +382,20 @@ pub fun transfer_tensor_rope_unpermute(f: *File, info: *TensorInfo, x: *smll.ten
 ```
 
 stream 2D tensor data into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor
+
+### pack_tensor
+
+```mach
+pub fun pack_tensor(f: *File, info: *TensorInfo, m: *smll.quant.Matrix, head_dim: usize) err[Error]
+```
+
+stream a 2D GGUF tensor directly into an allocated quant.Matrix, unpermuting interleaved RoPE rows when head_dim > 0
+
+| Parameter | |
+| :--- | :--- |
+| `f` | opened GGUF v3 file |
+| `info` | tensor descriptor owned by f |
+| `m` | preallocated packed destination shaped [outputs, blocks(inputs) * width(format)] |
+| `head_dim` | RoPE head width for row unpermutation, or zero to copy rows in order |
+| **returns** | ok on success, or the gguf.Error reason on failure |
 

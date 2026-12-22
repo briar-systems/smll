@@ -13,6 +13,8 @@ Source: [`src/quant.mach`](../../src/quant.mach)
 
 | Functions | |
 | :--- | :--- |
+| [`blank`](#blank) | allocate an uninitialized packed matrix owned by t |
+| [`write`](#write) | copy packed rows from host words into m starting at row first |
 | [`pack`](#pack) | pack a dense matrix a bounded stretch at a time |
 | [`bytes`](#bytes) | device storage a matrix takes |
 | [`linear`](#linear) | project the last axis through packed rows without materializing floating point weights |
@@ -34,8 +36,8 @@ number of bits per weight code
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `int8` |  | symmetric values from -127 to 127 |
-| `int4` |  | symmetric values from -7 to 7 |
+| `int8` |  | quant.pack writes -127 to 127 under positive scales; backends also decode negative scales and code 255 (+128) |
+| `int4` |  | quant.pack writes -7 to 7 under positive scales; backends also decode negative scales and code 15 (+8) |
 
 ### Matrix
 
@@ -58,6 +60,38 @@ packed output rows with one binary32 scale per group of 32 input features
 | `words` | `*Tensor` | dense int32 tensor of raw scale and code words, owned by the packing tape |
 
 ## Functions
+
+### blank
+
+```mach
+pub fun blank(t: *Tape, outputs: usize, inputs: usize, format: Format) *Matrix
+```
+
+allocate an uninitialized packed matrix owned by t
+
+| Parameter | |
+| :--- | :--- |
+| `t` | destination tape on the device that will multiply by the matrix |
+| `outputs` | number of rows (must be nonzero) |
+| `inputs` | logical input width before padding (must be nonzero) |
+| `format` | packed code width |
+| **returns** | matrix owned by t, or nil with the error on t |
+
+### write
+
+```mach
+pub fun write(m: *Matrix, first: usize, rows: usize, words: *u32) u1
+```
+
+copy packed rows from host words into m starting at row first
+
+| Parameter | |
+| :--- | :--- |
+| `m` | packed matrix destination |
+| `first` | starting row index |
+| `rows` | number of rows to write |
+| `words` | host buffer holding rows of packed u32 scale and code words |
+| **returns** | one on success, zero on invalid matrix, bounds, or transfer failure |
 
 ### pack
 
