@@ -1,6 +1,6 @@
 # Train a tiny language model
 
-Run from the SMLL checkout root with Mach 8.20.0. The corpus is four lines of text in [main.mach](src/main.mach). No downloads or GPU are required.
+Run from the SMLL checkout root with Mach 8.20.2 or newer. The corpus is four lines of text in [main.mach](src/main.mach). No downloads or GPU are required.
 
 ```sh
 mach dep pull .
