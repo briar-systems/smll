@@ -15,6 +15,7 @@ use smll.backend.cpu.narrow;
 use smll.backend.cpu.packed;
 use smll.backend.cpu.pool;
 use smll.backend.cpu.rule;
+use smll.backend.cpu.softmax;
 use A: std.allocator;
 use std.allocator.page;
 use F: std.math.float;
@@ -216,7 +217,7 @@ pub fun scalar(context: ptr, c: *B.Command) u1 {
     ret 1;
 }
 
-fun normalize(c: *B.Command, a: usize, y: usize) {
+fun normalize(c: *B.Command, a: usize, b: usize, y: usize) {
     var center: f64   = 0.0;
     var i:      usize = 0;
     if (sel c.op.layer) {
@@ -239,54 +240,84 @@ fun normalize(c: *B.Command, a: usize, y: usize) {
     i = 0;
     for (i < c.inner) {
         val z: f64 = (read(?c.a, a + i) - center) * scale;
-        put(c, y + i, z * read(?c.b, c.b.offset + i));
+        put(c, y + i, z * read(?c.b, b + i));
         i = i + 1;
     }
 }
 
-fun entropy(c: *B.Command, a: usize, b: usize, y: usize) {
-    val label: usize = index(?c.b, b);
+# score of element i of a row as its exponential takes it, plain when neither a scale nor terms change it
+#[inline("always")]
+fun score(c: *B.Command, a: usize, b: usize, i: usize, plain: u1) f64 {
+    var z: f64 = read(?c.a, a + i);
+    if (plain) { ret z; }
+
+    z = z * c.softmax.scale;
+    if (c.b.buffer != nil) { z = z + read(?c.b, b + i * c.b.step); }
+    ret z;
+}
+
+# probabilities of the first visible elements of a row, less one at a label, or the negative log probability of the label
+fun distribute(c: *B.Command, a: usize, b: usize, y: usize, visible: usize) {
+    val plain: u1    = !sel c.op.softmax;
     var peak:  f64   = NEG_INFINITY;
     var i:     usize = 0;
-    for (i < c.inner) {
-        val z: f64 = read(?c.a, a + i);
+    for (i < visible) {
+        val z: f64 = score(c, a, b, i, plain);
         if (z > peak) { peak = z; }
         i = i + 1;
     }
 
     var sum: f64 = 0.0;
     i = 0;
-    for (i < c.inner) {
-        sum = sum + S.exp_f64(read(?c.a, a + i) - peak);
+    for (i < visible) {
+        sum = sum + S.exp_f64(score(c, a, b, i, plain) - peak);
         i   = i + 1;
     }
+
+    var label: usize = c.inner;
+    if (plain) { label = index(?c.b, b); }
     if (sel c.op.entropy) {
         put(c, y, S.ln_f64(sum) - (read(?c.a, a + label) - peak));
         ret;
     }
 
     i = 0;
+    for (i < visible) {
+        var p: f64 = S.exp_f64(score(c, a, b, i, plain) - peak) / sum;
+        if (i == label) { p = p - 1.0; }
+        put(c, y + i, p);
+        i = i + 1;
+    }
     for (i < c.inner) {
-        var g: f64 = S.exp_f64(read(?c.a, a + i) - peak) / sum;
-        if (i == label) { g = g - 1.0; }
-        put(c, y + i, g);
+        put(c, y + i, 0.0);
         i = i + 1;
     }
 }
 
-fun evaluate(c: *B.Command) {
-    if (B.rowwise(c.op)) {
-        var row: usize = 0;
-        for (row < c.dims[2]) {
-            val a: usize = c.a.offset + row * c.a.strides[2];
-            val y: usize = c.y.offset + row * c.y.strides[2];
-            if (sel c.op.entropy || sel c.op.entropy_grad) { entropy(c, a, c.b.offset + row, y); }
-            or                                             { normalize(c, a, y); }
-            row = row + 1;
-        }
-        ret;
+fun softmax_grad(c: *B.Command, a: usize, b: usize, y: usize) {
+    var mean: f64   = 0.0;
+    var i:    usize = 0;
+    for (i < c.inner) {
+        mean = mean + read(?c.a, a + i) * read(?c.b, b + i);
+        i    = i + 1;
     }
 
+    i = 0;
+    for (i < c.inner) {
+        put(c, y + i, read(?c.a, a + i) * (read(?c.b, b + i) - mean));
+        i = i + 1;
+    }
+}
+
+# one row of a row operation, the one at index row of its matrix
+fun across(c: *B.Command, row: usize, a: usize, b: usize, y: usize) {
+    if (sel c.op.rms || sel c.op.layer) { normalize(c, a, b, y); }
+    or (sel c.op.softmax_grad)          { softmax_grad(c, a, b, y); }
+    or (sel c.op.softmax)               { distribute(c, a, b, y, least(c.softmax.visible + row, c.inner)); }
+    or                                  { distribute(c, a, b, y, c.inner); }
+}
+
+fun evaluate(c: *B.Command) {
     if (sel c.op.scatter) {
         scatter(c, 0, c.dims[2]);
         ret;
@@ -302,10 +333,13 @@ fun evaluate(c: *B.Command) {
                 val b: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
                 val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
 
-                var i3: usize = 0;
-                for (i3 < c.dims[3]) {
-                    put(c, y + i3 * c.y.strides[3], element(c, a + i3 * c.a.strides[3], b + i3 * c.b.strides[3]));
-                    i3 = i3 + 1;
+                if (B.rowwise(c.op)) { across(c, i2, a, b, y); }
+                or {
+                    var i3: usize = 0;
+                    for (i3 < c.dims[3]) {
+                        put(c, y + i3 * c.y.strides[3], element(c, a + i3 * c.a.strides[3], b + i3 * c.b.strides[3]));
+                        i3 = i3 + 1;
+                    }
                 }
                 i2 = i2 + 1;
             }
@@ -448,12 +482,13 @@ fun serial(c: *B.Command, scratch: ptr) {
         windows(c, 1);
         ret;
     }
-    if (packable(c))      { product(c, scratch); }
-    or (packed.covers(c)) { packed.evaluate(c); }
-    or (zeroable(c))      { zero(c); }
-    or (lanes.covers(c))  { lanes.evaluate(c); }
-    or (affine.covers(c)) { affine.evaluate(c); }
-    or                    { evaluate(c); }
+    if (packable(c))       { product(c, scratch); }
+    or (packed.covers(c))  { packed.evaluate(c); }
+    or (zeroable(c))       { zero(c); }
+    or (lanes.covers(c))   { lanes.evaluate(c); }
+    or (affine.covers(c))  { affine.evaluate(c); }
+    or (softmax.covers(c)) { softmax.evaluate(c); }
+    or                     { evaluate(c); }
 }
 
 # element operations a command performs, the measure for splitting it
@@ -513,6 +548,14 @@ fun part(context: ptr, index: usize, thread: usize) {
     sub.a.offset = c.a.offset + low * c.a.strides[k];
     sub.b.offset = c.b.offset + low * c.b.strides[k];
     sub.y.offset = c.y.offset + low * c.y.strides[k];
+
+    # rows further down a matrix see more of their scores
+    var rule: B.Softmax;
+    if (sel c.op.softmax && k == 2) {
+        rule         = @c.softmax;
+        rule.visible = least(rule.visible, c.inner) + low;
+        sub.softmax  = ?rule;
+    }
     serial(?sub, scratch_of(s.scratch, thread));
 }
 
@@ -2047,6 +2090,205 @@ test affine_matches_reference {
             c.b.strides[3] = i;
             c.y.strides[3] = 1;
             if (!agrees(?c, ?device, ?alloc, outputs[d], most)) { ret (30 + d)::i32; }
+            i = i + 1;
+        }
+        d = d + 1;
+    }
+}
+
+# row width from which the tests split a command between threads
+#[testing]
+val SPLIT_WIDTH: usize = 1000;
+
+# relative tolerance of a row of probabilities in the precision its output is stored in
+#[testing]
+fun row_tolerance(y: B.DType) f64 {
+    if (sel y.double) { ret 0.0000000000001; }
+    if (sel y.half)   { ret HALF_PRODUCT_TOLERANCE; }
+    if (sel y.bfloat) { ret BFLOAT_PRODUCT_TOLERANCE; }
+    ret 0.000004;
+}
+
+# compare the lanes with the scalar reference, whose nans and zeros they must share
+#[testing]
+fun rows_near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    var fast: B.Buffer = filled(a, dtype, n, 1);
+    var slow: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?fast);
+        release(nil, ?slow);
+    }
+    c.y.buffer = ?fast;
+    if (!softmax.covers(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?slow;
+    if (!scalar(nil, c)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val x: f64 = B.load(dtype, fast.mapped, i);
+        val y: f64 = B.load(dtype, slow.mapped, i);
+        if (x != x || y != y) {
+            if (x == x || y == y) { ret 0; }
+        }
+        or (!(F.abs_f64(x - y) <= row_tolerance(dtype) * (1.0 + F.abs_f64(y)))) { ret 0; }
+        or (y == 0.0 && x != 0.0 && !(F.abs_f64(x) < 1.0e-37))                  { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# softmax and its gradient, and the entropy rows that share its exponentials, over rows within a span and longer ones,
+# with every element seen and with a causal limit
+test softmax_matches_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+    var device: B.Device;
+    if (!opened(?device)) { ret 2; }
+    fin { B.close(?device); }
+
+    val single:   B.DType        = B.DType.single{};
+    val half:     B.DType        = B.DType.half{};
+    val bfloat:   B.DType        = B.DType.bfloat{};
+    val double:   B.DType        = B.DType.double{};
+    val operands: [6]B.DType     = [6]B.DType{single, half, bfloat, half, double, bfloat};
+    val terms:    [6]B.DType     = [6]B.DType{single, single, bfloat, half, double, half};
+    val outputs:  [6]B.DType     = [6]B.DType{single, half, bfloat, single, double, single};
+    val widths:   [5]usize       = [5]usize{8, 13, 64, 1029, 5600};
+    val ops:      [4]B.Operation = [4]B.Operation{B.Operation.softmax{}, B.Operation.softmax_grad{}, B.Operation.entropy{}, B.Operation.entropy_grad{}};
+    val rows:     usize          = 12;
+
+    var d: usize = 0;
+    for (d < 6) {
+        var w: usize = 0;
+        for (w < 5) {
+            val n:        usize = widths[w];
+            var matrices: usize = 6;
+            if (w == 4) { matrices = 1; }
+            val count:  usize    = matrices * rows * n;
+            var x:      B.Buffer = filled(?alloc, operands[d], count, 2);
+            var b:      B.Buffer = filled(?alloc, terms[d], count, 3);
+            var labels: B.Buffer = filled(?alloc, B.DType.int32{}, matrices * rows, 0);
+            var p:      B.Buffer = filled(?alloc, operands[d], count, 2);
+            fin {
+                release(nil, ?x);
+                release(nil, ?b);
+                release(nil, ?labels);
+                release(nil, ?p);
+            }
+            val ids: *i32  = labels.mapped;
+            var i:   usize = 0;
+            for (i < matrices * rows) {
+                ids[i] = ((i * VALUE_PRIME) % n)::i32;
+                i      = i + 1;
+            }
+
+            i = 0;
+            for (i < count) {
+                B.store(operands[d], p.mapped, i, F.abs_f64(B.load(operands[d], x.mapped, i)) / (2.5 * n::f64));
+                i = i + 1;
+            }
+
+            # one matrix of the longest rows splits between them, and wide rows take fewer options
+            var k: usize = 0;
+            for (k < 4 * 6) {
+                if (n > SPLIT_WIDTH && k % 6 != 1 && k % 6 != 5) {
+                    k = k + 1;
+                    cnt;
+                }
+
+                val op:     B.Operation = ops[k / 6];
+                val option: usize       = k % 6;
+                var rule:   B.Softmax   = B.Softmax{scale: 1.0, visible: n};
+                var c:      B.Command   = B.command(op);
+                c.dims = [B.RANK]usize{2, 3, rows, 1};
+                if (matrices == 1) { c.dims = [B.RANK]usize{1, 1, rows, 1}; }
+                c.inner   = n;
+                c.softmax = ?rule;
+                c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{3 * rows * n, rows * n, n, 0}, step: 1};
+                c.y       = B.View{strides: c.a.strides};
+                if (option >= 3) {
+                    c.alpha = -0.7;
+                    c.beta  = 0.5;
+                }
+
+                var stored: usize = count;
+                if (sel op.softmax) {
+                    if (option % 3 != 0) { rule = B.Softmax{scale: 0.37, visible: 1 + n / 3}; }
+
+                    # terms for every matrix, then ones that the first axis shares, each with one element to a row or all
+                    if (option % 3 == 1) { c.b = B.View{buffer: ?b, strides: [B.RANK]usize{3, 1, 0, 0}, step: 7 * (n - 1) / n}; }
+                    if (option % 3 == 2) { c.b = B.View{buffer: ?b, strides: [B.RANK]usize{0, rows * n, n, 0}, step: 1}; }
+                }
+                or (sel op.softmax_grad) {
+                    c.a.buffer = ?p;
+                    c.b        = B.View{buffer: ?b, strides: c.a.strides, step: 1};
+                }
+                or {
+                    c.b = B.View{buffer: ?labels, strides: [B.RANK]usize{3 * rows, rows, 1, 0}};
+                    if (sel op.entropy) {
+                        c.y.strides = c.b.strides;
+                        stored      = matrices * rows;
+                    }
+                }
+
+                if (!rows_near(?c, ?alloc, outputs[d], stored))                          { ret (10 + 24 * w + k)::i32; }
+                if (n > SPLIT_WIDTH && !agrees(?c, ?device, ?alloc, outputs[d], stored)) { ret 200; }
+                k = k + 1;
+            }
+            w = w + 1;
+        }
+        d = d + 1;
+    }
+}
+
+# scores of any size, hidden ones and rows with none left
+test softmax_of_extreme_scores {
+    val infinite: f64          = -NEG_INFINITY;
+    val dtypes:   [2]B.DType   = [2]B.DType{B.DType.single{}, B.DType.double{}};
+    val hidden:   f64          = NEG_INFINITY;
+    var alloc:    A.Allocator;
+    val made:     err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var values: [6 * 9]f64 = [6 * 9]f64{
+        1.0e30, -1.0e30, 9.9e29, 0.0, 1.0e30, 5.0, -3.0, 2.0, 1.0,
+        hidden, hidden, hidden, hidden, hidden, hidden, hidden, hidden, hidden,
+        hidden, 3.0, hidden, 2.0, hidden, hidden, hidden, hidden, hidden,
+        0.0, -80.0, -86.9, -87.1, -90.0, -110.0, -700.0, -709.0, -800.0,
+        1.0, NAN, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        infinite, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+    };
+    var d: usize = 0;
+    for (d < 2) {
+        var x: B.Buffer = filled(?alloc, dtypes[d], 54, 1);
+        fin { release(nil, ?x); }
+        var i: usize = 0;
+        for (i < 54) {
+            B.store(dtypes[d], x.mapped, i, values[i]);
+            i = i + 1;
+        }
+        var rule: B.Softmax = B.Softmax{scale: 1.0, visible: 9};
+        var c:    B.Command = B.command(B.Operation.softmax{});
+        c.dims    = [B.RANK]usize{1, 1, 6, 1};
+        c.inner   = 9;
+        c.softmax = ?rule;
+        c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 9, 0}, step: 1};
+        c.y       = B.View{strides: c.a.strides};
+        if (!rows_near(?c, ?alloc, dtypes[d], 54)) { ret (2 + d)::i32; }
+
+        # a limit hides what lies past it, even where it is not a number
+        rule.visible = 1;
+        c.dims[2]    = 1;
+        c.a.offset   = 36;
+        var y: B.Buffer = filled(?alloc, dtypes[d], 9, 1);
+        fin { release(nil, ?y); }
+        c.y.buffer = ?y;
+        if (!run(nil, ?c))                         { ret 4; }
+        if (B.load(dtypes[d], y.mapped, 0) != 1.0) { ret 5; }
+        i = 1;
+        for (i < 9) {
+            if (B.load(dtypes[d], y.mapped, i) != 0.0) { ret 6; }
             i = i + 1;
         }
         d = d + 1;
