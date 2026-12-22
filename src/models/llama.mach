@@ -877,6 +877,150 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
     ret pass(s, ids, count, scores, PREFILL_CHUNK);
 }
 
+# copy count rows starting at first between every block's stores and a flat host buffer
+fun move_rows(s: *Session, first: usize, count: usize, data: ptr, upload: u1) u1 {
+    val c:      *Config = ?s.model.config;
+    val row:    usize   = (c.width / c.heads * c.shared) * B.size(s.keys[0].store.buffer.dtype);
+    val offset: usize   = first * row;
+    val slice:  usize   = count * row;
+    val bytes:  *u8     = data;
+
+    var i: usize = 0;
+    for (i < c.layers) {
+        val k: *T.Tensor = s.keys[i];
+        val v: *T.Tensor = s.values[i];
+        if (k == nil || v == nil) {
+            T.fail(?s.work, T.Error.configuration{});
+            ret 0;
+        }
+        val k_at: usize = (2 * i) * slice;
+        val v_at: usize = (2 * i + 1) * slice;
+        if (upload) {
+            k.store.version = k.store.version + 1;
+            if (!B.transfer(k.store.buffer, offset, ?bytes[k_at], slice, 1)) {
+                T.fail(?s.work, T.Error.backend{});
+                ret 0;
+            }
+            v.store.version = v.store.version + 1;
+            if (!B.transfer(v.store.buffer, offset, ?bytes[v_at], slice, 1)) {
+                T.fail(?s.work, T.Error.backend{});
+                ret 0;
+            }
+        }
+        or {
+            if (!B.transfer(k.store.buffer, offset, ?bytes[k_at], slice, 0) ||
+                !B.transfer(v.store.buffer, offset, ?bytes[v_at], slice, 0)) {
+                T.fail(?s.work, T.Error.backend{});
+                ret 0;
+            }
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# host bytes needed by save and restore for count positions of a session, in its own precision
+# ---
+# s:     open session
+# count: number of positions
+# ret:   byte count across every layer's keys and values, or zero when s is invalid or the product overflows
+pub fun state_bytes(s: *Session, count: usize) usize {
+    if (s == nil || s.model == nil || s.keys == nil || s.model.config.layers == 0 || s.keys[0] == nil) { ret 0; }
+    val c: *Config = ?s.model.config;
+    if (c.heads == 0) { ret 0; }
+    val row: usize = (c.width / c.heads * c.shared) * B.size(s.keys[0].store.buffer.dtype);
+    if (row == 0 || c.layers > ~(0::usize) / 2 / row) { ret 0; }
+    val per_pos: usize = 2 * c.layers * row;
+    if (count > ~(0::usize) / per_pos) { ret 0; }
+    ret count * per_pos;
+}
+
+# copy the keys, values and token ids of count held positions starting at first into host memory
+#
+# each layer writes count key rows followed by count value rows in the session's precision, so size must be at least state_bytes(s, count). invalid arguments fail with T.Error.bounds and leave the session unchanged
+# ---
+# s:     open session
+# first: first held position to save
+# count: positive number of positions, with first + count at most s.seen
+# ids:   receives count token ids
+# out:   receives the keys and values
+# size:  bytes writable at out
+# ret:   one on success, zero with the failure on s.work
+pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, size: usize) u1 {
+    if (s == nil) { ret 0; }
+    s.work.failure = T.Error.ok{};
+    if (s.model == nil || s.keys == nil || s.values == nil || s.ids == nil || s.model.config.layers == 0 || s.keys[0] == nil) {
+        T.fail(?s.work, T.Error.configuration{});
+        ret 0;
+    }
+    if (ids == nil || out == nil || count == 0 || first > s.seen || count > s.seen - first) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+    val need: usize = state_bytes(s, count);
+    if (need == 0 || size < need) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+    if (!move_rows(s, first, count, out, 0)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < count) {
+        ids[i] = s.ids[first + i];
+        i      = i + 1;
+    }
+    ret 1;
+}
+
+# copy the keys, values and token ids of count positions from host memory into a session starting at first
+#
+# data holds count key rows followed by count value rows per layer in the session's precision, with size at least state_bytes(s, count). s.seen becomes first + count, discarding any positions past the restored range. invalid arguments fail with T.Error.bounds and change nothing; a failed transfer leaves positions 0..first held
+# ---
+# s:     open session
+# first: position to restore at, at most s.seen
+# count: positive number of positions, with first + count at most s.capacity
+# ids:   count token ids below the vocabulary
+# data:  keys and values to upload
+# size:  bytes readable at data
+# ret:   one on success, zero with the failure on s.work
+pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1 {
+    if (s == nil) { ret 0; }
+    s.work.failure = T.Error.ok{};
+    if (s.model == nil || s.keys == nil || s.values == nil || s.ids == nil || s.model.config.layers == 0 || s.keys[0] == nil) {
+        T.fail(?s.work, T.Error.configuration{});
+        ret 0;
+    }
+    if (ids == nil || data == nil || count == 0 || first > s.seen || first > s.capacity || count > s.capacity - first) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+    val need: usize = state_bytes(s, count);
+    if (need == 0 || size < need) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+
+    var i: usize = 0;
+    for (i < count) {
+        if (ids[i] >= s.model.config.vocabulary) {
+            T.fail(?s.work, T.Error.bounds{});
+            ret 0;
+        }
+        i = i + 1;
+    }
+
+    s.seen = first;
+    if (!move_rows(s, first, count, data, 1)) { ret 0; }
+
+    i = 0;
+    for (i < count) {
+        s.ids[first + i] = ids[i];
+        i                = i + 1;
+    }
+    s.seen = first + count;
+    ret 1;
+}
+
 # the dimensions of a small model
 #[testing]
 fun tiny() Config {
@@ -1554,4 +1698,229 @@ test session_keeps_a_shared_prefix {
     if (!feed(?s, ?b[0], 7, ?scores[0]))      { ret 46; }
     if (T.get(s.keys[0], 2 * row) != 12345.0) { ret 47; }
     if (T.get(s.keys[0], 3 * row) == 12345.0) { ret 48; }
+}
+
+# whether two sessions hold identical raw bytes in rows [first, first + count) of every layer's keys and values
+#[testing]
+fun same_rows(a: *Session, b: *Session, first: usize, count: usize) u1 {
+    if (a == nil || b == nil || a.model == nil || b.model == nil)             { ret 0; }
+    if (a.keys == nil || a.values == nil || b.keys == nil || b.values == nil) { ret 0; }
+    val c:  *Config = ?a.model.config;
+    val aw: usize   = c.width / c.heads * c.shared;
+    val bw: usize   = b.model.config.width / b.model.config.heads * b.model.config.shared;
+    if (c.layers == 0 || c.layers != b.model.config.layers || aw != bw) { ret 0; }
+    var l: usize = 0;
+    for (l < c.layers) {
+        var k: usize = 0;
+        for (k < 2) {
+            var ta: *T.Tensor = a.keys[l];
+            var tb: *T.Tensor = b.keys[l];
+            if (k == 1) {
+                ta = a.values[l];
+                tb = b.values[l];
+            }
+            if (ta == nil || tb == nil || ta.store == nil || tb.store == nil) { ret 0; }
+            val ba: *B.Buffer = ta.store.buffer;
+            val bb: *B.Buffer = tb.store.buffer;
+            if (ba == nil || bb == nil || ba.mapped == nil || bb.mapped == nil || ba.bytes != bb.bytes) { ret 0; }
+            if (sel ba.dtype.double != sel bb.dtype.double || sel ba.dtype.single != sel bb.dtype.single ||
+                sel ba.dtype.half != sel bb.dtype.half || sel ba.dtype.bfloat != sel bb.dtype.bfloat ||
+                sel ba.dtype.int32 != sel bb.dtype.int32) { ret 0; }
+            val row: usize = aw * B.size(ba.dtype);
+            if (row == 0 || first > ba.bytes / row || count > ba.bytes / row - first) { ret 0; }
+            val start: usize = first * row;
+            val end:   usize = (first + count) * row;
+            val pa:    *u8   = ba.mapped;
+            val pb:    *u8   = bb.mapped;
+            var i:     usize = start;
+            for (i < end) {
+                if (pa[i] != pb[i]) { ret 0; }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        l = l + 1;
+    }
+    ret 1;
+}
+
+test session_saves_and_restores_rows {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var seq: [SMALL_TOKENS]usize;
+    var i:   usize = 0;
+    for (i < SMALL_TOKENS) {
+        seq[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+    val row_elems: usize = c.width / c.heads * c.shared;
+    var want6:     [23]f64;
+    var want8:     [23]f64;
+    var scores:    [23]f64;
+    var saved_ids: [6]usize;
+    var buf:       [768]u8;
+    var src_kv:    [2]u64;
+    var src_vv:    [2]u64;
+    var dst_kv:    [2]u64;
+    var dst_vv:    [2]u64;
+
+    # full conversation [0, 6) in single precision
+    var src: Session;
+    if (!open(?src, l, B.DType.single{}, SMALL_TOKENS)) { ret 3; }
+    fin { close(?src); }
+    if (!feed(?src, ?seq[0], 6, ?want6[0])) { ret 4; }
+    val need: usize = state_bytes(?src, 6);
+    if (need != 2 * c.layers * 6 * row_elems * B.size(B.DType.single{})) { ret 5; }
+    i = 0;
+    for (i < c.layers) {
+        src_kv[i] = src.keys[i].store.version;
+        src_vv[i] = src.values[i].store.version;
+        i         = i + 1;
+    }
+    if (!save(?src, 0, 6, ?saved_ids[0], ?buf[0], need) || src.seen != 6) { ret 6; }
+    i = 0;
+    for (i < 6) {
+        if (saved_ids[i] != seq[i]) { ret 7; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < c.layers) {
+        if (src.keys[i].store.version != src_kv[i] || src.values[i].store.version != src_vv[i]) { ret 8; }
+        i = i + 1;
+    }
+
+    var dst: Session;
+    if (!open(?dst, l, B.DType.single{}, SMALL_TOKENS)) { ret 9; }
+    fin { close(?dst); }
+    i = 0;
+    for (i < c.layers) {
+        dst_kv[i] = dst.keys[i].store.version;
+        dst_vv[i] = dst.values[i].store.version;
+        i         = i + 1;
+    }
+    if (!restore(?dst, 0, 6, ?saved_ids[0], ?buf[0], need) || dst.seen != 6) { ret 10; }
+    i = 0;
+    for (i < 6) {
+        if (dst.ids[i] != seq[i]) { ret 11; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < c.layers) {
+        if (dst.keys[i].store.version != dst_kv[i] + 1 || dst.values[i].store.version != dst_vv[i] + 1) { ret 12; }
+        i = i + 1;
+    }
+    if (!same_rows(?src, ?dst, 0, 6))                                                { ret 13; }
+    if (!feed(?src, ?seq[0], 8, ?want8[0]))                                          { ret 14; }
+    if (!feed(?dst, ?seq[0], 8, ?scores[0]) || !close_to(?scores[0], ?want8[0], 23)) { ret 15; }
+    if (!same_rows(?src, ?dst, 0, 8))                                                { ret 16; }
+
+    # sub-range [2, 6) and truncation overwrite 8 -> 4
+    val sub_need: usize = state_bytes(?src, 4);
+    if (sub_need != 512) { ret 17; }
+    var sub_ids: [4]usize;
+    var sub_buf: [512]u8;
+    if (!save(?src, 2, 4, ?sub_ids[0], ?sub_buf[0], sub_need)) { ret 18; }
+    i = 0;
+    for (i < 4) {
+        if (sub_ids[i] != seq[2 + i]) { ret 19; }
+        i = i + 1;
+    }
+
+    var mid: Session;
+    if (!open(?mid, l, B.DType.single{}, SMALL_TOKENS)) { ret 20; }
+    fin { close(?mid); }
+    if (!feed(?mid, ?seq[0], 2, ?scores[0]) || mid.seen != 2)                      { ret 21; }
+    if (!restore(?mid, 2, 4, ?sub_ids[0], ?sub_buf[0], sub_need) || mid.seen != 6) { ret 22; }
+    i = 0;
+    for (i < 4) {
+        if (mid.ids[2 + i] != seq[2 + i]) { ret 23; }
+        i = i + 1;
+    }
+    if (!same_rows(?src, ?mid, 2, 4))                                                { ret 24; }
+    if (!feed(?mid, ?seq[0], 8, ?scores[0]) || !close_to(?scores[0], ?want8[0], 23)) { ret 25; }
+
+    var ids4: [4]usize;
+    var buf4: [512]u8;
+    if (!save(?src, 0, 4, ?ids4[0], ?buf4[0], sub_need))                     { ret 27; }
+    if (!restore(?mid, 0, 4, ?ids4[0], ?buf4[0], sub_need) || mid.seen != 4) { ret 28; }
+    if (!feed(?mid, ?seq[0], 6, ?scores[0]) || mid.seen != 6)                { ret 29; }
+    if (!same_rows(?src, ?mid, 0, 4))                                        { ret 30; }
+    i = 0;
+    for (i < 23) {
+        if (!(F.abs_f64(scores[i] - want6[i]) <= 0.00001)) { ret 70; }
+        i = i + 1;
+    }
+
+    # half precision round-trip
+    {
+        var h_src: Session;
+        var h_dst: Session;
+        if (!open(?h_src, l, B.DType.half{}, SMALL_TOKENS)) { ret 31; }
+        fin { close(?h_src); }
+        if (!open(?h_dst, l, B.DType.half{}, SMALL_TOKENS)) { ret 32; }
+        fin { close(?h_dst); }
+        if (!feed(?h_src, ?seq[0], 4, ?scores[0])) { ret 33; }
+        val h_need: usize = state_bytes(?h_src, 4);
+        if (h_need != 256) { ret 34; }
+        var h_ids:  [4]usize;
+        var h_buf:  [256]u8;
+        var h_want: [23]f64;
+        if (!save(?h_src, 0, 4, ?h_ids[0], ?h_buf[0], h_need))                              { ret 35; }
+        if (!restore(?h_dst, 0, 4, ?h_ids[0], ?h_buf[0], h_need))                           { ret 36; }
+        if (!same_rows(?h_src, ?h_dst, 0, 4))                                               { ret 37; }
+        if (!feed(?h_src, ?seq[0], 6, ?h_want[0]))                                          { ret 38; }
+        if (!feed(?h_dst, ?seq[0], 6, ?scores[0]) || !close_to(?scores[0], ?h_want[0], 23)) { ret 39; }
+    }
+
+    # refusals and state_bytes edges on mid (seen == 6, capacity == 8)
+    val v: u64 = mid.keys[0].store.version;
+    if (state_bytes(nil, 4) != 0 || state_bytes(?src, 0) != 0 || state_bytes(?src, ~(0::usize)) != 0)      { ret 40; }
+    if (save(nil, 0, 6, ?saved_ids[0], ?buf[0], need) || restore(nil, 0, 6, ?saved_ids[0], ?buf[0], need)) { ret 41; }
+    var sf: [5]usize  = [5]usize{0, 4, 0, 0, 0};
+    var sc: [5]usize  = [5]usize{0, 3, 6, 6, 6};
+    var si: [5]*usize = [5]*usize{?saved_ids[0], ?saved_ids[0], ?saved_ids[0], nil, ?saved_ids[0]};
+    var sb: [5]ptr    = [5]ptr{?buf[0], ?buf[0], ?buf[0], ?buf[0], nil};
+    var ss: [5]usize  = [5]usize{need, need, need - 1, need, need};
+    i = 0;
+    for (i < 5) {
+        mid.work.failure = T.Error.ok{};
+        if (save(?mid, sf[i], sc[i], si[i], sb[i], ss[i]) || !sel mid.work.failure.bounds || mid.seen != 6) { ret 42 + i::i32; }
+        i = i + 1;
+    }
+    var bad_ids: [6]usize;
+    i = 0;
+    for (i < 6) {
+        bad_ids[i] = saved_ids[i];
+        i          = i + 1;
+    }
+    bad_ids[5] = c.vocabulary;
+    var rf: [7]usize  = [7]usize{0, 7, 4, 0, 0, 0, 0};
+    var rc: [7]usize  = [7]usize{0, 1, 5, 6, 6, 6, 6};
+    var ri: [7]*usize = [7]*usize{?saved_ids[0], ?saved_ids[0], ?saved_ids[0], ?saved_ids[0], nil, ?saved_ids[0], ?bad_ids[0]};
+    var rb: [7]ptr    = [7]ptr{?buf[0], ?buf[0], ?buf[0], ?buf[0], ?buf[0], nil, ?buf[0]};
+    var rs: [7]usize  = [7]usize{need, need, need, need - 1, need, need, need};
+    i = 0;
+    for (i < 7) {
+        mid.work.failure = T.Error.ok{};
+        if (restore(?mid, rf[i], rc[i], ri[i], rb[i], rs[i]) || !sel mid.work.failure.bounds || mid.seen != 6 || mid.keys[0].store.version != v) { ret 50 + i::i32; }
+        i = i + 1;
+    }
+
+    # mid-restore failure keeps 0..first and subsequent invalid save/restore overwrite stale failure
+    val saved_k1: *T.Tensor = mid.keys[1];
+    mid.keys[1] = nil;
+    val part: u1 = restore(?mid, 2, 4, ?sub_ids[0], ?sub_buf[0], sub_need);
+    mid.keys[1] = saved_k1;
+    if (part || !sel mid.work.failure.configuration || mid.seen != 2)                                          { ret 60; }
+    if (save(?mid, 0, 0, ?sub_ids[0], ?sub_buf[0], sub_need) || !sel mid.work.failure.bounds || mid.seen != 2) { ret 61; }
+    mid.work.failure = T.Error.configuration{};
+    if (restore(?mid, 0, 0, ?sub_ids[0], ?sub_buf[0], sub_need) || !sel mid.work.failure.bounds || mid.seen != 2) { ret 62; }
+    if (!feed(?mid, ?seq[0], 6, ?scores[0]) || mid.seen != 6)                                                     { ret 63; }
+    if (!close_to(?scores[0], ?want6[0], 23) || !same_rows(?src, ?mid, 0, 2))                                     { ret 64; }
 }

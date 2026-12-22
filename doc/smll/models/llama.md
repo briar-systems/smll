@@ -36,6 +36,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
+| [`state_bytes`](#state_bytes) | host bytes needed by save and restore for count positions of a session, in its own precision |
+| [`save`](#save) | copy the keys, values and token ids of count held positions starting at first into host memory |
+| [`restore`](#restore) | copy the keys, values and token ids of count positions from host memory into a session starting at first |
 
 ---
 
@@ -464,5 +467,59 @@ the session compares ids with the tokens it holds and computes only what follows
 | `ids` | count token ids below the vocabulary |
 | `count` | length of the sequence, from 1 to s.capacity |
 | `scores` | receives one score per vocabulary entry for the token after the sequence |
+| **returns** | one on success, zero with the failure on s.work |
+
+### state_bytes
+
+```mach
+pub fun state_bytes(s: *Session, count: usize) usize
+```
+
+host bytes needed by save and restore for count positions of a session, in its own precision
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `count` | number of positions |
+| **returns** | byte count across every layer's keys and values, or zero when s is invalid or the product overflows |
+
+### save
+
+```mach
+pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, size: usize) u1
+```
+
+copy the keys, values and token ids of count held positions starting at first into host memory
+
+each layer writes count key rows followed by count value rows in the session's precision, so size must be at least state_bytes(s, count). invalid arguments fail with T.Error.bounds and leave the session unchanged
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `first` | first held position to save |
+| `count` | positive number of positions, with first + count at most s.seen |
+| `ids` | receives count token ids |
+| `out` | receives the keys and values |
+| `size` | bytes writable at out |
+| **returns** | one on success, zero with the failure on s.work |
+
+### restore
+
+```mach
+pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1
+```
+
+copy the keys, values and token ids of count positions from host memory into a session starting at first
+
+data holds count key rows followed by count value rows per layer in the session's precision, with size at least state_bytes(s, count). s.seen becomes first + count, discarding any positions past the restored range. invalid arguments fail with T.Error.bounds and change nothing; a failed transfer leaves positions 0..first held
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `first` | position to restore at, at most s.seen |
+| `count` | positive number of positions, with first + count at most s.capacity |
+| `ids` | count token ids below the vocabulary |
+| `data` | keys and values to upload |
+| `size` | bytes readable at data |
 | **returns** | one on success, zero with the failure on s.work |
 
