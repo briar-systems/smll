@@ -27,6 +27,9 @@ use smll.backend.cpu;
 
 val ATTENTION_TILE: usize = 128;
 
+# elements of the slope of a cross-entropy computed at a time. a device needs many rows at once to be busy
+val SLOPE_TILE: usize = 8388608;
+
 # scores of one head computed at a time where whole rows of them go through one command, one row at least
 val ATTENTION_SCORES: usize = 65536;
 val ONLINE_STATE:     usize = 3;
@@ -1296,9 +1299,12 @@ fun rows(t: *Tape, op: B.Operation, x: *Tensor, b: *Tensor, y: *Tensor, epsilon:
     c.inner        = width;
     c.epsilon      = epsilon;
     c.a.buffer     = x.store.buffer;
+    c.a.offset     = x.offset;
     c.a.strides[2] = width;
     c.b.buffer     = b.store.buffer;
+    c.b.offset     = b.offset;
     c.y.buffer     = y.store.buffer;
+    c.y.offset     = y.offset;
     c.y.strides[2] = y.count / count;
     if (add)                                   { c.beta = 1.0; }
     if (sel op.entropy || sel op.entropy_grad) { c.b.strides[2] = 1; }
@@ -1312,13 +1318,43 @@ fun entropy_curvature(n: *Node) {
     O.accumulate(n.left, score_gradient(t, softmax(t, n.left), T.gradient(n.output), 1.0));
 }
 
+# add the slope of the loss of every row, times g of that row, to the gradient of x, some rows at a time
+fun descend_rows(t: *Tape, x: *Tensor, ids: *Tensor, g: *Tensor, tile: usize) {
+    val mark:  T.Mark = T.mark(t);
+    val count: usize  = x.dims[0];
+    var at:    usize  = 0;
+    for (at < count) {
+        var size: usize = count - at;
+        if (size > tile) { size = tile; }
+
+        # all rows at once cover the gradient, which then needs no clearing
+        var scores: *Tensor = x;
+        if (size < count)  { scores = T.slice(t, x, 0, at, size); }
+        if (scores == nil) { ret; }
+
+        val y:          *Tensor = T.blank(t, scores.dims, scores.rank, t.graph);
+        val derivative: *Tensor = rows(t, B.Operation.entropy_grad{}, scores, T.slice(t, ids, 0, at, size), y, 0.0, 0);
+        val slope:      *Tensor = T.record(derivative, scores, nil, nil, entropy_curvature);
+        O.accumulate_product(scores, slope, T.slice(t, g, 0, at, size));
+        if (!t.graph && !T.rewind(t, mark, nil, 0)) { ret; }
+        at = at + size;
+    }
+}
+
 fun entropy_pull(n: *Node) {
-    val t:          *Tape   = n.output.tape;
-    val x:          *Tensor = n.left;
-    val y:          *Tensor = T.blank(t, x.dims, x.rank, t.graph);
-    val derivative: *Tensor = rows(t, B.Operation.entropy_grad{}, x, n.right, y, 0.0, 0);
-    val slope:      *Tensor = T.record(derivative, x, nil, nil, entropy_curvature);
-    O.accumulate(x, O.mul(t, slope, T.gradient(n.output)));
+    val t:      *Tape   = n.output.tape;
+    val x:      *Tensor = n.left;
+    val leased: u1      = !t.graph && !t.leasing;
+    if (leased) { T.lease(t); }
+    fin {
+        if (leased) { T.reclaim(t); }
+    }
+
+    # a recorded slope keeps every tile either way
+    var tile: usize = SLOPE_TILE / x.dims[1];
+    if (tile == 0) { tile = 1; }
+    if (t.graph)   { tile = x.dims[0]; }
+    descend_rows(t, x, n.right, T.gradient(n.output), tile);
 }
 
 fun sparse_loss(t: *Tape, logits: *Tensor, labels: *usize, count: usize) *Tensor {
@@ -4596,6 +4632,35 @@ test online_suffix_matches_dense {
         if (!(F.abs_f64(T.get(dense, i) - T.get(suffix, i - 2)) <= LOSS_TOLERANCE)) { ret 5; }
         i = i + 1;
     }
+}
+
+test entropy_slopes_agree_across_tiles {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    var labels: [3]usize = [3]usize{2, 0, 1};
+    val ids:    *Tensor  = T.indices(?t, ?labels[0], 3);
+    val g:      *Tensor  = T.matrix(?t, 3, 1, 0);
+    val whole:  *Tensor  = T.matrix(?t, 3, 4, 1);
+    val tiled:  *Tensor  = T.matrix(?t, 3, 4, 1);
+    if (ids == nil || g == nil || whole == nil || tiled == nil) { ret 2; }
+    fill_ramp(g, 3, 0.5);
+    fill_ramp(whole, 12, 0.3);
+    fill_ramp(tiled, 12, 0.3);
+
+    # as a backward pass runs a rule
+    t.training = 0;
+    T.lease(?t);
+    descend_rows(?t, whole, ids, g, 3);
+    descend_rows(?t, tiled, ids, g, 2);
+    T.reclaim(?t);
+    if (!sel t.failure.ok) { ret 3; }
+    var i: usize = 0;
+    for (i < 12) {
+        if (T.get(T.gradient(whole), i) != T.get(T.gradient(tiled), i)) { ret 4; }
+        i = i + 1;
+    }
+    if (T.get(T.gradient(whole), 5) == 0.0) { ret 5; }
 }
 
 test ignored_cross_entropy_rows {
