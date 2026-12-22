@@ -19,7 +19,9 @@ Packing pays for products of one row, which is what generating a token at a time
 
 Each row is split into blocks of 32 consecutive input weights. The last block of a row is padded with zeros when the width is not a multiple of 32, and the padding takes space like any other weight.
 
-Every block has one binary32 scale, its largest magnitude divided by 127 for INT8 or by 7 for INT4. A weight is divided by the scale and rounded to the nearest integer, with ties away from zero, so codes run from -127 to 127 or from -7 to 7. Zero is always exact, and a block of zeros gets a scale of one. A weight that is infinite or not a number is refused.
+Every block has one binary32 scale, which may be negative, followed by its codes as unsigned bytes (`scale * (code - zero)`). The top code (`255` for INT8, standing for `+128`, and `15` for INT4, standing for `+8`) is valid and decoded by every backend. `quant.pack` writes positive scales—the block's largest magnitude divided by 127 for INT8 or by 7 for INT4—and rounds ties away from zero to codes `-127..127` or `-7..7`, using a scale of one for a block of zeros. Direct block transcoding (such as GGUF `Q4_0` to `int4` or `Q8_0` to `int8`) may emit negative scales and the top code losslessly. A weight that is infinite or not a number is refused.
+
+`quant.blank(t, outputs, inputs, format)` allocates an uninitialized `Matrix` on `t`, and `quant.write(m, first, rows, words)` copies packed host rows into it. `quant.pack` builds on both helpers.
 
 [`smll.backend.packing`](smll/backend/packing.md) gives the exact words, for a backend that computes on them.
 
@@ -78,3 +80,29 @@ if (!llama.feed(?s, ids, count, scores)) { ret 12; }
 The source is released at the closing brace, before the session opens. `small` must stay alive while `net` is in use. The embeddings, the normalizations, a separate output projection and any adapters stay dense in the precision `small` was placed in, `bfloat` here. `llama.bytes(net)` reports what the weights take.
 
 The [chat demo](../demo/chat/README.md) does this with `--pack int8` or `--pack int4`, and the [evaluation demo](../demo/eval/README.md) measures the quality and speed on your own text.
+
+## Pack directly from GGUF
+
+When loading a GGUF v3 Llama model for inference, register a deferred packed model with `llama.build_packed(?small, shape, format)` and fill it with `llama_gguf.load_gguf(?small, net, ?file)`. Block projections stream directly into each `quant.Matrix` via `gguf.pack_tensor(f, info, m, head_dim)` without allocating dense projection weights:
+
+```mach
+var file: gguf.File;
+val opened: err[gguf.Error] = gguf.open(?file, "model.gguf");
+if (sel opened.err) { ret 1; }
+fin { gguf.dnit(?file); }
+
+var shape: llama.Config;
+val meta: err[gguf.Error] = llama_gguf.read_gguf(?file, ?shape);
+if (sel meta.err) { ret 2; }
+
+var small: nn.Model;
+if (!nn.init(?small, 0) || !nn.place(?small, device, B.DType.bfloat{})) { ret 3; }
+fin { nn.dnit(?small); }
+
+val net: *llama.Llama = llama.build_packed(?small, shape, quant.Format.int8{});
+if (net == nil) { ret 4; }
+val loaded: err[gguf.Error] = llama_gguf.load_gguf(?small, net, ?file);
+if (sel loaded.err) { ret 5; }
+```
+
+`small` must be placed on the target device and dense precision. Embeddings, normalizations, and an untied output head load dense in `small`'s precision; block projections are validated in binary32 and packed into their preallocated `quant.Matrix` slots with `gguf.pack_tensor(?file, info, mat, head_dim)` (passing `head_dim > 0` to unpermute interleaved RoPE rows in `attn_q` and `attn_k`). `Q4_0` to `int4` and `Q8_0` to `int8` transcode GGUF blocks losslessly with no float buffer and no fallback by negating the scale and complementing codes (`~byte` for `Q4_0`, `byte ^ 0x7f` for `Q8_0`), which preserves `-8` and `-128` via the top codes `15` and `255`. `Q4_0` to `int8`, `Q4_1`, `Q8_0` to `int4`, and dense tensors stream through bounded chunks into `quant.Matrix`. Validation runs before any write, so validation failures leave `small` unchanged or unloaded.

@@ -11,7 +11,7 @@ Uses types from [`smll.gguf`](../gguf.md), [`smll.models.llama`](llama.md), [`sm
 | Functions | |
 | :--- | :--- |
 | [`read_gguf`](#read_gguf) | read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts, sliding-window attention, MoE, and rotary scaling |
-| [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model built by llama.build, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
+| [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed model from llama.build_packed, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
 
 ---
 
@@ -38,9 +38,10 @@ sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on fail
 pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.gguf.File) err[smll.gguf.Error]
 ```
 
-validate and load all Llama weights from an opened GGUF v3 file into a dense model built by llama.build,
-unpermuting GGUF interleaved rotary rows in attn_q and attn_k. Always validates finiteness and destination
-representability before writing; refuses already-packed models from llama.pack.
+validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed
+model from llama.build_packed, unpermuting GGUF interleaved rotary rows in attn_q and attn_k. Packed projections are
+filled directly via gguf.pack_tensor without dense staging. Always validates finiteness and destination
+representability before writing; refuses models with LoRA adapters or extra parameters.
 Call before llama.adapt; clears deferred unloaded state via nn.loaded only once the whole load succeeds.
 Matches structural dimensions and tied/untied mode (not exact f32/f64 equality on epsilon or theta).
 Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can
@@ -49,7 +50,7 @@ leave some parameters replaced, so reload before use; the source file must not b
 | Parameter | |
 | :--- | :--- |
 | `m` | model owning l, with no extra parameters |
-| `l` | dense Llama registered on m |
+| `l` | dense or packed Llama registered on m |
 | `f` | opened GGUF v3 file |
 | **returns** | ok on success, or the gguf.Error reason on failure |
 
