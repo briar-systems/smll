@@ -7,8 +7,9 @@ use smll.nn;
 use smll.nn.Model;
 use smll.nn.Parameter;
 use smll.optim;
-use T: smll.tensor;
-use A: std.allocator;
+use PL: smll.payload;
+use T:  smll.tensor;
+use A:  std.allocator;
 use std.collections.map;
 use std.collections.sort;
 use fs: std.filesystem;
@@ -34,21 +35,16 @@ use F: std.math.float;
 val FILE_MAX:     usize = 1 << 36;
 val ENTRY_MAX:    usize = 1 << 20;
 val METADATA_MAX: usize = 1 << 16;
-val EXPONENT:     u64   = 0x7ff0000000000000;
-val INT_LOW:      f64   = -2147483648.0;
-val INT_HIGH:     f64   = 2147483647.0;
 
 val PREFIX:         usize = 8;
 val ALIGNMENT:      usize = 8;
 val BYTE_BITS:      usize = 8;
 val HEADER_MAX:     usize = 100000000;
 val SEEN_BYTES_MAX: usize = HEADER_MAX;
-val CHUNK_BYTES:    usize = 4 << 20;
 val SHARD_MAX:      usize = 4096;
 val NAME_MAX:       usize = 255;
 val CTRL_LIMIT:     u8    = 0x20;
 val DEL_BYTE:       u8    = 0x7f;
-val MAX_OFFSET:     u64   = 0x7fffffffffffffff;
 val SPACE:          u8    = 32;
 val METADATA:       *u8   = "__metadata__";
 val FILE_MODE:      i32   = 420;
@@ -56,17 +52,6 @@ val DIR_MODE:       i32   = 493;
 
 #[testing]
 val SIGNALING_NAN: u16 = 0x7c01;
-
-# bytes of an archive at an offset
-# ---
-# context: source state passed to read
-# size:    total archive size in bytes
-# read:    returns length readable bytes at offset, either its own memory or buffer once filled, nil on failure
-rec Payload {
-    context: ptr;
-    size:    usize;
-    read:    fun(ptr, *u8, u64, usize) *u8;
-}
 
 # optional cross-shard bookkeeping for plan_payload (nil for single-archive loads)
 rec ShardCheck {
@@ -406,74 +391,6 @@ fun index_header(t: *T.Tape, root: *json.Value, entries: *map.Map[str, *json.Val
     ret at == data;
 }
 
-# check the rounded value as well as the source for a contiguous slice of elements
-fun representable_slice(data: *u8, from: B.DType, to: B.DType, count: usize) u1 {
-    val width: usize = B.size(from);
-    var i:     usize = 0;
-    for (i < count) {
-        var word: u64 = 0;
-        memory.raw_copy(?word, ?data[i * width], width);
-        val v: f64 = B.load(from, ?word, 0);
-        if ((v:~u64 & EXPONENT) == EXPONENT)               { ret 0; }
-        if (sel to.int32 && (v < INT_LOW || v > INT_HIGH)) { ret 0; }
-        B.store(to, ?word, 0, v);
-        if ((B.load(to, ?word, 0):~u64 & EXPONENT) == EXPONENT) { ret 0; }
-        i = i + 1;
-    }
-    ret 1;
-}
-
-# read exactly len bytes at offset, looping over short reads and failing on EOF or overflow
-fun read_exact_at(f: *fs.File, buf: *u8, len: usize, offset: u64) u1 {
-    if (f == nil || (len > 0 && buf == nil))                   { ret 0; }
-    if (offset > MAX_OFFSET || len::u64 > MAX_OFFSET - offset) { ret 0; }
-
-    var done: usize = 0;
-    for (done < len) {
-        val got: res[usize, E.Error] = file.read_at(@f, ?buf[done], len - done, offset + done::u64);
-        if (sel got.err) { ret 0; }
-        val n: usize = got.ok;
-        if (n == 0 || n > len - done) { ret 0; }
-        done = done + n;
-    }
-    ret 1;
-}
-
-# read bytes directly from an in-memory Bytes archive without copying
-fun memory_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
-    if (context == nil) { ret nil; }
-    val bytes: *Bytes = context;
-    if (bytes.data == nil || offset > bytes.length::u64 || len::u64 > bytes.length::u64 - offset) { ret nil; }
-    ret ?bytes.data[offset::usize];
-}
-
-fun memory_payload(bytes: *Bytes) Payload {
-    ret Payload{context: bytes, size: bytes.length, read: memory_read};
-}
-
-# read bytes from an open file into a caller-supplied buffer
-fun file_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
-    if (context == nil || buf == nil)              { ret nil; }
-    if (!read_exact_at(context, buf, len, offset)) { ret nil; }
-    ret buf;
-}
-
-fun file_payload(f: *fs.File, file_size: usize) Payload {
-    ret Payload{context: f, size: file_size, read: file_read};
-}
-
-# return readable bytes for a stretch, keeping zero-copy sources allocation-free and lazily allocating one reused chunk buffer otherwise
-fun read_stretch(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, len: usize) *u8 {
-    if (@chunk_slot == nil) {
-        val direct: *u8 = payload.read(payload.context, nil, offset, len);
-        if (direct != nil) { ret direct; }
-        val buf: *u8 = T.reserve[u8](scratch, CHUNK_BYTES);
-        if (buf == nil) { ret nil; }
-        @chunk_slot = buf;
-    }
-    ret payload.read(payload.context, @chunk_slot, offset, len);
-}
-
 # accept only a single plain filename component with no separators, drive colons or control bytes
 fun valid_shard_name(name: *u8, len: usize) u1 {
     if (name == nil || len == 0 || len > NAME_MAX)    { ret 0; }
@@ -490,68 +407,9 @@ fun valid_shard_name(name: *u8, len: usize) u1 {
     ret 1;
 }
 
-# validate finite/narrowing representability across element-aligned stretches from a Payload
-fun check_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, from: B.DType, to: B.DType, count: usize) u1 {
-    if (count == 0) { ret 1; }
-    val width: usize = B.size(from);
-    if (width == 0) { ret 0; }
-    val max_elems: usize = CHUNK_BYTES / width;
-    if (max_elems == 0)                                                         { ret 0; }
-    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
-
-    var done: usize = 0;
-    for (done < count) {
-        var take: usize = count - done;
-        if (take > max_elems) { take = max_elems; }
-        val bytes: usize = take * width;
-        val at:    u64   = offset + (done * width)::u64;
-        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
-        if (got == nil)                                { ret 0; }
-        if (!representable_slice(got, from, to, take)) { ret 0; }
-        done = done + take;
-    }
-    ret 1;
-}
-
-# transfer one parameter's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise
-fun transfer_parameter(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, param: *Parameter, offset: u64, from: B.DType, count: usize) u1 {
-    if (param == nil || param.value == nil) { ret 0; }
-    val x: *T.Tensor = param.value;
-    if (count == 0) { ret T.unpack_range(x, 0, from, nil, 0); }
-
-    val width: usize = B.size(from);
-    if (width == 0)                                                             { ret 0; }
-    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
-
-    val direct: *u8 = T.direct_range(x, 0, from, count);
-    if (direct != nil) {
-        val total_bytes: usize = count * width;
-        val got:         *u8   = payload.read(payload.context, direct, offset, total_bytes);
-        if (got == nil)    { ret 0; }
-        if (got != direct) { memory.raw_copy(direct, got, total_bytes); }
-        ret 1;
-    }
-
-    val max_elems: usize = CHUNK_BYTES / width;
-    if (max_elems == 0) { ret 0; }
-
-    var done: usize = 0;
-    for (done < count) {
-        var take: usize = count - done;
-        if (take > max_elems) { take = max_elems; }
-        val bytes: usize = take * width;
-        val at:    u64   = offset + (done * width)::u64;
-        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
-        if (got == nil)                                { ret 0; }
-        if (!T.unpack_range(x, done, from, got, take)) { ret 0; }
-        done = done + take;
-    }
-    ret 1;
-}
-
 # read a safetensors header prefix and UTF-8 JSON body from a Payload without copying zero-copy sources
-fun read_payload_header(t: *T.Tape, payload: Payload, out_raw: **u8, out_len: *usize, out_base: *u64, out_data: *usize) u1 {
-    if (payload.size < PREFIX) { ret 0; }
+fun read_payload_header(t: *T.Tape, payload: PL.Payload, out_raw: **u8, out_len: *usize, out_base: *u64, out_data: *usize) u1 {
+    if (payload.size < PREFIX::u64) { ret 0; }
     var prefix_buf: [8]u8;
     val pfx:        *u8 = payload.read(payload.context, ?prefix_buf[0], 0, PREFIX);
     if (pfx == nil) { ret 0; }
@@ -559,7 +417,7 @@ fun read_payload_header(t: *T.Tape, payload: Payload, out_raw: **u8, out_len: *u
     val header_u64: u64 = take(pfx);
     if (header_u64 > HEADER_MAX::u64) { ret 0; }
     val header_len: usize = header_u64::usize;
-    if (header_len == 0 || header_len > payload.size - PREFIX) { ret 0; }
+    if (header_len == 0 || header_u64 > payload.size - PREFIX::u64) { ret 0; }
 
     var hdr: *u8 = payload.read(payload.context, nil, PREFIX::u64, header_len);
     if (hdr == nil) {
@@ -573,7 +431,7 @@ fun read_payload_header(t: *T.Tape, payload: Payload, out_raw: **u8, out_len: *u
     @out_raw  = hdr;
     @out_len  = header_len;
     @out_base = (PREFIX + header_len)::u64;
-    @out_data = payload.size - PREFIX - header_len;
+    @out_data = (payload.size - PREFIX::u64 - header_u64)::usize;
     ret 1;
 }
 
@@ -592,7 +450,7 @@ fun link_model_plans(m: *Model, plans: *ParamPlan) {
 fun plan_payload(
     chunk_tape: *T.Tape,
     header_tape: *T.Tape,
-    payload: Payload,
+    payload: PL.Payload,
     chunk_slot: **u8,
     strict: u1,
     plans: *ParamPlan,
@@ -637,7 +495,7 @@ fun plan_payload(
         if (!locate(@found.some, p, data_size, ?plans[pi].dtype, ?plans[pi].offset)) { ret 0; }
         val to: B.DType = p.value.store.buffer.dtype;
         if ((strict != 0 || sel to.int32) &&
-            !check_payload_representable(payload, chunk_slot, chunk_tape, data_base + plans[pi].offset::u64, plans[pi].dtype, to, p.value.count)) { ret 0; }
+            !PL.check_payload_representable(payload, chunk_slot, chunk_tape, data_base + plans[pi].offset::u64, plans[pi].dtype, to, p.value.count)) { ret 0; }
         pi = plans[pi].next;
     }
 
@@ -646,8 +504,8 @@ fun plan_payload(
 }
 
 # validate and transfer all model parameters from a single Payload archive
-fun decode_payload(m: *Model, payload: Payload, strict: u1) u1 {
-    if (m == nil || payload.read == nil || payload.size < PREFIX || payload.size > FILE_MAX) { ret 0; }
+fun decode_payload(m: *Model, payload: PL.Payload, strict: u1) u1 {
+    if (m == nil || payload.read == nil || payload.size < PREFIX::u64 || payload.size > FILE_MAX::u64) { ret 0; }
 
     var scratch: T.Tape;
     if (!T.init(?scratch, 0)) { ret 0; }
@@ -664,7 +522,7 @@ fun decode_payload(m: *Model, payload: Payload, strict: u1) u1 {
     var i: usize = 0;
     for (i < m.count) {
         val p: *Parameter = plans[i].param;
-        if (!transfer_parameter(payload, ?chunk, ?scratch, p, data_base + plans[i].offset::u64, plans[i].dtype, p.value.count)) { ret 0; }
+        if (!PL.transfer_parameter(payload, ?chunk, ?scratch, p, data_base + plans[i].offset::u64, plans[i].dtype, p.value.count)) { ret 0; }
         i = i + 1;
     }
 
@@ -691,7 +549,7 @@ pub fun decode(m: *Model, bytes: Bytes) u1 {
 pub fun decode_checked(m: *Model, bytes: Bytes, strict: u1) u1 {
     if (m == nil || bytes.data == nil) { ret 0; }
     var src: Bytes = bytes;
-    ret decode_payload(m, memory_payload(?src), strict);
+    ret decode_payload(m, PL.memory_payload(?src), strict);
 }
 
 # atomically write every parameter to a safetensors file
@@ -820,9 +678,9 @@ fun read_shard_index(outer: *T.Tape, root: *file.Root, leaf: Path, limit: usize,
     fin { T.dnit(?idx_tape); }
 
     val raw: *u8 = T.reserve[u8](?idx_tape, idx_size + 1);
-    if (raw == nil)                                  { ret 0; }
-    if (!read_exact_at(?idx_file, raw, idx_size, 0)) { ret 0; }
-    if (!utf8.validate(raw, idx_size))               { ret 0; }
+    if (raw == nil)                                     { ret 0; }
+    if (!PL.read_exact_at(?idx_file, raw, idx_size, 0)) { ret 0; }
+    if (!utf8.validate(raw, idx_size))                  { ret 0; }
 
     var parsed: res[json.Document, json.JsonError] = json.parse(raw, idx_size, ?idx_tape.alloc);
     if (sel parsed.err) { ret 0; }
@@ -939,7 +797,7 @@ fun validate_one_shard(
         total_entries: total_entries,
         total_bytes:   total_bytes,
     };
-    ret plan_payload(outer, ?shard_tape, file_payload(?f, shard.size), chunk_slot, strict, plans, param_head, param_end, ?check, ?shard.data_base);
+    ret plan_payload(outer, ?shard_tape, PL.file_payload(?f, shard.size::u64), chunk_slot, strict, plans, param_head, param_end, ?check, ?shard.data_base);
 }
 
 # pass 2 for one used shard: reopen confined, verify identity and size, and transfer parameters
@@ -955,11 +813,11 @@ fun load_one_shard(outer: *T.Tape, root: *file.Root, shard: *ShardInfo, chunk_sl
     if (sel id.err)                                { ret 0; }
     if (!fs.identity_equal(id.ok, shard.identity)) { ret 0; }
 
-    val payload: Payload = file_payload(?f, shard.size);
-    var pi:      usize   = param_head;
+    val payload: PL.Payload = PL.file_payload(?f, shard.size::u64);
+    var pi:      usize      = param_head;
     for (pi < param_end) {
         val p: *Parameter = plans[pi].param;
-        if (!transfer_parameter(payload, chunk_slot, outer, p, shard.data_base + plans[pi].offset::u64, plans[pi].dtype, p.value.count)) { ret 0; }
+        if (!PL.transfer_parameter(payload, chunk_slot, outer, p, shard.data_base + plans[pi].offset::u64, plans[pi].dtype, p.value.count)) { ret 0; }
         pi = plans[pi].next;
     }
     ret 1;
@@ -992,7 +850,7 @@ pub fun load_checked(m: *Model, path: Path, limit: usize, strict: u1) u1 {
     var file_size: usize = 0;
     if (!check_regular_size(f, limit, ?file_size)) { ret 0; }
 
-    ret decode_payload(m, file_payload(?f, file_size), strict);
+    ret decode_payload(m, PL.file_payload(?f, file_size::u64), strict);
 }
 
 # restore parameters from a sharded safetensors directory referenced by a Hugging Face index JSON
@@ -1906,8 +1764,8 @@ fun probe_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
 }
 
 #[testing]
-fun probe_payload(probe: *ProbePayload) Payload {
-    ret Payload{context: probe, size: probe.bytes.length, read: probe_read};
+fun probe_payload(probe: *ProbePayload) PL.Payload {
+    ret PL.Payload{context: probe, size: probe.bytes.length::u64, read: probe_read};
 }
 
 test payload_pass2_read_failure_and_direct_buffer {

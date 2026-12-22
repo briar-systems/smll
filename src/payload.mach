@@ -1,0 +1,238 @@
+# streaming payload readers, representability checks, and chunked tensor transfers shared by model loaders
+
+use B: smll.backend;
+use smll.io.Bytes;
+use smll.nn.Parameter;
+use T:  smll.tensor;
+use fs: std.filesystem;
+use E:  std.io.error;
+use std.io.file;
+use std.memory;
+use std.types.result.res;
+use std.types.size.usize;
+
+pub val CHUNK_BYTES:    usize = 4 << 20;             # streaming buffer and direct-read chunk size in bytes
+pub val MAX_OFFSET:     u64   = 0x7fffffffffffffff;  # largest signed 63-bit file offset accepted by POSIX and Windows
+pub val READ_MAX_BYTES: usize = 0x7ffff000;          # per-call cap keeping file.read_at below Darwin XNU pread INT_MAX
+pub val EXPONENT:       u64   = 0x7ff0000000000000;  # IEEE 754 binary64 exponent mask for Inf/NaN checks
+pub val INT_LOW:        f64   = -2147483648.0;       # smallest value representable as i32
+pub val INT_HIGH:       f64   = 2147483647.0;        # largest value representable as i32
+
+# bytes of an archive at an offset
+# ---
+# context: source state passed to read
+# size:    total archive size in bytes
+# read:    returns length readable bytes at offset, either its own memory or buffer once filled, nil on failure
+pub rec Payload {
+    context: ptr;
+    size:    u64;
+    read:    fun(ptr, *u8, u64, usize) *u8;
+}
+
+# read exactly len bytes at offset, looping over short reads and failing on EOF or overflow
+# ---
+# f:      open regular file handle
+# buf:    destination buffer of at least len bytes
+# len:    number of bytes to read
+# offset: starting file offset in bytes
+# ret:    one on success, zero on error, EOF, or offset overflow
+pub fun read_exact_at(f: *fs.File, buf: *u8, len: usize, offset: u64) u1 {
+    if (f == nil || (len > 0 && buf == nil))                   { ret 0; }
+    if (offset > MAX_OFFSET || len::u64 > MAX_OFFSET - offset) { ret 0; }
+
+    var done: usize = 0;
+    for (done < len) {
+        var take: usize = len - done;
+        if (take > READ_MAX_BYTES) { take = READ_MAX_BYTES; }
+        val got: res[usize, E.Error] = file.read_at(@f, ?buf[done], take, offset + done::u64);
+        if (sel got.err) { ret 0; }
+        val n: usize = got.ok;
+        if (n == 0 || n > take) { ret 0; }
+        done = done + n;
+    }
+    ret 1;
+}
+
+# read bytes directly from an in-memory Bytes archive without copying
+# ---
+# context: pointer to a Bytes span
+# buf:     unused caller buffer (zero-copy)
+# offset:  starting byte offset
+# len:     number of bytes requested
+# ret:     pointer inside the Bytes span, or nil if out of bounds
+pub fun memory_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    if (context == nil) { ret nil; }
+    val bytes: *Bytes = context;
+    if (bytes.data == nil || offset > bytes.length::u64 || len::u64 > bytes.length::u64 - offset) { ret nil; }
+    ret ?bytes.data[offset::usize];
+}
+
+# wrap an in-memory Bytes span as a zero-copy Payload
+# ---
+# bytes: pointer to a Bytes span valid for the lifetime of the Payload
+# ret:   Payload backed by memory_read
+pub fun memory_payload(bytes: *Bytes) Payload {
+    ret Payload{context: bytes, size: bytes.length::u64, read: memory_read};
+}
+
+# read bytes from an open file into a caller-supplied buffer
+# ---
+# context: pointer to an open fs.File
+# buf:     destination buffer of at least len bytes
+# offset:  starting file offset in bytes
+# len:     number of bytes requested
+# ret:     buf on success, nil on failure
+pub fun file_read(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    if (context == nil || buf == nil)              { ret nil; }
+    if (!read_exact_at(context, buf, len, offset)) { ret nil; }
+    ret buf;
+}
+
+# wrap an open file and its verified byte size as a streaming Payload
+# ---
+# f:         pointer to an open fs.File valid for the lifetime of the Payload
+# file_size: total file size in bytes
+# ret:       Payload backed by file_read
+pub fun file_payload(f: *fs.File, file_size: u64) Payload {
+    ret Payload{context: f, size: file_size, read: file_read};
+}
+
+# return readable bytes for a stretch, keeping zero-copy sources allocation-free and lazily allocating one reused chunk buffer otherwise
+# ---
+# payload:    source payload
+# chunk_slot: pointer to a lazily allocated CHUNK_BYTES buffer slot
+# scratch:    tape owning the lazy chunk buffer
+# offset:     starting byte offset
+# len:        number of bytes requested (at most CHUNK_BYTES for buffered sources)
+# ret:        pointer to len readable bytes, or nil on failure
+pub fun read_stretch(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, len: usize) *u8 {
+    if (@chunk_slot == nil) {
+        val direct: *u8 = payload.read(payload.context, nil, offset, len);
+        if (direct != nil) { ret direct; }
+        val buf: *u8 = T.reserve[u8](scratch, CHUNK_BYTES);
+        if (buf == nil) { ret nil; }
+        @chunk_slot = buf;
+    }
+    ret payload.read(payload.context, @chunk_slot, offset, len);
+}
+
+# check the rounded value as well as the source for a contiguous slice of elements
+# ---
+# data:  source bytes containing count packed elements of type from
+# from:  source element type
+# to:    destination element type
+# count: number of elements to check
+# ret:   one if every element and its rounded destination value are finite and in range
+pub fun representable_slice(data: *u8, from: B.DType, to: B.DType, count: usize) u1 {
+    val width: usize = B.size(from);
+    var i:     usize = 0;
+    for (i < count) {
+        var word: u64 = 0;
+        memory.raw_copy(?word, ?data[i * width], width);
+        val v: f64 = B.load(from, ?word, 0);
+        if ((v:~u64 & EXPONENT) == EXPONENT)               { ret 0; }
+        if (sel to.int32 && (v < INT_LOW || v > INT_HIGH)) { ret 0; }
+        B.store(to, ?word, 0, v);
+        if ((B.load(to, ?word, 0):~u64 & EXPONENT) == EXPONENT) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# validate finite/narrowing representability across element-aligned stretches from a Payload
+# ---
+# payload:    source payload
+# chunk_slot: pointer to a lazily allocated CHUNK_BYTES buffer slot
+# scratch:    tape owning the lazy chunk buffer
+# offset:     starting byte offset of the tensor data
+# from:       source element type
+# to:         destination element type
+# count:      number of elements to validate
+# ret:        one if all elements are representable, zero on read error, overflow, or invalid value
+pub fun check_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, from: B.DType, to: B.DType, count: usize) u1 {
+    if (count == 0) { ret 1; }
+    val width: usize = B.size(from);
+    if (width == 0) { ret 0; }
+    val max_elems: usize = CHUNK_BYTES / width;
+    if (max_elems == 0)                                                         { ret 0; }
+    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
+
+    var done: usize = 0;
+    for (done < count) {
+        var take: usize = count - done;
+        if (take > max_elems) { take = max_elems; }
+        val bytes: usize = take * width;
+        val at:    u64   = offset + (done * width)::u64;
+        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
+        if (got == nil)                                { ret 0; }
+        if (!representable_slice(got, from, to, take)) { ret 0; }
+        done = done + take;
+    }
+    ret 1;
+}
+
+# transfer one tensor's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise
+# ---
+# payload:    source payload
+# chunk_slot: pointer to a lazily allocated CHUNK_BYTES buffer slot
+# scratch:    tape owning the lazy chunk buffer
+# x:          destination tensor
+# offset:     starting byte offset of the tensor data
+# from:       source element type
+# count:      number of elements to transfer
+# ret:        one on success, zero on read error, overflow, or unpack failure
+pub fun transfer_tensor(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, x: *T.Tensor, offset: u64, from: B.DType, count: usize) u1 {
+    if (x == nil)   { ret 0; }
+    if (count == 0) { ret T.unpack_range(x, 0, from, nil, 0); }
+
+    val width: usize = B.size(from);
+    if (width == 0)                                                             { ret 0; }
+    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
+
+    val direct: *u8 = T.direct_range(x, 0, from, count);
+    if (direct != nil) {
+        val total_bytes: usize = count * width;
+        var copied:      usize = 0;
+        for (copied < total_bytes) {
+            var take: usize = total_bytes - copied;
+            if (take > CHUNK_BYTES) { take = CHUNK_BYTES; }
+            val dst: *u8 = ?direct[copied];
+            val got: *u8 = payload.read(payload.context, dst, offset + copied::u64, take);
+            if (got == nil) { ret 0; }
+            if (got != dst) { memory.raw_copy(dst, got, take); }
+            copied = copied + take;
+        }
+        ret 1;
+    }
+
+    val max_elems: usize = CHUNK_BYTES / width;
+    if (max_elems == 0) { ret 0; }
+
+    var done: usize = 0;
+    for (done < count) {
+        var take: usize = count - done;
+        if (take > max_elems) { take = max_elems; }
+        val bytes: usize = take * width;
+        val at:    u64   = offset + (done * width)::u64;
+        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
+        if (got == nil)                                { ret 0; }
+        if (!T.unpack_range(x, done, from, got, take)) { ret 0; }
+        done = done + take;
+    }
+    ret 1;
+}
+
+# transfer one parameter's elements from a Payload into storage
+# ---
+# payload:    source payload
+# chunk_slot: pointer to a lazily allocated CHUNK_BYTES buffer slot
+# scratch:    tape owning the lazy chunk buffer
+# param:      destination model parameter
+# offset:     starting byte offset of the parameter data
+# from:       source element type
+# count:      number of elements to transfer
+# ret:        one on success, zero if param is nil or transfer fails
+pub fun transfer_parameter(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, param: *Parameter, offset: u64, from: B.DType, count: usize) u1 {
+    if (param == nil || param.value == nil) { ret 0; }
+    ret transfer_tensor(payload, chunk_slot, scratch, param.value, offset, from, count);
+}
