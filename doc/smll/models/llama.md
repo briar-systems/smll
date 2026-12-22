@@ -36,6 +36,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
+| [`state_bytes`](#state_bytes) | host bytes that save fills and restore reads for a number of positions |
+| [`save`](#save) | copy the token ids, keys and values of a range of positions to host memory |
+| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model and precision |
 
 ---
 
@@ -464,5 +467,59 @@ the session compares ids with the tokens it holds and computes only what follows
 | `ids` | count token ids below the vocabulary |
 | `count` | length of the sequence, from 1 to s.capacity |
 | `scores` | receives one score per vocabulary entry for the token after the sequence |
+| **returns** | one on success, zero with the failure on s.work |
+
+### state_bytes
+
+```mach
+pub fun state_bytes(s: *Session, count: usize) usize
+```
+
+host bytes that save fills and restore reads for a number of positions
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `count` | positions, at most s.capacity |
+| **returns** | bytes of their keys and values in every block, in the precision of the session |
+
+### save
+
+```mach
+pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, size: usize) u1
+```
+
+copy the token ids, keys and values of a range of positions to host memory
+
+every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `first` | first position |
+| `count` | positive number of positions, first + count at most s.seen |
+| `ids` | receives count token ids |
+| `out` | receives state_bytes(s, count) bytes |
+| `size` | bytes writable at out |
+| **returns** | one on success, zero with the failure on s.work |
+
+### restore
+
+```mach
+pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1
+```
+
+continue a session from the token ids, keys and values that save copied from one of the same model and precision
+
+the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. later ones are dropped. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `first` | position of the first id, at most s.seen |
+| `count` | positive number of positions, first + count at most s.capacity |
+| `ids` | count token ids |
+| `data` | state_bytes(s, count) bytes that save wrote |
+| `size` | bytes readable at data |
 | **returns** | one on success, zero with the failure on s.work |
 

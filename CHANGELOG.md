@@ -14,6 +14,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - GGUF tensors stored as `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K` and `Q6_K` load, so the common `Q4_K_M` and `Q5_K_M` files do. Packed loading stores them as `int8`, which takes SmolLM2-135M from 538 to 233 MB ([#40](https://github.com/briar-systems/smll/issues/40)).
 - Commands may carry a bias, one more operand that joins the result of the operation before `alpha`, on devices whose new `backend.Device.biases` accepts it. A backend that does not set it keeps working unchanged and never receives one ([#75](https://github.com/briar-systems/smll/issues/75)).
 - `vision.biased_conv2d` and `vision.biased_conv_transpose2d`, which add a bias to every output channel, and `kernel.biased_convolve` below them ([#75](https://github.com/briar-systems/smll/issues/75)).
+- `llama.save`, `llama.restore` and `llama.state_bytes`, which copy a session's keys, values and token ids for a range of positions to host memory and back in one transfer per layer ([#85](https://github.com/briar-systems/smll/issues/85)).
 
 ### Changed
 
