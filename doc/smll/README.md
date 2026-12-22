@@ -19,6 +19,7 @@ Version 0.1.0.
 | [`autograd`](autograd.md) | reverse-mode differentiation over a recorded tape, with Hessian-vector products by differentiating backward again |
 | [`backend`](backend.md) | typed device interface |
 | [`data`](data.md) | datasets as indexed example sources, their views, index batches and differentiable row selection |
+| [`gguf`](gguf.md) | fail-closed GGUF v3 reader with positioned tensor reads and strict validation caps |
 | [`idx`](idx.md) | IDX files, the big-endian tensor format of MNIST and Fashion-MNIST, read as datasets with positioned reads |
 | [`io`](io.md) | versioned little-endian model weights and training checkpoints |
 | [`kernel`](kernel.md) | maps tensor layouts onto backend commands |
@@ -26,6 +27,7 @@ Version 0.1.0.
 | [`nn`](nn.md) | model parameters, layers and differentiable losses |
 | [`ops`](ops.md) | eager differentiable operations |
 | [`optim`](optim.md) | parameter updates, learning rate schedules and gradient clearing on the model's device |
+| [`payload`](payload.md) | streaming payload readers, representability checks, and chunked tensor transfers shared by model loaders |
 | [`quant`](quant.md) | symmetric weight-only quantization for inference on a separate or shared device |
 | [`safetensors`](safetensors.md) | model parameters in the safetensors format, keyed by parameter name |
 | [`sample`](sample.md) | choosing the next token from host-side scores |
