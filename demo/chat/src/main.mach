@@ -9,6 +9,7 @@ use smll.nn;
 use smll.quant;
 use smll.safetensors;
 use smll.sample;
+use T: smll.tensor;
 use smll.tokenizer;
 use vulkan: smll_be_vk.device;
 use A:      std.allocator;
@@ -49,7 +50,8 @@ val TEMPERATURE: f64   = 0.2;
 val NUCLEUS:     f64   = 0.9;
 
 # largest difference a listed PyTorch score may show
-val TOLERANCE: f64 = 0.01;
+val TOLERANCE:        f64 = 0.01;
+val NARROW_TOLERANCE: f64 = 0.5;
 
 val SYSTEM:    *u8 = "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n";
 val USER:      *u8 = "<|im_start|>user\n";
@@ -91,8 +93,11 @@ val COMPACT: std_args.Flag = std_args.Flag{long: "compact", short: 'k', value: n
 val PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'p', value: "format", repeat: false, negatable: false,
     help: "pack the projections of every block to int8 or int4"};
 
-val FLAG_COUNT: usize                      = 4;
-val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK};
+val NARROW: std_args.Flag = std_args.Flag{long: "narrow", short: 'n', value: nil, repeat: false, negatable: false,
+    help: "with --compact, multiply in the 16 bits of the weights"};
+
+val FLAG_COUNT: usize                      = 5;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK, ?NARROW};
 
 val ROOT: std_args.Command = std_args.Command{
     name:        "chat", aliases: Slice[str]{data: nil, size: 0}, help: "chat with a SmolLM2 model", usage: "",
@@ -195,11 +200,23 @@ fun turn(out: *Vector[u8], first: u1, question: *u8) u1 {
     ret write(out, USER) && write(out, question) && write(out, ASSISTANT);
 }
 
-# add a question to the conversation and print the model's answer as it is drawn, returning the tokens drawn
-fun answer(g: *Chat, question: *u8, drawn: *usize) u1 {
+# what an answer took
+# ---
+# read:    tokens of the question and its template
+# reading: the pass over them, up to the first token drawn
+# drawn:   tokens drawn
+rec Answer {
+    read:    usize;
+    reading: duration.Duration;
+    drawn:   usize;
+}
+
+# add a question to the conversation and print the model's answer as it is drawn
+fun answer(g: *Chat, question: *u8, out: *Answer) u1 {
     var text: Vector[u8] = vector.init[u8](g.alloc);
     fin { vector.dnit[u8](?text); }
-    if (!turn(?text, g.ids.len == 0, question))                   { ret 0; }
+    val before: usize = g.ids.len;
+    if (!turn(?text, before == 0, question))                      { ret 0; }
     if (!tokenizer.encode(?g.words, text.data, text.len, ?g.ids)) { ret 0; }
     if (g.ids.len + NEW_TOKENS > CONTEXT)                         { ret fail("conversation length"); }
 
@@ -207,14 +224,21 @@ fun answer(g: *Chat, question: *u8, drawn: *usize) u1 {
     how.top_p = NUCLEUS;
 
     var rng: rand.Rng = rand.make();
-    @drawn = 0;
-    for (@drawn < NEW_TOKENS) {
+    @out = Answer{read: g.ids.len - before};
+    val clock: time.InstantClock = time.instant();
+    if (sel clock.err) { ret 0; }
+    for (out.drawn < NEW_TOKENS) {
         if (!advance(g)) { ret fail("forward pass"); }
+        if (out.drawn == 0) {
+            val took: time.Elapsed = time.elapsed(clock.ok);
+            if (sel took.err) { ret 0; }
+            out.reading = took.ok;
+        }
 
         val id:    usize               = sample.pick(how, g.logits, g.net.config.vocabulary, ?rng, g.ranked);
         val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
         if (sel added.err) { ret 0; }
-        @drawn = @drawn + 1;
+        out.drawn = out.drawn + 1;
         if (id == g.stop) { brk; }
         if (!emit(g, id)) { ret 0; }
     }
@@ -233,16 +257,18 @@ fun once(g: *Chat, question: *u8) u1 {
     val clock: time.InstantClock = time.instant();
     if (sel clock.err) { ret 0; }
 
-    var drawn: usize = 0;
-    if (!answer(g, question, ?drawn)) { ret 0; }
+    var a: Answer;
+    if (!answer(g, question, ?a)) { ret 0; }
 
     val took: time.Elapsed = time.elapsed(clock.ok);
     if (sel took.err) { ret 0; }
     # the rate counts the pass over the question with the tokens drawn after it
     var text:   [FORMAT_BYTES]u8;
+    var first:  [FORMAT_BYTES]u8;
     val millis: usize = duration.duration_msec(took.ok)::usize + 1;
-    val tenths: usize = drawn * RATE_SCALE / millis;
-    print.printlnf("--- {} tokens in {}, {}.{} per second", drawn, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES), tenths / DECIMAL, tenths % DECIMAL);
+    val tenths: usize = a.drawn * RATE_SCALE / millis;
+    print.printlnf("--- {} tokens in {}, {}.{} per second, after {} of the question in {}", a.drawn, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES),
+        tenths / DECIMAL, tenths % DECIMAL, a.read, duration.format_duration(a.reading, ?first[0], FORMAT_BYTES));
     ret 1;
 }
 
@@ -256,12 +282,12 @@ fun converse(g: *Chat) u1 {
         val length: usize = read.ok;
         if (length == 0) { ret 1; }
 
-        var drawn: usize = 0;
+        var a: Answer;
         if (g.ids.len + length + NEW_TOKENS > CONTEXT) {
             print.println("(the conversation is full, starting a new one)");
             vector.clear[usize](?g.ids);
         }
-        if (!answer(g, ?line[0], ?drawn)) { ret 0; }
+        if (!answer(g, ?line[0], ?a)) { ret 0; }
     }
     ret 1;
 }
@@ -314,7 +340,11 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
         if (i == 0 && sample.argmax(g.logits, g.net.config.vocabulary) != id) { ret fail("most likely token"); }
         i = i + 1;
     }
-    if (!(worst <= TOLERANCE)) { ret fail("logit tolerance"); }
+    # rounded products turn a near tie into another text, so only its opening is counted
+    val narrow: u1  = !sel g.session.work.autocast.native;
+    var bound:  f64 = TOLERANCE;
+    if (narrow)            { bound = NARROW_TOLERANCE; }
+    if (!(worst <= bound)) { ret fail("logit tolerance"); }
 
     val steps: usize = json.value_count(greedy);
     val first: usize = g.ids.len;
@@ -323,13 +353,16 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
         if (i > 0 && !advance(g)) { ret fail("forward pass"); }
 
         val id: usize = sample.argmax(g.logits, g.net.config.vocabulary);
-        if (id != json.value_number(element(greedy, i))::usize) { ret fail("greedy continuation"); }
+        if (id != json.value_number(element(greedy, i))::usize) {
+            if (narrow) { brk; }
+            ret fail("greedy continuation");
+        }
         val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
         if (sel added.err) { ret 0; }
         i = i + 1;
     }
 
-    print.printlnf("matched: {} tokens, largest logit difference {}, {} greedy tokens", first, worst, steps);
+    print.printlnf("matched: {} tokens, largest logit difference {}, {} of {} greedy tokens", first, worst, i, steps);
     i = first;
     for (i < g.ids.len && g.ids.data[i] != g.stop) {
         if (!emit(g, g.ids.data[i])) { ret 0; }
@@ -401,6 +434,7 @@ fun packed(g: *Chat, d: *B.Device, stored: B.DType, shape: llama.Config, weights
 # question: single question, nil to converse
 # checking: compare against PyTorch instead
 # compact:  store dense weights in 16 bits
+# narrow:   round the products of the session to the format of the weights
 # pack:     whether to pack the projections
 # format:   packed code width
 rec Request {
@@ -408,6 +442,7 @@ rec Request {
     question: *u8;
     checking: u1;
     compact:  u1;
+    narrow:   u1;
     pack:     u1;
     format:   quant.Format;
 }
@@ -454,6 +489,7 @@ fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
 
     if (!llama.open(?g.session, g.net, B.DType.single{}, CONTEXT)) { ret fail("session"); }
     fin { llama.close(?g.session); }
+    if (r.narrow) { g.session.work.autocast = T.Autocast.bfloat{}; }
 
     val logits: res[*f64, A.Error] = A.allocate[f64](g.alloc, shape.vocabulary);
     if (sel logits.err) { ret 0; }
@@ -481,11 +517,12 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check] [--compact] [--pack int8|int4]");
+        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check] [--compact [--narrow]] [--pack int8|int4]");
         ret 2;
     }
 
-    var r: Request = Request{size: DEFAULT, checking: std_args.given(?line, ?CHECK), compact: std_args.given(?line, ?COMPACT), pack: std_args.given(?line, ?PACK)};
+    var r: Request = Request{size: DEFAULT, checking: std_args.given(?line, ?CHECK), compact: std_args.given(?line, ?COMPACT),
+        narrow: std_args.given(?line, ?NARROW), pack: std_args.given(?line, ?PACK)};
     if (std_args.given(?line, ?SIZE)) { r.size = std_args.value(?line, ?SIZE); }
     if (r.pack) {
         if (str_equals(std_args.value(?line, ?PACK), "int4")) { r.format = quant.Format.int4{}; }
@@ -496,6 +533,11 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     if (r.pack && r.checking) {
         print.eprintln("chat: packed weights do not reproduce PyTorch's scores, so --check takes no --pack");
+        ret 2;
+    }
+
+    if (r.narrow && (r.pack || !r.compact)) {
+        print.eprintln("chat: --narrow multiplies in the 16 bits of the weights, so it needs --compact and takes no --pack");
         ret 2;
     }
 

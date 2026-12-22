@@ -19,9 +19,19 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--model 135M\|360M\|1.7B` | Which fetched size to run, 360M by default |
 | `--check` | Compare against the values recorded from PyTorch instead of chatting |
 | `--compact` | Keep the weights in the 16 bits they are published in |
+| `--narrow` | With `--compact`, multiply in the 16 bits of the weights |
 | `--pack int8\|int4` | Pack the projections of every block to eight or four bits |
 
 The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. The host widens the weights as it reads them, so it costs little speed there either.
+
+`--narrow` rounds what the weights multiply to `bfloat` as well, so on Vulkan the products run on the matrix units of a device that has them for it. One line sets it, `session.work.autocast = T.Autocast.bfloat{}`, and everything between the products stays in `single`. It needs `--compact` and takes no `--pack`. The 1.7B size on an RTX 2080 SUPER with `--compact`, a question of 470 tokens and 64 tokens after it, on a machine with other work running:
+
+| | Question | Each token after it |
+| --- | --- | --- |
+| without | 403 ms | 31 ms |
+| with `--narrow` | 149 ms | 17 ms |
+
+The first question of a run takes 1.5 to 3 s more either way, while the driver builds the shaders. The scores change. Over 4096 positions of text they differ by 0.045 on average from those without `--narrow`, by 0.69 at most, and 4031 positions keep their most likely token.
 
 `--pack` loads the weights on the host, packs the projections onto the device with `llama.pack` and frees the host copy, so the device never holds them dense. The embedding table and the normalizations stay dense, in 16 bits with `--compact`. Packing rounds the weights, so the answers differ from the dense model's and `--check` refuses it.
 
@@ -68,7 +78,9 @@ A `llama.Session` caches the rotated keys and the values of every position, so e
 - the ten listed next-token logits agree within 0.01 and the most likely token is the same,
 - the 40-token greedy continuation is identical.
 
-The conversations cover digits, accented text, a blank line inside a question and a second turn. The largest logit difference across all three sizes on either device is 0.00005.
+With `--narrow` the listed logits have to agree within 0.5 and the most likely token still has to be the same. The continuation is not required to be, because a small difference turns a near tie into another text. The check prints how many of the 40 tokens agree before the first that does not. Across the three sizes on Vulkan the largest logit difference is 0.28, the most likely token is always the same, and 10 of the 15 continuations are identical, all five of the 1.7B size among them.
+
+The conversations cover digits, accented text, a blank line inside a question and a second turn. Without `--narrow` the largest logit difference across all three sizes on either device is 0.00005.
 
 `python demo/chat/reference.py [135M|360M|1.7B]` regenerates a reference from `out/data/<size>`. It needs `torch` and `transformers` and uses no network.
 
