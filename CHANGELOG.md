@@ -19,6 +19,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- Batch normalization by the statistics of the batch reads its input in the order it is stored and computes its gradient in closed form, in 8 passes over the image instead of 32. A ResNet-18 training step over 16 images takes 56 ms instead of 97 on an RTX 2080 SUPER and 855 ms instead of 1203 on 4 CPU threads, and holds 1.10 GB instead of 1.88. Second derivatives still work. Results can differ from earlier versions by rounding ([#62](https://github.com/briar-systems/smll/issues/62)).
+- Products whose outputs share no row or column, such as the dot products of matching rows, sums of 16-bit elements into binary32, and scales and shifts of short rows run through vector kernels on the CPU ([#62](https://github.com/briar-systems/smll/issues/62)).
 - Convolutions add their bias in place where no gradient is recorded, which holds one image less in memory.
 - Mach 8.20.3 or newer in the 8 series is required, because earlier compilers can use wrong values in optimized x86-64 builds ([mirl#1456](https://github.com/briar-systems/mirl/issues/1456)).
 - CPU products, convolutions and elementwise work on `half` and `bfloat` storage run through the vector kernels, which makes large products and convolutions tens of times faster. Products and convolutions with 16-bit outputs sum in binary32 and round once, so a result can differ from earlier versions by about one unit in the last place ([#14](https://github.com/briar-systems/smll/issues/14)).
@@ -30,6 +32,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Fixed
 
+- Batch normalization of `half` tensors sums in binary32, so a feature of many elements no longer turns its running statistics infinite ([#62](https://github.com/briar-systems/smll/issues/62)).
 - `T.assign` counts as a write of its tensor like every other one, so an optimizer holding a wider copy of a 16-bit parameter takes the new values instead of overwriting them.
 
 ## [0.1.0] - 2026-12-21

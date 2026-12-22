@@ -16,6 +16,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | [`activation`](activation.md) | the exponential, activations and their gradients in vector lanes over any strides |
 | [`affine`](affine.md) | rows of a * b + b', in vector lanes over any strides |
 | [`conv`](conv.md) | convolutions over a pool of threads, and the scalar reference for outputs narrower than a binary64 operand |
+| [`dot`](dot.md) | sums of products whose outputs share neither operand, such as the dot products of matching rows, in vector lanes over any strides |
 | [`exponential`](exponential.md) | the exponential in vector lanes, for binary32 and binary64 |
 | [`gemm`](gemm.md) | packed, cache-blocked matrix products in binary32 and binary64 |
 | [`lanes`](lanes.md) | rows of real elements at any strides, several outputs at a time where a row is contiguous |
