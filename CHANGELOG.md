@@ -17,6 +17,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- Loading checks weights for infinities and NaN by their exponents alone, where the destination holds every finite value of the source. A checked load of SmolLM2-135M from `bfloat` into `single` takes about 0.1 s instead of 0.8 s ([#39](https://github.com/briar-systems/smll/issues/39)).
 - Convolution layers add their bias in the pass that computes the convolution, where the device can. The CPU can. A folded ResNet-18 over 16 images in `half` takes 230 ms instead of 240 on 4 CPU threads, and single layers take up to 39% less. Training holds one image less for each convolution with a bias. Under autocast the output of such a layer now rounds once and keeps the narrow type, as one without a bias does ([#75](https://github.com/briar-systems/smll/issues/75)).
 
 ## [0.2.0] - 2026-12-22

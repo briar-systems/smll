@@ -160,6 +160,8 @@ pub fun representable_slice(data: *u8, from: smll.backend.DType, to: smll.backen
 
 check the rounded value as well as the source for a contiguous slice of elements
 
+where the destination holds every finite value of the source, only the exponents are read
+
 | Parameter | |
 | :--- | :--- |
 | `data` | source bytes containing count packed elements of type from |
