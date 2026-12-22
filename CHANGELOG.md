@@ -16,8 +16,11 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - The device commands `softmax` and `softmax_grad`, which normalize whole rows of scores with a scale, a bias and a causal limit, and compute their gradient. A device without them computes softmax as before ([#50](https://github.com/briar-systems/smll/issues/50)).
 - The device commands `pool_max` and `pool_max_grad`, which take the greatest pixel of every window of an image where it lies, and its gradient. A device without them still copies every window ([#65](https://github.com/briar-systems/smll/issues/65)).
 
+- `nn.fold_conv2d`, `nn.fold_conv1d` and `nn.fold_conv_transpose2d`, which move a batch normalization into the convolution before it for inference, and `resnet.fold`, which does so for a whole network. A ResNet-18 pass over 16 images takes 202 ms on 4 CPU threads instead of 211 and 15.3 ms on an RTX 2080 SUPER instead of 15.9 in `single`. A folded layer fails to train ([#64](https://github.com/briar-systems/smll/issues/64)).
+
 ### Changed
 
+- Convolutions add their bias in place where no gradient is recorded, which holds one image less in memory.
 - Mach 8.20.3 or newer in the 8 series is required, because earlier compilers can use wrong values in optimized x86-64 builds ([mirl#1456](https://github.com/briar-systems/mirl/issues/1456)).
 - CPU products, convolutions and elementwise work on `half` and `bfloat` storage run through the vector kernels, which makes large products and convolutions tens of times faster. Products and convolutions with 16-bit outputs sum in binary32 and round once, so a result can differ from earlier versions by about one unit in the last place ([#14](https://github.com/briar-systems/smll/issues/14)).
 - Batch normalization by running statistics scales and shifts its input in one pass and returns a dense tensor, which takes a fifth to a quarter off a ResNet-18 pass on the CPU. Results can differ from earlier versions by rounding ([#56](https://github.com/briar-systems/smll/issues/56)).
@@ -25,6 +28,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - `nn.softmax`, attention and sparse cross-entropy compute whole rows of probabilities in vector lanes on the CPU. A 512-token prompt of SmolLM2-135M takes about a third less time on 16 threads. Results can differ from earlier versions by rounding ([#50](https://github.com/briar-systems/smll/issues/50)).
 - The exponential, activations, their gradients and RMS and layer normalization run in vector lanes on the CPU, eight to twenty times faster in `single`. A 512-token prompt of SmolLM2-135M takes a fifth fewer cycles. Results can differ from earlier versions by a few units in the last place ([#68](https://github.com/briar-systems/smll/issues/68)).
 - `vision.max_pool2d` and `vision.avg_pool2d` no longer copy every window. An average is now a convolution with one repeated tap, on any device with the convolution commands. On one CPU thread the maximum of ResNet-18 takes a quarter of the time in `single` and a tenth in `bfloat`, and a ResNet-18 pass takes 214 ms on 4 threads instead of 237. Averages and gradients can differ from earlier versions by rounding ([#65](https://github.com/briar-systems/smll/issues/65)).
+
+### Fixed
+
+- `T.assign` counts as a write of its tensor like every other one, so an optimizer holding a wider copy of a 16-bit parameter takes the new values instead of overwriting them.
 
 ## [0.1.0] - 2026-12-21
 

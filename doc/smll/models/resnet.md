@@ -25,6 +25,7 @@ Uses types from [`smll.nn`](../nn.md), [`smll.tensor`](../tensor.md).
 | [`valid`](#valid) | whether a shape describes a network this module can build |
 | [`build`](#build) | register a network under the parameter names of a torchvision checkpoint: conv1.weight, bn1.running_mean, layer1.0.conv1.weight, layer2.0.downsample.0.weight, fc.weight and so on |
 | [`freeze_statistics`](#freeze_statistics) | choose whether every normalization of a network keeps its running statistics while it trains |
+| [`fold`](#fold) | fold every normalization of a network into the convolution before it, which makes inference faster and training fail |
 | [`features`](#features) | the mean of every channel after the last block, the vector a classifier or another head reads |
 | [`logits`](#logits) | class scores of a batch of images |
 
@@ -206,6 +207,20 @@ shifts and filters still learn
 | :--- | :--- |
 | `r` | network |
 | `frozen` | one to normalize by the running statistics on training tapes and leave them unchanged |
+
+### fold
+
+```mach
+pub fun fold(r: *ResNet) u1
+```
+
+fold every normalization of a network into the convolution before it, which makes inference faster and training fail.
+call it once the weights are loaded
+
+| Parameter | |
+| :--- | :--- |
+| `r` | network |
+| **returns** | one on success, or zero with the error on the memory of its model. the pairs before the one that failed stay folded, and the network still computes what it did |
 
 ### features
 

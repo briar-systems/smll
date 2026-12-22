@@ -19,6 +19,7 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `nn.MaxPool2d(padding=)`, `nn.AvgPool2d(padding=)` | `vision.Window{padding: ...}` |
 | `nn.Embedding` | `nn.embedding` with `nn.lookup` |
 | `nn.LayerNorm`, `nn.BatchNorm1d`, `nn.BatchNorm2d` | `nn.layernorm` with `nn.standardize`, `nn.batch_norm` with `nn.normalize` |
+| `torch.nn.utils.fusion.fuse_conv_bn_eval` | `nn.fold_conv2d`, `nn.fold_conv1d` and `nn.fold_conv_transpose2d`, which rewrite both layers in place |
 | `torchvision.models.resnet18()` | `resnet.build(?model, resnet.resnet18(classes))` with `resnet.logits` |
 | `nn.RMSNorm`, `F.silu` | `nn.rmsnorm` with `nn.rescale`, `ops.silu` |
 | `nn.GroupNorm`, `nn.InstanceNorm2d` | `nn.groupnorm` with `nn.group_normalize`, one group per channel for instance normalization |
