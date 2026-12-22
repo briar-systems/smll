@@ -20,7 +20,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`file_read`](#file_read) | read bytes from an open file into a caller-supplied buffer |
 | [`file_payload`](#file_payload) | wrap an open file and its verified byte size as a streaming Payload |
 | [`read_stretch`](#read_stretch) | return readable bytes for a stretch, keeping zero-copy sources allocation-free and lazily allocating one reused chunk buffer otherwise |
-| [`representable_slice`](#representable_slice) | check the rounded value as well as the source for a contiguous slice of elements |
+| [`representable_slice`](#representable_slice) | check representability for a contiguous slice, using exponent-only vector scans for lossless or widening pairs and full conversion checks otherwise |
 | [`check_payload_representable`](#check_payload_representable) | validate finite/narrowing representability across element-aligned stretches from a Payload |
 | [`transfer_tensor`](#transfer_tensor) | transfer one tensor's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise |
 | [`transfer_parameter`](#transfer_parameter) | transfer one parameter's elements from a Payload into storage |
@@ -158,7 +158,7 @@ return readable bytes for a stretch, keeping zero-copy sources allocation-free a
 pub fun representable_slice(data: *u8, from: smll.backend.DType, to: smll.backend.DType, count: usize) u1
 ```
 
-check the rounded value as well as the source for a contiguous slice of elements
+check representability for a contiguous slice, using exponent-only vector scans for lossless or widening pairs and full conversion checks otherwise
 
 | Parameter | |
 | :--- | :--- |
