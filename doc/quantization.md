@@ -1,0 +1,80 @@
+# INT8 and INT4 weights
+
+[Documentation](README.md) · [API reference](smll/quant.md)
+
+A packed matrix stores the weights of a linear projection in eight or four bits. Activations and results stay floating point, and the weights are decoded as they are multiplied, so they never exist dense while the model runs. This saves memory, and on the CPU and Vulkan it makes generating text faster. It is for inference only.
+
+## Choose a format
+
+| | Bytes for 32 weights | Against binary32 | Against 16-bit weights |
+| --- | --- | --- | --- |
+| `quant.Format.int8{}` | 36 | 28% | 56% |
+| `quant.Format.int4{}` | 20 | 16% | 31% |
+
+Start with INT8. In [our measurements](devices.md#packed-weights) it changed the perplexity of SmolLM2 by less than 0.5%. The whole model takes 30% to 40% less memory in INT4 than in INT8 and runs at about the same speed, but INT4 raised perplexity by 13% on the 1.7B model and 23% on the 135M one, and by more on text a model had memorized. Check it on your own text first.
+
+Packing pays for products of one row, which is what generating a token at a time does. For long prompts and large batches a dense product is as fast or somewhat faster.
+
+## How weights are stored
+
+Each row is split into blocks of 32 consecutive input weights. The last block of a row is padded with zeros when the width is not a multiple of 32, and the padding takes space like any other weight.
+
+Every block has one binary32 scale, its largest magnitude divided by 127 for INT8 or by 7 for INT4. A weight is divided by the scale and rounded to the nearest integer, with ties away from zero, so codes run from -127 to 127 or from -7 to 7. Zero is always exact, and a block of zeros gets a scale of one. A weight that is infinite or not a number is refused.
+
+[`smll.backend.packing`](smll/backend/packing.md) gives the exact words, for a backend that computes on them.
+
+## Pack a linear layer
+
+`quant.pack` takes a dense `[outputs, inputs]` matrix in any real precision. That is how `nn.linear` stores its weight.
+
+```mach
+use smll.quant;
+
+var small: T.Tape;
+if (!T.init(?small, 0)) { ret 1; }
+fin { T.dnit(?small); }
+if (!T.place(?small, device)) { ret 2; }
+
+val packed: *quant.Matrix = quant.pack(?small, layer.weight.value, quant.Format.int8{});
+if (packed == nil) { ret 3; }
+
+val y: *T.Tensor = quant.linear(?t, x, packed, T.bind(?t, layer.bias.value));
+if (y == nil) { ret 4; }
+```
+
+`small` owns the packed matrix, so keep it alive for as long as you multiply by it, and do not reset it. It must be on the device that computes, and `x` and the bias must be on the same one. The dense weight may be on another device. Once `quant.pack` returns, nothing refers to the dense weight, and its model can be released. Copy the bias first if you release the model that owns it.
+
+`x` is `[..., inputs]` on an inference tape and may be binary16, bfloat16 or binary32, or binary64 on the host. Vulkan runs the 16-bit ones at full speed. The host has fast kernels only for binary32, so use that there. A training tape is refused, because no gradient passes through a packed matrix.
+
+## Pack a Llama model
+
+`llama.pack` packs the seven projections of every block and copies the rest dense. This loads the published weights on the host and packs them onto the device, so the device never holds the dense model.
+
+```mach
+var small: nn.Model;
+if (!nn.init(?small, 0)) { ret 5; }
+fin { nn.dnit(?small); }
+if (!nn.place(?small, device, B.DType.bfloat{})) { ret 6; }
+
+var net: *llama.Llama = nil;
+{
+    var source: nn.Model;
+    if (!nn.init(?source, 0)) { ret 7; }
+    fin { nn.dnit(?source); }
+    if (!nn.place(?source, ?cpu.HOST, B.DType.bfloat{}) || !nn.defer(?source)) { ret 8; }
+
+    val dense: *llama.Llama = llama.build(?source, shape);
+    if (dense == nil || !safetensors.load(?source, weights)) { ret 9; }
+    net = llama.pack(?small, dense, quant.Format.int4{});
+}
+if (net == nil) { ret 10; }
+
+var s: llama.Session;
+if (!llama.open(?s, net, B.DType.single{}, 512)) { ret 11; }
+fin { llama.close(?s); }
+if (!llama.feed(?s, ids, count, scores)) { ret 12; }
+```
+
+The source is released at the closing brace, before the session opens. `small` must stay alive while `net` is in use. The embeddings, the normalizations, a separate output projection and any adapters stay dense in the precision `small` was placed in, `bfloat` here. `llama.bytes(net)` reports what the weights take.
+
+The [chat demo](../demo/chat/README.md) does this with `--pack int8` or `--pack int4`, and the [evaluation demo](../demo/eval/README.md) measures the quality and speed on your own text.
