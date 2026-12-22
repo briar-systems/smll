@@ -7,7 +7,7 @@ and a gated perceptron, under the parameter names Hugging Face publishes, so saf
 
 Source: [`src/models/llama.mach`](../../../src/models/llama.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.tensor`](../tensor.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -23,6 +23,8 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.t
 | [`valid`](#valid) | whether dimensions describe a model this module can build |
 | [`read`](#read) | read the dimensions from a Hugging Face config.json |
 | [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight |
+| [`pack`](#pack) | copy a model for inference with every projection of its blocks packed to eight or four bits |
+| [`bytes`](#bytes) | device storage of a model's weights, dense and packed, without gradients or sessions |
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
 | [`every`](#every) | every projection of a block |
 | [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
@@ -71,6 +73,7 @@ dimensions of a model, as a Hugging Face config.json states them
 ```mach
 pub rec Projection {
     weight:  *smll.nn.Parameter;
+    packed:  *smll.quant.Matrix;
     adapter: *smll.nn.Lora;
 }
 ```
@@ -79,8 +82,9 @@ one bias-free projection of a block
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `weight` | `*smll.nn.Parameter` | matrix shaped [outputs, inputs] |
-| `adapter` | `*smll.nn.Lora` | low-rank correction trained on it, nil for none |
+| `weight` | `*smll.nn.Parameter` | matrix shaped [outputs, inputs], nil when packed |
+| `packed` | `*smll.quant.Matrix` | the same matrix in packed form, nil when dense |
+| `adapter` | `*smll.nn.Lora` | low-rank correction added to either, nil for none |
 
 ### Block
 
@@ -239,6 +243,41 @@ safetensors.load then fills it from a published model.safetensors
 | `m` | initialized model, placed where the parameters should live |
 | `c` | dimensions valid accepts |
 | **returns** | model owned by m, or nil with a configuration error on m's memory tape when the dimensions are refused |
+
+### pack
+
+```mach
+pub fun pack(m: *smll.nn.Model, source: *Llama, format: smll.quant.Format) *Llama
+```
+
+copy a model for inference with every projection of its blocks packed to eight or four bits
+
+the copy shares nothing with the source, whose nn.Model may be released afterwards. embeddings, normalizations and an
+output projection are copied dense in the precision m was placed in, a tied output stays the embedding table, and
+adapters are copied dense too and still apply. more can be added with adapt. a training tape is refused, and saving m
+writes only the dense parameters
+
+the source may be on another device, so a large model can load on the host and pack onto a smaller device
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model with no registrations, placed where the copy should live |
+| `source` | loaded model with dense projections |
+| `format` | packed code width |
+| **returns** | model owned by m, or nil with the error on m's memory tape |
+
+### bytes
+
+```mach
+pub fun bytes(l: *Llama) usize
+```
+
+device storage of a model's weights, dense and packed, without gradients or sessions
+
+| Parameter | |
+| :--- | :--- |
+| `l` | model |
+| **returns** | bytes, counting a tied output once |
 
 ### attention
 

@@ -6,6 +6,7 @@ use B: smll.backend;
 use smll.backend.cpu;
 use smll.models.llama;
 use smll.nn;
+use smll.quant;
 use smll.safetensors;
 use smll.sample;
 use smll.tokenizer;
@@ -87,8 +88,11 @@ val CHECK: std_args.Flag = std_args.Flag{long: "check", short: 'c', value: nil, 
 val COMPACT: std_args.Flag = std_args.Flag{long: "compact", short: 'k', value: nil, repeat: false, negatable: false,
     help: "keep the weights in the 16 bits they are published in, halving their memory"};
 
-val FLAG_COUNT: usize                      = 3;
-val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT};
+val PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'p', value: "format", repeat: false, negatable: false,
+    help: "pack the projections of every block to int8 or int4"};
+
+val FLAG_COUNT: usize                      = 4;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK};
 
 val ROOT: std_args.Command = std_args.Command{
     name:        "chat", aliases: Slice[str]{data: nil, size: 0}, help: "chat with a SmolLM2 model", usage: "",
@@ -374,7 +378,46 @@ fun vocabulary(g: *Chat, directory: *u8) u1 {
     ret tokenizer.find(?g.words, TURN, str_len(TURN), ?g.stop);
 }
 
-fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact: u1) u1 {
+# fill a model of its own on a device from the published weights
+fun fill(m: *nn.Model, d: *B.Device, stored: B.DType, shape: llama.Config, weights: *u8) *llama.Llama {
+    if (!nn.place(m, d, stored) || !nn.defer(m)) { ret nil; }
+    val l: *llama.Llama = llama.build(m, shape);
+    if (l == nil || !safetensors.load(m, weights)) { ret nil; }
+    ret l;
+}
+
+# load the weights on the host in the 16 bits they are published in and pack them onto the device, so the device never
+# holds the dense projections. the host copy is gone on return
+fun packed(g: *Chat, d: *B.Device, stored: B.DType, shape: llama.Config, weights: *u8, format: quant.Format) u1 {
+    var source: nn.Model;
+    if (!nn.init(?source, SEED)) { ret 0; }
+    fin { nn.dnit(?source); }
+
+    val l: *llama.Llama = fill(?source, ?cpu.HOST, B.DType.bfloat{}, shape, weights);
+    if (l == nil || !nn.place(?g.model, d, stored)) { ret 0; }
+    g.net = llama.pack(?g.model, l, format);
+    ret g.net != nil;
+}
+
+# what the command line asks for
+# ---
+# size:     model size
+# question: single question, nil to converse
+# checking: compare against PyTorch instead
+# compact:  store dense weights in 16 bits
+# pack:     whether to pack the projections
+# format:   packed code width
+rec Request {
+    size:     *u8;
+    question: *u8;
+    checking: u1;
+    compact:  u1;
+    pack:     u1;
+    format:   quant.Format;
+}
+
+fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
+    val size:      *u8 = r.size;
     var home:      [PATH_BYTES]u8;
     var file:      [PATH_BYTES]u8;
     val directory: *u8 = inside(?home, DATA, size, "");
@@ -391,23 +434,27 @@ fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact:
 
     # the published weights are bfloat, so storing them that way loses nothing
     var stored: B.DType = B.DType.single{};
-    if (compact)                                               { stored = B.DType.bfloat{}; }
-    if (!nn.place(?g.model, d, stored) || !nn.defer(?g.model)) { ret fail("placement"); }
-
-    g.net = llama.build(?g.model, shape);
-    if (g.net == nil) { ret fail("layers"); }
+    if (r.compact) { stored = B.DType.bfloat{}; }
 
     val clock: time.InstantClock = time.instant();
     if (sel clock.err) { ret 0; }
 
-    if (!safetensors.load(?g.model, inside(?file, directory, "model.safetensors", ""))) { ret fail("weights"); }
-    if (!vocabulary(g, directory))                                                      { ret fail("tokenizer files"); }
+    val weights: *u8 = inside(?file, directory, "model.safetensors", "");
+    if (r.pack) {
+        if (!packed(g, d, stored, shape, weights, r.format)) { ret fail("packing"); }
+    }
+    or {
+        g.net = fill(?g.model, d, stored, shape, weights);
+        if (g.net == nil) { ret fail("weights"); }
+    }
+    if (!vocabulary(g, directory)) { ret fail("tokenizer files"); }
     fin { tokenizer.dnit(?g.words); }
 
     val took: time.Elapsed = time.elapsed(clock.ok);
     if (sel took.err) { ret 0; }
     var text: [FORMAT_BYTES]u8;
-    print.printlnf("loaded {}M parameters and the tokenizer in {}", parameters(g) / MILLION, duration.format_duration(took.ok, ?text[0], FORMAT_BYTES));
+    print.printlnf("loaded the weights and tokenizer in {}, {} MB of weights on the device", duration.format_duration(took.ok, ?text[0], FORMAT_BYTES),
+        llama.bytes(g.net) / MILLION);
 
     if (!llama.open(?g.session, g.net, B.DType.single{}, CONTEXT)) { ret fail("session"); }
     fin { llama.close(?g.session); }
@@ -425,20 +472,9 @@ fun run(g: *Chat, d: *B.Device, size: *u8, question: *u8, checking: u1, compact:
     g.ids = vector.init[usize](g.alloc);
     fin { vector.dnit[usize](?g.ids); }
 
-    if (checking)        { ret check(g, size); }
-    if (question != nil) { ret once(g, question); }
+    if (r.checking)        { ret check(g, size); }
+    if (r.question != nil) { ret once(g, r.question); }
     ret converse(g);
-}
-
-# elements over every parameter of the model
-fun parameters(g: *Chat) usize {
-    var n: usize         = 0;
-    var p: *nn.Parameter = g.model.first;
-    for (p != nil) {
-        n = n + p.value.count;
-        p = p.next;
-    }
-    ret n;
 }
 
 #[symbol("main")]
@@ -449,19 +485,29 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check]");
+        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check] [--compact] [--pack int8|int4]");
         ret 2;
     }
 
-    var size: *u8 = DEFAULT;
-    if (std_args.given(?line, ?SIZE)) { size = std_args.value(?line, ?SIZE); }
+    var r: Request = Request{size: DEFAULT, checking: std_args.given(?line, ?CHECK), compact: std_args.given(?line, ?COMPACT), pack: std_args.given(?line, ?PACK)};
+    if (std_args.given(?line, ?SIZE)) { r.size = std_args.value(?line, ?SIZE); }
+    if (r.pack) {
+        if (str_equals(std_args.value(?line, ?PACK), "int4")) { r.format = quant.Format.int4{}; }
+        or (!str_equals(std_args.value(?line, ?PACK), "int8")) {
+            print.eprintln("chat: --pack takes int8 or int4");
+            ret 2;
+        }
+    }
+    if (r.pack && r.checking) {
+        print.eprintln("chat: packed weights do not reproduce PyTorch's scores, so --check takes no --pack");
+        ret 2;
+    }
 
-    val place:    opt[str] = std_args.operand(?line, 0);
-    val asked:    opt[str] = std_args.operand(?line, 1);
-    var gpu:      u1       = 0;
-    var question: *u8      = nil;
+    val place: opt[str] = std_args.operand(?line, 0);
+    val asked: opt[str] = std_args.operand(?line, 1);
+    var gpu:   u1       = 0;
     if (sel place.some) { gpu = str_equals(place.some, "vulkan"); }
-    if (sel asked.some) { question = asked.some; }
+    if (sel asked.some) { r.question = asked.some; }
 
     var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
     var driver: B.Driver               = cpu.driver();
@@ -476,6 +522,6 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var g: Chat;
     g.alloc = ?a;
-    if (!run(?g, ?device, size, question, std_args.given(?line, ?CHECK), std_args.given(?line, ?COMPACT))) { ret 4; }
+    if (!run(?g, ?device, ?r)) { ret 4; }
     ret 0;
 }

@@ -8,6 +8,7 @@ mach dep pull demo/chat
 mach build demo/chat --profile release
 mach run demo/chat --profile release -- vulkan
 mach run demo/chat --profile release -- vulkan "Why is the sky blue?"
+mach run demo/chat --profile release -- vulkan --model 1.7B --compact --pack int4
 mach run demo/chat --profile release -- vulkan --check
 ```
 
@@ -18,8 +19,27 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--model 135M\|360M\|1.7B` | Which fetched size to run, 360M by default |
 | `--check` | Compare against the values recorded from PyTorch instead of chatting |
 | `--compact` | Keep the weights in the 16 bits they are published in |
+| `--pack int8\|int4` | Pack the projections of every block to eight or four bits |
 
 The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. On the host it is several times slower, because CPU products on 16-bit storage are not optimized.
+
+`--pack` loads the weights on the host, packs the projections onto the device with `llama.pack` and frees the host copy, so the device never holds them dense. The embedding table and the normalizations stay dense, in 16 bits with `--compact`. Packing rounds the weights, so the answers differ from the dense model's and `--check` refuses it.
+
+SmolLM2 answering one question, on an RTX 2080 SUPER with `--compact` and on 16 threads of a Ryzen 7 5800X3D without it, on a machine with other work running. The rate includes the pass over the question.
+
+| Size | Projections | Weights on the GPU | Load | Tokens a second | Weights on the host | Tokens a second |
+| --- | --- | --- | --- | --- | --- | --- |
+| 135M | dense | 269 MB | 0.1 s | 68 | 538 MB | 26 |
+| | INT8 | 176 MB | 0.6 s | 75 | 232 MB | 33 |
+| | INT4 | 123 MB | 0.6 s | 74 | 179 MB | 38 |
+| 360M | dense | 723 MB | 0.2 s | 50 | 1447 MB | 10 |
+| | INT8 | 448 MB | 1.5 s | 66 | 542 MB | 15 |
+| | INT4 | 291 MB | 1.4 s | 69 | 385 MB | 19 |
+| 1.7B | dense | 3422 MB | 0.7 s | 18 | | |
+| | INT8 | 2013 MB | 8.7 s | 42 | | |
+| | INT4 | 1208 MB | 6.9 s | 47 | | |
+
+Dense on an idle machine:
 
 | Size | Download | Tokens a second on an RTX 2080 SUPER | On a Ryzen 7 5800X3D |
 | --- | --- | --- | --- |

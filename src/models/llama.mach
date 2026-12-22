@@ -9,6 +9,7 @@ use K:   smll.kernel;
 use cfg: smll.models.config;
 use smll.nn;
 use smll.ops;
+use smll.quant;
 use T:  smll.tensor;
 use A:  std.allocator;
 use fs: std.filesystem;
@@ -73,10 +74,12 @@ pub rec Config {
 
 # one bias-free projection of a block
 # ---
-# weight:  matrix shaped [outputs, inputs]
-# adapter: low-rank correction trained on it, nil for none
+# weight:  matrix shaped [outputs, inputs], nil when packed
+# packed:  the same matrix in packed form, nil when dense
+# adapter: low-rank correction added to either, nil for none
 pub rec Projection {
     weight:  *nn.Parameter;
+    packed:  *quant.Matrix;
     adapter: *nn.Lora;
 }
 
@@ -232,8 +235,33 @@ fun dimensions(root: *json.Value, out: *Config) u1 {
     ret 1;
 }
 
-# register one bias-free projection of a block, shaped [outputs, inputs] and initialized as nn.linear is
-fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize) Projection {
+# pack a projection of another model, with a dense copy of its adapter
+fun repack(m: *nn.Model, layer: usize, suffix: *u8, from: *Projection, format: quant.Format) Projection {
+    if (from.weight == nil) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret Projection{};
+    }
+
+    var p:     Projection = Projection{packed: quant.pack(?m.memory, from.weight.value, format)};
+    val prior: *nn.Lora   = from.adapter;
+    if (p.packed == nil || prior == nil) { ret p; }
+
+    p.adapter = nn.lora(m, nn.key(m, "{}{}.{}", ADAPTED_LAYERS, layer, suffix), p.packed.inputs, p.packed.outputs, prior.down.value.dims[0], 1.0);
+    if (p.adapter == nil) { ret Projection{}; }
+    p.adapter.scale = prior.scale;
+    if (!T.assign(p.adapter.down.value, prior.down.value) || !T.assign(p.adapter.up.value, prior.up.value)) { ret Projection{}; }
+    ret p;
+}
+
+fun absent(p: *Projection) u1 {
+    ret p.weight == nil && p.packed == nil;
+}
+
+# one bias-free projection of a block, packed from another model's or, when from holds none, registered dense with the
+# shape [outputs, inputs] and nn.linear's initial values
+fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: usize, from: *Projection, format: quant.Format) Projection {
+    if (!absent(from)) { ret repack(m, layer, suffix, from, format); }
+
     val layer_name: *u8        = nn.key(m, "{}{}.{}", LAYERS, layer, suffix);
     val linear:     *nn.Linear = nn.linear(m, layer_name, inputs, outputs, 0);
     if (linear == nil) { ret Projection{}; }
@@ -248,6 +276,78 @@ fun projection(m: *nn.Model, layer: usize, suffix: *u8, inputs: usize, outputs: 
 # c:   dimensions valid accepts
 # ret: model owned by m, or nil with a configuration error on m's memory tape when the dimensions are refused
 pub fun build(m: *nn.Model, c: Config) *Llama {
+    ret assemble(m, c, nil, quant.Format.int8{});
+}
+
+# copy a model for inference with every projection of its blocks packed to eight or four bits
+#
+# the copy shares nothing with the source, whose nn.Model may be released afterwards. embeddings, normalizations and an
+# output projection are copied dense in the precision m was placed in, a tied output stays the embedding table, and
+# adapters are copied dense too and still apply. more can be added with adapt. a training tape is refused, and saving m
+# writes only the dense parameters
+#
+# the source may be on another device, so a large model can load on the host and pack onto a smaller device
+# ---
+# m:      initialized model with no registrations, placed where the copy should live
+# source: loaded model with dense projections
+# format: packed code width
+# ret:    model owned by m, or nil with the error on m's memory tape
+pub fun pack(m: *nn.Model, source: *Llama, format: quant.Format) *Llama {
+    if (source == nil || !nn.defer(m)) {
+        T.fail(?m.memory, T.Error.configuration{});
+        ret nil;
+    }
+
+    val l: *Llama = assemble(m, source.config, source, format);
+    if (l == nil)                                                                        { ret nil; }
+    if (!T.assign(l.embed.table.value, source.embed.table.value))                        { ret nil; }
+    if (!T.assign(l.norm.weight.value, source.norm.weight.value))                        { ret nil; }
+    if (l.config.untied && !T.assign(l.output.weight.value, source.output.weight.value)) { ret nil; }
+
+    var i: usize = 0;
+    for (i < l.config.layers) {
+        val to:   *Block = ?l.blocks[i];
+        val from: *Block = ?source.blocks[i];
+        if (!T.assign(to.input_norm.weight.value, from.input_norm.weight.value)) { ret nil; }
+        if (!T.assign(to.post_norm.weight.value, from.post_norm.weight.value))   { ret nil; }
+        i = i + 1;
+    }
+    nn.loaded(m);
+    ret l;
+}
+
+fun stored(p: *nn.Parameter) usize {
+    ret p.value.store.buffer.bytes;
+}
+
+fun occupied(p: *Projection) usize {
+    var n: usize = 0;
+    if (p.weight != nil)  { n = stored(p.weight); }
+    if (p.packed != nil)  { n = quant.bytes(p.packed); }
+    if (p.adapter != nil) { n = n + stored(p.adapter.down) + stored(p.adapter.up); }
+    ret n;
+}
+
+# device storage of a model's weights, dense and packed, without gradients or sessions
+# ---
+# l:   model
+# ret: bytes, counting a tied output once
+pub fun bytes(l: *Llama) usize {
+    var n: usize = stored(l.embed.table) + stored(l.norm.weight);
+    if (l.config.untied) { n = n + stored(l.output.weight); }
+
+    var i: usize = 0;
+    for (i < l.config.layers) {
+        val b: *Block = ?l.blocks[i];
+        n = n + stored(b.input_norm.weight) + stored(b.post_norm.weight) + occupied(?b.q) + occupied(?b.k) + occupied(?b.v) +
+            occupied(?b.o) + occupied(?b.gate) + occupied(?b.up) + occupied(?b.down);
+        i = i + 1;
+    }
+    ret n;
+}
+
+# register a model's parameters in checkpoint order, packing its projections from a source when there is one
+fun assemble(m: *nn.Model, c: Config, source: *Llama, format: quant.Format) *Llama {
     if (!valid(c)) {
         T.fail(?m.memory, T.Error.configuration{});
         ret nil;
@@ -266,18 +366,20 @@ pub fun build(m: *nn.Model, c: Config) *Llama {
 
     var i: usize = 0;
     for (i < c.layers) {
-        val b: *Block = ?l.blocks[i];
+        val b:    *Block = ?l.blocks[i];
+        var from: Block;
+        if (source != nil) { from = source.blocks[i]; }
         b.input_norm = nn.rmsnorm(m, nn.key(m, "{}{}.{}", LAYERS, i, "input_layernorm"), c.width, c.epsilon);
-        b.q          = projection(m, i, "self_attn.q_proj", c.width, c.width);
-        b.k          = projection(m, i, "self_attn.k_proj", c.width, narrow);
-        b.v          = projection(m, i, "self_attn.v_proj", c.width, narrow);
-        b.o          = projection(m, i, "self_attn.o_proj", c.width, c.width);
+        b.q          = projection(m, i, "self_attn.q_proj", c.width, c.width, ?from.q, format);
+        b.k          = projection(m, i, "self_attn.k_proj", c.width, narrow, ?from.k, format);
+        b.v          = projection(m, i, "self_attn.v_proj", c.width, narrow, ?from.v, format);
+        b.o          = projection(m, i, "self_attn.o_proj", c.width, c.width, ?from.o, format);
         b.post_norm  = nn.rmsnorm(m, nn.key(m, "{}{}.{}", LAYERS, i, "post_attention_layernorm"), c.width, c.epsilon);
-        b.gate       = projection(m, i, "mlp.gate_proj", c.width, c.hidden);
-        b.up         = projection(m, i, "mlp.up_proj", c.width, c.hidden);
-        b.down       = projection(m, i, "mlp.down_proj", c.hidden, c.width);
-        if (b.input_norm == nil || b.q.weight == nil || b.k.weight == nil || b.v.weight == nil || b.o.weight == nil) { ret nil; }
-        if (b.post_norm == nil || b.gate.weight == nil || b.up.weight == nil || b.down.weight == nil)                { ret nil; }
+        b.gate       = projection(m, i, "mlp.gate_proj", c.width, c.hidden, ?from.gate, format);
+        b.up         = projection(m, i, "mlp.up_proj", c.width, c.hidden, ?from.up, format);
+        b.down       = projection(m, i, "mlp.down_proj", c.hidden, c.width, ?from.down, format);
+        if (b.input_norm == nil || absent(?b.q) || absent(?b.k) || absent(?b.v) || absent(?b.o)) { ret nil; }
+        if (b.post_norm == nil || absent(?b.gate) || absent(?b.up) || absent(?b.down))           { ret nil; }
         i = i + 1;
     }
 
@@ -322,7 +424,17 @@ fun adapter(m: *nn.Model, p: *Projection, wanted: u1, layer: usize, suffix: *u8,
         ret 0;
     }
 
-    p.adapter = nn.lora(m, nn.key(m, "{}{}.{}", ADAPTED_LAYERS, layer, suffix), p.weight.value.dims[1], p.weight.value.dims[0], rank, alpha);
+    var inputs:  usize;
+    var outputs: usize;
+    if (p.packed != nil) {
+        inputs  = p.packed.inputs;
+        outputs = p.packed.outputs;
+    }
+    or {
+        inputs  = p.weight.value.dims[1];
+        outputs = p.weight.value.dims[0];
+    }
+    p.adapter = nn.lora(m, nn.key(m, "{}{}.{}", ADAPTED_LAYERS, layer, suffix), inputs, outputs, rank, alpha);
     ret p.adapter != nil;
 }
 
@@ -363,7 +475,9 @@ pub fun adapt(m: *nn.Model, l: *Llama, targets: Targets, rank: usize, alpha: f64
 
 # x through a projection: x times the transposed weight, then the adapter's correction
 fun project(t: *T.Tape, p: *Projection, x: *T.Tensor) *T.Tensor {
-    val y: *T.Tensor = ops.matmul(t, x, T.transpose(t, T.bind(t, p.weight.value), 0, 1));
+    var y: *T.Tensor = nil;
+    if (p.packed != nil)              { y = quant.linear(t, x, p.packed, nil); }
+    or                                { y = ops.matmul(t, x, T.transpose(t, T.bind(t, p.weight.value), 0, 1)); }
     if (y == nil || p.adapter == nil) { ret y; }
     ret nn.adapt(t, p.adapter, x, y);
 }
@@ -796,6 +910,105 @@ test adapters_train_on_a_frozen_model {
 
 test frugal_adapters_train_on_a_frozen_model {
     ret adapted(1);
+}
+
+# largest difference between a small model's scores and those of its packed copy, over the largest score, or a negative
+# status. the copy runs after its source is released, over the whole sequence and one token at a time
+#[testing]
+fun strayed(format: quant.Format, untied: u1) f64 {
+    var packed: nn.Model;
+    if (!nn.init(?packed, 5)) { ret -1.0; }
+    fin { nn.dnit(?packed); }
+
+    var c: Config = tiny();
+    c.untied = untied;
+    var ids:  [SMALL_TOKENS]usize;
+    var want: [SMALL_TOKENS * 23]f64;
+    var i:    usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    var l: *Llama;
+    {
+        var m:     nn.Model;
+        var extra: nn.Model;
+        if (!nn.init(?m, 3)) { ret -2.0; }
+        fin { nn.dnit(?m); }
+        if (!nn.init(?extra, 4)) { ret -3.0; }
+        fin { nn.dnit(?extra); }
+
+        # adapters large enough that dropping them would show
+        val source: *Llama = build(?m, c);
+        if (source == nil || !adapt(?extra, source, attention(), 2, 4.0)) { ret -4.0; }
+        var p: *nn.Parameter = extra.first;
+        for (p != nil) {
+            if (!nn.uniform(?extra, p.value, 0.5)) { ret -5.0; }
+            p = p.next;
+        }
+
+        var t: T.Tape;
+        if (!T.init(?t, 0)) { ret -6.0; }
+        fin { T.dnit(?t); }
+        if (!T.download(logits(?t, source, T.indices(?t, ?ids[0], SMALL_TOKENS), 1), ?want[0], SMALL_TOKENS * 23)) { ret -7.0; }
+
+        l = pack(?packed, source, format);
+        if (l == nil || bytes(l) * 2 > bytes(source)) { ret -8.0; }
+    }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret -9.0; }
+    fin { T.dnit(?t); }
+    val whole: *T.Tensor = logits(?t, l, T.indices(?t, ?ids[0], SMALL_TOKENS), 1);
+    if (whole == nil) { ret -10.0; }
+
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret -11.0; }
+    fin { close(?s); }
+
+    var worst: f64 = 0.0;
+    var peak:  f64 = 0.0;
+    i = 0;
+    for (i < SMALL_TOKENS) {
+        var scores: [23]f64;
+        if (!feed(?s, ?ids[0], i + 1, ?scores[0])) { ret -12.0; }
+        var j: usize = 0;
+        for (j < 23) {
+            val got: f64 = T.get(whole, i * 23 + j);
+            val gap: f64 = F.abs_f64(got - want[i * 23 + j]);
+            if (!(F.abs_f64(got - scores[j]) <= CHECK_TOLERANCE)) { ret -13.0; }
+            if (!(gap >= 0.0))                                    { ret -14.0; }
+            if (gap > worst)                                      { worst = gap; }
+            if (F.abs_f64(want[i * 23 + j]) > peak)               { peak = F.abs_f64(want[i * 23 + j]); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    # packed weights have no gradients, and a packed model is not packed again
+    var training: T.Tape;
+    if (!T.init(?training, 1)) { ret -15.0; }
+    fin { T.dnit(?training); }
+    if (logits(?training, l, T.indices(?training, ?ids[0], SMALL_TOKENS), 1) != nil || !sel training.failure.configuration) { ret -16.0; }
+    var again: nn.Model;
+    if (!nn.init(?again, 6)) { ret -17.0; }
+    fin { nn.dnit(?again); }
+    if (pack(?again, l, format) != nil || !sel again.memory.failure.configuration) { ret -18.0; }
+    ret worst / peak;
+}
+
+test packed_models_follow_their_source {
+    var untied: usize = 0;
+    for (untied < 2) {
+        val eight: f64 = strayed(quant.Format.int8{}, untied::u1);
+        val four:  f64 = strayed(quant.Format.int4{}, untied::u1);
+        if (eight < 0.0)      { ret (-eight)::i32; }
+        if (four < 0.0)       { ret (20.0 - four)::i32; }
+        if (!(eight <= 0.02)) { ret 41; }
+        if (!(four <= 0.2))   { ret 42; }
+        untied = untied + 1;
+    }
 }
 
 test refuses_bad_dimensions {

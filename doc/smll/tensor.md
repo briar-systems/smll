@@ -54,6 +54,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`unpack_range`](#unpack_range) | replace a contiguous range of a dense tensor from packed elements of any precision |
 | [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
+| [`assign`](#assign) | overwrite every value of a tensor with those of another, in its own device and precision |
 | [`get`](#get) | read a logical element in row-major order |
 | [`tracked`](#tracked) | check whether operations on a tensor record gradients |
 | [`gradient`](#gradient) | current gradient of a tensor in its own layout |
@@ -798,6 +799,20 @@ copies on one device stay on that device, including strided views and precision 
 | `x` | live tensor on any device |
 | `tracked` | request a new independent gradient leaf |
 | **returns** | dense destination or nil on failure |
+
+### assign
+
+```mach
+pub fun assign(y: *Tensor, x: *Tensor) u1
+```
+
+overwrite every value of a tensor with those of another, in its own device and precision. gradients do not follow
+
+| Parameter | |
+| :--- | :--- |
+| `y` | dense tensor to fill, such as a parameter of a deferred model, which then counts as loaded |
+| `x` | live tensor of the same shape on any device |
+| **returns** | one on success, zero with the error on the tape of y |
 
 ### get
 
