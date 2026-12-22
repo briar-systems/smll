@@ -9,8 +9,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- `T.rewind` works on a training tape. It says that nothing made since the mark is read again except the tensors kept, and hands back what no backward rule reads. The bundled models do this after every block, ResNet after its stem and `autograd.checkpoint` for its segments. The peak of a LoRA step of SmolLM2-135M falls from 1906 to 1241 MiB, and from 1560 to 799 MiB with `bfloat` weights and autocast. Gradients keep their bits ([#103](https://github.com/briar-systems/smll/issues/103)).
+- `T.record_reading`, `T.also_reads` and `ops.attach_reading`, with which a backward rule states whose values it reads. A rule attached with `T.record` or `ops.attach` keeps everything made before it ([#103](https://github.com/briar-systems/smll/issues/103)).
+- `T.Error.released`, the failure of reading a tensor whose storage went back to its tape through `T.rewind`, `T.reclaim` or `T.drop`. Such a tensor kept showing whatever the next owner of the storage wrote before ([#103](https://github.com/briar-systems/smll/issues/103)).
+
 ### Changed
 
+- **Breaking:** the models give up the intermediates of a block on a training tape, so a tensor saved from inside a block can no longer be read after it. `T.Tape.buffers` is now `T.Tape.stores`, a list of `T.Storage`, and `T.Mark.buffers` is `T.Mark.newest` ([#103](https://github.com/briar-systems/smll/issues/103)).
 - A step with `opt.clip` set measures the norm of the gradients in one pass over each instead of six, and leaves gradients within the limit as they are. The optimizer's part of a step of SmolLM2-135M takes 508 ms instead of 723 on the CPU and 85 ms instead of 106 on an RTX 2080 SUPER ([#49](https://github.com/briar-systems/smll/issues/49)).
 - The backward rule of `nn.cross_entropy` writes into the gradient of the logits a few rows at a time, where it held two more buffers of their size. The peak of a checkpointed LoRA step of SmolLM2-135M falls from 940 to 780 MiB, and from 588 to 428 MiB with `bfloat` weights and autocast. Gradients keep their bits ([#106](https://github.com/briar-systems/smll/issues/106)).
 

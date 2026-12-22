@@ -49,6 +49,7 @@ pub val MAX_RANK: usize = S.MAX_RANK;
 # backend:       a selected device kernel failed
 # configuration: invalid operation settings
 # unloaded:      a parameter of a deferred model was used before a load filled it
+# released:      the values of a tensor were read after its storage went back to the tape
 pub tag Error: u8 {
     ok;
     allocation;
@@ -61,6 +62,7 @@ pub tag Error: u8 {
     backend;
     configuration;
     unloaded;
+    released;
 }
 
 fwd smll.backend.DType;
@@ -88,7 +90,9 @@ pub tag Autocast: u8 {
 # failure:     first failure, cleared by reset
 # dtype:       storage precision for newly allocated tensors
 # device:      placement selected before the first allocation
-# buffers:     list of allocations recycled on reset
+# stores:      list of storage recycled on reset, newest first
+# made:        storage made since the last reset, which numbers it
+# guarded:     number of the newest storage that a rule stating no reads may need, zero when there is none
 # spares:      buffers from the previous pass awaiting reuse, hashed by capacity class
 # reusing:     whether a reset has happened, after which new buffers are sized to their capacity class
 # allocations: buffers ever requested from the device, the measure of reuse
@@ -102,8 +106,8 @@ pub tag Autocast: u8 {
 # retain:      set to keep the gradient of every intermediate result after backward, which otherwise hands each one
 #              back as soon as the rules that read it have run
 # leasing:     whether a lease is open
-# floor:       newest allocation when the open lease began
-# held:        allocations made under the open lease that outlive it
+# floor:       newest storage when the open lease began
+# held:        storage made under the open lease that outlives it
 # memory:      device buffer usage including spares
 # autocast:    forward product precision, preserved across reset
 pub rec Tape {
@@ -114,7 +118,9 @@ pub rec Tape {
     failure:     Error;
     dtype:       B.DType;
     device:      *B.Device;
-    buffers:     *B.Buffer;
+    stores:      *Storage;
+    made:        u64;
+    guarded:     u64;
     spares:      [SPARE_BUCKETS]*B.Buffer;
     reusing:     u1;
     allocations: usize;
@@ -127,8 +133,8 @@ pub rec Tape {
     bindings:    *Binding;
     retain:      u1;
     leasing:     u1;
-    floor:       *B.Buffer;
-    held:        *B.Buffer;
+    floor:       *Storage;
+    held:        *Storage;
     memory:      B.Memory;
     autocast:    Autocast;
 }
@@ -147,7 +153,7 @@ pub fun product_dtype(t: *Tape) B.DType {
 
 # physical elements shared by all views of an allocation
 # ---
-# buffer:    borrowed device allocation shared across views
+# buffer:    borrowed device allocation shared across views, one that refuses every command once released
 # grad:      dense adjoint shaped like root, valid only while pass matches the root tape
 # pass:      generation in which grad was last written
 # exclusive: whether grad is a private buffer that in-place accumulation may overwrite
@@ -159,6 +165,11 @@ pub fun product_dtype(t: *Tape) B.DType {
 # unloaded:  whether the values are unspecified until a load fills a deferred model
 # maker:     first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage
 #            is newer, so once backward has run the maker nothing needs the storage's gradient
+# next:      next older storage of the tape
+# number:    position among the storage its tape made since the last reset, zero for borrowed storage
+# needed:    whether a recorded rule reads the values
+# released:  whether the values are gone, their buffer being back with the tape
+# severed:   storage records that share the buffer without its gradient, and are released with it
 pub rec Storage {
     buffer:    *B.Buffer;
     grad:      *Tensor;
@@ -171,6 +182,11 @@ pub rec Storage {
     owner:     *Tensor;
     unloaded:  u1;
     maker:     *Node;
+    next:      *Storage;
+    number:    u64;
+    needed:    u1;
+    released:  u1;
+    severed:   *Storage;
 }
 
 # strided view of elements. all pointers expire on tape reset or destruction
@@ -207,6 +223,19 @@ pub rec Node {
     right:   *Tensor;
     context: ptr;
     pull:    fun(*Node);
+}
+
+# the tensors of an operation whose values its rule reads, in a pass that records its own graph as well
+#
+# a rule that needs only the shape or the gradient of a tensor does not read it
+# ---
+# left:   first input
+# right:  second input
+# output: result
+pub rec Reads {
+    left:   u1;
+    right:  u1;
+    output: u1;
 }
 
 rec Binding {
@@ -273,7 +302,7 @@ pub fun init(t: *Tape, training: u1) u1 {
 # d:   live device or the built-in CPU
 # ret: one on success, zero without changing placement on failure
 pub fun place(t: *Tape, d: *B.Device) u1 {
-    if (d == nil || t.buffers != nil || t.bindings != nil || t.consumed)                                      { ret 0; }
+    if (d == nil || t.stores != nil || t.bindings != nil || t.consumed)                                       { ret 0; }
     if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
 
     # spares belong to the previous device, which may close once the tape detaches
@@ -295,8 +324,6 @@ fun charge(m: *B.Memory, bytes: usize, fresh: u1) {
 fun activate(t: *Tape, b: *B.Buffer, fresh: u1) {
     charge(?t.memory, b.bytes, fresh);
     charge(?t.device.memory, b.bytes, fresh);
-    b.next    = t.buffers;
-    t.buffers = b;
 }
 
 fun discard(t: *Tape, b: *B.Buffer) {
@@ -368,17 +395,54 @@ fun shelve(t: *Tape, b: *B.Buffer) {
     t.spares[i] = b;
 }
 
-# shelve the pass's buffers
+fun refuses(context: ptr, op: B.Operation, dtype: B.DType) u1 {
+    ret 0;
+}
+
+# device of released storage, which runs nothing, and its empty buffers, one for each element type a tensor keeps
+var GONE:        B.Device = B.Device{supports: refuses};
+var GONE_DOUBLE: B.Buffer = B.Buffer{device: ?GONE, dtype: B.DType.double{}};
+var GONE_SINGLE: B.Buffer = B.Buffer{device: ?GONE, dtype: B.DType.single{}};
+var GONE_HALF:   B.Buffer = B.Buffer{device: ?GONE, dtype: B.DType.half{}};
+var GONE_BFLOAT: B.Buffer = B.Buffer{device: ?GONE, dtype: B.DType.bfloat{}};
+var GONE_INT32:  B.Buffer = B.Buffer{device: ?GONE, dtype: B.DType.int32{}};
+
+fun gone(dtype: B.DType) *B.Buffer {
+    if (sel dtype.double) { ret ?GONE_DOUBLE; }
+    if (sel dtype.single) { ret ?GONE_SINGLE; }
+    if (sel dtype.half)   { ret ?GONE_HALF; }
+    if (sel dtype.bfloat) { ret ?GONE_BFLOAT; }
+    ret ?GONE_INT32;
+}
+
+# hand a buffer back to the tape and leave its storage, and every record that shares it, without values
+fun release(t: *Tape, s: *Storage) {
+    val b:    *B.Buffer = s.buffer;
+    var each: *Storage  = s;
+    for (each != nil) {
+        each.buffer   = gone(b.dtype);
+        each.released = 1;
+        each          = each.severed;
+    }
+    shelve(t, b);
+}
+
+# release every storage of the pass
 fun recycle(t: *Tape) {
     reclaim(t);
 
-    var b: *B.Buffer = t.buffers;
-    for (b != nil) {
-        val next: *B.Buffer = b.next;
-        shelve(t, b);
-        b = next;
+    var s: *Storage = t.stores;
+    for (s != nil) {
+        val next: *Storage = s.next;
+        release(t, s);
+        s = next;
     }
-    t.buffers = nil;
+    t.stores = nil;
+}
+
+# the storage on the tape's list behind a tensor, a view or a detached view
+fun origin(x: *Tensor) *Storage {
+    ret x.store.root.store;
 }
 
 # open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what
@@ -386,7 +450,7 @@ fun recycle(t: *Tape) {
 # ---
 # t: tape with no lease open
 pub fun lease(t: *Tape) {
-    t.floor   = t.buffers;
+    t.floor   = t.stores;
     t.leasing = 1;
 }
 
@@ -397,56 +461,56 @@ pub fun persist(x: *Tensor) {
     val t: *Tape = x.tape;
     if (!t.leasing) { ret; }
 
-    var link: **B.Buffer = ?t.buffers;
+    val kept: *Storage  = origin(x);
+    var link: **Storage = ?t.stores;
     for (@link != t.floor) {
-        val b: *B.Buffer = @link;
-        if (b == x.store.buffer) {
-            @link  = b.next;
-            b.next = t.held;
-            t.held = b;
+        if (@link == kept) {
+            @link     = kept.next;
+            kept.next = t.held;
+            t.held    = kept;
             ret;
         }
-        link = ?b.next;
+        link = ?(@link).next;
     }
 }
 
-# close a lease, handing the storage taken under it back to the tape for reuse. the tensors it stored are invalid
-# afterwards as they are after reset. without a lease it does nothing
+# close a lease, handing the storage taken under it back to the tape for reuse. reading the tensors it stored fails
+# afterwards. without a lease it does nothing
 # ---
 # t: tape
 pub fun reclaim(t: *Tape) {
     if (!t.leasing) { ret; }
 
-    var b: *B.Buffer = t.buffers;
-    for (b != t.floor) {
-        val next: *B.Buffer = b.next;
-        shelve(t, b);
-        b = next;
+    var s: *Storage = t.stores;
+    for (s != t.floor) {
+        val next: *Storage = s.next;
+        release(t, s);
+        s = next;
     }
-    t.buffers = t.floor;
+    t.stores = t.floor;
 
     for (t.held != nil) {
-        b         = t.held;
-        t.held    = b.next;
-        b.next    = t.buffers;
-        t.buffers = b;
+        s        = t.held;
+        t.held   = s.next;
+        s.next   = t.stores;
+        t.stores = s;
     }
     t.leasing = 0;
     t.floor   = nil;
     t.reusing = 1;
 }
 
-# hand the storage of one tensor back to its tape for reuse. the tensor and every view of it are invalid afterwards
+# hand the storage of one tensor back to its tape for reuse. reading the tensor or a view of it fails afterwards
 # ---
 # x: dense tensor that owns its storage on a tape with no lease open
 pub fun drop(x: *Tensor) {
-    val t:    *Tape      = x.tape;
-    val want: *B.Buffer  = x.store.buffer;
-    var link: **B.Buffer = ?t.buffers;
+    val t:    *Tape     = x.tape;
+    val want: *Storage  = origin(x);
+    var link: **Storage = ?t.stores;
     for (@link != nil) {
         if (@link == want) {
             @link = want.next;
-            shelve(t, want);
+            release(t, want);
             t.reusing = 1;
             ret;
         }
@@ -484,6 +548,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
         b.pass = t.pass;
         activate(t, b, 0);
         if (zeroed && !clear(b)) {
+            shelve(t, b);
             fail(t, Error.backend{});
             ret nil;
         }
@@ -532,6 +597,8 @@ pub fun reset(t: *Tape) {
     arena.reset(?t.pool);
     t.reusing    = 1;
     t.last       = nil;
+    t.made       = 0;
+    t.guarded    = 0;
     t.bindings   = nil;
     t.failure    = Error.ok{};
     t.loss_scale = 1.0;
@@ -543,11 +610,11 @@ pub fun reset(t: *Tape) {
 
 # a point in a pass, taken by mark, that rewind returns the tape's storage to
 # ---
-# buffers: newest allocation of the tape when the mark was taken
-# pass:    pass the mark belongs to
+# newest: newest storage of the tape when the mark was taken
+# pass:   pass the mark belongs to
 pub rec Mark {
-    buffers: *B.Buffer;
-    pass:    u64;
+    newest: *Storage;
+    pass:   u64;
 }
 
 # remember the storage a tape holds, so rewind can hand back what later tensors take
@@ -555,14 +622,14 @@ pub rec Mark {
 # t:   initialized tape
 # ret: mark valid until the tape is reset or rewound to an earlier mark
 pub fun mark(t: *Tape) Mark {
-    ret Mark{buffers: t.buffers, pass: t.pass};
+    ret Mark{newest: t.stores, pass: t.pass};
 }
 
-# whether a buffer stores one of count tensors
-fun held(b: *B.Buffer, keep: **Tensor, count: usize) u1 {
+# whether storage belongs to one of count tensors
+fun held(s: *Storage, keep: **Tensor, count: usize) u1 {
     var i: usize = 0;
     for (i < count) {
-        if (keep[i] != nil && keep[i].store.buffer == b) { ret 1; }
+        if (keep[i] != nil && origin(keep[i]) == s) { ret 1; }
         i = i + 1;
     }
     ret 0;
@@ -572,40 +639,42 @@ fun held(b: *B.Buffer, keep: **Tensor, count: usize) u1 {
 fun standing(t: *Tape, m: Mark) u1 {
     if (m.pass != t.pass) { ret 0; }
 
-    var b: *B.Buffer = t.buffers;
-    for (b != nil && b != m.buffers) { b = b.next; }
-    ret b == m.buffers;
+    var s: *Storage = t.stores;
+    for (s != nil && s != m.newest) { s = s.next; }
+    ret s == m.newest;
 }
 
-# hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept
+# give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse
 #
-# a pass that records no graph needs each intermediate only until the next one exists, so rewinding to one mark
-# after every layer, keeping that layer's result, bounds its memory by the largest layer. tensors made since the
-# mark, other than the kept ones and views of their storage, are invalid afterwards as they are after reset
+# rewinding to one mark after every layer, keeping that layer's result, bounds what the pass holds. without a graph
+# that is the largest layer. on a training tape the values a recorded rule reads stay as well until the tape is reset,
+# and so does everything made before a rule that states no reads. reading a tensor given up, or a view of it, fails
+# with a released error either way. a backward pass that records a graph gives nothing up
 # ---
-# t:     tape that records no graph
+# t:     initialized tape
 # m:     mark taken on this tape during the current pass
 # keep:  pointer to count tensors whose storage survives, nil entries skipped, nil when count is zero
 # count: number of kept tensors
-# ret:   one on success, zero with nothing released and the tape failed when it trains or the mark no longer stands
+# ret:   one on success, zero with nothing released and the tape failed when the mark no longer stands
 pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1 {
-    if (t.training || !standing(t, m)) {
+    if (!standing(t, m)) {
         fail(t, Error.configuration{});
         ret 0;
     }
+    if (t.graph) { ret 1; }
 
-    var kept: *B.Buffer = m.buffers;
-    var b:    *B.Buffer = t.buffers;
-    for (b != m.buffers) {
-        val next: *B.Buffer = b.next;
-        if (held(b, keep, count)) {
-            b.next = kept;
-            kept   = b;
+    var kept: *Storage = m.newest;
+    var s:    *Storage = t.stores;
+    for (s != m.newest) {
+        val next: *Storage = s.next;
+        if (s.needed || s.number <= t.guarded || held(s, keep, count)) {
+            s.next = kept;
+            kept   = s;
         }
-        or { shelve(t, b); }
-        b = next;
+        or { release(t, s); }
+        s = next;
     }
-    t.buffers = kept;
+    t.stores  = kept;
     t.reusing = 1;
     ret 1;
 }
@@ -637,6 +706,7 @@ pub fun name(e: Error) *u8 {
     if (sel e.domain)     { ret "domain"; }
     if (sel e.backend)    { ret "backend"; }
     if (sel e.unloaded)   { ret "unloaded"; }
+    if (sel e.released)   { ret "released"; }
     ret "configuration";
 }
 
@@ -655,19 +725,35 @@ pub fun reserve[T](t: *Tape, n: usize) *T {
     ret nil;
 }
 
-# check ownership and earlier errors before using an input
+# check ownership, earlier errors and that the values are there before using an input
 # ---
 # t:   current tape
 # x:   input tensor on this tape
 # ret: one if the tensor is usable on this tape
 pub fun valid(t: *Tape, x: *Tensor) u1 {
+    if (!owns(t, x)) { ret 0; }
+    if (x.store.released) {
+        fail(t, Error.released{});
+        ret 0;
+    }
+    ret 1;
+}
+
+# check ownership and earlier errors alone, for a view, which needs no values
+fun owns(t: *Tape, x: *Tensor) u1 {
     if (!sel t.failure.ok) { ret 0; }
     if (x == nil || x.tape != t) {
         fail(t, Error.foreign{});
         ret 0;
     }
-
     ret 1;
+}
+
+# why the values of a tensor cannot be read, ok when they can
+fun missing(x: *Tensor) Error {
+    if (x.store.released) { ret Error.released{}; }
+    if (x.store.unloaded) { ret Error.unloaded{}; }
+    ret Error.ok{};
 }
 
 fun layout(t: *Tape, rank: usize) *Tensor {
@@ -752,6 +838,11 @@ fun dense_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: B.DType, z
 
     x.store.buffer = acquire(t, dtype, x.count * B.size(dtype), zeroed);
     if (x.store.buffer == nil) { ret nil; }
+
+    t.made         = t.made + 1;
+    x.store.number = t.made;
+    x.store.next   = t.stores;
+    t.stores       = x.store;
     ret x;
 }
 
@@ -867,8 +958,9 @@ fun contiguous_layout(x: *Tensor) u1 {
 # p:   physical index including the view offset
 # ret: value widened to f64
 pub fun read(x: *Tensor, p: usize) f64 {
-    if (x.store.unloaded) {
-        fail(x.tape, Error.unloaded{});
+    val lack: Error = missing(x);
+    if (!sel lack.ok) {
+        fail(x.tape, lack);
         ret 0.0;
     }
 
@@ -896,6 +988,11 @@ pub fun read(x: *Tensor, p: usize) f64 {
 # p:     valid physical index including the view offset
 # value: value rounded to the storage precision
 pub fun write(x: *Tensor, p: usize, value: f64) {
+    if (x.store.released) {
+        fail(x.tape, Error.released{});
+        ret;
+    }
+
     x.store.version = x.store.version + 1;
     val b: *B.Buffer = x.store.buffer;
     if (b.mapped != nil) {
@@ -1053,8 +1150,9 @@ pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
         fail(t, Error.shape{});
         ret 0;
     }
-    if (x.store.unloaded) {
-        fail(t, Error.unloaded{});
+    val lack: Error = missing(x);
+    if (!sel lack.ok) {
+        fail(t, lack);
         ret 0;
     }
 
@@ -1164,7 +1262,8 @@ fun copy_remote(y: *Tensor, x: *Tensor) u1 {
 # ret:     dense destination or nil on failure
 pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor {
     if (x == nil || !sel x.tape.failure.ok) { ret fail(t, Error.foreign{}); }
-    if (x.store.unloaded)                   { ret fail(t, Error.unloaded{}); }
+    val lack: Error = missing(x);
+    if (!sel lack.ok) { ret fail(t, lack); }
 
     val y: *Tensor = blank(t, x.dims, x.rank, tracked);
     if (y == nil) { ret nil; }
@@ -1195,8 +1294,9 @@ pub fun assign(y: *Tensor, x: *Tensor) u1 {
         fail(t, Error.shape{});
         ret 0;
     }
-    if (x.store.unloaded) {
-        fail(t, Error.unloaded{});
+    val lack: Error = missing(x);
+    if (!sel lack.ok) {
+        fail(t, lack);
         ret 0;
     }
 
@@ -1250,6 +1350,9 @@ pub fun gradient(x: *Tensor) *Tensor {
 }
 
 # attach a reverse rule when the output tracks gradients
+#
+# the rule may read any tensor made before it, so rewind keeps them all. state what it reads through record_reading
+# to let the rest go
 # ---
 # y:       fresh dense output
 # a:       first input
@@ -1258,6 +1361,21 @@ pub fun gradient(x: *Tensor) *Tensor {
 # pull:    reverse rule that adds input gradients
 # ret:     output or nil on failure
 pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node)) *Tensor {
+    if (tracked(y)) { y.tape.guarded = y.tape.made; }
+    ret record_reading(y, a, b, context, pull, Reads{});
+}
+
+# attach a reverse rule that states whose values it reads. reading any other value during backward fails once a
+# rewind has given the tensor up
+# ---
+# y:       fresh dense output
+# a:       first input
+# b:       optional second input
+# context: state valid until backward completes. name every tensor in it that the rule reads through also_reads
+# pull:    reverse rule that adds input gradients
+# reads:   which of y, a and b the rule reads, whether or not the backward pass records a graph
+# ret:     output or nil on failure
+pub fun record_reading(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node), reads: Reads) *Tensor {
     if (y == nil)    { ret nil; }
     if (!tracked(y)) { ret y; }
 
@@ -1268,7 +1386,30 @@ pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node
     @node  = Node{prev: t.last, output: y, left: a, right: b, context: context, pull: pull};
     t.last = node;
     if (y.store.maker == nil) { y.store.maker = node; }
+
+    if (reads.left)   { also_reads(y, a); }
+    if (reads.right)  { also_reads(y, b); }
+    if (reads.output) { also_reads(y, y); }
     ret y;
+}
+
+# state that the rule just recorded for y also reads x, which its context holds
+# ---
+# y: output of the rule, or nil after a failure
+# x: tensor the rule reads, or nil for none
+pub fun also_reads(y: *Tensor, x: *Tensor) {
+    if (!tracked(y) || x == nil) { ret; }
+    val s: *Storage = origin(x);
+    s.needed = 1;
+}
+
+# what the rule of a product reads: each factor scales the gradient of the other
+# ---
+# a:   first factor
+# b:   second factor
+# ret: the factors that a tracked gradient needs
+pub fun crossed(a: *Tensor, b: *Tensor) Reads {
+    ret Reads{left: tracked(b), right: tracked(a)};
 }
 
 # borrow a dense persistent tensor once per tape and check its version before backward
@@ -1281,9 +1422,10 @@ pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     if (source == nil || source.tape == t || source.store.owner != source) {
         ret fail(t, Error.configuration{});
     }
-    if (source.store.unloaded) { ret fail(t, Error.unloaded{}); }
-    if (t.consumed)            { ret fail(t, Error.consumed{}); }
-    if (!sel t.failure.ok)     { ret nil; }
+    val lack: Error = missing(source);
+    if (!sel lack.ok)      { ret fail(t, lack); }
+    if (t.consumed)        { ret fail(t, Error.consumed{}); }
+    if (!sel t.failure.ok) { ret nil; }
 
     var b: *Binding = t.bindings;
     for (b != nil) {
@@ -1400,7 +1542,7 @@ fun view(t: *Tape, x: *Tensor) *Tensor {
 # b:   second axis
 # ret: shared view or nil on failure
 pub fun transpose(t: *Tape, x: *Tensor, a: usize, b: usize) *Tensor {
-    if (!valid(t, x))               { ret nil; }
+    if (!owns(t, x))                { ret nil; }
     if (a >= x.rank || b >= x.rank) { ret fail(t, Error.bounds{}); }
 
     val y: *Tensor = view(t, x);
@@ -1421,7 +1563,7 @@ pub fun transpose(t: *Tape, x: *Tensor, a: usize, b: usize) *Tensor {
 # length: positive number of coordinates
 # ret:    shared view or nil on failure
 pub fun slice(t: *Tape, x: *Tensor, axis: usize, start: usize, length: usize) *Tensor {
-    if (!valid(t, x)) { ret nil; }
+    if (!owns(t, x)) { ret nil; }
     if (axis >= x.rank || start >= x.dims[axis] || length == 0 ||
         length > x.dims[axis] - start) { ret fail(t, Error.bounds{}); }
     val y: *Tensor = view(t, x);
@@ -1442,7 +1584,7 @@ pub fun slice(t: *Tape, x: *Tensor, axis: usize, start: usize, length: usize) *T
 # rank: number of dimensions
 # ret:  shared view or nil on failure
 pub fun reshape(t: *Tape, x: *Tensor, dims: *usize, rank: usize) *Tensor {
-    if (!valid(t, x)) { ret nil; }
+    if (!owns(t, x)) { ret nil; }
 
     val y: *Tensor = layout(t, rank);
     if (y == nil)                                   { ret nil; }
@@ -1521,7 +1663,7 @@ fun regroup(x: *Tensor, y: *Tensor) u1 {
 # offset:  element offset from the start of x's view
 # ret:     shared view or nil on failure
 pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize, offset: usize) *Tensor {
-    if (!valid(t, x)) { ret nil; }
+    if (!owns(t, x)) { ret nil; }
 
     val y: *Tensor = layout(t, rank);
     if (y == nil) { ret nil; }
@@ -1537,11 +1679,29 @@ pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize
         count        = count * dims[i];
         i            = i + 1;
     }
-    if (last >= x.store.buffer.bytes / B.size(x.store.buffer.dtype)) { ret fail(t, Error.bounds{}); }
+    if (last >= x.store.root.count) { ret fail(t, Error.bounds{}); }
 
     y.store  = x.store;
     y.offset = x.offset + offset;
     y.count  = count;
+    ret y;
+}
+
+# view a tensor through storage of its own that shares the values and never tracks a gradient
+# ---
+# t:   tape owning the result
+# x:   input tensor on this tape
+# ret: untracked view of the same elements, released together with x, or nil on failure
+pub fun sever(t: *Tape, x: *Tensor) *Tensor {
+    if (!owns(t, x)) { ret nil; }
+
+    val y:    *Tensor  = view(t, x);
+    val s:    *Storage = reserve[Storage](t, 1);
+    val from: *Storage = origin(x);
+    if (y == nil || s == nil) { ret nil; }
+    @s           = Storage{buffer: x.store.buffer, root: x.store.root, version: x.store.version, released: x.store.released, severed: from.severed};
+    from.severed = s;
+    y.store      = s;
     ret y;
 }
 
@@ -1735,8 +1895,8 @@ test device_lifetime_and_transfer {
         if (B.transfer(x.store.buffer, x.store.buffer.bytes, ?byte, 1, 0)) { ret 10; }
 
         reset(?other);
-        if (other.device != ?device || other.buffers != nil) { ret 11; }
-        if (scalar(?other, 0.0) == nil)                      { ret 12; }
+        if (other.device != ?device || other.stores != nil) { ret 11; }
+        if (scalar(?other, 0.0) == nil)                     { ret 12; }
     }
 
     if (!B.close(?device) || device.dispatch != nil) { ret 13; }
@@ -1912,13 +2072,6 @@ test rewind_returns_storage {
     if (rewind(?t, inner, nil, 0))              { ret 10; }
     reset(?t);
     if (rewind(?t, outer, nil, 0)) { ret 11; }
-    reset(?t);
-
-    # a training tape keeps what its graph needs
-    var g: Tape;
-    if (!init(?g, 1)) { ret 12; }
-    fin { dnit(?g); }
-    if (rewind(?g, mark(?g), nil, 0)) { ret 13; }
 }
 
 test reuse_follows_drifting_shapes {
@@ -2010,6 +2163,48 @@ test failures_have_names {
     if (!str_equals(name(t.failure), "shape") || !str_equals(name(Error.configuration{}), "configuration")) { ret 3; }
 }
 
+#[testing]
+fun no_rule(n: *Node) {}
+
+test given_up_values_are_refused {
+    var t: Tape;
+    if (!init(?t, 1)) { ret 1; }
+    fin { dnit(?t); }
+
+    # a rule that states no reads keeps what was made before it
+    var n: usize   = 6;
+    val m: Mark    = mark(?t);
+    val a: *Tensor = zeros(?t, ?n, 1, 1);
+    val b: *Tensor = record(zeros(?t, ?n, 1, 1), a, nil, nil, no_rule);
+    var c: *Tensor = zeros(?t, ?n, 1, 1);
+    val d: *Tensor = record_reading(zeros(?t, ?n, 1, 1), c, nil, nil, no_rule, Reads{});
+    val e: *Tensor = record_reading(zeros(?t, ?n, 1, 1), d, nil, nil, no_rule, Reads{output: 1});
+    var f: *Tensor = zeros(?t, ?n, 1, 1);
+    if (f == nil) { ret 2; }
+    val apart: *Tensor = sever(?t, c);
+    if (!rewind(?t, m, ?f, 1))                                                        { ret 3; }
+    if (a.store.released || b.store.released || e.store.released || f.store.released) { ret 4; }
+    if (!c.store.released || !d.store.released || !apart.store.released)              { ret 5; }
+
+    # a view of what is gone still has a shape, and every way to its values fails
+    var dims: [2]usize = [2]usize{2, 3};
+    val seen: *Tensor  = reshape(?t, c, ?dims[0], 2);
+    var out:  [6]f64;
+    var way:  i32      = 0;
+    if (seen == nil || copy_local(f, c) || copy_local(c, f)) { ret 6; }
+    for (way < 5) {
+        if (way == 0) { get(seen, 1); }
+        if (way == 1) { download(apart, ?out[0], n); }
+        if (way == 2) { write(c, 0, 1.0); }
+        if (way == 3) { transfer(?t, d, 0); }
+        if (way == 4) { valid(?t, seen); }
+        val why: Error = t.failure;
+        t.failure = Error.ok{};
+        if (!sel why.released) { ret 7 + way; }
+        way = way + 1;
+    }
+}
+
 test leases_hand_back_scratch {
     var t: Tape;
     if (!init(?t, 1)) { ret 1; }
@@ -2029,8 +2224,8 @@ test leases_hand_back_scratch {
 
     # the next tensor takes the scratch storage, cleared, and the kept one is untouched
     val b: *Tensor = zeros(?t, ?n, 1, 0);
-    if (b == nil || t.allocations != 3 || b.store.buffer != scratch.store.buffer) { ret 4; }
-    if (get(kept, 3) != 2.5 || get(b, 3) != 0.0)                                  { ret 5; }
+    if (b == nil || t.allocations != 3 || !scratch.store.released) { ret 4; }
+    if (get(kept, 3) != 2.5 || get(b, 3) != 0.0)                   { ret 5; }
 
     # a dropped tensor hands its storage to the next one too
     val freed: *B.Buffer = kept.store.buffer;
@@ -2051,7 +2246,7 @@ test leases_hand_back_scratch {
     if (e == nil) { ret 8; }
     persist(e);
     reset(?t);
-    if (t.leasing || t.held != nil || t.buffers != nil) { ret 9; }
+    if (t.leasing || t.held != nil || t.stores != nil) { ret 9; }
 
     var i: usize = 0;
     for (i < 5) {

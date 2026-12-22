@@ -16,6 +16,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`Storage`](#storage) | `rec` | physical elements shared by all views of an allocation |
 | [`Tensor`](#tensor) | `rec` | strided view of elements |
 | [`Node`](#node) | `rec` | backward rule and saved inputs for one operation |
+| [`Reads`](#reads) | `rec` | the tensors of an operation whose values its rule reads, in a pass that records its own graph as well |
 | [`Mark`](#mark) | `rec` | a point in a pass, taken by mark, that rewind returns the tape's storage to |
 
 | Functions | |
@@ -32,11 +33,11 @@ Uses types from [`smll.backend`](backend.md).
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
 | [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
-| [`rewind`](#rewind) | hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept |
+| [`rewind`](#rewind) | give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse |
 | [`fail`](#fail) | retain the first error when an operation fails |
 | [`name`](#name) | the name of a failure, for a message that reports why an operation returned nil |
 | [`reserve`](#reserve) | allocate zeroed operation state until reset |
-| [`valid`](#valid) | check ownership and earlier errors before using an input |
+| [`valid`](#valid) | check ownership, earlier errors and that the values are there before using an input |
 | [`zeros_as`](#zeros_as) | allocate dense zero-filled storage in row-major order with an explicit representation |
 | [`blank_as`](#blank_as) | allocate dense storage in row-major order whose values are unspecified until written |
 | [`blank`](#blank) | allocate dense storage in the tape precision whose values are unspecified until written |
@@ -60,6 +61,9 @@ Uses types from [`smll.backend`](backend.md).
 | [`tracked`](#tracked) | check whether operations on a tensor record gradients |
 | [`gradient`](#gradient) | current gradient of a tensor in its own layout |
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
+| [`record_reading`](#record_reading) | attach a reverse rule that states whose values it reads |
+| [`also_reads`](#also_reads) | state that the rule just recorded for y also reads x, which its context holds |
+| [`crossed`](#crossed) | what the rule of a product reads: each factor scales the gradient of the other |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
 | [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
 | [`replay_bindings`](#replay_bindings) | pair recomputed bindings with the enclosing tape's forward bindings |
@@ -69,6 +73,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`slice`](#slice) | take a contiguous range along one axis |
 | [`reshape`](#reshape) | reinterpret elements in row-major order without copying |
 | [`strided`](#strided) | view equal-sized axes with repeated strides, for overlapping windows |
+| [`sever`](#sever) | view a tensor through storage of its own that shares the values and never tracks a gradient |
 
 ---
 
@@ -95,6 +100,7 @@ pub tag Error: u8 {
     backend;
     configuration;
     unloaded;
+    released;
 }
 ```
 
@@ -113,6 +119,7 @@ first failure recorded by a tape
 | `backend` |  | a selected device kernel failed |
 | `configuration` |  | invalid operation settings |
 | `unloaded` |  | a parameter of a deferred model was used before a load filled it |
+| `released` |  | the values of a tensor were read after its storage went back to the tape |
 
 ### Autocast
 
@@ -143,7 +150,9 @@ pub rec Tape {
     failure:     Error;
     dtype:       smll.backend.DType;
     device:      *smll.backend.Device;
-    buffers:     *smll.backend.Buffer;
+    stores:      *Storage;
+    made:        u64;
+    guarded:     u64;
     spares:      [SPARE_BUCKETS]*smll.backend.Buffer;
     reusing:     u1;
     allocations: usize;
@@ -156,8 +165,8 @@ pub rec Tape {
     bindings:    *Binding;
     retain:      u1;
     leasing:     u1;
-    floor:       *smll.backend.Buffer;
-    held:        *smll.backend.Buffer;
+    floor:       *Storage;
+    held:        *Storage;
     memory:      smll.backend.Memory;
     autocast:    Autocast;
 }
@@ -177,7 +186,9 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `failure` | `Error` | first failure, cleared by reset |
 | `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
 | `device` | `*smll.backend.Device` | placement selected before the first allocation |
-| `buffers` | `*smll.backend.Buffer` | list of allocations recycled on reset |
+| `stores` | `*Storage` | list of storage recycled on reset, newest first |
+| `made` | `u64` | storage made since the last reset, which numbers it |
+| `guarded` | `u64` | number of the newest storage that a rule stating no reads may need, zero when there is none |
 | `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by capacity class |
 | `reusing` | `u1` | whether a reset has happened, after which new buffers are sized to their capacity class |
 | `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
@@ -190,8 +201,8 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `bindings` | `*Binding` | borrowed parameters and their versions |
 | `retain` | `u1` | set to keep the gradient of every intermediate result after backward, which otherwise hands each one back as soon as the rules that read it have run |
 | `leasing` | `u1` | whether a lease is open |
-| `floor` | `*smll.backend.Buffer` | newest allocation when the open lease began |
-| `held` | `*smll.backend.Buffer` | allocations made under the open lease that outlive it |
+| `floor` | `*Storage` | newest storage when the open lease began |
+| `held` | `*Storage` | storage made under the open lease that outlives it |
 | `memory` | `smll.backend.Memory` | device buffer usage including spares |
 | `autocast` | `Autocast` | forward product precision, preserved across reset |
 
@@ -210,6 +221,11 @@ pub rec Storage {
     owner:     *Tensor;
     unloaded:  u1;
     maker:     *Node;
+    next:      *Storage;
+    number:    u64;
+    needed:    u1;
+    released:  u1;
+    severed:   *Storage;
 }
 ```
 
@@ -217,7 +233,7 @@ physical elements shared by all views of an allocation
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `buffer` | `*smll.backend.Buffer` | borrowed device allocation shared across views |
+| `buffer` | `*smll.backend.Buffer` | borrowed device allocation shared across views, one that refuses every command once released |
 | `grad` | `*Tensor` | dense adjoint shaped like root, valid only while pass matches the root tape |
 | `pass` | `u64` | generation in which grad was last written |
 | `exclusive` | `u1` | whether grad is a private buffer that in-place accumulation may overwrite |
@@ -228,6 +244,11 @@ physical elements shared by all views of an allocation
 | `owner` | `*Tensor` | original dense tensor, nil for borrowed storage |
 | `unloaded` | `u1` | whether the values are unspecified until a load fills a deferred model |
 | `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
+| `next` | `*Storage` | next older storage of the tape |
+| `number` | `u64` | position among the storage its tape made since the last reset, zero for borrowed storage |
+| `needed` | `u1` | whether a recorded rule reads the values |
+| `released` | `u1` | whether the values are gone, their buffer being back with the tape |
+| `severed` | `*Storage` | storage records that share the buffer without its gradient, and are released with it |
 
 ### Tensor
 
@@ -279,12 +300,32 @@ backward rule and saved inputs for one operation
 | `context` | `ptr` | operation state valid through backward |
 | `pull` | `fun(*Node)` | rule adding input gradients with tensor operations, so it runs on any device and differentiates again |
 
+### Reads
+
+```mach
+pub rec Reads {
+    left:   u1;
+    right:  u1;
+    output: u1;
+}
+```
+
+the tensors of an operation whose values its rule reads, in a pass that records its own graph as well
+
+a rule that needs only the shape or the gradient of a tensor does not read it
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `left` | `u1` | first input |
+| `right` | `u1` | second input |
+| `output` | `u1` | result |
+
 ### Mark
 
 ```mach
 pub rec Mark {
-    buffers: *smll.backend.Buffer;
-    pass:    u64;
+    newest: *Storage;
+    pass:   u64;
 }
 ```
 
@@ -292,7 +333,7 @@ a point in a pass, taken by mark, that rewind returns the tape's storage to
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `buffers` | `*smll.backend.Buffer` | newest allocation of the tape when the mark was taken |
+| `newest` | `*Storage` | newest storage of the tape when the mark was taken |
 | `pass` | `u64` | pass the mark belongs to |
 
 ## Functions
@@ -398,8 +439,8 @@ keep the storage of a tensor made under its tape's open lease past the reclaim. 
 pub fun reclaim(t: *Tape)
 ```
 
-close a lease, handing the storage taken under it back to the tape for reuse. the tensors it stored are invalid
-afterwards as they are after reset. without a lease it does nothing
+close a lease, handing the storage taken under it back to the tape for reuse. reading the tensors it stored fails
+afterwards. without a lease it does nothing
 
 | Parameter | |
 | :--- | :--- |
@@ -411,7 +452,7 @@ afterwards as they are after reset. without a lease it does nothing
 pub fun drop(x: *Tensor)
 ```
 
-hand the storage of one tensor back to its tape for reuse. the tensor and every view of it are invalid afterwards
+hand the storage of one tensor back to its tape for reuse. reading the tensor or a view of it fails afterwards
 
 | Parameter | |
 | :--- | :--- |
@@ -460,19 +501,20 @@ remember the storage a tape holds, so rewind can hand back what later tensors ta
 pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1
 ```
 
-hand the storage of every tensor made since a mark back to the tape for reuse, except the tensors kept
+give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse
 
-a pass that records no graph needs each intermediate only until the next one exists, so rewinding to one mark
-after every layer, keeping that layer's result, bounds its memory by the largest layer. tensors made since the
-mark, other than the kept ones and views of their storage, are invalid afterwards as they are after reset
+rewinding to one mark after every layer, keeping that layer's result, bounds what the pass holds. without a graph
+that is the largest layer. on a training tape the values a recorded rule reads stay as well until the tape is reset,
+and so does everything made before a rule that states no reads. reading a tensor given up, or a view of it, fails
+with a released error either way. a backward pass that records a graph gives nothing up
 
 | Parameter | |
 | :--- | :--- |
-| `t` | tape that records no graph |
+| `t` | initialized tape |
 | `m` | mark taken on this tape during the current pass |
 | `keep` | pointer to count tensors whose storage survives, nil entries skipped, nil when count is zero |
 | `count` | number of kept tensors |
-| **returns** | one on success, zero with nothing released and the tape failed when it trains or the mark no longer stands |
+| **returns** | one on success, zero with nothing released and the tape failed when the mark no longer stands |
 
 ### fail
 
@@ -522,7 +564,7 @@ allocate zeroed operation state until reset
 pub fun valid(t: *Tape, x: *Tensor) u1
 ```
 
-check ownership and earlier errors before using an input
+check ownership, earlier errors and that the values are there before using an input
 
 | Parameter | |
 | :--- | :--- |
@@ -877,6 +919,9 @@ pub fun record(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node
 
 attach a reverse rule when the output tracks gradients
 
+the rule may read any tensor made before it, so rewind keeps them all. state what it reads through record_reading
+to let the rest go
+
 | Parameter | |
 | :--- | :--- |
 | `y` | fresh dense output |
@@ -885,6 +930,52 @@ attach a reverse rule when the output tracks gradients
 | `context` | state valid until backward completes |
 | `pull` | reverse rule that adds input gradients |
 | **returns** | output or nil on failure |
+
+### record_reading
+
+```mach
+pub fun record_reading(y: *Tensor, a: *Tensor, b: *Tensor, context: ptr, pull: fun(*Node), reads: Reads) *Tensor
+```
+
+attach a reverse rule that states whose values it reads. reading any other value during backward fails once a
+rewind has given the tensor up
+
+| Parameter | |
+| :--- | :--- |
+| `y` | fresh dense output |
+| `a` | first input |
+| `b` | optional second input |
+| `context` | state valid until backward completes. name every tensor in it that the rule reads through also_reads |
+| `pull` | reverse rule that adds input gradients |
+| `reads` | which of y, a and b the rule reads, whether or not the backward pass records a graph |
+| **returns** | output or nil on failure |
+
+### also_reads
+
+```mach
+pub fun also_reads(y: *Tensor, x: *Tensor)
+```
+
+state that the rule just recorded for y also reads x, which its context holds
+
+| Parameter | |
+| :--- | :--- |
+| `y` | output of the rule, or nil after a failure |
+| `x` | tensor the rule reads, or nil for none |
+
+### crossed
+
+```mach
+pub fun crossed(a: *Tensor, b: *Tensor) Reads
+```
+
+what the rule of a product reads: each factor scales the gradient of the other
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first factor |
+| `b` | second factor |
+| **returns** | the factors that a tracked gradient needs |
 
 ### bind
 
@@ -1023,6 +1114,20 @@ view equal-sized axes with repeated strides, for overlapping windows. never writ
 | `rank` | number of axes |
 | `offset` | element offset from the start of x's view |
 | **returns** | shared view or nil on failure |
+
+### sever
+
+```mach
+pub fun sever(t: *Tape, x: *Tensor) *Tensor
+```
+
+view a tensor through storage of its own that shares the values and never tracks a gradient
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | input tensor on this tape |
+| **returns** | untracked view of the same elements, released together with x, or nil on failure |
 
 ## Forwards
 
