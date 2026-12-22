@@ -86,8 +86,16 @@ fun keeping(c: *B.Command) Keep {
     ret Keep.blend{};
 }
 
+# whether a command only copies between binary32 and a 16-bit format, which rounds once or not at all
+fun converts(c: *B.Command) u1 {
+    if (!sel c.op.copy || c.alpha != 1.0 || c.beta != 0.0) { ret 0; }
+    val from: B.DType = c.a.buffer.dtype;
+    val to:   B.DType = c.y.buffer.dtype;
+    ret (sel from.single && narrow.stored(to)) || (narrow.stored(from) && sel to.single);
+}
+
 # whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output
-# share one real precision
+# share one real precision, and copies between binary32 and a 16-bit format
 # ---
 # c:   validated command
 # ret: one when evaluate accepts the command
@@ -95,7 +103,7 @@ pub fun covers(c: *B.Command) u1 {
     val op:    B.Operation = c.op;
     val dtype: B.DType     = c.y.buffer.dtype;
     if (!B.real(dtype))                 { ret 0; }
-    if (sel op.fill)                    { ret 1; }
+    if (sel op.fill || converts(c))     { ret 1; }
     if (!same(c.a.buffer.dtype, dtype)) { ret 0; }
 
     if (sel op.sum || sel op.maximum) { ret 1; }
@@ -399,6 +407,108 @@ fun stages(c: *B.Command, k: Keep, a: ptr, b: ptr, y: ptr) {
     or        { staged[u16](c, k, a, b, y); }
 }
 
+# a row of 16-bit elements into binary32 at any strides
+#[inline("always")]
+fun widen_row[S](from: *S, sa: usize, to: *f32, sy: usize, n: usize, stage: *f32) {
+    if (sy == 1) {
+        narrow.read_row[S](from, sa, n, to);
+        ret;
+    }
+
+    var i: usize = 0;
+    for (i < n) {
+        var count: usize = n - i;
+        if (count > STAGE) { count = STAGE; }
+        narrow.read_row[S](?from[i * sa], sa, count, stage);
+        var l: usize = 0;
+        for (l < count) {
+            to[(i + l) * sy] = stage[l];
+            l                = l + 1;
+        }
+        i = i + count;
+    }
+}
+
+# a row of binary32 elements rounded to 16 bits at any strides
+#[inline("always")]
+fun round_row[S](from: *f32, sa: usize, to: *S, sy: usize, n: usize, stage: *f32) {
+    if (sa == 1) {
+        narrow.write_row[S](from, n, to, sy);
+        ret;
+    }
+
+    var i: usize = 0;
+    for (i < n) {
+        var count: usize = n - i;
+        if (count > STAGE) { count = STAGE; }
+        var l: usize = 0;
+        for (l < count) {
+            stage[l] = from[(i + l) * sa];
+            l        = l + 1;
+        }
+        narrow.write_row[S](stage, count, ?to[i * sy], sy);
+        i = i + count;
+    }
+}
+
+# every row of a copy between binary32 and 16-bit elements
+# ---
+# [S]: f16 for half or u16 for bfloat, on whichever side holds it
+#[inline("always")]
+fun converted[S](c: *B.Command) {
+    val widens: u1    = sel c.y.buffer.dtype.single;
+    var stage:  [STAGE]f32;
+    var i0:     usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val a: usize = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2];
+                val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
+                if (widens) {
+                    val from: *S   = c.a.buffer.mapped;
+                    val to:   *f32 = c.y.buffer.mapped;
+                    widen_row[S](?from[a], c.a.strides[3], ?to[y], c.y.strides[3], c.dims[3], ?stage[0]);
+                }
+                or {
+                    val from: *f32 = c.a.buffer.mapped;
+                    val to:   *S   = c.y.buffer.mapped;
+                    round_row[S](?from[a], c.a.strides[3], ?to[y], c.y.strides[3], c.dims[3], ?stage[0]);
+                }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_convert_half(c: *B.Command) {
+        converted[f16](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_convert_bfloat(c: *B.Command) {
+        converted[u16](c);
+    }
+}
+
+fun convert(c: *B.Command) {
+    val half: u1 = sel c.a.buffer.dtype.half || sel c.y.buffer.dtype.half;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (half) { wide_convert_half(c); }
+            or        { wide_convert_bfloat(c); }
+            ret;
+        }
+    }
+    if (half) { converted[f16](c); }
+    or        { converted[u16](c); }
+}
+
 # rows of a plane whose operands are contiguous or repeated, in binary64 lanes and a tail
 fun lanes_wide[T](c: *B.Command, a: *T, b: *T, y: *T) {
     val n: usize = c.dims[3];
@@ -602,6 +712,11 @@ fun planes[T](c: *B.Command) {
 # ---
 # c: validated command for which covers holds
 pub fun evaluate(c: *B.Command) {
+    if (converts(c)) {
+        convert(c);
+        ret;
+    }
+
     # an absent operand is read as one zero, whatever strides the command left on it
     var local: B.Command = @c;
     if (local.a.buffer == nil) { local.a.strides = [B.RANK]usize{0, 0, 0, 0}; }
