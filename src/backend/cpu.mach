@@ -17,6 +17,7 @@ use smll.backend.cpu.norm;
 use smll.backend.cpu.packed;
 use smll.backend.cpu.pool;
 use smll.backend.cpu.rule;
+use smll.backend.cpu.sliding;
 use smll.backend.cpu.softmax;
 use A: std.allocator;
 use std.allocator.page;
@@ -214,6 +215,7 @@ pub fun scalar(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
     if (B.convolution(c.op)) { conv.evaluate(c, 0, B.count(c)); }
+    or (B.pooling(c.op))     { sliding.reference(c, 0, B.count(c)); }
     or (sel c.op.windows)    { windows(c, 0); }
     or                       { evaluate(c); }
     ret 1;
@@ -684,6 +686,27 @@ fun multiplied(x: *Context, c: *B.Command, parts: usize) {
     pool.execute(?x.workers, ?job);
 }
 
+fun slid(context: ptr, index: usize, thread: usize) {
+    val s: *Split = context;
+    sliding.evaluate(s.c, index, s.parts, scratch_of(s.scratch, thread));
+}
+
+# reduce windows over an image on the calling thread, or a large one on every worker
+fun slide(x: *Context, c: *B.Command) {
+    if (x == nil) {
+        sliding.evaluate(c, 0, 1, ?HOST_SCRATCH[0]);
+        ret;
+    }
+
+    var s: Split = Split{c: c, scratch: x.scratch, parts: least(sliding.work(c) / GRAIN, pool.size(?x.workers))};
+    if (s.parts < 2) {
+        sliding.evaluate(c, 0, 1, x.scratch);
+        ret;
+    }
+    var job: pool.Job = pool.Job{context: ?s, run: slid, parts: s.parts};
+    pool.execute(?x.workers, ?job);
+}
+
 # parts worth splitting a command into, at most one per thread
 fun portions(c: *B.Command, threads: usize) usize {
     var parts: usize = work(c) / GRAIN;
@@ -724,7 +747,8 @@ fun resources(x: *Context) conv.Resources {
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if (B.convolution(c.op)) {
+    if ((B.convolution(c.op) || B.pooling(c.op)) && sliding.covers(c)) { slide(context, c); }
+    or (B.convolution(c.op)) {
         var r: conv.Resources = resources(context);
         conv.run(c, ?r);
     }
@@ -2749,4 +2773,151 @@ test convolutions_match {
         }
         i = i + 1;
     }
+}
+
+# windows over an image and how the operands lie in storage
+# ---
+# shape: windows
+# apart: whether every operand is stored with its axes reversed, so no line of it is contiguous
+# odd:   whether the image holds nan and stretches of negative infinity
+# large: whether the work is worth several threads
+#[testing]
+rec Windows {
+    shape: B.Convolution;
+    apart: u1;
+    odd:   u1;
+    large: u1;
+}
+
+# run a command on one thread, on several and by the reference from equal outputs. the threads leave the same bytes, and
+# the reference is within the rounding of the precision
+#[testing]
+fun slides_alike(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
+    var y: [3]B.Buffer = [3]B.Buffer{whole(a, dtype, n, 1), whole(a, dtype, n, 1), whole(a, dtype, n, 1)};
+    fin {
+        c.y.buffer = nil;
+        release(nil, ?y[0]);
+        release(nil, ?y[1]);
+        release(nil, ?y[2]);
+    }
+    c.y.buffer = ?y[0];
+    if (!sliding.covers(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?y[1];
+    if (!run(d.context, c)) { ret 0; }
+    c.y.buffer = ?y[2];
+    if (!scalar(nil, c))                                         { ret 0; }
+    if (!memory.raw_equal(y[0].mapped, y[1].mapped, y[0].bytes)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val x:    f64 = B.load(dtype, y[0].mapped, i);
+        val want: f64 = B.load(dtype, y[2].mapped, i);
+        val met:  u1  = x == want || (x != x && want != want);
+        if (!met && !(F.abs_f64(x - want) <= row_tolerance(dtype) * (1.0 + F.abs_f64(want)))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# a pooling command, or an average over the same windows forward or back
+#[testing]
+fun pools(k: *Windows, d: *B.Device, a: *A.Allocator, op: B.Operation, operands: B.DType, dtype: B.DType) u1 {
+    var s:      B.Convolution = k.shape;
+    val image:  [B.RANK]usize = B.image_dims(?s);
+    val output: [B.RANK]usize = B.output_dims(?s);
+    var first:  [B.RANK]usize = image;
+    var c:      B.Command     = B.command(op);
+    c.dims  = output;
+    c.shape = ?s;
+    if (k.apart) {
+        c.alpha = 0.5;
+        c.beta  = 2.0;
+    }
+    if (sel op.conv_image)                         { first = output; }
+    if (sel op.conv_image || sel op.pool_max_grad) { c.dims = image; }
+
+    var x: B.Buffer = whole(a, operands, first[0] * first[1] * first[2] * first[3], 2);
+    var g: B.Buffer = whole(a, operands, output[0] * output[1] * output[2] * output[3], 3);
+    fin {
+        release(nil, ?x);
+        release(nil, ?g);
+    }
+    var i: usize = 0;
+    for (k.odd && B.pooling(op) && i < x.bytes / B.size(operands)) {
+        if (i % 41 == 5)     { B.store(operands, x.mapped, i, NAN); }
+        or (i / 29 % 3 == 1) { B.store(operands, x.mapped, i, NEG_INFINITY); }
+        i = i + 1;
+    }
+
+    c.a = B.View{buffer: ?x, strides: strides_of(first, k.apart)};
+    c.y = B.View{strides: strides_of(c.dims, k.apart)};
+    if (sel op.pool_max_grad) { c.b = B.View{buffer: ?g, strides: strides_of(output, k.apart)}; }
+    if (B.convolution(op))    { c.b = B.View{buffer: ?g}; }
+    ret slides_alike(?c, d, a, dtype, B.count(?c));
+}
+
+test pooling_matches_reference {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    var table: [_]Windows = [_]Windows{
+        # the window and stride of a residual network, and two that meet without overlapping
+        Windows{shape: B.Convolution{batch: 2, groups: 3, height: 13, width: 27, taps_y: 3, taps_x: 3, rows: 7, cols: 14, stride_y: 2, stride_x: 2,
+            pitch_y: 1, pitch_x: 1, top: 1, left: 1}},
+        Windows{odd: 1, shape: B.Convolution{batch: 2, groups: 2, height: 12, width: 34, taps_y: 2, taps_x: 2, rows: 6, cols: 17, stride_y: 2,
+            stride_x: 2, pitch_y: 1, pitch_x: 1}},
+        # gaps between taps, uneven borders and strides beside one another, over reversed storage
+        Windows{apart: 1, odd: 1, shape: B.Convolution{batch: 2, groups: 3, height: 11, width: 25, taps_y: 3, taps_x: 4, rows: 9, cols: 6, stride_y: 1,
+            stride_x: 3, pitch_y: 2, pitch_x: 2, top: 1, left: 2}},
+        # strides past the window, which leave pixels no window meets
+        Windows{apart: 1, shape: B.Convolution{batch: 1, groups: 2, height: 17, width: 40, taps_y: 2, taps_x: 1, rows: 3, cols: 5, stride_y: 7,
+            stride_x: 9, pitch_y: 1, pitch_x: 1}},
+        # taps that all fall on the border, and windows past the end of the image
+        Windows{odd: 1, shape: B.Convolution{batch: 1, groups: 2, height: 2, width: 9, taps_y: 2, taps_x: 2, rows: 4, cols: 14, stride_y: 1, stride_x: 1,
+            pitch_y: 3, pitch_x: 3, top: 2, left: 3}},
+        # one window over the image, and one tap
+        Windows{shape: B.Convolution{batch: 3, groups: 5, height: 7, width: 9, taps_y: 7, taps_x: 9, rows: 1, cols: 1, stride_y: 1, stride_x: 1,
+            pitch_y: 1, pitch_x: 1}},
+        Windows{shape: B.Convolution{batch: 1, groups: 1, height: 5, width: 21, taps_y: 1, taps_x: 1, rows: 5, cols: 21, stride_y: 1, stride_x: 1,
+            pitch_y: 1, pitch_x: 1}},
+        # shared between threads by channels, by rows of one channel and by columns of one row
+        Windows{large: 1, shape: B.Convolution{batch: 2, groups: 16, height: 56, width: 56, taps_y: 3, taps_x: 3, rows: 28, cols: 28, stride_y: 2,
+            stride_x: 2, pitch_y: 1, pitch_x: 1, top: 1, left: 1}},
+        Windows{large: 1, shape: B.Convolution{batch: 1, groups: 1, height: 211, width: 307, taps_y: 5, taps_x: 3, rows: 207, cols: 305, stride_y: 1,
+            stride_x: 1, pitch_y: 1, pitch_x: 1}},
+        Windows{large: 1, shape: B.Convolution{batch: 1, groups: 1, height: 1, width: 150001, taps_y: 1, taps_x: 4, rows: 1, cols: 75000, stride_y: 1,
+            stride_x: 2, pitch_y: 1, pitch_x: 1, left: 1}}
+    };
+    val ops: [_]B.Operation = [_]B.Operation{B.Operation.pool_max{}, B.Operation.pool_max_grad{}, B.Operation.conv_output{}, B.Operation.conv_image{}};
+
+    var i: usize = 0;
+    for (i < $length_of(table) * $length_of(ops)) {
+        val k:    *Windows    = ?table[i / $length_of(ops)];
+        val op:   B.Operation = ops[i % $length_of(ops)];
+        val code: i32         = (10 + i)::i32;
+        k.shape.inputs  = 1;
+        k.shape.outputs = 1;
+        var c: B.Command = B.Command{shape: ?k.shape};
+        if (k.large && sliding.work(?c) / GRAIN < 2)                            { ret 3; }
+        if (!pools(k, ?device, ?alloc, op, B.DType.single{}, B.DType.single{})) { ret code; }
+        if (!pools(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 50; }
+        if (!k.large) {
+            if (!pools(k, ?device, ?alloc, op, B.DType.double{}, B.DType.double{})) { ret code + 100; }
+            if (!pools(k, ?device, ?alloc, op, B.DType.half{}, B.DType.half{}))     { ret code + 150; }
+            if (!pools(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{}))   { ret code + 200; }
+        }
+        i = i + 1;
+    }
+
+    # operands wider than the output, and windows no line of a thread holds, go to the reference
+    var wide: Windows = Windows{shape: B.Convolution{batch: 1, groups: 1, inputs: 1, outputs: 1, height: 1, width: 5, taps_y: 1, taps_x: 2, rows: 1, cols: 4,
+        stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1000000, left: 1000000}};
+    if (!pools(?table[0], ?device, ?alloc, ops[1], B.DType.double{}, B.DType.single{})) { ret 4; }
+    if (!pools(?wide, ?device, ?alloc, ops[0], B.DType.single{}, B.DType.single{}))     { ret 5; }
+    if (!pools(?wide, ?device, ?alloc, ops[1], B.DType.single{}, B.DType.single{}))     { ret 6; }
 }

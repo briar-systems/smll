@@ -52,6 +52,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`maximum`](#maximum) | elementwise maximum with broadcasting, splitting the gradient evenly at ties |
 | [`minimum`](#minimum) | elementwise minimum with broadcasting, splitting the gradient evenly at ties |
 | [`clamp`](#clamp) | limit elements to a closed interval, passing the gradient through on the interval including its ends |
+| [`tied`](#tied) | share of a gradient every element receives along one axis, even among those a maximum is not above, a symmetric subgradient |
 | [`max_axis`](#max_axis) | maximum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`min_axis`](#min_axis) | minimum along one dimension, keeping it at size one, with the gradient split evenly among ties |
 | [`silu`](#silu) | apply the sigmoid linear unit, x times the logistic function of x |
@@ -627,6 +628,23 @@ limit elements to a closed interval, passing the gradient through on the interva
 | `lo` | lower bound |
 | `hi` | upper bound, at least lo |
 | **returns** | dense tensor or nil on failure |
+
+### tied
+
+```mach
+pub fun tied(t: *Tape, x: *Tensor, best: *Tensor, axis: usize) *Tensor
+```
+
+share of a gradient every element receives along one axis, even among those a maximum is not above, a symmetric
+subgradient
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result |
+| `x` | elements, untracked |
+| `best` | their maximum along the axis, untracked |
+| `axis` | axis of the maximum |
+| **returns** | tensor shaped like x that sums to one along the axis, or nil on failure |
 
 ### max_axis
 

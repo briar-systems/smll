@@ -19,6 +19,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
 | [`convolve`](#convolve) | one of the three convolution commands, y = alpha * op(a, b) + beta * y |
+| [`pool_max`](#pool_max) | y = alpha * greatest pixel of every window + beta * y |
+| [`pool_max_grad`](#pool_max_grad) | y = alpha * gradient of the image under pool_max + beta * y, each window's gradient divided evenly among its ties |
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
 | [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
 
@@ -183,6 +185,41 @@ filters read beyond the image are zeros, so nothing about the border is checked 
 | `a` | image, or the output for conv_image |
 | `b` | filter bank, or the output for conv_filter |
 | `shape` | relation of the three operands |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
+### pool_max
+
+```mach
+pub fun pool_max(y: *Tensor, x: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+```
+
+y = alpha * greatest pixel of every window + beta * y
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view, one value for each window |
+| `x` | image, apart in storage from y |
+| `shape` | windows over the image, with one group for each channel and one input and output in each |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
+### pool_max_grad
+
+```mach
+pub fun pool_max_grad(y: *Tensor, x: *Tensor, g: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+```
+
+y = alpha * gradient of the image under pool_max + beta * y, each window's gradient divided evenly among its ties
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view shaped like the image and apart in storage from both operands |
+| `x` | image |
+| `g` | gradient of the greatest pixel of every window |
+| `shape` | windows over the image, as pool_max takes it |
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |

@@ -26,6 +26,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
 | [`packed`](#packed) | identify products whose second operand holds packed weights |
 | [`convolution`](#convolution-1) | identify the commands that relate an image, a filter bank and an output |
+| [`pooling`](#pooling) | identify the commands that take the greatest pixel of windows, and its gradient |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`image_dims`](#image_dims) | shape of the image a convolution relates |
 | [`filter_dims`](#filter_dims) | shape of the filter bank a convolution relates |
@@ -39,6 +40,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
 | [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
 | [`convolves`](#convolves) | whether a device runs all three convolution commands with outputs of a precision |
+| [`pools`](#pools) | whether a device runs both pooling commands with outputs of a precision |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
@@ -125,6 +127,8 @@ pub tag Operation: u8 {
     affine;
     softmax;
     softmax_grad;
+    pool_max;
+    pool_max_grad;
 }
 ```
 
@@ -175,6 +179,8 @@ operations understood by the device dispatcher. a and b address elements at each
 | `affine` |  | a * b + b', where b' is the element b.step after b, so one operand holds a scale and a shift |
 | `softmax` |  | probabilities of a row of scores, see Softmax |
 | `softmax_grad` |  | a * (b - sum of a * b along the row), the gradient of scores with probabilities a from a gradient b |
+| `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
+| `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 
 ### Buffer
 
@@ -287,6 +293,17 @@ smaller top and left or a shorter image, which is how a device splits work too l
 
 a sequence is an image of height one. every extent, stride and pitch is positive
 
+an operand a command reads may repeat one element along an axis through a stride of zero. an average over windows is a
+convolution in this way: one group for each channel, one tap repeated over the filter, and alpha divided by the taps
+
+the two pooling commands lay the windows of a filter over the image without having one. every channel is a group with
+one input and one output, so image and output have the shapes above. here the border and whatever else lies outside the
+image holds negative infinity. pool_max takes the greatest value the taps of a window meet, and nan where one of them
+is nan. a tap ties when the greatest value is not above what it meets, so a window with a nan ties in every tap, and
+border ties only there and in a window that meets nothing above negative infinity. pool_max_grad gives every pixel the
+sum, over the taps that meet it and tie, of the gradient of their window divided by the ties of that window. the share
+of a tap outside the image is lost. a range of batches, channels, rows or columns is a pooling again, as above
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `batch` | `usize` | images |
@@ -361,8 +378,8 @@ b is a gain vector for normalization, one int32 index per row for entropy, an op
 for softmax and a contiguous row for softmax_grad. entropy emits one scalar per row, the other row operations
 emit inner contiguous values
 
-the strides of every view of a convolution command walk that operand's own four axes in the order Convolution
-lists them, and dims are the extents of the operand it writes. y shares no element with a or b
+the strides of every view of a convolution or pooling command walk that operand's own four axes in the order
+Convolution lists them, and dims are the extents of the operand it writes. y shares no element with a or b
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -378,7 +395,7 @@ lists them, and dims are the extents of the operand it writes. y shares no eleme
 | `unary` | `fun(f64) f64` | scalar rule for unary operations |
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
 | `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
-| `shape` | `*Convolution` | relation of the operands of a convolution, valid until dispatch returns |
+| `shape` | `*Convolution` | relation of the operands of a convolution or pooling, valid until dispatch returns |
 | `softmax` | `*Softmax` | what a softmax does to its scores, valid until dispatch returns |
 
 ### Memory
@@ -510,6 +527,19 @@ identify the commands that relate an image, a filter bank and an output
 | `op` | requested operation |
 | **returns** | one for the three operations Convolution describes |
 
+### pooling
+
+```mach
+pub fun pooling(op: Operation) u1
+```
+
+identify the commands that take the greatest pixel of windows, and its gradient
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | one for the two pooling operations Convolution describes |
+
 ### floating_only
 
 ```mach
@@ -521,7 +551,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions and affine |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling and affine |
 
 ### image_dims
 
@@ -687,6 +717,22 @@ the three are one capability, since the gradient of each of them is the other tw
 | `d` | live device |
 | `dtype` | output precision |
 | **returns** | zero when any of them is missing |
+
+### pools
+
+```mach
+pub fun pools(d: *Device, dtype: DType) u1
+```
+
+whether a device runs both pooling commands with outputs of a precision
+
+the two are one capability, so a forward pass that uses one can rely on the other
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `dtype` | output precision |
+| **returns** | zero when either is missing |
 
 ### count
 
