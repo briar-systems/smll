@@ -85,7 +85,7 @@ pub rec Transposition {
     extra_x:   usize;
 }
 
-# where the taps of every window fall on an image that already carries its border
+# where the taps of every window fall on an image and its border
 # ---
 # height:   rows of taps per window
 # width:    columns of taps per window
@@ -116,7 +116,7 @@ fun span(taps: usize, gap: usize, limit: usize) usize {
     ret (taps - 1) * (gap + 1) + 1;
 }
 
-# lay height by width taps over x, which already carries the border of p
+# lay height by width taps over x and the border of p
 fun geometry(t: *Tape, x: *Tensor, height: usize, width: usize, p: Placement) *Geometry {
     if (!T.valid(t, x)) { ret nil; }
     if (x.rank != IMAGE_RANK || p.stride_y == 0 || p.stride_x == 0) {
@@ -124,8 +124,10 @@ fun geometry(t: *Tape, x: *Tensor, height: usize, width: usize, p: Placement) *G
         ret nil;
     }
 
-    val tall: usize = span(height, p.gap_y, x.dims[2]);
-    val wide: usize = span(width, p.gap_x, x.dims[3]);
+    val rows: usize = x.dims[2] + p.padding.top + p.padding.bottom;
+    val cols: usize = x.dims[3] + p.padding.left + p.padding.right;
+    val tall: usize = span(height, p.gap_y, rows);
+    val wide: usize = span(width, p.gap_x, cols);
     if (tall == 0 || wide == 0) {
         T.fail(t, T.Error.shape{});
         ret nil;
@@ -134,10 +136,12 @@ fun geometry(t: *Tape, x: *Tensor, height: usize, width: usize, p: Placement) *G
     val g: *Geometry = T.reserve[Geometry](t, 1);
     if (g == nil) { ret nil; }
     @g = Geometry{height: height, width: width, stride_y: p.stride_y, stride_x: p.stride_x, pitch_y: p.gap_y + 1, pitch_x: p.gap_x + 1,
-        rows: (x.dims[2] - tall) / p.stride_y + 1, cols: (x.dims[3] - wide) / p.stride_x + 1};
+        rows: (rows - tall) / p.stride_y + 1, cols: (cols - wide) / p.stride_x + 1};
     ret g;
 }
 
+# copy the taps of every window between an image that carries its border and a matrix of patches
+#
 # taps overlap during folding, so only channels and batch items run independently
 fun patches(image: *Tensor, columns: *Tensor, g: *Geometry, fold: u1) u1 {
     val total: usize  = image.dims[0] * g.rows * g.cols;
@@ -278,6 +282,68 @@ pub fun flatten(t: *Tape, x: *Tensor) *Tensor {
     ret T.reshape(t, compact(t, x), ?dims[0], 2);
 }
 
+# whether the tape's device runs convolutions in the precisions of a forward pass and of its gradients
+fun convolves(t: *Tape) u1 {
+    ret B.convolves(t.device, T.product_dtype(t)) && B.convolves(t.device, t.dtype);
+}
+
+# describe filters over a batch of images whose own height and width the caller fills in
+fun relation(t: *Tape, g: *Geometry, batch: usize, groups: usize, kernel: *Tensor, border: Padding) *B.Convolution {
+    val s: *B.Convolution = T.reserve[B.Convolution](t, 1);
+    if (s == nil) { ret nil; }
+
+    @s = B.Convolution{batch: batch, groups: groups, inputs: kernel.dims[1], outputs: kernel.dims[0] / groups, taps_y: g.height, taps_x: g.width,
+        rows: g.rows, cols: g.cols, stride_y: g.stride_y, stride_x: g.stride_x, pitch_y: g.pitch_y, pitch_x: g.pitch_x, top: border.top, left: border.left};
+    ret s;
+}
+
+# run one of the three convolution commands into a tensor of its own. each is linear in both operands and the gradient
+# of each is the other two, so any order of derivative stays within them
+fun convolution(t: *Tape, op: B.Operation, dims: [B.RANK]usize, a: *Tensor, b: *Tensor, s: *B.Convolution, pull: fun(*T.Node)) *Tensor {
+    if (a == nil || b == nil) { ret nil; }
+
+    val y: *Tensor = T.blank_as(t, ?dims[0], IMAGE_RANK, T.tracked(a) || T.tracked(b), T.product_dtype(t));
+    if (y == nil)                              { ret nil; }
+    if (!K.convolve(op, y, a, b, s, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    ret T.record(y, a, b, s, pull);
+}
+
+# the output of filters over images
+fun filtered(t: *Tape, image: *Tensor, filter: *Tensor, s: *B.Convolution) *Tensor {
+    ret convolution(t, B.Operation.conv_output{}, B.output_dims(s), image, filter, s, filtered_pull);
+}
+
+fun filtered_pull(n: *T.Node) {
+    val t: *Tape   = n.output.tape;
+    val g: *Tensor = T.gradient(n.output);
+    if (T.tracked(n.left))  { ops.accumulate(n.left, spread(t, g, n.right, n.context)); }
+    if (T.tracked(n.right)) { ops.accumulate(n.right, matched(t, n.left, g, n.context)); }
+}
+
+# the images whose pixels sum every output that reads them, weighted by the tap it reads them with
+fun spread(t: *Tape, output: *Tensor, filter: *Tensor, s: *B.Convolution) *Tensor {
+    ret convolution(t, B.Operation.conv_image{}, B.image_dims(s), output, filter, s, spread_pull);
+}
+
+fun spread_pull(n: *T.Node) {
+    val t: *Tape   = n.output.tape;
+    val g: *Tensor = T.gradient(n.output);
+    if (T.tracked(n.left))  { ops.accumulate(n.left, filtered(t, g, n.right, n.context)); }
+    if (T.tracked(n.right)) { ops.accumulate(n.right, matched(t, g, n.left, n.context)); }
+}
+
+# the filters whose taps sum every pixel they meet, weighted by the output it contributes to
+fun matched(t: *Tape, image: *Tensor, output: *Tensor, s: *B.Convolution) *Tensor {
+    ret convolution(t, B.Operation.conv_filter{}, B.filter_dims(s), image, output, s, matched_pull);
+}
+
+fun matched_pull(n: *T.Node) {
+    val t: *Tape   = n.output.tape;
+    val g: *Tensor = T.gradient(n.output);
+    if (T.tracked(n.left))  { ops.accumulate(n.left, spread(t, n.right, g, n.context)); }
+    if (T.tracked(n.right)) { ops.accumulate(n.right, filtered(t, n.left, g, n.context)); }
+}
+
 # apply cross-correlation over zero-padded images, every filter reading every channel, without bias
 # ---
 # t:      tape owning the result and any saved gradients
@@ -309,13 +375,24 @@ pub fun grouped_conv2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: 
 
     kernel = ops.operand(t, kernel);
     if (kernel == nil) { ret nil; }
-    val padded: *Tensor   = pad2d(t, x, p.padding);
-    val g:      *Geometry = geometry(t, padded, kernel.dims[2], kernel.dims[3], p);
+    val g: *Geometry = geometry(t, x, kernel.dims[2], kernel.dims[3], p);
     if (g == nil) { ret nil; }
+
+    if (convolves(t)) {
+        val image: *Tensor        = ops.operand(t, x);
+        val shape: *B.Convolution = relation(t, g, x.dims[0], groups, kernel, p.padding);
+        if (image == nil || shape == nil) { ret nil; }
+        shape.height = x.dims[2];
+        shape.width  = x.dims[3];
+        ret filtered(t, image, kernel, shape);
+    }
+
+    # without the operation every patch is copied into a matrix that the filters multiply
+    val padded: *Tensor = pad2d(t, x, p.padding);
 
     var bank:    [3]usize = [3]usize{groups, kernel.dims[0] / groups, kernel.count / kernel.dims[0]};
     val weights: *Tensor  = T.reshape(t, compact(t, kernel), ?bank[0], 3);
-    if (weights == nil) { ret nil; }
+    if (padded == nil || weights == nil) { ret nil; }
 
     # a unit filter already sees the image as a channel by pixel matrix in each batch and group
     if (g.height == 1 && g.width == 1 && g.stride_y == 1 && g.stride_x == 1) {
@@ -436,7 +513,7 @@ pub fun reversible(p: Transposition) u1 {
 # kernel: filters shaped [input channels, output channels / groups, height, width]
 # groups: positive number of groups, dividing the input channels
 # p:      placement of the reversed convolution and the rows and columns added beyond it
-# ret:    image batch with kernel.dims[1] times groups channels, a view inside the cropped border, or nil on failure
+# ret:    image batch with kernel.dims[1] times groups channels, a view on devices that crop a stored border, or nil on failure
 pub fun conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p: Transposition) *Tensor {
     if (!T.valid(t, kernel) || !T.valid(t, x)) { ret nil; }
     if (kernel.rank != IMAGE_RANK || x.rank != IMAGE_RANK || groups == 0 || x.dims[1] % groups != 0 ||
@@ -458,7 +535,18 @@ pub fun conv_transpose2d(t: *Tape, x: *Tensor, kernel: *Tensor, groups: usize, p
         ret T.fail(t, T.Error.shape{});
     }
 
-    # in each group every pixel of the group's channels is a column and every filter tap a row
+    # the result is what the reversed convolution read, so its border is cropped by never being written
+    if (convolves(t)) {
+        val output: *Tensor        = ops.operand(t, x);
+        val filter: *Tensor        = ops.operand(t, kernel);
+        val shape:  *B.Convolution = relation(t, g, x.dims[0], groups, kernel, s.padding);
+        if (output == nil || filter == nil || shape == nil) { ret nil; }
+        shape.height = tall - s.padding.top - s.padding.bottom;
+        shape.width  = wide - s.padding.left - s.padding.right;
+        ret spread(t, output, filter, shape);
+    }
+
+    # without the operation, in each group every pixel of the group's channels is a column and every filter tap a row
     var bank:    [3]usize = [3]usize{groups, x.dims[1] / groups, kernel.count / kernel.dims[0]};
     var split:   [3]usize = [3]usize{groups, bank[1], x.count / x.dims[1]};
     var shape:   [2]usize = [2]usize{groups * bank[2], split[2]};

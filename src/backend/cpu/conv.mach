@@ -1,0 +1,1181 @@
+# convolutions in binary32 and binary64 over a pool of threads, and the scalar reference for every other precision
+#
+# the three commands are one correlation with its operands exchanged. a Sweep slides taps over a source: the filters
+# over the image for the output, the output over the image for the filters, and the filters over the output for the
+# image. a strided image gradient is one sweep for every phase of the stride, since the image positions of a phase
+# all meet the same taps one output pixel apart. every element is thus gathered whole by the thread that owns it
+#
+# a sweep packs each strip of its source straight into the micro-panel of a register tile and accumulates in blocks
+# of fixed depth, in order, as smll.backend.cpu.gemm does. results depend on neither the tiles nor the threads that
+# compute them. a sweep with fewer maps than a register tile has rows, as every depthwise one, reads its operands in
+# place a line at a time
+
+use B: smll.backend;
+use smll.backend.cpu.gemm;
+use smll.backend.cpu.pool;
+use std.types.size.usize;
+
+# most columns in one block of outputs, which packs its taps once
+val BLOCK_COLUMNS: usize = 20 * gemm.COLUMN_UNIT;
+
+# least columns a block is halved to before maps are divided instead, since every block packs its own taps
+val LEAST_COLUMNS: usize = 4 * gemm.COLUMN_UNIT;
+
+# blocks per thread when splitting a sweep, so uneven blocks still balance
+val BLOCKS_PER_THREAD: usize = 2;
+
+# least multiply-adds worth one thread's part, in the typed kernels and in the reference
+val GRAIN:           usize = 1048576;
+val REFERENCE_GRAIN: usize = 32768;
+
+# most taps in a row whose places on the source are laid out ahead for a whole strip. longer rows are packed along the taps
+val LISTED_TAPS: usize = 16;
+
+# line of a run that lies above or below the source
+val NO_LINE: usize = ~(0::usize);
+
+# threads and working memory convolutions borrow from a device
+# ---
+# workers: threads that share large commands, nil to run on the calling thread
+# scratch: gemm.SCRATCH bytes aligned to a cache line for every thread, by thread index
+# sums:    space for sums of separate contraction blocks, aligned alike
+# room:    bytes of sums, zero for none
+pub rec Resources {
+    workers: *pool.Pool;
+    scratch: *u8;
+    sums:    *u8;
+    room:    usize;
+}
+
+# source position p * step + t * pitch + origin of output position p under tap t along one axis
+# ---
+# step:   source positions between neighbouring output positions
+# pitch:  source positions between neighbouring taps, negative where the source is walked backwards
+# origin: source position of the first output position under the first tap, negative before the source
+rec Walk {
+    step:   i64;
+    pitch:  i64;
+    origin: i64;
+}
+
+# out[image, map, row, col] = alpha * sum of taps[map, channel, v, u] * source[image, channel, down of (row, v),
+# across of (col, u)] over channel, v and u, plus beta * out, where a position outside the source reads zero
+# ---
+# images:   leading extent of the output and source
+# maps:     extent of the output each row of taps computes
+# rows:     output rows
+# cols:     output columns
+# channels: extent summed over beside the taps
+# taps_y:   rows of taps
+# taps_x:   columns of taps
+# height:   source rows
+# width:    source columns
+# down:     vertical walk
+# across:   horizontal walk
+# out:      first output element
+# strides:  elements between images, maps, rows and columns of the output
+# taps:     view of the taps by map, channel, row and column
+# source:   view of the source by image, channel, row and column
+# alpha:    result scale
+# beta:     previous output scale, zero to overwrite without reading
+rec Sweep {
+    images:   usize;
+    maps:     usize;
+    rows:     usize;
+    cols:     usize;
+    channels: usize;
+    taps_y:   usize;
+    taps_x:   usize;
+    height:   usize;
+    width:    usize;
+    down:     Walk;
+    across:   Walk;
+    out:      ptr;
+    strides:  [B.RANK]usize;
+    taps:     B.View;
+    source:   B.View;
+    alpha:    f64;
+    beta:     f64;
+}
+
+# the image positions along one axis that share the taps they meet, one stride apart
+# ---
+# count: image positions
+# first: first tap that falls on them
+# every: taps between those that do
+# taps:  taps that do, zero when every one falls between the positions
+# walk:  output position each of them came from
+rec Phase {
+    count: usize;
+    first: usize;
+    every: usize;
+    taps:  usize;
+    walk:  Walk;
+}
+
+# neighbouring columns of a tile within one row of one image
+# ---
+# lane:  first lane of the tile
+# count: columns
+# image: image they belong to
+# row:   output row
+# col:   first output column
+rec Run {
+    lane:  usize;
+    count: usize;
+    image: usize;
+    row:   usize;
+    col:   usize;
+}
+
+# lanes of a strip one tap column fills from neighbouring source positions
+# ---
+# run:   run the lanes belong to
+# lane:  first lane
+# count: lanes
+# from:  elements from the start of a source line to the first of them
+rec Piece {
+    run:   usize;
+    lane:  usize;
+    count: usize;
+    from:  usize;
+}
+
+# a block of outputs, whose columns are counted along the rows, then over the rows of every image
+# ---
+# map:     first map
+# maps:    number of maps
+# column:  first column
+# columns: number of columns
+rec Block {
+    map:     usize;
+    maps:    usize;
+    column:  usize;
+    columns: usize;
+}
+
+# one sweep of a command shared between threads
+# ---
+# resources: threads and working memory
+# single:    whether the output is binary32 and not binary64
+# sweep:     sweep of the first group
+# groups:    groups, each a sweep like the first
+# out:       bytes between the outputs of neighbouring groups
+# taps:      elements between their taps
+# source:    elements between their source channels
+# maps:      maps per block
+# columns:   columns per block
+# across:    blocks of maps in a group
+# along:     blocks of columns in a group
+# group:     group whose contraction is being shared
+# first:     first contraction block of the round
+# blocks:    contraction blocks in the round
+# parts:     parts sharing the round, or the lines of every group
+rec Plan {
+    resources: *Resources;
+    single:    u1;
+    sweep:     Sweep;
+    groups:    usize;
+    out:       usize;
+    taps:      usize;
+    source:    usize;
+    maps:      usize;
+    columns:   usize;
+    across:    usize;
+    along:     usize;
+    group:     usize;
+    first:     usize;
+    blocks:    usize;
+    parts:     usize;
+}
+
+# a command evaluated by the reference in parts
+# ---
+# c:     convolution command
+# parts: parts sharing its output elements
+rec Reference {
+    c:     *B.Command;
+    parts: usize;
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+fun ceiling(n: usize, unit: usize) usize {
+    ret (n + unit - 1) / unit;
+}
+
+fun same(a: B.DType, b: B.DType) u1 {
+    if (sel a.single) { ret sel b.single; }
+    if (sel a.double) { ret sel b.double; }
+    ret 0;
+}
+
+fun position(w: *Walk, p: usize, t: usize) i64 {
+    ret p::i64 * w.step + t::i64 * w.pitch + w.origin;
+}
+
+fun inside(at: i64, limit: usize) u1 {
+    ret at >= 0 && at < limit::i64;
+}
+
+# the taps or positions from lo to hi whose source position at + i * by lies below limit, which are neighbours
+fun within(at: i64, by: i64, count: usize, limit: usize, lo: *usize, hi: *usize) {
+    @lo = 0;
+    for (@lo < count && !inside(at + (@lo)::i64 * by, limit)) { @lo = @lo + 1; }
+    @hi = count;
+    for (@hi > @lo && !inside(at + (@hi - 1)::i64 * by, limit)) { @hi = @hi - 1; }
+}
+
+fun terms(s: *Sweep) usize {
+    ret s.channels * s.taps_y * s.taps_x;
+}
+
+fun columns(s: *Sweep) usize {
+    ret s.images * s.rows * s.cols;
+}
+
+fun divisor(a: usize, b: usize) usize {
+    for (b != 0) {
+        val rest: usize = a % b;
+        a = b;
+        b = rest;
+    }
+    ret a;
+}
+
+fun phase(at: usize, extent: usize, stride: usize, pitch: usize, taps: usize, border: usize) Phase {
+    var p: Phase = Phase{count: ceiling(extent - at, stride), every: stride / divisor(stride, pitch)};
+    for (p.first < taps && ((at + border)::i64 - (p.first * pitch)::i64) % stride::i64 != 0) { p.first = p.first + 1; }
+
+    p.taps = ceiling(taps - p.first, p.every);
+    p.walk = Walk{step: 1, pitch: -((p.every * pitch / stride)::i64), origin: ((at + border)::i64 - (p.first * pitch)::i64) / stride::i64};
+    ret p;
+}
+
+fun element_at(v: *B.View, index: usize) ptr {
+    val data: *u8 = v.buffer.mapped;
+    ret ?data[index * B.size(v.buffer.dtype)];
+}
+
+# taps of a phase along both axes, or of the whole filter where the phase of an axis is nil
+fun plan(c: *B.Command, r: *Resources, at_y: usize, at_x: usize) Plan {
+    val k: *B.Convolution = c.shape;
+    val a: *[B.RANK]usize = ?c.a.strides;
+    val b: *[B.RANK]usize = ?c.b.strides;
+    val y: *[B.RANK]usize = ?c.y.strides;
+
+    var p: Plan = Plan{resources: r, single: sel c.y.buffer.dtype.single, groups: k.groups};
+    p.sweep = Sweep{alpha: c.alpha, beta: c.beta, out: element_at(?c.y, c.y.offset)};
+    val s: *Sweep = ?p.sweep;
+
+    if (sel c.op.conv_output) {
+        s.images   = k.batch;
+        s.maps     = k.outputs;
+        s.rows     = k.rows;
+        s.cols     = k.cols;
+        s.channels = k.inputs;
+        s.taps_y   = k.taps_y;
+        s.taps_x   = k.taps_x;
+        s.height   = k.height;
+        s.width    = k.width;
+        s.down     = Walk{step: k.stride_y::i64, pitch: k.pitch_y::i64, origin: -(k.top::i64)};
+        s.across   = Walk{step: k.stride_x::i64, pitch: k.pitch_x::i64, origin: -(k.left::i64)};
+        s.strides  = @y;
+        s.taps     = c.b;
+        s.source   = c.a;
+        p.out      = k.outputs * y[0][1];
+        p.taps     = k.outputs * b[0][0];
+        p.source   = k.inputs * a[0][1];
+    }
+    or (sel c.op.conv_filter) {
+        s.images         = k.inputs;
+        s.maps           = k.outputs;
+        s.rows           = k.taps_y;
+        s.cols           = k.taps_x;
+        s.channels       = k.batch;
+        s.taps_y         = k.rows;
+        s.taps_x         = k.cols;
+        s.height         = k.height;
+        s.width          = k.width;
+        s.down           = Walk{step: k.pitch_y::i64, pitch: k.stride_y::i64, origin: -(k.top::i64)};
+        s.across         = Walk{step: k.pitch_x::i64, pitch: k.stride_x::i64, origin: -(k.left::i64)};
+        s.strides        = [B.RANK]usize{y[0][1], y[0][0], y[0][2], y[0][3]};
+        s.taps           = c.b;
+        s.taps.strides   = [B.RANK]usize{b[0][1], b[0][0], b[0][2], b[0][3]};
+        s.source         = c.a;
+        s.source.strides = [B.RANK]usize{a[0][1], a[0][0], a[0][2], a[0][3]};
+        p.out            = k.outputs * y[0][0];
+        p.taps           = k.outputs * b[0][1];
+        p.source         = k.inputs * a[0][1];
+    }
+    or {
+        val down:   Phase = phase(at_y, k.height, k.stride_y, k.pitch_y, k.taps_y, k.top);
+        val across: Phase = phase(at_x, k.width, k.stride_x, k.pitch_x, k.taps_x, k.left);
+        s.images       = k.batch;
+        s.maps         = k.inputs;
+        s.rows         = down.count;
+        s.cols         = across.count;
+        s.channels     = k.outputs;
+        s.taps_y       = down.taps;
+        s.taps_x       = across.taps;
+        s.height       = k.rows;
+        s.width        = k.cols;
+        s.down         = down.walk;
+        s.across       = across.walk;
+        s.out          = element_at(?c.y, c.y.offset + at_y * y[0][2] + at_x * y[0][3]);
+        s.strides      = [B.RANK]usize{y[0][0], y[0][1], k.stride_y * y[0][2], k.stride_x * y[0][3]};
+        s.taps         = c.b;
+        s.taps.offset  = c.b.offset + down.first * b[0][2] + across.first * b[0][3];
+        s.taps.strides = [B.RANK]usize{b[0][1], b[0][0], down.every * b[0][2], across.every * b[0][3]};
+        s.source       = c.a;
+        p.out          = k.inputs * y[0][1];
+        p.taps         = k.outputs * b[0][0];
+        p.source       = k.outputs * a[0][1];
+    }
+    p.out = p.out * B.size(c.y.buffer.dtype);
+    ret p;
+}
+
+fun grouped(p: *Plan, group: usize) Sweep {
+    var s:   Sweep = p.sweep;
+    val out: *u8   = s.out;
+    s.out           = ?out[group * p.out];
+    s.taps.offset   = s.taps.offset + group * p.taps;
+    s.source.offset = s.source.offset + group * p.source;
+    ret s;
+}
+
+# lay strands of a view side by side as gemm.interleave does, converting an operand of another precision
+fun lay[T](v: *B.View, first: usize, between: usize, along: i64, strands: usize, width: usize, length: usize, out: *T, native: u1) {
+    if (native) {
+        val data: *T = v.buffer.mapped;
+        gemm.interleave[T](?data[first], between, along, strands, width, length, out);
+        ret;
+    }
+
+    var q: usize = 0;
+    for (q < length) {
+        var l: usize = 0;
+        for (l < strands) {
+            out[q * width + l] = B.load(v.buffer.dtype, v.buffer.mapped, (first::i64 + q::i64 * along)::usize + l * between)::T;
+            l                  = l + 1;
+        }
+        q = q + 1;
+    }
+}
+
+# pack a block of the contraction for some maps into micro-panels of rows maps, zero past the last map
+fun pack_taps[T](s: *Sweep, map: usize, maps: usize, rows: usize, depth: usize, length: usize, native: u1, out: *T) {
+    # taps contiguous in storage are one long line
+    var channels: usize = s.channels;
+    var taps_y:   usize = s.taps_y;
+    var taps_x:   usize = s.taps_x;
+    if (s.taps.strides[2] == taps_x * s.taps.strides[3]) {
+        taps_x = taps_y * taps_x;
+        taps_y = 1;
+        if (s.taps.strides[1] == taps_x * s.taps.strides[3]) {
+            taps_x   = channels * taps_x;
+            channels = 1;
+        }
+    }
+
+    var i: usize = 0;
+    for (i < maps) {
+        val used:  usize = least(rows, maps - i);
+        val panel: *T    = ?out[i * length];
+        gemm.blank[T](rows - used, rows, length, ?panel[used]);
+
+        var channel: usize = depth / (taps_y * taps_x);
+        var v:       usize = depth / taps_x % taps_y;
+        var u:       usize = depth % taps_x;
+        var q:       usize = 0;
+        for (q < length) {
+            val n:  usize = least(taps_x - u, length - q);
+            val at: usize = s.taps.offset + (map + i) * s.taps.strides[0] + channel * s.taps.strides[1] + v * s.taps.strides[2] +
+                u * s.taps.strides[3];
+            lay[T](?s.taps, at, s.taps.strides[0], s.taps.strides[3]::i64, used, rows, n, ?panel[q * rows], native);
+            q = q + n;
+            u = 0;
+            v = v + 1;
+            if (v == taps_y) {
+                v       = 0;
+                channel = channel + 1;
+            }
+        }
+        i = i + rows;
+    }
+}
+
+# split count columns into runs along rows of the given extents, returning how many
+fun split(rows: usize, cols: usize, column: usize, count: usize, runs: *Run) usize {
+    var n:    usize = 0;
+    var lane: usize = 0;
+    for (lane < count) {
+        val at: usize = column + lane;
+        val r:  *Run  = ?runs[n];
+        @r      = Run{lane: lane, image: at / (rows * cols), row: at / cols % rows, col: at % cols};
+        r.count = least(cols - r.col, count - lane);
+        lane    = lane + r.count;
+        n       = n + 1;
+    }
+    ret n;
+}
+
+# split count columns into runs contiguous in the output, over whole planes or every image where the layout allows
+fun split_output(s: *Sweep, column: usize, count: usize, runs: *Run) usize {
+    if (s.strides[2] != s.cols * s.strides[3])          { ret split(s.rows, s.cols, column, count, runs); }
+    if (s.strides[0] != s.rows * s.cols * s.strides[3]) { ret split(1, s.rows * s.cols, column, count, runs); }
+    ret split(1, columns(s), column, count, runs);
+}
+
+# pack the source one run of columns reads over a block of the contraction into its lanes, zero where it falls outside,
+# following each line of taps
+fun pack_run[T](s: *Sweep, r: *Run, width: usize, depth: usize, length: usize, native: u1, out: *T) {
+    val by:    usize = s.across.step::usize * s.source.strides[3];
+    val along: i64   = s.across.pitch * s.source.strides[3]::i64;
+
+    # the taps under which both ends of the run fall inside, and so all of it
+    var from:  usize;
+    var to:    usize;
+    var start: usize;
+    var end:   usize;
+    within(position(?s.across, r.col, 0), s.across.pitch, s.taps_x, s.width, ?from, ?to);
+    within(position(?s.across, r.col + r.count - 1, 0), s.across.pitch, s.taps_x, s.width, ?start, ?end);
+    if (start > from) { from = start; }
+    if (end < to)     { to = end; }
+
+    var channel: usize = depth / (s.taps_y * s.taps_x);
+    var v:       usize = depth / s.taps_x % s.taps_y;
+    var u:       usize = depth % s.taps_x;
+    var q:       usize = 0;
+    for (q < length) {
+        val stop:  usize = u + least(s.taps_x - u, length - q);
+        val row:   i64   = position(?s.down, r.row, v);
+        val panel: *T    = ?out[q * width + r.lane];
+        if (!inside(row, s.height)) { gemm.blank[T](r.count, width, stop - u, panel); }
+        or {
+            val line: usize = s.source.offset + r.image * s.source.strides[0] + channel * s.source.strides[1] + row::usize * s.source.strides[2];
+            var t:    usize = u;
+            for (t < stop) {
+                val at: i64 = position(?s.across, r.col, t);
+                if (t >= from && t < to) {
+                    val n: usize = least(to, stop) - t;
+                    lay[T](?s.source, line + at::usize * s.source.strides[3], by, along, r.count, width, n, ?panel[(t - u) * width], native);
+                    t = t + n;
+                    cnt;
+                }
+
+                # part of the run lies beside the source
+                var lo: usize;
+                var hi: usize;
+                within(at, s.across.step, r.count, s.width, ?lo, ?hi);
+                val step: *T = ?panel[(t - u) * width];
+                gemm.blank[T](lo, width, 1, step);
+                gemm.blank[T](r.count - hi, width, 1, ?step[hi]);
+                if (lo < hi) {
+                    val first: usize = (at + lo::i64 * s.across.step)::usize;
+                    lay[T](?s.source, line + first * s.source.strides[3], by, along, hi - lo, width, 1, ?step[lo], native);
+                }
+                t = t + 1;
+            }
+        }
+        q = q + stop - u;
+        u = 0;
+        v = v + 1;
+        if (v == s.taps_y) {
+            v       = 0;
+            channel = channel + 1;
+        }
+    }
+}
+
+# list the lanes every column of taps fills, those of column u from starts[u] to starts[u + 1]
+fun list(s: *Sweep, runs: *Run, n: usize, pieces: *Piece, starts: *usize) {
+    var k: usize = 0;
+    var u: usize = 0;
+    for (u < s.taps_x) {
+        starts[u] = k;
+        var i: usize = 0;
+        for (i < n) {
+            val at: i64 = position(?s.across, runs[i].col, u);
+            var lo: usize;
+            var hi: usize;
+            within(at, s.across.step, runs[i].count, s.width, ?lo, ?hi);
+            if (lo < hi) {
+                pieces[k] = Piece{run: i, lane: runs[i].lane + lo, count: hi - lo,
+                    from: (at + lo::i64 * s.across.step)::usize * s.source.strides[3]};
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        u = u + 1;
+    }
+    starts[u] = k;
+}
+
+# copy n elements a distance apart into neighbouring lanes
+#[inline("always")]
+#[param("to", "apart")]
+fun lanes_from[T](to: *T, from: *T, by: usize, n: usize) {
+    var l: usize = 0;
+    if (by == 1) {
+        for (l + gemm.STRANDS <= n) {
+            gemm.group[T](?to[l], ?from[l]);
+            l = l + gemm.STRANDS;
+        }
+    }
+    for (l < n) {
+        to[l] = from[l * by];
+        l     = l + 1;
+    }
+}
+
+# pack the source of every run over a block of the contraction one step at a time, zero where a lane falls outside
+fun pack_steps[T](s: *Sweep, runs: *Run, n: usize, width: usize, depth: usize, length: usize, out: *T) {
+    val source: *T    = s.source.buffer.mapped;
+    val by:     usize = s.across.step::usize * s.source.strides[3];
+    var pieces: [LISTED_TAPS * gemm.COLUMN_UNIT]Piece;
+    var starts: [LISTED_TAPS + 1]usize;
+    var lines:  [gemm.COLUMN_UNIT]usize;
+    list(s, runs, n, ?pieces[0], ?starts[0]);
+
+    var channel: usize = depth / (s.taps_y * s.taps_x);
+    var v:       usize = depth / s.taps_x % s.taps_y;
+    var u:       usize = depth % s.taps_x;
+    var q:       usize = 0;
+    for (q < length) {
+        var i: usize = 0;
+        for (i < n) {
+            val row: i64 = position(?s.down, runs[i].row, v);
+            lines[i] = NO_LINE;
+            if (inside(row, s.height)) {
+                lines[i] = s.source.offset + runs[i].image * s.source.strides[0] + channel * s.source.strides[1] + row::usize * s.source.strides[2];
+            }
+            i = i + 1;
+        }
+
+        val stop: usize = u + least(s.taps_x - u, length - q);
+        for (u < stop) {
+            val to:     *T    = ?out[q * width];
+            var filled: usize = 0;
+            var k:      usize = starts[u];
+            for (k < starts[u + 1]) {
+                val p: *Piece = ?pieces[k];
+                if (lines[p.run] != NO_LINE) {
+                    # lanes between the pieces lie outside
+                    gemm.blank[T](p.lane - filled, width, 1, ?to[filled]);
+                    lanes_from[T](?to[p.lane], ?source[lines[p.run] + p.from], by, p.count);
+                    filled = p.lane + p.count;
+                }
+                k = k + 1;
+            }
+            gemm.blank[T](width - filled, width, 1, ?to[filled]);
+            q = q + 1;
+            u = u + 1;
+        }
+        u = 0;
+        v = v + 1;
+        if (v == s.taps_y) {
+            v       = 0;
+            channel = channel + 1;
+        }
+    }
+}
+
+# pack the columns one register tile computes over a block of the contraction
+fun pack_strip[T](s: *Sweep, column: usize, count: usize, width: usize, depth: usize, length: usize, native: u1, out: *T) {
+    var runs: [gemm.COLUMN_UNIT]Run;
+    val n:    usize = split(s.rows, s.cols, column, count, ?runs[0]);
+    if (native && s.taps_x <= LISTED_TAPS) {
+        pack_steps[T](s, ?runs[0], n, width, depth, length, out);
+        ret;
+    }
+
+    gemm.blank[T](width - count, width, length, ?out[count]);
+    var i: usize = 0;
+    for (i < n) {
+        pack_run[T](s, ?runs[i], width, depth, length, native, out);
+        i = i + 1;
+    }
+}
+
+# write the sums of a tile over one contraction block
+fun store[T](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map: usize, maps: usize, first: u1) {
+    val out: *T    = s.out;
+    var m:   usize = 0;
+    for (m < maps) {
+        var i: usize = 0;
+        for (i < n) {
+            val r:  *Run  = ?runs[i];
+            val at: usize = r.image * s.strides[0] + (map + m) * s.strides[1] + r.row * s.strides[2] + r.col * s.strides[3];
+            gemm.settle_row[T](?out[at], s.strides[3], ?tile[m * width + r.lane], r.count, s.alpha, s.beta, first);
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+}
+
+# add one contraction block of a block of outputs
+#
+# a few maps keep their taps packed while strips of the source pass through the L1 cache one at a time. more maps than
+# fit the L2 cache instead share a block of packed strips, and take turns with their taps
+fun layer[T](s: *Sweep, b: *Block, k: *gemm.Kernel[T], native_taps: u1, native_source: u1, depth: usize, first: u1, scratch: ptr) {
+    val length: usize = least(k.depth, terms(s) - depth);
+    val left:   *T    = scratch;
+    val right:  *T    = ?left[gemm.BLOCK_ROWS * k.depth];
+    val turns:  u1    = b.maps > gemm.BLOCK_ROWS;
+    var tile:   [gemm.TILE]T;
+    var runs:   [gemm.COLUMN_UNIT]Run;
+    var strips: usize = gemm.COLUMN_UNIT;
+    if (turns) { strips = gemm.BLOCK_COLS; }
+
+    var col: usize = 0;
+    for (col < b.columns) {
+        val cols: usize = least(strips, b.columns - col);
+        var j:    usize = 0;
+        for (j < cols) {
+            val width: usize = gemm.tile_width[T](k, j, cols);
+            pack_strip[T](s, b.column + col + j, least(width, cols - j), width, depth, length, native_source, ?right[j * length]);
+            j = j + width;
+        }
+
+        var map: usize = 0;
+        for (map < b.maps) {
+            val maps: usize = least(gemm.BLOCK_ROWS, b.maps - map);
+            if (turns || col == 0) { pack_taps[T](s, b.map + map, maps, k.rows, depth, length, native_taps, left); }
+
+            j = 0;
+            for (j < cols) {
+                val width: usize = gemm.tile_width[T](k, j, cols);
+                val n:     usize = split_output(s, b.column + col + j, least(width, cols - j), ?runs[0]);
+                var i:     usize = 0;
+                for (i < maps) {
+                    k.tiles[width / k.lanes - 1](?left[i * length], ?right[j * length], length, ?tile[0]);
+                    store[T](s, ?runs[0], n, ?tile[0], width, b.map + map + i, least(k.rows, maps - i), first);
+                    i = i + k.rows;
+                }
+                j = j + width;
+            }
+            map = map + maps;
+        }
+        col = col + cols;
+    }
+}
+
+# one block of outputs over the whole contraction
+fun packed[T](s: *Sweep, b: *Block, k: *gemm.Kernel[T], dtype: B.DType, scratch: ptr) {
+    var depth: usize = 0;
+    for (depth < terms(s)) {
+        layer[T](s, b, k, same(s.taps.buffer.dtype, dtype), same(s.source.buffer.dtype, dtype), depth, depth == 0, scratch);
+        depth = depth + k.depth;
+    }
+}
+
+# the sums of every output over count contraction blocks from block first, one dense matrix of maps by columns after another
+fun sums[T](s: *Sweep, k: *gemm.Kernel[T], dtype: B.DType, first: usize, count: usize, scratch: ptr, out: *T) {
+    var all:  Block = Block{maps: s.maps, columns: columns(s)};
+    var bare: Sweep = @s;
+    bare.strides = [B.RANK]usize{s.rows * s.cols, all.columns, s.cols, 1};
+    bare.alpha   = 1.0;
+    bare.beta    = 0.0;
+
+    var i: usize = 0;
+    for (i < count) {
+        bare.out = ?out[i * all.maps * all.columns];
+
+        layer[T](?bare, ?all, k, same(s.taps.buffer.dtype, dtype), same(s.source.buffer.dtype, dtype), (first + i) * k.depth, 1, scratch);
+        i = i + 1;
+    }
+}
+
+# blend the sums of count contraction blocks from block first into the output, in order, as one block of outputs would
+fun settle[T](s: *Sweep, from: *T, first: usize, count: usize) {
+    val out: *T    = s.out;
+    var at:  usize = 0;
+    var i:   usize = 0;
+    for (i < count) {
+        var map: usize = 0;
+        for (map < s.maps) {
+            var row: usize = 0;
+            for (row < s.images * s.rows) {
+                val y: usize = row / s.rows * s.strides[0] + map * s.strides[1] + row % s.rows * s.strides[2];
+                gemm.settle_row[T](?out[y], s.strides[3], ?from[at], s.cols, s.alpha, s.beta, first + i == 0);
+                at  = at + s.cols;
+                row = row + 1;
+            }
+            map = map + 1;
+        }
+        i = i + 1;
+    }
+}
+
+# y = y + scale * x over n elements at any strides
+#[inline("always")]
+fun add_line[T, V, L](y: *T, by: usize, x: *T, along: usize, scale: T, n: usize) {
+    if (by == 1 && along == 1) {
+        gemm.accumulate[T, V, L](y, x, scale, n);
+        ret;
+    }
+
+    var j: usize = 0;
+    for (j < n) {
+        y[j * by] = y[j * by] + scale * x[j * along];
+        j         = j + 1;
+    }
+}
+
+# sum of a[d] * b[d] over n elements at any strides
+#[inline("always")]
+fun dot_line[T, V, L](a: *T, by: usize, b: *T, along: i64, n: usize) T {
+    if (by == 1 && along == 1) { ret gemm.dot[T, V, L](a, b, n); }
+
+    var total: T     = 0.0::T;
+    var d:     usize = 0;
+    for (d < n) {
+        total = total + a[d * by] * b[d::i64 * along];
+        d     = d + 1;
+    }
+    ret total;
+}
+
+# scale one output line and add every tap to it, a whole line of the source at a time
+#[inline("always")]
+fun spread_line[T, V, L](s: *Sweep, image: usize, map: usize, row: usize, out: *T) {
+    val taps:   *T    = s.taps.buffer.mapped;
+    val source: *T    = s.source.buffer.mapped;
+    var j:      usize = 0;
+    for (j < s.cols) {
+        if (s.beta == 0.0) { out[j * s.strides[3]] = 0.0::T; }
+        or                 { out[j * s.strides[3]] = s.beta::T * out[j * s.strides[3]]; }
+        j = j + 1;
+    }
+
+    var channel: usize = 0;
+    for (channel < s.channels) {
+        var v: usize = 0;
+        for (v < s.taps_y) {
+            val at:   i64   = position(?s.down, row, v);
+            val tap:  usize = s.taps.offset + map * s.taps.strides[0] + channel * s.taps.strides[1] + v * s.taps.strides[2];
+            val line: usize = s.source.offset + image * s.source.strides[0] + channel * s.source.strides[1];
+            var u:    usize = 0;
+            for (u < s.taps_x && inside(at, s.height)) {
+                var lo: usize;
+                var hi: usize;
+                within(position(?s.across, 0, u), s.across.step, s.cols, s.width, ?lo, ?hi);
+                if (lo < hi) {
+                    val from: usize = line + at::usize * s.source.strides[2] + position(?s.across, lo, u)::usize * s.source.strides[3];
+                    add_line[T, V, L](?out[lo * s.strides[3]], s.strides[3], ?source[from], s.across.step::usize * s.source.strides[3],
+                        s.alpha::T * taps[tap + u * s.taps.strides[3]], hi - lo);
+                }
+                u = u + 1;
+            }
+            v = v + 1;
+        }
+        channel = channel + 1;
+    }
+}
+
+# compute one output line an element at a time, each from whole lines of taps
+#[inline("always")]
+fun gather_line[T, V, L](s: *Sweep, image: usize, map: usize, row: usize, out: *T) {
+    val taps:   *T    = s.taps.buffer.mapped;
+    val source: *T    = s.source.buffer.mapped;
+    var j:      usize = 0;
+    for (j < s.cols) {
+        var lo: usize;
+        var hi: usize;
+        within(position(?s.across, j, 0), s.across.pitch, s.taps_x, s.width, ?lo, ?hi);
+
+        var total:   T     = 0.0::T;
+        var channel: usize = 0;
+        for (channel < s.channels && lo < hi) {
+            var v: usize = 0;
+            for (v < s.taps_y) {
+                val at: i64 = position(?s.down, row, v);
+                if (inside(at, s.height)) {
+                    val tap: usize = s.taps.offset + map * s.taps.strides[0] + channel * s.taps.strides[1] + v * s.taps.strides[2] +
+                        lo * s.taps.strides[3];
+                    val from: usize = s.source.offset + image * s.source.strides[0] + channel * s.source.strides[1] + at::usize * s.source.strides[2] +
+                        position(?s.across, j, lo)::usize * s.source.strides[3];
+                    total = total + dot_line[T, V, L](?taps[tap], s.taps.strides[3], ?source[from], s.across.pitch * s.source.strides[3]::i64, hi - lo);
+                }
+                v = v + 1;
+            }
+            channel = channel + 1;
+        }
+
+        var value: T = s.alpha::T * total;
+        if (s.beta != 0.0) { value = value + s.beta::T * out[j * s.strides[3]]; }
+        out[j * s.strides[3]] = value;
+        j                     = j + 1;
+    }
+}
+
+# compute lines of the output in place, counted along the rows, then over the maps of every image
+#[inline("always")]
+fun lines[T, V, L](s: *Sweep, first: usize, last: usize) {
+    val out:  *T    = s.out;
+    var line: usize = first;
+    for (line < last) {
+        val row:   usize = line % s.rows;
+        val map:   usize = line / s.rows % s.maps;
+        val image: usize = line / s.rows / s.maps;
+        val to:    *T    = ?out[image * s.strides[0] + map * s.strides[1] + row * s.strides[2]];
+
+        # the inner loop follows whichever of the output and the taps is longer
+        if (s.cols >= s.taps_x) { spread_line[T, V, L](s, image, map, row, to); }
+        or                      { gather_line[T, V, L](s, image, map, row, to); }
+        line = line + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2", "fma")]
+    fun wide_single_lines(s: *Sweep, first: usize, last: usize) {
+        lines[f32, f32x8, [8]f32](s, first, last);
+    }
+
+    #[extension("avx2", "fma")]
+    fun wide_double_lines(s: *Sweep, first: usize, last: usize) {
+        lines[f64, f64x4, [4]f64](s, first, last);
+    }
+}
+
+fun in_place(s: *Sweep, single: u1, first: usize, last: usize) {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (gemm.wide()) {
+            if (single) { wide_single_lines(s, first, last); }
+            or          { wide_double_lines(s, first, last); }
+            ret;
+        }
+    }
+    if (single) { lines[f32, f32x4, [4]f32](s, first, last); }
+    or          { lines[f64, f64x2, [2]f64](s, first, last); }
+}
+
+fun scratch_of(r: *Resources, thread: usize) ptr {
+    ret ?r.scratch[thread * gemm.SCRATCH];
+}
+
+# run every part of a job on the calling thread
+fun serial(context: ptr, f: fun(ptr, usize, usize), parts: usize) {
+    var part: usize = 0;
+    for (part < parts) {
+        f(context, part, 0);
+        part = part + 1;
+    }
+}
+
+# run every part of a job over the pool, or on the calling thread without one
+fun execute(r: *Resources, context: ptr, f: fun(ptr, usize, usize), parts: usize) {
+    if (r.workers == nil) {
+        serial(context, f, parts);
+        ret;
+    }
+
+    var job: pool.Job = pool.Job{context: context, run: f, parts: parts};
+    pool.execute(r.workers, ?job);
+}
+
+# parts worth splitting some work into, at least one and at most one per thread
+fun portions(r: *Resources, work: usize, grain: usize) usize {
+    if (r.workers == nil || work < grain) { ret 1; }
+    ret least(work / grain, pool.size(r.workers));
+}
+
+fun lines_part(context: ptr, index: usize, thread: usize) {
+    val p:    *Plan = context;
+    val each: usize = p.sweep.images * p.sweep.maps * p.sweep.rows;
+    var line: usize = p.groups * each * index / p.parts;
+    val last: usize = p.groups * each * (index + 1) / p.parts;
+    for (line < last) {
+        var s:   Sweep = grouped(p, line / each);
+        val end: usize = least(each, last - line / each * each);
+        in_place(?s, p.single, line % each, end);
+        line = line / each * each + end;
+    }
+}
+
+fun block_part(context: ptr, index: usize, thread: usize) {
+    val p:     *Plan = context;
+    val block: usize = index % (p.across * p.along);
+    var s:     Sweep = grouped(p, index / (p.across * p.along));
+    var b:     Block = Block{map: block / p.along * p.maps, column: block % p.along * p.columns};
+    b.maps    = least(p.maps, s.maps - b.map);
+    b.columns = least(p.columns, columns(?s) - b.column);
+
+    if (p.single) {
+        var k: gemm.Kernel[f32] = gemm.single_kernel();
+        packed[f32](?s, ?b, ?k, B.DType.single{}, scratch_of(p.resources, thread));
+    }
+    or {
+        var k: gemm.Kernel[f64] = gemm.double_kernel();
+        packed[f64](?s, ?b, ?k, B.DType.double{}, scratch_of(p.resources, thread));
+    }
+}
+
+# the sums of one part's share of a round of contraction blocks
+fun sums_part(context: ptr, index: usize, thread: usize) {
+    val p:    *Plan = context;
+    var s:    Sweep = grouped(p, p.group);
+    val low:  usize = p.blocks * index / p.parts;
+    val high: usize = p.blocks * (index + 1) / p.parts;
+    val out:  ptr   = ?p.resources.sums[low * matrix(p)];
+    if (p.single) {
+        var k: gemm.Kernel[f32] = gemm.single_kernel();
+        sums[f32](?s, ?k, B.DType.single{}, p.first + low, high - low, scratch_of(p.resources, thread), out);
+    }
+    or {
+        var k: gemm.Kernel[f64] = gemm.double_kernel();
+        sums[f64](?s, ?k, B.DType.double{}, p.first + low, high - low, scratch_of(p.resources, thread), out);
+    }
+}
+
+# bytes of the sums of one contraction block
+fun matrix(p: *Plan) usize {
+    val n: usize = p.sweep.maps * columns(?p.sweep);
+    if (p.single) { ret n * $size_of(f32); }
+    ret n * $size_of(f64);
+}
+
+fun depths(p: *Plan) usize {
+    if (p.single) {
+        val k: gemm.Kernel[f32] = gemm.single_kernel();
+        ret ceiling(terms(?p.sweep), k.depth);
+    }
+    val k: gemm.Kernel[f64] = gemm.double_kernel();
+    ret ceiling(terms(?p.sweep), k.depth);
+}
+
+# halve the blocks of columns, then of maps, until every part has a few, keeping whole register tiles
+fun tile(p: *Plan, parts: usize) {
+    val s:     *Sweep = ?p.sweep;
+    val total: usize  = columns(s);
+    p.maps    = s.maps;
+    p.columns = least(BLOCK_COLUMNS, total);
+    for {
+        p.across = ceiling(s.maps, p.maps);
+        p.along  = ceiling(total, p.columns);
+        if (parts < 2 || p.groups * p.across * p.along >= BLOCKS_PER_THREAD * parts) { ret; }
+
+        val half: usize = ceiling((p.columns + 1) / 2, gemm.COLUMN_UNIT) * gemm.COLUMN_UNIT;
+        val maps: usize = ceiling((p.maps + 1) / 2, gemm.ROW_UNIT) * gemm.ROW_UNIT;
+        if (p.columns > LEAST_COLUMNS && half < p.columns) { p.columns = half; }
+        or (maps < p.maps)                                 { p.maps = maps; }
+        or (half < p.columns)                              { p.columns = half; }
+        or                                                 { ret; }
+    }
+}
+
+# contraction blocks one round may sum apart, zero where the blocks of a tiled plan already share the work better
+fun round(p: *Plan, parts: usize) usize {
+    val tiles: usize = p.groups * p.across * p.along;
+    val held:  usize = least(depths(p), p.resources.room / matrix(p));
+    if (tiles >= BLOCKS_PER_THREAD * parts || held <= tiles) { ret 0; }
+    ret held;
+}
+
+# share the contraction of each group a round at a time, then settle each round's sums in order on this thread
+fun deep(p: *Plan, parts: usize, held: usize) {
+    val total: usize = depths(p);
+    val sums:  ptr   = p.resources.sums;
+    for (p.group < p.groups) {
+        var s: Sweep = grouped(p, p.group);
+        p.first = 0;
+        for (p.first < total) {
+            p.blocks = least(held, total - p.first);
+            p.parts  = least(parts, p.blocks);
+            execute(p.resources, p, sums_part, p.parts);
+            if (p.single) { settle[f32](?s, sums, p.first, p.blocks); }
+            or            { settle[f64](?s, sums, p.first, p.blocks); }
+            p.first = p.first + p.blocks;
+        }
+        p.group = p.group + 1;
+    }
+}
+
+fun compute(p: *Plan) {
+    val s:      *Sweep  = ?p.sweep;
+    val parts:  usize   = portions(p.resources, p.groups * s.maps * columns(s) * terms(s), GRAIN);
+    val dtype:  B.DType = s.taps.buffer.dtype;
+    val native: u1      = same(dtype, s.source.buffer.dtype) && sel dtype.single == p.single;
+
+    # positions no tap falls on are only scaled, which reads neither operand
+    if (terms(s) == 0 || (native && s.maps < gemm.ROW_UNIT)) {
+        p.parts = least(parts, p.groups * s.images * s.maps * s.rows);
+        execute(p.resources, p, lines_part, p.parts);
+        ret;
+    }
+
+    tile(p, parts);
+    val blocks: usize = p.groups * p.across * p.along;
+    if (parts == 1) {
+        serial(p, block_part, blocks);
+        ret;
+    }
+
+    val held: usize = round(p, parts);
+    if (held != 0) { deep(p, parts, held); }
+    or             { execute(p.resources, p, block_part, blocks); }
+}
+
+# multiply-adds in any of the commands of a convolution, border included
+fun products(k: *B.Convolution) usize {
+    ret k.batch * k.groups * k.outputs * k.rows * k.cols * k.inputs * k.taps_y * k.taps_x;
+}
+
+# threads one phase or more of a convolution's commands is worth
+# ---
+# k:       convolution
+# threads: threads of the device
+# ret:     one when the calling thread computes it alone
+#[testing]
+pub fun shares(k: *B.Convolution, threads: usize) usize {
+    ret least(products(k) / k.stride_y / k.stride_x / GRAIN, threads);
+}
+
+# whether an output keeps the precision of a kernel, which computes sums no narrower than the operands
+fun covers(c: *B.Command) u1 {
+    val dtype: B.DType = c.y.buffer.dtype;
+    if (sel dtype.double)  { ret 1; }
+    if (!sel dtype.single) { ret 0; }
+    ret !sel c.a.buffer.dtype.double && !sel c.b.buffer.dtype.double;
+}
+
+# run a convolution command, splitting a large one over the threads of a device
+#
+# binary32 and binary64 outputs take the vector kernels, which widen narrower operands as they pack them. 16-bit
+# outputs, and binary32 outputs of binary64 operands, are evaluated by the reference
+# ---
+# c: validated convolution command
+# r: threads and working memory, used by nothing else until this returns
+pub fun run(c: *B.Command, r: *Resources) {
+    if (!covers(c)) {
+        var e: Reference = Reference{c: c, parts: least(portions(r, products(c.shape), REFERENCE_GRAIN), B.count(c))};
+        execute(r, ?e, reference_part, e.parts);
+        ret;
+    }
+
+    # every phase of the stride meets taps of its own
+    var phases_y: usize = 1;
+    var phases_x: usize = 1;
+    if (sel c.op.conv_image) {
+        phases_y = least(c.shape.stride_y, c.shape.height);
+        phases_x = least(c.shape.stride_x, c.shape.width);
+    }
+    var at: usize = 0;
+    for (at < phases_y * phases_x) {
+        var p: Plan = plan(c, r, at / phases_x, at % phases_x);
+        compute(?p);
+        at = at + 1;
+    }
+}
+
+fun read(v: *B.View, i0: usize, i1: usize, i2: usize, i3: usize) f64 {
+    val at: usize = v.offset + i0 * v.strides[0] + i1 * v.strides[1] + i2 * v.strides[2] + i3 * v.strides[3];
+    ret B.load(v.buffer.dtype, v.buffer.mapped, at);
+}
+
+fun output_value(c: *B.Command, image: usize, filter: usize, row: usize, col: usize) f64 {
+    val k:     *B.Convolution = c.shape;
+    var total: f64            = 0.0;
+    var i:     usize          = 0;
+    for (i < k.inputs) {
+        val channel: usize = filter / k.outputs * k.inputs + i;
+        var v:       usize = 0;
+        for (v < k.taps_y) {
+            val y: i64   = (row * k.stride_y + v * k.pitch_y)::i64 - k.top::i64;
+            var u: usize = 0;
+            for (u < k.taps_x && inside(y, k.height)) {
+                val x: i64 = (col * k.stride_x + u * k.pitch_x)::i64 - k.left::i64;
+                if (inside(x, k.width)) { total = total + read(?c.a, image, channel, y::usize, x::usize) * read(?c.b, filter, i, v, u); }
+                u = u + 1;
+            }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    ret total;
+}
+
+fun image_value(c: *B.Command, image: usize, channel: usize, y: usize, x: usize) f64 {
+    val k:     *B.Convolution = c.shape;
+    var total: f64            = 0.0;
+    var o:     usize          = 0;
+    for (o < k.outputs) {
+        val filter: usize = channel / k.inputs * k.outputs + o;
+        var v:      usize = 0;
+        for (v < k.taps_y) {
+            val down: i64   = (y + k.top)::i64 - (v * k.pitch_y)::i64;
+            var u:    usize = 0;
+            for (u < k.taps_x && down % k.stride_y::i64 == 0 && inside(down, k.rows * k.stride_y)) {
+                val across: i64 = (x + k.left)::i64 - (u * k.pitch_x)::i64;
+                if (across % k.stride_x::i64 == 0 && inside(across, k.cols * k.stride_x)) {
+                    total = total + read(?c.a, image, filter, down::usize / k.stride_y, across::usize / k.stride_x) *
+                        read(?c.b, filter, channel % k.inputs, v, u);
+                }
+                u = u + 1;
+            }
+            v = v + 1;
+        }
+        o = o + 1;
+    }
+    ret total;
+}
+
+fun filter_value(c: *B.Command, filter: usize, input: usize, v: usize, u: usize) f64 {
+    val k:       *B.Convolution = c.shape;
+    val channel: usize          = filter / k.outputs * k.inputs + input;
+    var total:   f64            = 0.0;
+    var image:   usize          = 0;
+    for (image < k.batch) {
+        var row: usize = 0;
+        for (row < k.rows) {
+            val y:   i64   = (row * k.stride_y + v * k.pitch_y)::i64 - k.top::i64;
+            var col: usize = 0;
+            for (col < k.cols && inside(y, k.height)) {
+                val x: i64 = (col * k.stride_x + u * k.pitch_x)::i64 - k.left::i64;
+                if (inside(x, k.width)) { total = total + read(?c.a, image, channel, y::usize, x::usize) * read(?c.b, image, filter, row, col); }
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        image = image + 1;
+    }
+    ret total;
+}
+
+# evaluate output elements of a convolution as Convolution defines them, summing in binary64 and rounding once
+# ---
+# c:     validated convolution command over any real precisions
+# first: first element, counted along the last axis first
+# last:  one past the last element
+pub fun evaluate(c: *B.Command, first: usize, last: usize) {
+    var at: usize = first;
+    for (at < last) {
+        val i3: usize = at % c.dims[3];
+        val i2: usize = at / c.dims[3] % c.dims[2];
+        val i1: usize = at / c.dims[3] / c.dims[2] % c.dims[1];
+        val i0: usize = at / c.dims[3] / c.dims[2] / c.dims[1];
+
+        var value: f64;
+        if (sel c.op.conv_output) { value = output_value(c, i0, i1, i2, i3); }
+        or (sel c.op.conv_image)  { value = image_value(c, i0, i1, i2, i3); }
+        or                        { value = filter_value(c, i0, i1, i2, i3); }
+        value = c.alpha * value;
+        if (c.beta != 0.0) { value = value + c.beta * read(?c.y, i0, i1, i2, i3); }
+
+        val to: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2] + i3 * c.y.strides[3];
+        B.store(c.y.buffer.dtype, c.y.buffer.mapped, to, value);
+        at = at + 1;
+    }
+}
+
+fun reference_part(context: ptr, index: usize, thread: usize) {
+    val e:     *Reference = context;
+    val total: usize      = B.count(e.c);
+    evaluate(e.c, total * index / e.parts, total * (index + 1) / e.parts);
+}
