@@ -15,7 +15,6 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
 - The device commands `softmax` and `softmax_grad`, which normalize whole rows of scores with a scale, a bias and a causal limit, and compute their gradient. A device without them computes softmax as before ([#50](https://github.com/briar-systems/smll/issues/50)).
 - The device commands `pool_max` and `pool_max_grad`, which take the greatest pixel of every window of an image where it lies, and its gradient. A device without them still copies every window ([#65](https://github.com/briar-systems/smll/issues/65)).
-
 - `nn.fold_conv2d`, `nn.fold_conv1d` and `nn.fold_conv_transpose2d`, which move a batch normalization into the convolution before it for inference, and `resnet.fold`, which does so for a whole network. A ResNet-18 pass over 16 images takes 202 ms on 4 CPU threads instead of 211 and 15.3 ms on an RTX 2080 SUPER instead of 15.9 in `single`. A folded layer fails to train ([#64](https://github.com/briar-systems/smll/issues/64)).
 
 ### Changed
