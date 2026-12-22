@@ -1,0 +1,313 @@
+# sums of products whose outputs share neither operand, such as the dot products of matching rows, in vector lanes over
+# any strides. a sum of 16-bit elements into a wider output is computed here too, as a product with one
+#
+# a product and an addition round in binary32, or in binary64 for a binary64 output, and never as a fused one. BLOCK
+# additions are the most a lane makes before its sum moves to binary64, so the error of a long sum stays that of a short
+# one. neither the split over threads nor the processor shows in a result
+
+use B: smll.backend;
+use smll.backend.cpu.narrow;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use std.types.size.usize;
+
+# lanes of a row that are summed apart
+val LANES: usize = 32;
+
+# additions a lane makes in the working precision
+val BLOCK: usize = 128;
+
+# neighbouring outputs summed together
+val STAGE: usize = 256;
+
+# longest row that shares a stage with others
+val SHORT: usize = 64;
+
+# space for what an operand cannot be read in place
+rec Space[T] {
+    a:    [STAGE]T;
+    b:    [STAGE]T;
+    sums: [STAGE]T;
+}
+
+# whether a command is evaluated here, which takes operands no wider than the precision it is computed in
+# ---
+# c:   validated command that is no matrix product
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    if (!B.real(c.y.buffer.dtype) || !stage.fits(c, ?c.a)) { ret 0; }
+    if (sel c.op.product)                                  { ret stage.fits(c, ?c.b); }
+    ret sel c.op.sum && narrow.stored(c.a.buffer.dtype) && !narrow.stored(c.y.buffer.dtype);
+}
+
+# some elements of an operand in the working precision, in place where they lie side by side and otherwise in a stage
+#[inline("always")]
+fun row[T](v: *B.View, at: usize, by: usize, n: usize, space: *T) *T {
+    if (stage.native[T](v.buffer.dtype) && by == 1) {
+        val data: *T = v.buffer.mapped;
+        ret ?data[at];
+    }
+    stage.gather[T](v, at, by, n, space);
+    ret space;
+}
+
+# n products added to the sums of as many outputs
+#[inline("always")]
+fun add[T, V, L](a: *T, b: *T, sums: *T, n: usize) {
+    var i: usize = 0;
+    for (i + $length_of(L) <= n) {
+        var v: V = a[i, $length_of(L)]::V;
+        if (b != nil) { v = v * b[i, $length_of(L)]::V; }
+        sums[i, $length_of(L)] = (sums[i, $length_of(L)]::V + v)::L;
+        i                      = i + $length_of(L);
+    }
+    for (i < n) {
+        var v: T = a[i];
+        if (b != nil) { v = v * b[i]; }
+        sums[i] = sums[i] + v;
+        i       = i + 1;
+    }
+}
+
+# the sum of LANES elements, in four chains that do not wait on each other
+#[inline("always")]
+fun gathered[T](x: *T) f64 {
+    var v0: f64   = 0.0;
+    var v1: f64   = 0.0;
+    var v2: f64   = 0.0;
+    var v3: f64   = 0.0;
+    var l:  usize = 0;
+    for (l < LANES) {
+        v0 = v0 + x[l]::f64;
+        v1 = v1 + x[l + 1]::f64;
+        v2 = v2 + x[l + 2]::f64;
+        v3 = v3 + x[l + 3]::f64;
+        l  = l + 4;
+    }
+    ret v0 + v1 + (v2 + v3);
+}
+
+# the sum of one output
+# ---
+# a: first element of its row in the first operand
+# b: first element of its row in the second
+# s: space every output shares, since clearing it costs more than a short row
+#[inline("always")]
+fun along[T, V, L](c: *B.Command, a: usize, b: usize, s: *Space[T]) f64 {
+    val paired: u1    = sel c.op.product;
+    var total:  f64   = 0.0;
+    var k:      usize = 0;
+    for (k < c.inner) {
+        var l: usize = 0;
+        for (l < LANES) {
+            s.sums[l] = 0.0;
+            l         = l + 1;
+        }
+
+        var rounds: usize = 0;
+        for (rounds < BLOCK && k < c.inner) {
+            var n: usize = c.inner - k;
+            if (n > STAGE) { n = STAGE; }
+            val x: *T = row[T](?c.a, a + k * c.a.step, c.a.step, n, ?s.a[0]);
+            var w: *T = nil;
+            if (paired) { w = row[T](?c.b, b + k * c.b.step, c.b.step, n, ?s.b[0]); }
+
+            var i: usize = 0;
+            for (i + LANES <= n) {
+                if (paired) { add[T, V, L](?x[i], ?w[i], ?s.sums[0], LANES); }
+                or          { add[T, V, L](?x[i], nil, ?s.sums[0], LANES); }
+                i = i + LANES;
+            }
+            if (i < n) {
+                if (paired) { add[T, V, L](?x[i], ?w[i], ?s.sums[0], n - i); }
+                or          { add[T, V, L](?x[i], nil, ?s.sums[0], n - i); }
+            }
+            k      = k + n;
+            rounds = rounds + STAGE / LANES;
+        }
+
+        total = total + gathered[T](?s.sums[0]);
+    }
+    ret total;
+}
+
+# the sum of a row of fewer elements than a stage holds, in one vector and the elements left over
+#[inline("always")]
+fun brief[T, V, L](a: *T, b: *T, n: usize) f64 {
+    var v:    V;
+    var i:    usize = 0;
+    var rest: T;
+    for (i + $length_of(L) <= n) {
+        if (b != nil) { v = v + a[i, $length_of(L)]::V * b[i, $length_of(L)]::V; }
+        or            { v = v + a[i, $length_of(L)]::V; }
+        i = i + $length_of(L);
+    }
+    val whole: usize = i;
+    for (i < n) {
+        if (b != nil) { rest = rest + a[i] * b[i]; }
+        or            { rest = rest + a[i]; }
+        i = i + 1;
+    }
+    if (whole == 0) { ret rest::f64; }
+    ret vector.total[T, V, L](v) + rest::f64;
+}
+
+# whether the rows of an operand are short and lie one after the other, so a stage takes many of them at once
+fun side_by_side(c: *B.Command, v: *B.View) u1 {
+    ret v.step == 1 && v.strides[3] == c.inner && c.inner <= SHORT;
+}
+
+# the sums of n outputs with short rows side by side, at most STAGE elements in all
+#[inline("always")]
+fun shelf[T, V, L](c: *B.Command, a: usize, b: usize, n: usize, s: *Space[T], totals: *f64) {
+    val x: *T    = row[T](?c.a, a, 1, n * c.inner, ?s.a[0]);
+    var i: usize = 0;
+    if (sel c.op.sum) {
+        for (i < n) {
+            totals[i] = brief[T, V, L](?x[i * c.inner], nil, c.inner);
+            i         = i + 1;
+        }
+        ret;
+    }
+    val w: *T = row[T](?c.b, b, 1, n * c.inner, ?s.b[0]);
+    for (i < n) {
+        totals[i] = brief[T, V, L](?x[i * c.inner], ?w[i * c.inner], c.inner);
+        i         = i + 1;
+    }
+}
+
+# the sums of n neighbouring outputs, one element of each at a time
+# ---
+# a:      element of the first output in the first operand
+# b:      element of the first output in the second
+# n:      output count, at most STAGE
+# s:      space every group of outputs shares
+# totals: the sums
+#[inline("always")]
+fun abreast[T, V, L](c: *B.Command, a: usize, b: usize, n: usize, s: *Space[T], totals: *f64) {
+    val paired: u1    = sel c.op.product;
+    var i:      usize = 0;
+    for (i < n) {
+        totals[i] = 0.0;
+        i         = i + 1;
+    }
+
+    # elements that lie one after the other are widened a stage at a time
+    var most: usize = 1;
+    if (c.a.step == n && (!paired || c.b.step == n)) { most = STAGE / n; }
+
+    var k: usize = 0;
+    for (k < c.inner) {
+        i = 0;
+        for (i < n) {
+            s.sums[i] = 0.0;
+            i         = i + 1;
+        }
+
+        var last: usize = k + BLOCK;
+        if (last > c.inner) { last = c.inner; }
+        for (k < last) {
+            var held: usize = last - k;
+            if (held > most) { held = most; }
+            val x: *T = row[T](?c.a, a + k * c.a.step, 1, held * n, ?s.a[0]);
+            var w: *T = nil;
+            if (paired) { w = row[T](?c.b, b + k * c.b.step, 1, held * n, ?s.b[0]); }
+
+            i = 0;
+            for (i < held) {
+                if (paired) { add[T, V, L](?x[i * n], ?w[i * n], ?s.sums[0], n); }
+                or          { add[T, V, L](?x[i * n], nil, ?s.sums[0], n); }
+                i = i + 1;
+            }
+            k = k + held;
+        }
+
+        i = 0;
+        for (i < n) {
+            totals[i] = totals[i] + s.sums[i]::f64;
+            i         = i + 1;
+        }
+    }
+}
+
+fun put(c: *B.Command, at: usize, value: f64) {
+    val dtype: B.DType = c.y.buffer.dtype;
+    var v:     f64     = c.alpha * value;
+    if (c.beta != 0.0) { v = v + c.beta * B.load(dtype, c.y.buffer.mapped, at); }
+    B.store(dtype, c.y.buffer.mapped, at, v);
+}
+
+#[inline("always")]
+fun outputs[T, V, L](c: *B.Command) {
+    # neighbouring outputs share cache lines where their rows do not run through them
+    val level:   u1 = c.a.strides[3] == 1 && (sel c.op.sum || c.b.strides[3] == 1) && c.a.step != 1;
+    val shelved: u1 = !level && side_by_side(c, ?c.a) && (sel c.op.sum || side_by_side(c, ?c.b));
+    var s:       Space[T];
+    var totals:  [STAGE]f64;
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val r: stage.Row = stage.place(c, i0, i1, i2);
+                var i: usize     = 0;
+                for (i < c.dims[3]) {
+                    val a: usize = r.a + i * c.a.strides[3];
+                    val b: usize = r.b + i * c.b.strides[3];
+                    var n: usize = 1;
+                    if (level) {
+                        n = c.dims[3] - i;
+                        if (n > STAGE) { n = STAGE; }
+                        abreast[T, V, L](c, a, b, n, ?s, ?totals[0]);
+                    }
+                    or (shelved) {
+                        n = c.dims[3] - i;
+                        if (n > STAGE / c.inner) { n = STAGE / c.inner; }
+                        shelf[T, V, L](c, a, b, n, ?s, ?totals[0]);
+                    }
+                    or { totals[0] = along[T, V, L](c, a, b, ?s); }
+
+                    var k: usize = 0;
+                    for (k < n) {
+                        put(c, r.y + (i + k) * c.y.strides[3], totals[k]);
+                        k = k + 1;
+                    }
+                    i = i + n;
+                }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command) {
+        outputs[f32, f32x8, [8]f32](c);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command) {
+        outputs[f64, f64x4, [4]f64](c);
+    }
+}
+
+# evaluate every output of a command
+# ---
+# c: command covers accepts
+pub fun evaluate(c: *B.Command) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c); }
+            or          { wide_single(c); }
+            ret;
+        }
+    }
+    if (double) { outputs[f64, f64x2, [2]f64](c); }
+    or          { outputs[f32, f32x4, [4]f32](c); }
+}

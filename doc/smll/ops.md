@@ -34,6 +34,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`mul`](#mul) | multiply corresponding elements with broadcasting |
 | [`div`](#div) | divide the left operand by the right with broadcasting |
 | [`affine`](#affine) | scale and shift a tensor, x * scale + shift, reading and writing it once where the device has the command |
+| [`write_affine`](#write_affine) | write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own |
 | [`spreads`](#spreads) | whether a tensor broadcasts to the shape of another |
 | [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
@@ -64,6 +65,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`gelu_erf`](#gelu_erf) | apply x times the normal distribution function at x, the GELU used by BERT and Whisper |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
+| [`accumulate_affine`](#accumulate_affine) | add c * scale + shift to the gradient of x, in the one pass that writes it unless the backward pass is recorded |
 | [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
 | [`zip`](#zip) | apply a binary host rule with right-aligned broadcasting |
@@ -359,6 +361,23 @@ scale and shift a tensor, x * scale + shift, reading and writing it once where t
 | `scale` | factors whose shape broadcasts to that of x |
 | `shift` | terms of the same shape as scale |
 | **returns** | dense tensor shaped like x or nil on failure |
+
+### write_affine
+
+```mach
+pub fun write_affine(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, beta: f64) u1
+```
+
+write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own
+
+| Parameter | |
+| :--- | :--- |
+| `y` | dense tensor of the shape of x, which no gradient has read |
+| `x` | input on the tape of y |
+| `scale` | factors whose shape broadcasts to that of x |
+| `shift` | terms of the same shape as scale |
+| `beta` | factor of the previous values, zero to overwrite them unread |
+| **returns** | one on success, zero with the error on the tape of y |
 
 ### spreads
 
@@ -807,6 +826,21 @@ updated in place. a missing contribution or untracked x does nothing
 | :--- | :--- |
 | `x` | tensor whose gradient grows, possibly a view |
 | `c` | contribution on the tape running backward, nil after an earlier failure |
+
+### accumulate_affine
+
+```mach
+pub fun accumulate_affine(x: *Tensor, c: *Tensor, scale: *Tensor, shift: *Tensor)
+```
+
+add c * scale + shift to the gradient of x, in the one pass that writes it unless the backward pass is recorded
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor whose gradient grows, ignored when it tracks none |
+| `c` | tensor of the shape of x on the tape of the backward pass |
+| `scale` | factors whose shape broadcasts to that of c |
+| `shift` | terms of the same shape as scale |
 
 ### merge_gradient
 

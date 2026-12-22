@@ -87,6 +87,23 @@ With running statistics, batch normalization is one scale and one shift for each
 
 The Vulkan figures are for backend 0.1.1, which has no affine command and multiplies and then adds. Since [smll-be-vulkan#15](https://github.com/briar-systems/smll-be-vulkan/pull/15) the backend has one. With the convolution kernels below, it takes the pass from 18.9 to 17.5 ms in `single`, from 23.5 to 21.5 ms in `half` and from 20.3 to 18.7 ms in `bfloat`, not counting the upload of the images.
 
+### Batch normalization in training
+
+Training used to copy the image with its features last, take the statistics and the result in seven more passes, and send the gradient back through each of them. It now reads the image in the order it is stored: a sum for the mean, one scale and shift that removes it, a sum of squares for the variance, and one scale and shift for the result. The gradient has a closed form, which takes two sums and two scale and shift commands. No command was added for this. Statistics are summed in no less than binary32.
+
+ResNet-18 over 16 images and the residual network of demo/mnist over 128, one training step each, before and after. Both sides were built with Mach 8.20.4 and run in turn on a Ryzen 7 5800X3D and an RTX 2080 SUPER.
+
+| Step | Device | `single` before | `single` after | `half` before | `half` after |
+| --- | --- | --- | --- | --- | --- |
+| ResNet-18 | CPU, 1 thread | 3509 ms | 2565 ms | 5118 ms | 3105 ms |
+| ResNet-18 | CPU, 4 threads | 1203 ms | 855 ms | 1391 ms | 881 ms |
+| ResNet-18 | Vulkan | 97.3 ms | 56.3 ms | 116.0 ms | 69.0 ms |
+| MNIST | CPU, 1 thread | 54.5 ms | 40.9 ms | 129.8 ms | 68.4 ms |
+| MNIST | CPU, 4 threads | 25.2 ms | 19.2 ms | 60.2 ms | 33.4 ms |
+| MNIST | Vulkan | 8.5 ms | 7.2 ms | 10.8 ms | 9.0 ms |
+
+The ResNet-18 step holds 1.10 GB on the device in `single` instead of 1.88 GB.
+
 ### Pooling on the CPU
 
 Pooling used to copy every window of the image before reducing it, and now reads the windows where they lie. ResNet-18 over 16 images has one 3 by 3 maximum with stride 2, over 64 channels at 112 by 112, and the other rows are pooling alone. Both sides were built with Mach 8.20.4 and run in turn on the Ryzen 7 5800X3D.
