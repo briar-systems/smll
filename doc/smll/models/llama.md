@@ -389,7 +389,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence the session has seen a prefix of and report the scores of the token that follows it
 
-only the tokens past the prefix are computed, in one causal pass per call. the tokens before s.seen must be the ones fed earlier
+only the tokens past the prefix are computed, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. the tokens before s.seen must be the ones fed earlier
 
 | Parameter | |
 | :--- | :--- |
