@@ -10,6 +10,9 @@ Source: [`src/backend/cpu/vector.mach`](../../../../src/backend/cpu/vector.mach)
 | :--- | :--- |
 | [`wide`](#wide) | whether the processor runs the wide kernels |
 | [`each`](#each) | one value in every lane |
+| [`choose`](#choose) | lanes of one vector where a comparison holds and of another elsewhere |
+| [`horner`](#horner) | one step of a polynomial, from its highest coefficient down |
+| [`total`](#total) | sum of the lanes of a vector in binary64 |
 
 ---
 
@@ -42,4 +45,57 @@ one value in every lane
 | `[V]` | vector of two, four or eight lanes |
 | `x` | value |
 | **returns** | the vector |
+
+### choose
+
+```mach
+#[inline("always")]
+pub fun choose[V, U](mask: U, x: V, otherwise: V) V
+```
+
+lanes of one vector where a comparison holds and of another elsewhere
+
+| Parameter | |
+| :--- | :--- |
+| `[V]` | vector |
+| `[U]` | vector of unsigned integers of the same shape |
+| `mask` | result of a comparison |
+| `x` | lanes where it holds |
+| `otherwise` | lanes where it does not |
+| **returns** | the lanes chosen |
+
+### horner
+
+```mach
+#[inline("always")]
+pub fun horner[T, V](v: V, x: V, next: f64) V
+```
+
+one step of a polynomial, from its highest coefficient down
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | lane type |
+| `[V]` | vector of T |
+| `v` | value so far |
+| `x` | variable |
+| `next` | following coefficient |
+| **returns** | v * x + next |
+
+### total
+
+```mach
+#[inline("always")]
+pub fun total[T, V, L](v: V) f64
+```
+
+sum of the lanes of a vector in binary64
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | lane type |
+| `[V]` | vector of T |
+| `[L]` | array of as many T |
+| `v` | lanes |
+| **returns** | their sum |
 
