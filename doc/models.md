@@ -27,6 +27,23 @@ Start with `tokenizer.init_bytes(?tok)` for one id per byte, or train a vocabula
 
 `tokenizer.load` reads a byte-level BPE vocabulary and merge list in the format GPT-2 publishes, and `tokenizer.encode` and `tokenizer.decode` convert between text and token ids, reproducing the ids Hugging Face produces for every text in the GPT-2 and chat demos' references. `tokenizer.special` makes a token such as `<|im_end|>` encode whole wherever text spells it, and `tokenizer.isolate_digits` cuts every digit into a piece of its own, as SmolLM2's tokenizer does. A vocabulary need not hold every byte: a byte without a token is dropped, as Hugging Face drops it when no unknown token is set.
 
+```mach
+var file: gguf.File;
+val opened: err[gguf.Error] = gguf.open(?file, "model.gguf");
+if (sel opened.err) { ret 0; }
+fin { gguf.dnit(?file); }
+
+var tok:      tokenizer.Tokenizer;
+var specials: tokenizer_gguf.Specials;
+val loaded:   err[gguf.Error] = tokenizer_gguf.load(?tok, ?file, ?specials);
+if (sel loaded.err) { ret 0; }
+fin { tokenizer.dnit(?tok); }
+```
+
+`tokenizer_gguf.load(?tok, ?file, ?specials)` (from `smll.tokenizer.gguf`) reads a `gpt2` byte-level BPE tokenizer from an open GGUF v3 file and returns `err[gguf.Error]`. It supports `gpt-2` (the default), `smollm` (individual digits) and `llama-bpe`/`llama3`/`llama-v3` (three-digit runs and whole-piece lookup before merges), described as `tokenizer.Pattern` values (`tokenizer.GPT2`, `tokenizer.SMOLLM`, `tokenizer.LLAMA3`). Control and user-defined tokens match verbatim in any text, so untrusted text can spell tokens such as `<|im_start|>`. Unsupported pre-tokenizers, normalization flags, malformed byte tokens and missing merges are rejected.
+
+`sentencepiece.load_gguf(?sp, ?file, ?specials)` (from `smll.sentencepiece`) reads a `llama` SentencePiece tokenizer from an open GGUF v3 file and returns `err[gguf.Error]`. It merges by token score when scores are distinct, and falls back to merge rank from `tokenizer.ggml.merges` when scores are missing or all equal (refusing a file with neither). Unknown text falls back to `<0xXX>` byte tokens and then to the unknown token if stated. `decode` maps `▁` to a space and strips the single synthetic leading space when `add_space_prefix` is set; literal `▁` in input text therefore decodes to a space, as in SentencePiece. Control and user-defined tokens match verbatim in any text and re-arm the leading-space prefix. Both loaders fill a separate `Specials` record (`bos`, `eos`, `unk`, `add_bos`, `add_eos`), leaving any id the file omits as `none`, and `encode` never injects BOS or EOS implicitly.
+
 `wordpiece.load` reads a BERT `vocab.txt`. `wordpiece.encode` cleans text of control characters, lowercases it and strips its accents, cuts it at whitespace, punctuation and ideographs and cuts each word into the longest pieces the vocabulary holds, and `wordpiece.sentence` frames the result with `[CLS]` and `[SEP]` and cuts it to a limit. `wordpiece.keep_case` is for a cased vocabulary. The character tables are read out of the Hugging Face `tokenizers` library itself by the generator, since its own are older than current Unicode, and the result gave the same ids as that library on every line of an 8,408-line multilingual test.
 
 `sample.pick(how, scores, count, ?rng, scratch)` chooses the next token from host scores. A `sample.Settings{temperature, top_k, top_p}` applies its fields in that order, and each reaches greedy choice at its own limit, so the zero record is greedy and a zero `top_p` is too. Start from `sample.tempered(t)` to sample the whole distribution and narrow it from there, or `sample.greedy()`. The caller provides `count` indices of scratch. Sampling skips NaNs and gives positive infinities equal mass before applying the sampling cutoffs. When every score is NaN or negative infinity, it returns index zero without advancing the random stream.

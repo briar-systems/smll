@@ -1,4 +1,4 @@
-# byte-level BPE tokenizer compatible with GPT-2, read from a Hugging Face vocab.json and merges.txt
+# byte-level BPE tokenizer compatible with GPT-2, Llama 3 and SmolLM2
 
 use json.lib.json;
 use smll.tokenizer.unicode;
@@ -44,10 +44,9 @@ val LATIN_FIRST:     u8  = 0xa1;
 val SOFT_HYPHEN:     u8  = 0xad;
 val SHIFTED:         u32 = 0x100;
 
-val BLANK:        u8     = ' ';
-val NEWLINE:      u8     = '\n';
-val VERSION:      *u8    = "#version";
-val CONTRACTIONS: [_]*u8 = [_]*u8{"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
+val BLANK:   u8  = ' ';
+val NEWLINE: u8  = '\n';
+val VERSION: *u8 = "#version";
 
 def Class: u8;
 val OTHER:  Class = 0;
@@ -55,11 +54,35 @@ val LETTER: Class = 1;
 val NUMBER: Class = 2;
 val SPACE:  Class = 3;
 
-# bytes that have no printable spelling, in the order their codepoints were assigned
-rec Alphabet {
-    shifted: [BYTES]u8;
-    count:   usize;
+pub val KIND_NORMAL:       u8 = 1;
+pub val KIND_UNKNOWN:      u8 = 2;
+pub val KIND_CONTROL:      u8 = 3;
+pub val KIND_USER_DEFINED: u8 = 4;
+pub val KIND_UNUSED:       u8 = 5;
+pub val KIND_BYTE:         u8 = 6;
+
+# pre-tokenization rules describing one byte-level BPE family
+# ---
+# apart:               split every number character into its own pre-token first
+# fold_contractions:   match English contractions case-insensitively (including U+017F)
+# any_prefix:          allow any non-CR/LF/letter/number character to open a word
+# digit_limit:         maximum number characters per numeric pre-token (zero means unlimited)
+# space_before_number: allow a leading ASCII space to join a number run
+# newline_runs:        group trailing CR/LF with punctuation and whitespace runs
+# ignore_merges:       emit a whole pre-token directly when it matches a normal vocabulary token
+pub rec Pattern {
+    apart:               u1;
+    fold_contractions:   u1;
+    any_prefix:          u1;
+    digit_limit:         usize;
+    space_before_number: u1;
+    newline_runs:        u1;
+    ignore_merges:       u1;
 }
+
+pub val GPT2:   Pattern = Pattern{space_before_number: 1};
+pub val SMOLLM: Pattern = Pattern{apart: 1, space_before_number: 1};
+pub val LLAMA3: Pattern = Pattern{fold_contractions: 1, any_prefix: 1, digit_limit: 3, newline_runs: 1, ignore_merges: 1};
 
 # where one token's bytes sit in the pool
 rec Span {
@@ -67,7 +90,7 @@ rec Span {
     length: usize;
 }
 
-# borrowed token bytes, the key of the vocabulary index
+# bytes borrowed from the pool or from the caller's text, used as lookup keys
 rec Piece {
     data:   *u8;
     length: usize;
@@ -101,33 +124,37 @@ rec Entry {
 
 # a loaded vocabulary, its ranked merges and the scratch state of one encode call. keep its address stable
 # ---
-# alloc:    page allocator behind every table
-# pool:     bytes of every token back to back
-# capacity: allocated size of pool
-# spans:    location of each token in pool, by id
-# count:    number of tokens
-# index:    token id by its bytes
-# merges:   rank and result of every mergeable pair
-# base:     token id of each single byte, ABSENT for a byte the vocabulary has no token for
-# specials: ids matched whole in text before pre-tokenization
-# apart:    whether every number character is a pre-token of its own
-# word:     symbols of the word being merged
-# queue:    pending merges of that word
-# touched:  symbols whose pair changed in the current round
+# alloc:         page allocator behind every table
+# pool:          bytes of every token back to back
+# capacity:      allocated size of pool
+# spans:         location of each token in pool, by id
+# count:         number of tokens
+# index:         token id by its exact bytes
+# merges:        rank and result of every mergeable pair
+# base:          token id of each single byte, ABSENT for a byte the vocabulary has no token for
+# specials:      ids matched whole in text before pre-tokenization
+# special_first: 256-bit bitmap of first bytes of specials
+# types:         per-token kind when built from GGUF, nil for legacy APIs
+# pattern:       pre-tokenization rules
+# word:          symbols of the word being merged
+# queue:         pending merges of that word
+# touched:       symbols whose pair changed in the current round
 pub rec Tokenizer {
-    alloc:    A.Allocator;
-    pool:     *u8;
-    capacity: usize;
-    spans:    *Span;
-    count:    usize;
-    index:    map.MapBy[Piece, usize];
-    merges:   map.Map[Pair, Merge];
-    base:     [BYTES]usize;
-    specials: Vector[usize];
-    apart:    u1;
-    word:     Vector[Symbol];
-    queue:    heap.Heap[Entry, heap.Min];
-    touched:  Vector[usize];
+    alloc:         A.Allocator;
+    pool:          *u8;
+    capacity:      usize;
+    spans:         *Span;
+    count:         usize;
+    index:         map.MapBy[Piece, usize];
+    merges:        map.Map[Pair, Merge];
+    base:          [BYTES]usize;
+    specials:      Vector[usize];
+    special_first: [4]u64;
+    types:         *u8;
+    pattern:       Pattern;
+    word:          Vector[Symbol];
+    queue:         heap.Heap[Entry, heap.Min];
+    touched:       Vector[usize];
 }
 
 fun hash(p: *Piece) u64 {
@@ -142,39 +169,36 @@ fun printable(b: u8) u1 {
     ret (b >= PRINTABLE_FIRST && b <= PRINTABLE_LAST) || (b >= LATIN_FIRST && b != SOFT_HYPHEN);
 }
 
-fun spell(alphabet: *Alphabet) {
-    alphabet.count = 0;
-
-    var b: usize = 0;
-    for (b < BYTES) {
-        if (!printable(b::u8)) {
-            alphabet.shifted[alphabet.count] = b::u8;
-            alphabet.count                   = alphabet.count + 1;
-        }
-        b = b + 1;
-    }
-}
-
-# the byte a codepoint spells
-fun byte(alphabet: *Alphabet, cp: u32, out: *u8) u1 {
-    if (cp < SHIFTED) {
+# the byte a GPT-2 alphabet codepoint spells, or zero if outside the alphabet
+fun byte_of(cp: u32, out: *u8) u1 {
+    if ((cp >= PRINTABLE_FIRST::u32 && cp <= PRINTABLE_LAST::u32) ||
+        (cp >= LATIN_FIRST::u32 && cp <= 0xff && cp != SOFT_HYPHEN::u32)) {
         @out = cp::u8;
-        ret printable(cp::u8);
+        ret 1;
     }
-    if ((cp - SHIFTED)::usize >= alphabet.count) { ret 0; }
-
-    @out = alphabet.shifted[(cp - SHIFTED)::usize];
-    ret 1;
+    if (cp >= 0x100 && cp <= 0x120) {
+        @out = (cp - 0x100)::u8;
+        ret 1;
+    }
+    if (cp >= 0x121 && cp <= 0x142) {
+        @out = (cp - 0x121 + 0x7f)::u8;
+        ret 1;
+    }
+    if (cp == 0x143) {
+        @out = SOFT_HYPHEN;
+        ret 1;
+    }
+    ret 0;
 }
 
 # turn a token spelled in codepoints back into its bytes and count them, zero meaning an empty token or one spelled outside the alphabet. the destination may be the source
-fun unspell(alphabet: *Alphabet, source: *u8, length: usize, dest: *u8) usize {
+fun unspell(source: *u8, length: usize, dest: *u8) usize {
     var at:    usize = 0;
     var count: usize = 0;
     for (at < length) {
         var cp:    utf8.Codepoint = 0;
         val width: usize          = utf8.decode(?source[at], length - at, ?cp);
-        if (width == 0 || !byte(alphabet, cp, ?dest[count])) { ret 0; }
+        if (width == 0 || !byte_of(cp, ?dest[count])) { ret 0; }
 
         at    = at + width;
         count = count + 1;
@@ -195,7 +219,7 @@ fun key(root: *json.Value, index: usize) *u8 {
 }
 
 # read vocab.json into the pool, the spans and the index, requiring dense ids
-fun vocabulary(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u1 {
+fun vocabulary(tok: *Tokenizer, text: *u8, length: usize) u1 {
     var parsed: res[json.Document, json.JsonError] = json.parse(text, length, ?tok.alloc);
     if (sel parsed.err) { ret 0; }
     fin { json.dnit(?parsed.ok); }
@@ -248,16 +272,17 @@ fun vocabulary(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u
         i             = i + 1;
         if (decoded.ok == 0) { cnt; }
 
-        val n: usize = unspell(alphabet, ?tok.pool[used], decoded.ok, ?tok.pool[used]);
+        val n: usize = unspell(?tok.pool[used], decoded.ok, ?tok.pool[used]);
         if (n == 0) { ret 0; }
 
         # two keys may not spell the same bytes
-        val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: ?tok.pool[used], length: n}, id);
-        if (sel added.err) { ret 0; }
-        if (!added.ok)     { ret 0; }
+        var existing: usize = 0;
+        if (find(tok, ?tok.pool[used], n, ?existing)) { ret 0; }
 
         tok.spans[id] = Span{offset: used, length: n};
-        used          = used + n;
+        val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: ?tok.pool[used], length: n}, id);
+        if (sel added.err) { ret 0; }
+        used = used + n;
     }
 
     var b: usize = 0;
@@ -276,7 +301,7 @@ fun seek(text: *u8, length: usize, at: usize, target: u8) usize {
 }
 
 # read merges.txt, one pair per line in rank order. both tokens and the token they form must be in the vocabulary
-fun ranking(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u1 {
+fun ranking(tok: *Tokenizer, text: *u8, length: usize) u1 {
     var joined: Vector[u8] = vector.init[u8](?tok.alloc);
     fin { vector.dnit[u8](?joined); }
 
@@ -294,9 +319,9 @@ fun ranking(tok: *Tokenizer, alphabet: *Alphabet, text: *u8, length: usize) u1 {
         if (sel room.err) { ret 0; }
 
         # the two tokens land back to back, which spells the token they merge into
-        val left: usize = unspell(alphabet, ?text[at], split - at, joined.data);
+        val left: usize = unspell(?text[at], split - at, joined.data);
         if (left == 0) { ret 0; }
-        val right: usize = unspell(alphabet, ?text[split + 1], end - split - 1, ?joined.data[left]);
+        val right: usize = unspell(?text[split + 1], end - split - 1, ?joined.data[left]);
         if (right == 0) { ret 0; }
 
         var pair:  Pair  = Pair{};
@@ -319,6 +344,7 @@ fun initialize(tok: *Tokenizer) u1 {
     val made: err[A.Error] = page.make(?tok.alloc);
     if (sel made.err) { ret 0; }
 
+    tok.pattern  = GPT2;
     tok.index    = map.init_by[Piece, usize](?tok.alloc, hash, same);
     tok.merges   = map.init[Pair, Merge](?tok.alloc);
     tok.specials = vector.init[usize](?tok.alloc);
@@ -341,9 +367,7 @@ fun initialize(tok: *Tokenizer) u1 {
 pub fun parse(tok: *Tokenizer, vocab: *u8, vocab_length: usize, merges: *u8, merges_length: usize) u1 {
     if (!initialize(tok)) { ret 0; }
 
-    var alphabet: Alphabet;
-    spell(?alphabet);
-    if (!vocabulary(tok, ?alphabet, vocab, vocab_length) || !ranking(tok, ?alphabet, merges, merges_length)) {
+    if (!vocabulary(tok, vocab, vocab_length) || !ranking(tok, merges, merges_length)) {
         dnit(tok);
         ret 0;
     }
@@ -377,8 +401,9 @@ pub fun dnit(tok: *Tokenizer) {
     vector.dnit[usize](?tok.specials);
     map.dnit[Pair, Merge](?tok.merges);
     map.dnit_by[Piece, usize](?tok.index);
-    A.deallocate[Span](?tok.alloc, tok.spans, tok.count);
-    A.deallocate[u8](?tok.alloc, tok.pool, tok.capacity);
+    if (tok.types != nil) { A.deallocate[u8](?tok.alloc, tok.types, tok.count); }
+    if (tok.spans != nil) { A.deallocate[Span](?tok.alloc, tok.spans, tok.count); }
+    if (tok.pool != nil)  { A.deallocate[u8](?tok.alloc, tok.pool, tok.capacity); }
     @tok = Tokenizer{};
 }
 
@@ -398,11 +423,255 @@ pub fun count(tok: *Tokenizer) usize {
 # id:     receives the token id
 # ret:    one when the vocabulary holds the token
 pub fun find(tok: *Tokenizer, token: *u8, length: usize, id: *usize) u1 {
-    var piece: Piece       = Piece{data: token, length: length};
-    val found: opt[*usize] = map.get_by[Piece, usize](?tok.index, ?piece);
+    var key:   Piece       = Piece{data: token, length: length};
+    val found: opt[*usize] = map.get_by[Piece, usize](?tok.index, ?key);
     if (sel found.none) { ret 0; }
-
     @id = @found.some;
+    ret 1;
+}
+
+fun find_normal(tok: *Tokenizer, data: *u8, length: usize, id: *usize) u1 {
+    if (!find(tok, data, length, id)) { ret 0; }
+    ret tok.types == nil || tok.types[@id] == KIND_NORMAL;
+}
+
+fun mark_special_byte(tok: *Tokenizer, b: u8) {
+    val idx: usize = b::usize >> 6;
+    tok.special_first[idx] = tok.special_first[idx] | (1::u64 << (b::usize & 63));
+}
+
+fun has_special(tok: *Tokenizer, id: usize) u1 {
+    val span: Span  = tok.spans[id];
+    var i:    usize = 0;
+    for (i < tok.specials.len) {
+        val other: usize = tok.specials.data[i];
+        if (other == id) { ret 1; }
+        val os: Span = tok.spans[other];
+        if (os.length == span.length && memory.equal[u8](?tok.pool[os.offset], ?tok.pool[span.offset], span.length)) {
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun set_oom(oom: *u1, flag: u1) {
+    if (oom != nil) { @oom = flag; }
+}
+
+# build a tokenizer from pre-loaded token slices and kinds, unspelling KIND_NORMAL tokens from GPT-2's byte alphabet
+# ---
+# tok:     destination, reset on entry and released with dnit on success
+# raw:     backing buffer containing every token's raw bytes (may be nil when raw_len is zero)
+# raw_len: byte length of raw
+# offsets: per-token start offset inside raw
+# lengths: per-token byte length inside raw
+# kinds:   per-token KIND_* value
+# total:   number of tokens
+# pattern: pre-tokenization rules
+# oom:     optional flag set to one on allocation failure and zero otherwise
+# ret:     one on success, zero with nothing held on failure
+pub fun from_tokens(
+    tok: *Tokenizer,
+    raw: *u8,
+    raw_len: usize,
+    offsets: *usize,
+    lengths: *usize,
+    kinds: *u8,
+    total: usize,
+    pattern: Pattern,
+    oom: *u1,
+) u1 {
+    set_oom(oom, 0);
+    if (tok != nil) { @tok = Tokenizer{}; }
+    if (tok == nil || total == 0 || offsets == nil || lengths == nil || kinds == nil || (raw_len > 0 && raw == nil)) {
+        ret 0;
+    }
+    if (!initialize(tok)) {
+        set_oom(oom, 1);
+        ret 0;
+    }
+    tok.pattern = pattern;
+
+    val spans: res[*Span, A.Error] = A.zallocate[Span](?tok.alloc, total);
+    if (sel spans.err) {
+        set_oom(oom, 1);
+        dnit(tok);
+        ret 0;
+    }
+    tok.spans = spans.ok;
+    tok.count = total;
+
+    val types: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, total);
+    if (sel types.err) {
+        set_oom(oom, 1);
+        dnit(tok);
+        ret 0;
+    }
+    memory.raw_copy(types.ok, kinds, total);
+    tok.types = types.ok;
+
+    if (raw_len > 0) {
+        val pool: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, raw_len);
+        if (sel pool.err) {
+            set_oom(oom, 1);
+            dnit(tok);
+            ret 0;
+        }
+        tok.pool     = pool.ok;
+        tok.capacity = raw_len;
+    }
+
+    var i: usize = 0;
+    for (i < total) {
+        val off: usize = offsets[i];
+        val len: usize = lengths[i];
+        if (off > raw_len || len > raw_len - off) {
+            dnit(tok);
+            ret 0;
+        }
+        if (kinds[i] == KIND_NORMAL && len > 0) {
+            val n: usize = unspell(?raw[off], len, ?tok.pool[off]);
+            if (n == 0) {
+                dnit(tok);
+                ret 0;
+            }
+            tok.spans[i] = Span{offset: off, length: n};
+        }
+        or {
+            if (len > 0) { memory.raw_copy(?tok.pool[off], ?raw[off], len); }
+            tok.spans[i] = Span{offset: off, length: len};
+        }
+        i = i + 1;
+    }
+
+    var b: usize = 0;
+    for (b < BYTES) {
+        tok.base[b] = ABSENT;
+        b           = b + 1;
+    }
+
+    i = 0;
+    for (i < total) {
+        if (kinds[i] == KIND_NORMAL) {
+            val span: Span = tok.spans[i];
+            if (span.length > 0) {
+                var key: Piece = Piece{data: ?tok.pool[span.offset], length: span.length};
+                if (map.contains_by[Piece, usize](?tok.index, ?key)) {
+                    dnit(tok);
+                    ret 0;
+                }
+                val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, key, i);
+                if (sel added.err) {
+                    set_oom(oom, 1);
+                    dnit(tok);
+                    ret 0;
+                }
+                if (span.length == 1) {
+                    tok.base[tok.pool[span.offset]::usize] = i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < total) {
+        if (kinds[i] == KIND_BYTE) {
+            val span: Span = tok.spans[i];
+            if (span.length != 1) {
+                dnit(tok);
+                ret 0;
+            }
+            val idx: usize = tok.pool[span.offset]::usize;
+            if (tok.base[idx] == ABSENT) { tok.base[idx] = i; }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < total) {
+        val tt: u8 = kinds[i];
+        if (tt == KIND_CONTROL || tt == KIND_USER_DEFINED || tt == KIND_UNKNOWN) {
+            val span: Span = tok.spans[i];
+            if (span.length > 0) {
+                var key:     Piece = Piece{data: ?tok.pool[span.offset], length: span.length};
+                val already: u1    = map.contains_by[Piece, usize](?tok.index, ?key);
+                if (!already) {
+                    val added: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, key, i);
+                    if (sel added.err) {
+                        set_oom(oom, 1);
+                        dnit(tok);
+                        ret 0;
+                    }
+                }
+                if ((tt == KIND_CONTROL || tt == KIND_USER_DEFINED) && (!already || !has_special(tok, i))) {
+                    val pushed: res[usize, A.Error] = vector.push[usize](?tok.specials, i);
+                    if (sel pushed.err) {
+                        set_oom(oom, 1);
+                        dnit(tok);
+                        ret 0;
+                    }
+                    mark_special_byte(tok, tok.pool[span.offset]);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# register one space-separated merge rule spelled in GPT-2's byte alphabet, keeping the first rank for repeated pairs
+# ---
+# tok:    initialized tokenizer built with from_tokens
+# text:   raw merge string "<left> <right>"
+# length: byte length of text
+# rank:   merge rank (lower merges first)
+# oom:    optional flag set to one on allocation failure and zero otherwise
+# ret:    one on success, zero when the rule is malformed, references non-normal tokens or allocation fails
+pub fun add_merge(tok: *Tokenizer, text: *u8, length: usize, rank: usize, oom: *u1) u1 {
+    set_oom(oom, 0);
+    if (tok == nil || text == nil || length < 3) { ret 0; }
+
+    val split: usize = seek(text, length, 0, BLANK);
+    if (split < 1 || split + 1 >= length) { ret 0; }
+
+    var stack:    [BYTES]u8;
+    var buf:      *u8 = ?stack[0];
+    var heap_buf: *u8 = nil;
+    if (length > BYTES) {
+        val alloc_buf: res[*u8, A.Error] = A.allocate[u8](?tok.alloc, length);
+        if (sel alloc_buf.err) {
+            set_oom(oom, 1);
+            ret 0;
+        }
+        heap_buf = alloc_buf.ok;
+        buf      = heap_buf;
+    }
+    fin {
+        if (heap_buf != nil) { A.deallocate[u8](?tok.alloc, heap_buf, length); }
+    }
+
+    val left: usize = unspell(text, split, buf);
+    if (left == 0) { ret 0; }
+    val right: usize = unspell(?text[split + 1], length - split - 1, ?buf[left]);
+    if (right == 0) { ret 0; }
+
+    var pair:  Pair  = Pair{};
+    var merge: Merge = Merge{rank: rank};
+    if (!find_normal(tok, buf, left, ?pair.left) ||
+        !find_normal(tok, ?buf[left], right, ?pair.right) ||
+        !find_normal(tok, buf, left + right, ?merge.id)) {
+        ret 0;
+    }
+
+    if (!map.contains[Pair, Merge](?tok.merges, ?pair)) {
+        val added: res[u1, A.Error] = map.insert[Pair, Merge](?tok.merges, pair, merge);
+        if (sel added.err) {
+            set_oom(oom, 1);
+            ret 0;
+        }
+    }
     ret 1;
 }
 
@@ -411,19 +680,17 @@ pub fun find(tok: *Tokenizer, token: *u8, length: usize, id: *usize) u1 {
 # tok:    loaded tokenizer
 # token:  bytes of a token in the vocabulary
 # length: number of token bytes
-# ret:    one on success, zero when the vocabulary lacks the token or allocation fails
+# ret:    one on success, zero when the vocabulary lacks the token, the token is empty or allocation fails
 pub fun special(tok: *Tokenizer, token: *u8, length: usize) u1 {
     var id: usize = 0;
     if (!find(tok, token, length, ?id)) { ret 0; }
-
-    var i: usize = 0;
-    for (i < tok.specials.len) {
-        if (tok.specials.data[i] == id) { ret 1; }
-        i = i + 1;
-    }
+    if (tok.spans[id].length == 0)      { ret 0; }
+    if (has_special(tok, id))           { ret 1; }
 
     val pushed: res[usize, A.Error] = vector.push[usize](?tok.specials, id);
-    ret sel pushed.ok;
+    if (sel pushed.err) { ret 0; }
+    mark_special_byte(tok, tok.pool[tok.spans[id].offset]);
+    ret 1;
 }
 
 # make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as
@@ -431,64 +698,133 @@ pub fun special(tok: *Tokenizer, token: *u8, length: usize) u1 {
 # ---
 # tok: loaded tokenizer
 pub fun isolate_digits(tok: *Tokenizer) {
-    tok.apart = 1;
+    tok.pattern.apart = 1;
+}
+
+# classify the character at a position and return its codepoint. an invalid UTF-8 byte stands alone as other
+fun decode_class(text: *u8, length: usize, at: usize, cp: *utf8.Codepoint, width: *usize) Class {
+    @width = utf8.decode(?text[at], length - at, cp);
+    if (@width == 0) {
+        @cp    = 0;
+        @width = 1;
+        ret OTHER;
+    }
+    if (unicode.space(@cp))  { ret SPACE; }
+    if (unicode.letter(@cp)) { ret LETTER; }
+    if (unicode.number(@cp)) { ret NUMBER; }
+    ret OTHER;
 }
 
 # classify the character at a position. a byte that starts no valid UTF-8 sequence stands alone as other, so any bytes encode and decode back
 fun class(text: *u8, length: usize, at: usize, width: *usize) Class {
     var cp: utf8.Codepoint = 0;
-    @width = utf8.decode(?text[at], length - at, ?cp);
-    if (@width == 0) {
-        @width = 1;
-        ret OTHER;
-    }
-
-    if (unicode.space(cp))  { ret SPACE; }
-    if (unicode.letter(cp)) { ret LETTER; }
-    if (unicode.number(cp)) { ret NUMBER; }
-    ret OTHER;
+    ret decode_class(text, length, at, ?cp, width);
 }
 
-# length of the contraction suffix spelled at a position, or zero
-fun contraction(text: *u8, length: usize, at: usize) usize {
-    var i: usize = 0;
-    for (i < $length_of(CONTRACTIONS)) {
-        val n: usize = str_len(CONTRACTIONS[i]);
-        if (n <= length - at && memory.equal[u8](?text[at], CONTRACTIONS[i], n)) { ret n; }
-        i = i + 1;
+fun fold_contraction(cp: u32) u32 {
+    if (cp == 0x017f)           { ret 's'; }
+    if (cp >= 'A' && cp <= 'Z') { ret cp + 32; }
+    ret cp;
+}
+
+# match 's|'t|'re|'ve|'m|'ll|'d at start, folding ASCII uppercase and U+017F when fold is set
+fun match_contraction(text: *u8, length: usize, start: usize, fold: u1) usize {
+    if (text[start] != '\'' || start + 1 >= length) { ret 0; }
+
+    var cp1: utf8.Codepoint = 0;
+    val w1:  usize          = utf8.decode(?text[start + 1], length - start - 1, ?cp1);
+    if (w1 == 0) { ret 0; }
+
+    var c1: u32 = cp1;
+    if (fold)                                             { c1 = fold_contraction(c1); }
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') { ret start + 1 + w1; }
+
+    val at2: usize = start + 1 + w1;
+    if (at2 >= length) { ret 0; }
+
+    var cp2: utf8.Codepoint = 0;
+    val w2:  usize          = utf8.decode(?text[at2], length - at2, ?cp2);
+    if (w2 == 0) { ret 0; }
+
+    var c2: u32 = cp2;
+    if (fold) { c2 = fold_contraction(c2); }
+    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+        ret at2 + w2;
     }
     ret 0;
 }
 
-# end of a whitespace run. before a visible character the run stops one character short, and a blank left that way opens the next pre-token
-fun spaces(text: *u8, length: usize, start: usize) usize {
-    var at:    usize = start;
-    var last:  usize = start;
-    var width: usize = 0;
-    for (at < length && class(text, length, at, ?width) == SPACE) {
-        last = at;
-        at   = at + width;
+# end of the pre-token starting at a position under the rules in p
+fun piece(p: Pattern, text: *u8, length: usize, start: usize) usize {
+    val cont: usize = match_contraction(text, length, start, p.fold_contractions);
+    if (cont != 0) { ret cont; }
+
+    var cp0:   utf8.Codepoint = 0;
+    var w0:    usize          = 0;
+    val kind0: Class          = decode_class(text, length, start, ?cp0, ?w0);
+    var w:     usize          = 0;
+
+    # letters: optional prefix character followed by one or more letters
+    if (kind0 == LETTER) {
+        var at: usize = start + w0;
+        for (at < length && class(text, length, at, ?w) == LETTER) { at = at + w; }
+        ret at;
+    }
+    val opens_word: u1 = (p.any_prefix && cp0 != '\r' && cp0 != '\n' && kind0 != NUMBER) || (!p.any_prefix && cp0 == BLANK);
+    if (opens_word && start + w0 < length && class(text, length, start + w0, ?w) == LETTER) {
+        var at: usize = start + w0 + w;
+        for (at < length && class(text, length, at, ?w) == LETTER) { at = at + w; }
+        ret at;
     }
 
-    if (at == length || last == start) { ret at; }
-    ret last;
-}
+    # numbers: optional leading ASCII space when space_before_number is set, up to digit_limit characters (0 = unlimited)
+    if (kind0 == NUMBER) {
+        var at:    usize = start + w0;
+        var count: usize = 1;
+        for (at < length && (p.digit_limit == 0 || count < p.digit_limit) && class(text, length, at, ?w) == NUMBER) {
+            at    = at + w;
+            count = count + 1;
+        }
+        ret at;
+    }
+    if (p.space_before_number && cp0 == BLANK && start + w0 < length && class(text, length, start + w0, ?w) == NUMBER) {
+        var at:    usize = start + w0 + w;
+        var count: usize = 1;
+        for (at < length && (p.digit_limit == 0 || count < p.digit_limit) && class(text, length, at, ?w) == NUMBER) {
+            at    = at + w;
+            count = count + 1;
+        }
+        ret at;
+    }
 
-# end of the pre-token starting at a position, by GPT-2's pattern 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-fun piece(text: *u8, length: usize, start: usize) usize {
-    val suffix: usize = contraction(text, length, start);
-    if (suffix != 0) { ret start + suffix; }
+    # punctuation and other non-space/letter/number runs, with optional trailing CR/LF
+    var p_at: usize = start;
+    if (text[p_at] == BLANK) { p_at = p_at + 1; }
+    if (p_at < length && class(text, length, p_at, ?w) == OTHER) {
+        p_at = p_at + w;
+        for (p_at < length && class(text, length, p_at, ?w) == OTHER) { p_at = p_at + w; }
+        if (p.newline_runs) {
+            for (p_at < length && (text[p_at] == '\r' || text[p_at] == '\n')) { p_at = p_at + 1; }
+        }
+        ret p_at;
+    }
 
-    # one blank joins the run of letters, numbers or other characters after it
-    var at: usize = start;
-    if (text[at] == BLANK && at + 1 < length) { at = at + 1; }
+    # whitespace runs: stop after last CR/LF when newline_runs is set, or leave one trailing space before a visible char
+    var at:       usize = start;
+    var last_eol: usize = start;
+    var last_ws:  usize = start;
+    var ws_count: usize = 0;
+    for (at < length && class(text, length, at, ?w) == SPACE) {
+        last_ws = at;
+        if (w == 1 && (text[at] == '\r' || text[at] == '\n')) { last_eol = at + 1; }
+        at       = at + w;
+        ws_count = ws_count + 1;
+    }
+    if (p.newline_runs && last_eol > start) { ret last_eol; }
+    if (ws_count > 1 && at < length)        { ret last_ws; }
+    if (ws_count > 0)                       { ret at; }
 
-    var width: usize = 0;
-    val kind:  Class = class(text, length, at, ?width);
-    if (kind == SPACE) { ret spaces(text, length, start); }
-
-    for (at < length && class(text, length, at, ?width) == kind) { at = at + width; }
-    ret at;
+    ret start + w0;
 }
 
 # what the pair starting at a live symbol merges into
@@ -556,6 +892,14 @@ fun round(tok: *Tokenizer, rank: usize) u1 {
 
 # append the tokens of one pre-token, merging its bytes in rank order
 fun word(tok: *Tokenizer, bytes: *u8, length: usize, out: *Vector[usize]) u1 {
+    if (tok.pattern.ignore_merges) {
+        var whole: usize = 0;
+        if (find_normal(tok, bytes, length, ?whole)) {
+            val pushed: res[usize, A.Error] = vector.push[usize](out, whole);
+            ret sel pushed.ok;
+        }
+    }
+
     # a call that failed may have left entries behind
     vector.clear[Symbol](?tok.word);
     tok.queue.len = 0;
@@ -605,7 +949,7 @@ fun word(tok: *Tokenizer, bytes: *u8, length: usize, out: *Vector[usize]) u1 {
 fun pieces(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
     var at: usize = 0;
     for (at < length) {
-        val end: usize = piece(text, length, at);
+        val end: usize = piece(tok.pattern, text, length, at);
         if (!word(tok, ?text[at], end - at, out)) { ret 0; }
         at = end;
     }
@@ -624,7 +968,7 @@ fun stretch(text: *u8, length: usize, start: usize) usize {
 
 # append the tokens of text that holds no special token
 fun plain(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1 {
-    if (!tok.apart) { ret pieces(tok, text, length, out); }
+    if (!tok.pattern.apart) { ret pieces(tok, text, length, out); }
 
     # the pattern never sees past a number character, so each stretch is cut as a text of its own
     var at: usize = 0;
@@ -643,9 +987,10 @@ fun marked(tok: *Tokenizer, text: *u8, length: usize, at: usize) usize {
 
     var i: usize = 0;
     for (i < tok.specials.len) {
-        val span: Span = tok.spans[tok.specials.data[i]];
+        val id:   usize = tok.specials.data[i];
+        val span: Span  = tok.spans[id];
         if (span.length > width && span.length <= length - at && memory.equal[u8](?text[at], ?tok.pool[span.offset], span.length)) {
-            best  = tok.specials.data[i];
+            best  = id;
             width = span.length;
         }
         i = i + 1;
@@ -658,12 +1003,17 @@ fun stretches(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1
     var start: usize = 0;
     var at:    usize = 0;
     for (tok.specials.len != 0 && at < length) {
+        val b: usize = text[at]::usize;
+        if (((tok.special_first[b >> 6] >> (b & 63)) & 1) == 0) {
+            at = at + 1;
+            cnt;
+        }
         val id: usize = marked(tok, text, length, at);
         if (id == ABSENT) {
             at = at + 1;
             cnt;
         }
-        if (!plain(tok, ?text[start], at - start, out)) { ret 0; }
+        if (at > start && !plain(tok, ?text[start], at - start, out)) { ret 0; }
 
         val pushed: res[usize, A.Error] = vector.push[usize](out, id);
         if (sel pushed.err) { ret 0; }
@@ -671,7 +1021,8 @@ fun stretches(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u1
         at    = at + tok.spans[id].length;
         start = at;
     }
-    ret plain(tok, ?text[start], length - start, out);
+    if (length > start) { ret plain(tok, ?text[start], length - start, out); }
+    ret 1;
 }
 
 # append the token ids of text. one tokenizer serves one encode call at a time
@@ -698,14 +1049,15 @@ pub fun encode(tok: *Tokenizer, text: *u8, length: usize, out: *Vector[usize]) u
 # ret:   one on success, zero with out unchanged for an id outside the vocabulary or on allocation failure
 pub fun decode(tok: *Tokenizer, ids: *usize, count: usize, out: *Vector[u8]) u1 {
     val mark: usize = out.len;
-
-    var i: usize = 0;
+    var i:    usize = 0;
     for (i < count) {
         if (ids[i] >= tok.count) { brk; }
 
-        val span:  Span                = tok.spans[ids[i]];
-        val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
-        if (sel added.err) { brk; }
+        val span: Span = tok.spans[ids[i]];
+        if (span.length > 0) {
+            val added: res[usize, A.Error] = vector.extend[u8](out, slice.make[u8](?tok.pool[span.offset], span.length));
+            if (sel added.err) { brk; }
+        }
         i = i + 1;
     }
     if (i == count) { ret 1; }
@@ -811,7 +1163,6 @@ fun build_tokens(tok: *Tokenizer, pairs: *Pair, learned: usize) u1 {
         }
         val indexed: res[u1, A.Error] = map.insert_by[Piece, usize](?tok.index, Piece{data: bytes, length: span.length}, id);
         if (sel indexed.err) { ret 0; }
-        if (!indexed.ok)     { ret 0; }
         id = id + 1;
     }
     ret 1;
@@ -850,7 +1201,7 @@ pub fun train_bpe(tok: *Tokenizer, text: *u8, length: usize, target: usize) u1 {
     if (pairs == nil) { ret 0; }
     var at: usize = 0;
     for (at < length) {
-        val end: usize = piece(text, length, at);
+        val end: usize = piece(GPT2, text, length, at);
         for (at < end) {
             units[at] = Unit{id: text[at]::usize, last: at + 1 == end};
             at        = at + 1;
@@ -1103,7 +1454,7 @@ fun cuts(marks: *u8) u1 {
     var k:  usize = 0;
     for (at < length) {
         if (k == count) { ret 0; }
-        at = piece(?text[0], length, at);
+        at = piece(GPT2, ?text[0], length, at);
         if (at != ends[k]) { ret 0; }
         k = k + 1;
     }
@@ -1421,4 +1772,66 @@ test train_byte_pairs {
 
     vector.clear[usize](?ids);
     if (!encode(?tok, text, str_len(text), ?ids) || ids.len != 3 || ids.data[1] != ids.data[2]) { ret 5; }
+}
+
+#[testing]
+fun cuts_for(p: Pattern, marks: *u8) u1 {
+    var text:   [ROOM]u8;
+    var ends:   [ROOM]usize;
+    var length: usize = 0;
+    var count:  usize = 0;
+
+    var i: usize = 0;
+    for (marks[i] != 0) {
+        if (marks[i] == CUT) {
+            ends[count] = length;
+            count       = count + 1;
+        }
+        or {
+            text[length] = marks[i];
+            length       = length + 1;
+        }
+        i = i + 1;
+    }
+    ends[count] = length;
+    count       = count + 1;
+
+    var at: usize = 0;
+    var k:  usize = 0;
+    for (at < length) {
+        if (k == count) { ret 0; }
+        val next: usize = piece(p, ?text[0], length, at);
+        if (next <= at || next != ends[k]) { ret 0; }
+        at = next;
+        k  = k + 1;
+    }
+    ret k == count;
+}
+
+test pattern_cuts {
+    if (!cuts_for(LLAMA3, "I|'S|x| we|'RE|x| you|'Ve|x| I|'LL|x| it|'\xc5\xbf|x| can|'t|x| Bob|'d|x| I|'M|x")) { ret 1; }
+    if (!cuts_for(LLAMA3, ".hello| world|\thello|\n|hello|1|hello"))                                           { ret 2; }
+    if (!cuts_for(LLAMA3, "h\xc3\xa9llo| w\xc3\xb6rld\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e|\xe3\x80\x82"))      { ret 3; }
+    if (!cuts_for(LLAMA3, "123|45| |123"))                                                                     { ret 4; }
+    if (!cuts_for(LLAMA3, " !!\r\n|..."))                                                                      { ret 5; }
+    if (!cuts_for(LLAMA3, "a|!!!\n|b"))                                                                        { ret 6; }
+    if (!cuts_for(LLAMA3, "  \n\n| | a"))                                                                      { ret 7; }
+    if (!cuts_for(LLAMA3, "  | a"))                                                                            { ret 8; }
+    if (!cuts_for(LLAMA3, "   "))                                                                              { ret 9; }
+    if (!cuts_for(LLAMA3, "\r\n"))                                                                             { ret 10; }
+    if (!cuts_for(LLAMA3, "  \n  \n| "))                                                                       { ret 11; }
+    if (!cuts_for(LLAMA3, "a|\xff\xfe| b|\xc3|1"))                                                             { ret 12; }
+
+    if (!cuts_for(GPT2, "a|'|S| 123|.|hello|\n\n| b"))   { ret 13; }
+    if (!cuts_for(SMOLLM, "a|'|S| 123|.|hello|\n\n| b")) { ret 14; }
+    if (!cuts_for(GPT2, "it|'|\xc5\xbfx| Bob|'|REx"))    { ret 15; }
+    if (!cuts_for(SMOLLM, "it|'|\xc5\xbfx| Bob|'|REx"))  { ret 16; }
+
+    var tok: Tokenizer;
+    if (!parse(?tok, COUNTED, str_len(COUNTED), COUNTED_MERGES, str_len(COUNTED_MERGES))) { ret 17; }
+    fin { dnit(?tok); }
+
+    tok.pattern = SMOLLM;
+    var alone: [6]usize = [6]usize{3, 0, 1, 4, 0, 6};
+    if (!encodes(?tok, "a12 1 a", ?alone[0], 6)) { ret 18; }
 }
