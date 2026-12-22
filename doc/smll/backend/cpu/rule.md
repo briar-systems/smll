@@ -29,7 +29,7 @@ whether an operation writes one output per coordinate from the operands at that 
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | zero for products, reductions and indexed operations |
+| **returns** | zero for products, convolutions, reductions and indexed operations |
 
 ### paired
 

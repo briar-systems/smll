@@ -7,6 +7,7 @@
 
 use S: math.scalar;
 use B: smll.backend;
+use smll.backend.cpu.conv;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
 use smll.backend.cpu.packed;
@@ -45,7 +46,8 @@ val LINE: usize = 64;
 # least row and column blocks per thread when splitting a product, so uneven blocks still balance
 val BLOCKS_PER_THREAD: usize = 2;
 
-# bytes a device keeps for the block sums of products split along their contraction
+# bytes a device keeps for the block sums of products and convolutions split along their contraction, and for the packed
+# taps threads of a convolution share
 val SUMS: usize = 4194304;
 
 # packing space of HOST, which serves one caller at a time like every device
@@ -58,8 +60,8 @@ var HOST_SCRATCH: [gemm.SCRATCH]u8;
 # threads: threads asked for, each with its share of scratch, of which the pool may have started fewer
 # alloc:   allocator holding this record and scratch
 # scratch: gemm.SCRATCH bytes of packing space per thread, by thread index, then SUMS bytes
-# sums:    the SUMS bytes, for the block sums of a product split along its contraction
-# room:    bytes of sums one round of such a product may fill
+# sums:    the SUMS bytes, for what threads computing one command share
+# room:    bytes of sums one round of a command may fill
 rec Context {
     workers: pool.Pool;
     threads: usize;
@@ -207,8 +209,9 @@ fun ready(c: *B.Command) u1 {
 pub fun scalar(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if (sel c.op.windows) { windows(c, 0); }
-    or                    { evaluate(c); }
+    if (B.convolution(c.op)) { conv.evaluate(c, 0, B.count(c)); }
+    or (sel c.op.windows)    { windows(c, 0); }
+    or                       { evaluate(c); }
     ret 1;
 }
 
@@ -640,6 +643,12 @@ fun split(x: *Context, c: *B.Command) {
     pool.execute(?x.workers, ?job);
 }
 
+# what a convolution borrows from an opened device, or from HOST where the context is nil
+fun resources(x: *Context) conv.Resources {
+    if (x == nil) { ret conv.Resources{scratch: ?HOST_SCRATCH[0]}; }
+    ret conv.Resources{workers: ?x.workers, scratch: x.scratch, sums: x.sums, room: x.room};
+}
+
 # choose a kernel from the physical layout and the storage precision, splitting large commands over the device's workers
 # ---
 # context: nil to run on the calling thread, or the state of an opened device
@@ -648,7 +657,11 @@ fun split(x: *Context, c: *B.Command) {
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if (context == nil) { serial(c, ?HOST_SCRATCH[0]); }
+    if (B.convolution(c.op)) {
+        var r: conv.Resources = resources(context);
+        conv.run(c, ?r);
+    }
+    or (context == nil) { serial(c, ?HOST_SCRATCH[0]); }
     or                  { split(context, c); }
     ret 1;
 }
@@ -1640,4 +1653,152 @@ test split_scatter_matches {
     c.b     = B.View{buffer: ?plan};
     c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
     if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows * width)) { ret 4; }
+}
+
+# one convolution and how its operands lie in storage
+# ---
+# shape: relation of the operands
+# apart: whether every operand is stored with its axes reversed, so no line of it is contiguous
+# large: whether the work is worth several threads
+#[testing]
+rec Relation {
+    shape: B.Convolution;
+    apart: u1;
+    large: u1;
+}
+
+# strides one gap in memory apart from dense, or of the reversed axes
+#[testing]
+fun strides_of(dims: [B.RANK]usize, reversed: u1) [B.RANK]usize {
+    if (reversed) { ret [B.RANK]usize{1, dims[0], dims[0] * dims[1], dims[0] * dims[1] * dims[2]}; }
+    ret [B.RANK]usize{dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1};
+}
+
+# whole numbers so small that every sum of their products is exact in binary32
+#[testing]
+fun whole(a: *A.Allocator, dtype: B.DType, n: usize, salt: usize) B.Buffer {
+    var b: B.Buffer = B.Buffer{dtype: dtype, bytes: n * B.size(dtype)};
+    if (!allocate(nil, a, ?b)) { ret b; }
+
+    var i: usize = 0;
+    for (i < n) {
+        B.store(dtype, b.mapped, i, ((i * VALUE_PRIME + salt) % 23)::f64 - 11.0);
+        i = i + 1;
+    }
+    ret b;
+}
+
+# run one convolution command on one thread, on several and by the reference from equal outputs, whose sums are exact
+# in every order, and compare the bytes
+#[testing]
+fun convolves(k: *Relation, d: *B.Device, a: *A.Allocator, op: B.Operation, operands: B.DType, dtype: B.DType) u1 {
+    var s:      B.Convolution = k.shape;
+    val image:  [B.RANK]usize = B.image_dims(?s);
+    val filter: [B.RANK]usize = B.filter_dims(?s);
+    val output: [B.RANK]usize = B.output_dims(?s);
+    var first:  [B.RANK]usize = image;
+    var second: [B.RANK]usize = filter;
+    var c:      B.Command     = B.command(op);
+    c.dims  = output;
+    c.shape = ?s;
+    c.alpha = 0.5;
+    if (k.apart) { c.beta = 2.0; }
+    if (sel op.conv_image) {
+        first  = output;
+        c.dims = image;
+    }
+    if (sel op.conv_filter) {
+        second = output;
+        c.dims = filter;
+    }
+
+    val n: usize       = B.count(?c);
+    var x: B.Buffer    = whole(a, operands, first[0] * first[1] * first[2] * first[3], 2);
+    var w: B.Buffer    = whole(a, operands, second[0] * second[1] * second[2] * second[3], 3);
+    var y: [3]B.Buffer = [3]B.Buffer{whole(a, dtype, n, 1), whole(a, dtype, n, 1), whole(a, dtype, n, 1)};
+    fin {
+        release(nil, ?x);
+        release(nil, ?w);
+        release(nil, ?y[0]);
+        release(nil, ?y[1]);
+        release(nil, ?y[2]);
+    }
+    c.a = B.View{buffer: ?x, strides: strides_of(first, k.apart)};
+    c.b = B.View{buffer: ?w, strides: strides_of(second, k.apart)};
+    c.y = B.View{buffer: ?y[0], strides: strides_of(c.dims, k.apart)};
+    if (!run(nil, ?c)) { ret 0; }
+    c.y.buffer = ?y[1];
+    if (!run(d.context, ?c)) { ret 0; }
+    c.y.buffer = ?y[2];
+    if (!scalar(nil, ?c)) { ret 0; }
+    ret memory.raw_equal(y[0].mapped, y[1].mapped, y[0].bytes) && memory.raw_equal(y[0].mapped, y[2].mapped, y[0].bytes);
+}
+
+#[testing]
+val RELATIONS: usize = 12;
+
+test convolutions_match {
+    var device: B.Device;
+    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    var table: [RELATIONS]Relation = [RELATIONS]Relation{
+        # odd extents, taller than wide filters and an uneven border
+        Relation{shape: B.Convolution{batch: 3, groups: 1, inputs: 5, outputs: 7, height: 11, width: 13, taps_y: 4, taps_x: 3, rows: 11, cols: 13,
+            stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 1}},
+        # strides and gaps that share a factor, so some image positions meet every other tap and some none
+        Relation{apart: 1, shape: B.Convolution{batch: 2, groups: 1, inputs: 4, outputs: 6, height: 15, width: 17, taps_y: 3, taps_x: 4, rows: 4,
+            cols: 5, stride_y: 4, stride_x: 3, pitch_y: 2, pitch_x: 3, top: 1, left: 3}},
+        # groups of several channels
+        Relation{shape: B.Convolution{batch: 2, groups: 3, inputs: 4, outputs: 5, height: 9, width: 8, taps_y: 2, taps_x: 3, rows: 5, cols: 6,
+            stride_y: 2, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 0}},
+        # depthwise at stride one and at a stride with gaps
+        Relation{shape: B.Convolution{batch: 2, groups: 7, inputs: 1, outputs: 1, height: 12, width: 19, taps_y: 5, taps_x: 5, rows: 12, cols: 19,
+            stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 2}},
+        Relation{apart: 1, shape: B.Convolution{batch: 2, groups: 5, inputs: 1, outputs: 2, height: 12, width: 19, taps_y: 3, taps_x: 3, rows: 5,
+            cols: 9, stride_y: 2, stride_x: 2, pitch_y: 2, pitch_x: 1, top: 1, left: 1}},
+        # a sequence under a filter longer than a listed row of taps
+        Relation{shape: B.Convolution{batch: 2, groups: 1, inputs: 6, outputs: 9, height: 1, width: 501, taps_y: 1, taps_x: 33, rows: 1, cols: 251,
+            stride_y: 1, stride_x: 2, pitch_y: 1, pitch_x: 1, top: 0, left: 16}},
+        # one tap
+        Relation{shape: B.Convolution{batch: 3, groups: 2, inputs: 5, outputs: 4, height: 7, width: 9, taps_y: 1, taps_x: 1, rows: 7, cols: 9,
+            stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 0, left: 0}},
+        # windows wholly above, below and beside the image, which end short of its last columns
+        Relation{shape: B.Convolution{batch: 1, groups: 1, inputs: 4, outputs: 4, height: 5, width: 9, taps_y: 2, taps_x: 2, rows: 9, cols: 3,
+            stride_y: 2, stride_x: 1, pitch_y: 1, pitch_x: 2, top: 6, left: 3}},
+        # more filters than one packed block, over several contraction blocks
+        Relation{large: 1, shape: B.Convolution{batch: 2, groups: 1, inputs: 40, outputs: 101, height: 13, width: 14, taps_y: 3, taps_x: 3, rows: 13,
+            cols: 14, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1}},
+        # few filters over many pixels, whose gradient shares its contraction between threads
+        Relation{large: 1, shape: B.Convolution{batch: 31, groups: 1, inputs: 1, outputs: 16, height: 28, width: 28, taps_y: 5, taps_x: 5, rows: 28,
+            cols: 28, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 2}},
+        # groups and strides worth several threads
+        Relation{large: 1, shape: B.Convolution{batch: 3, groups: 4, inputs: 16, outputs: 24, height: 41, width: 43, taps_y: 3, taps_x: 3, rows: 21,
+            cols: 22, stride_y: 2, stride_x: 2, pitch_y: 1, pitch_x: 1, top: 1, left: 1}},
+        # depthwise worth several threads
+        Relation{large: 1, shape: B.Convolution{batch: 3, groups: 64, inputs: 1, outputs: 1, height: 57, width: 59, taps_y: 3, taps_x: 3, rows: 57,
+            cols: 59, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1}}
+    };
+    val ops: [3]B.Operation = [3]B.Operation{B.Operation.conv_output{}, B.Operation.conv_image{}, B.Operation.conv_filter{}};
+
+    var i: usize = 0;
+    for (i < RELATIONS * 3) {
+        val k:    *Relation   = ?table[i / 3];
+        val op:   B.Operation = ops[i % 3];
+        val code: i32         = (10 + i)::i32;
+        if (k.large && conv.shares(?k.shape, SPLIT_THREADS) < 2)                    { ret 3; }
+        if (!convolves(k, ?device, ?alloc, op, B.DType.single{}, B.DType.single{})) { ret code; }
+        if (!convolves(k, ?device, ?alloc, op, B.DType.double{}, B.DType.double{})) { ret code + 50; }
+
+        # narrower operands widen as they are packed, and a 16-bit output is the reference itself
+        if (!k.large) {
+            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{}))   { ret code + 100; }
+            if (!convolves(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 150; }
+        }
+        i = i + 1;
+    }
 }

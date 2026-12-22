@@ -32,9 +32,9 @@ Images are binary PPM files, which any image tool writes, so the program needs n
 
 | | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
-| 16 images | 400 ms | 130 ms | 58 ms | 8.3 ms |
+| 16 images | 266 ms | 130 ms | 58 ms | 8.3 ms |
 
-Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. PyTorch's convolutions are cuDNN's and MKL's. SMLL's are a patch matrix and a matrix product on both devices.
+Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. PyTorch's convolutions are cuDNN's and MKL's. SMLL's are a kernel over its matrix product's register tiles on the CPU, and a patch matrix and a matrix product on Vulkan.
 
 `python demo/resnet/reference.py` regenerates `reference.json` from `out/data/model.safetensors`. It needs `torch`, `timm` and `safetensors` and uses no network.
 

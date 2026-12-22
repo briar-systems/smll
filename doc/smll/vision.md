@@ -229,7 +229,7 @@ which without extras is the smallest image whose convolution under the same plac
 | `kernel` | filters shaped [input channels, output channels / groups, height, width] |
 | `groups` | positive number of groups, dividing the input channels |
 | `p` | placement of the reversed convolution and the rows and columns added beyond it |
-| **returns** | image batch with kernel.dims[1] times groups channels, a view inside the cropped border, or nil on failure |
+| **returns** | image batch with kernel.dims[1] times groups channels, a view on devices that crop a stored border, or nil on failure |
 
 ### avg_pool2d
 

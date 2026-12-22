@@ -4,7 +4,7 @@
 
 ## Devices
 
-CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. Every output sums its contraction in fixed blocks, so products also match across thread counts. A product with fewer than four rows or columns, such as one token through a layer, skips the packing and reads its operands in place. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous single and double precision rows run in vector lanes that reproduce the scalar reference bit for bit. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](smll/backend.md) is shared by the [CPU implementation](../src/backend/cpu.mach) and the [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan). The latter is a separate package, so only its consumers pull Vulkan bindings and compile shaders.
+CPU execution is built in. The shared `cpu.HOST` device runs every command on the calling thread. `cpu.driver()` opens a CPU device that owns one worker per hardware thread, and `cpu.configured(?config)` chooses the count through `cpu.Config`. Opened devices split large commands over disjoint ranges of their output, so every result is bitwise identical to `cpu.HOST`, and host callbacks may run on several threads at once. Single and double precision products pack their operands into cache-blocked panels for register-tiled kernels, with AVX2 and FMA selected at run time on x86-64. Every output sums its contraction in fixed blocks, so products also match across thread counts. A product with fewer than four rows or columns, such as one token through a layer, skips the packing and reads its operands in place. Convolutions and both of their gradients run through the same register tiles, reading the image where it lies and packing only the strip of it a tile needs, and a depthwise convolution reads both operands in place. Fills, copies, rectifiers, arithmetic, sums and maxima over contiguous single and double precision rows run in vector lanes that reproduce the scalar reference bit for bit. On Linux a program that links a C library is loader-hosted and starts no std threads until it installs a host-thread backend, as `demo/mnist` does with `mach-posix-threads`. Without one the device runs every command on the calling thread and `cpu.threads` reports one. Applications choose any number of devices explicitly. The [device interface](smll/backend.md) is shared by the [CPU implementation](../src/backend/cpu.mach) and the [Vulkan backend](https://github.com/briar-systems/smll-be-vulkan). The latter is a separate package, so only its consumers pull Vulkan bindings and compile shaders.
 
 1. Get a driver and call `driver.enumerate(driver.context)`. Open an adapter with `driver.open(driver.context, index, ?device)`. Keep the resulting device at a stable address.
 2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
@@ -26,7 +26,7 @@ mach run demo/vulkan
 
 ### Other backends
 
-To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](../src/backend/cpu.mach) shows for every operation. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. Copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
+To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](../src/backend/cpu.mach) shows for every operation. The three convolution commands are the exception to the common space: a [`backend.Convolution`](smll/backend.md) names the extents, strides, gaps and border of an image, a filter bank and an output, and each command computes one of the three from the other two. SMLL checks shapes, bounds and overlap before it submits, so a backend validates nothing. A backend whose `supports` refuses the convolution operations still convolves, through copies of every patch and a product. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. Copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
 
 ## Performance
 
@@ -58,6 +58,22 @@ Chat with SmolLM2, in tokens a second, against `generate` in `transformers` 5.27
 | 1.7B, 16-bit weights on the GPU | 3.6 | 3.4 | 18 | 39 |
 
 In those runs, a full 135M training step used 6.4 GB of device memory, or 4.5 GB with gradient checkpointing. The PyTorch run used 2.9 GB. Training 1.7B adapters used 5.2 GB in SMLL and 5.0 GB in PyTorch. The MNIST timings include input preparation and uploads for SMLL, while PyTorch used data already on the device.
+
+### Convolution on the CPU
+
+ResNet-18 over 16 images and the `cnn step` of the CPU benchmark, a training step of the MNIST convolutional network on 128 images, before and after convolution became a command of its own. Both sides were built with Mach 8.20.3 and run in turn on a Ryzen 7 5800X3D with 16 threads. Other programs were running, so each time is the best of several runs.
+
+| Workload | Threads | Patches and products | Convolution commands |
+| --- | --- | --- | --- |
+| ResNet-18, 16 images at 224 by 224 | 16 | 332 ms | 266 ms |
+| `cnn step`, single precision | 1 | 58.8 ms | 57.3 ms |
+| | 16 | 11.6 ms | 9.6 ms |
+| `cnn step`, double precision | 1 | 114 ms | 108 ms |
+| | 16 | 30.1 ms | 26.6 ms |
+| Depthwise 3 by 3, 256 channels at 28 by 28, 16 images | 1 | 154 ms | 18 ms |
+| | 16 | 17 ms | 3.0 ms |
+
+The convolutions of ResNet-18 run at 231 billion multiply-adds a second and its 3 by 3 filters over 64 channels at 240 billion, where a 2048 by 2048 product ran at 251 billion. A product shares its packing between 2,048 rows and a convolution only between its filters. That is also why a network of 16 and 32 filters gains little on one thread.
 
 ### Packed weights
 
@@ -138,10 +154,10 @@ mach run demo/vulkan --profile release -- bench
 ## Limits
 
 - SiLU, both GELU variants and erf each use one elementwise kernel per direction. First-order backward writes directly into the input gradient. Higher derivatives use differentiable operations. General elementwise fusion is still missing.
-- Unit-stride 1×1 convolutions multiply directly over image channels. Other convolutions build a matrix of every patch before multiplying it, which is memory traffic the size of the input times the filter area. It is why the convolutional rows of the performance table are four to twelve times PyTorch's.
+- On a device without the convolution commands, such as the Vulkan backend 0.1.0, unit-stride 1×1 convolutions multiply directly over image channels and other convolutions build a matrix of every patch before multiplying it. That is memory traffic the size of the input times the filter area, and it is why the convolutional rows of the performance table are four to twelve times PyTorch's.
 - A training tape keeps every forward value until it is reset, since backward reads them. An inference pass releases them only where the program rewinds. Training therefore takes 1.5 to 2 times PyTorch's memory at the 135M size, and `autograd.checkpoint` trades a second forward pass for most of the difference.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
-- CPU products on `half` and `bfloat` storage are several times slower than on `single`. Vulkan computes both at full speed.
+- CPU products and convolutions that write `half` or `bfloat` storage are several times slower than on `single`. They sum in binary64 and round once. Vulkan computes both at full speed.
 - Dropout masks are drawn on the host and uploaded.
 - Whisper's decoder runs over every token so far for each new one, without keeping the keys and values of the earlier ones, and decodes greedily without timestamps.
 - Sound is read from WAV files only.

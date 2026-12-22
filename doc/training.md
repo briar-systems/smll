@@ -159,8 +159,9 @@ The first reverse pass records its own backward rules as a graph, and the second
 
 ## Workspace during training
 
-Convolution packs at most 1,048,576 patch elements per panel, or one
-image if larger. It packs them again for the weight gradient. Unit filters
+Convolution on a device with the convolution commands, such as the CPU,
+allocates only its result. On other devices it packs at most 1,048,576
+patch elements per panel, or one image if larger. It packs them again for the weight gradient. Unit filters
 at stride one use the input directly.
 
 With more than 128 keys, plain and causal attention save the output and
