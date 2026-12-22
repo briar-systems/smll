@@ -117,6 +117,22 @@ Call `nn.defer(?model)` before building a model whose weights come from a file. 
 
 For multi-file Hugging Face checkpoints, `safetensors.load_sharded(?model, index_path)` and `safetensors.load_sharded_checked(?model, index_path, limit, strict)` take a `model.safetensors.index.json` with shard files beside it, up to 4,096 shards, 1,048,576 tensor entries, and 100 MB of tensor names across the checkpoint. In `load_sharded_checked`, `limit` applies per file (the index itself is capped at 100 MB). Shard names must be plain single filenames, and symlinks are refused for the index file, every shard, and on POSIX the parent directory itself; materialize Hugging Face Hub cache directories (`snapshots/<rev>/`) with `--local-dir` or dereferenced copies before loading. Source files must not be modified in place during the call. Validation and confinement failures leave the model unchanged; a read or device failure during transfer can leave some parameters replaced, so load the model again before use.
 
+```mach
+var file: gguf.File;
+val opened: err[gguf.Error] = gguf.open(?file, "model.gguf");
+if (sel opened.err) { ret 0; }
+fin { gguf.dnit(?file); }
+
+var shape: llama.Config;
+if (!llama_gguf.read_gguf(?file, ?shape)) { ret 0; }
+
+if (!nn.defer(?model)) { ret 0; }
+val net: *llama.Llama = llama.build(?model, shape);
+if (net == nil || !llama_gguf.load_gguf(?model, net, ?file)) { ret 0; }
+```
+
+`smll.gguf` streams GGUF v3 files and buffers with positioned reads, recognizes all 20 standard GGML tensor types (refusing unsupported ones by name), and loads `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` weights with always-checked finite and conversion validation. `llama_gguf.read_gguf` and `llama_gguf.load_gguf` load Llama models (rejecting unsupported settings, extra tensors, and already-packed models), unpermuting rotary rows in `attn_q` and `attn_k`. Call `load_gguf` before `llama.adapt`. Quantized GGUF tensors load dense in the model's precision, and `llama.pack` can pack the result; `Q4_0` followed by `llama.pack` rounds twice, because GGUF uses codes `-8` to `7` under a binary16 scale and SMLL uses `-7` to `7` under a binary32 scale. Packing straight from GGUF blocks is separate work. Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can leave some parameters replaced, so load again before use; source files must not be modified in place during the call.
+
 `io.save` and `io.load` use a compact versioned format keyed by registration order and shapes. Version 2 stores each tensor in its original precision and reads version 1 weights. Recreate the same architecture in the same order before loading.
 
 For training, call `io.save_checkpoint` after an optimizer step. Use unique, nonempty parameter names. Recreate the model with the same names, shapes, registration order and precisions. Initialize the same optimizer method over the same parameters, restore any later freeze or thaw choices and call `io.load_checkpoint`. Version 3 rejects older training checkpoints because they lack the information needed to match optimizer slots to parameters. The checkpoint restores weights, learning rate, step counts, optimizer state and the model random stream. It clears accumulated gradients. Keep the dataset cursor and any independent random streams in your training program. The schedule, warmup and clipping are configuration, set again after `optim.init`.

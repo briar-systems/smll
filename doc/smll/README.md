@@ -19,6 +19,7 @@ Version 0.1.0.
 | [`autograd`](autograd.md) | reverse-mode differentiation over a recorded tape, with Hessian-vector products by differentiating backward again |
 | [`backend`](backend.md) | typed device interface |
 | [`data`](data.md) | datasets as indexed example sources, their views, index batches and differentiable row selection |
+| [`gguf`](gguf.md) | fail-closed GGUF v3 reader with positioned tensor reads and strict validation caps |
 | [`idx`](idx.md) | IDX files, the big-endian tensor format of MNIST and Fashion-MNIST, read as datasets with positioned reads |
 | [`io`](io.md) | versioned little-endian model weights and training checkpoints |
 | [`kernel`](kernel.md) | maps tensor layouts onto backend commands |
