@@ -63,6 +63,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
 | [`record_reading`](#record_reading) | attach a reverse rule that states whose values it reads |
 | [`also_reads`](#also_reads) | state that the rule just recorded for y also reads x, which its context holds |
+| [`settle`](#settle) | hand back what a rewind gave up and no rule older than one that has run reads |
 | [`crossed`](#crossed) | what the rule of a product reads: each factor scales the gradient of the other |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
 | [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
@@ -186,7 +187,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `failure` | `Error` | first failure, cleared by reset |
 | `dtype` | `smll.backend.DType` | storage precision for newly allocated tensors |
 | `device` | `*smll.backend.Device` | placement selected before the first allocation |
-| `stores` | `*Storage` | list of storage recycled on reset, newest first |
+| `stores` | `*Storage` | list of storage recycled on reset, newest first, with what was released since |
 | `made` | `u64` | storage made since the last reset, which numbers it |
 | `guarded` | `u64` | number of the newest storage that a rule stating no reads may need, zero when there is none |
 | `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by capacity class |
@@ -223,7 +224,9 @@ pub rec Storage {
     maker:     *Node;
     next:      *Storage;
     number:    u64;
-    needed:    u1;
+    reader:    *Node;
+    beside:    *Storage;
+    given:     u1;
     released:  u1;
     severed:   *Storage;
 }
@@ -246,7 +249,9 @@ physical elements shared by all views of an allocation
 | `maker` | `*Node` | first rule recorded with this storage as its output, nil for a leaf. every rule that reads the storage is newer, so once backward has run the maker nothing needs the storage's gradient |
 | `next` | `*Storage` | next older storage of the tape |
 | `number` | `u64` | position among the storage its tape made since the last reset, zero for borrowed storage |
-| `needed` | `u1` | whether a recorded rule reads the values |
+| `reader` | `*Node` | oldest recorded rule that reads the values and so the last one to run, nil when none does |
+| `beside` | `*Storage` | next storage with the same reader |
+| `given` | `u1` | whether a rewind gave the values up, so that they go once the reader has run |
 | `released` | `u1` | whether the values are gone, their buffer being back with the tape |
 | `severed` | `*Storage` | storage records that share the buffer without its gradient, and are released with it |
 
@@ -286,6 +291,7 @@ pub rec Node {
     right:   *Tensor;
     context: ptr;
     pull:    fun(*Node);
+    last:    *Storage;
 }
 ```
 
@@ -299,6 +305,7 @@ backward rule and saved inputs for one operation
 | `right` | `*Tensor` | optional second input |
 | `context` | `ptr` | operation state valid through backward |
 | `pull` | `fun(*Node)` | rule adding input gradients with tensor operations, so it runs on any device and differentiates again |
+| `last` | `*Storage` | storage no older rule reads, linked through beside |
 
 ### Reads
 
@@ -504,9 +511,10 @@ pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1
 give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse
 
 rewinding to one mark after every layer, keeping that layer's result, bounds what the pass holds. without a graph
-that is the largest layer. on a training tape the values a recorded rule reads stay as well until the tape is reset,
-and so does everything made before a rule that states no reads. reading a tensor given up, or a view of it, fails
-with a released error either way. a backward pass that records a graph gives nothing up
+that is the largest layer. on a training tape the values a recorded rule reads stay as well until backward has run
+the last such rule, and everything made before a rule that states no reads until the tape is reset. reading a tensor
+whose storage has gone, or a view of it, fails with a released error. a backward pass that records a graph gives
+nothing up, and one on a tape with retain set keeps the values that rules read
 
 | Parameter | |
 | :--- | :--- |
@@ -962,6 +970,19 @@ state that the rule just recorded for y also reads x, which its context holds
 | :--- | :--- |
 | `y` | output of the rule, or nil after a failure |
 | `x` | tensor the rule reads, or nil for none |
+
+### settle
+
+```mach
+pub fun settle(t: *Tape, node: *Node)
+```
+
+hand back what a rewind gave up and no rule older than one that has run reads
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape in a backward pass that records no graph |
+| `node` | rule that has run, or that no gradient reached |
 
 ### crossed
 
