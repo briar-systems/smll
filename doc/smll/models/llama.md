@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`Projection`](#projection) | `rec` | one bias-free projection of a block |
 | [`Block`](#block) | `rec` | one transformer block |
 | [`Targets`](#targets) | `rec` | the projections of every block that adapters are trained on |
+| [`Formats`](#formats) | `rec` | packed format of each projection of one transformer block |
 | [`Llama`](#llama) | `rec` | a model registered on an nn.Model, which owns it |
 | [`Session`](#session) | `rec` | the state of one generation: the keys and values of every position fed so far, so each new token costs one position |
 
@@ -24,6 +25,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`read`](#read) | read the dimensions from a Hugging Face config.json |
 | [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight |
 | [`build_packed`](#build_packed) | register a deferred inference model whose block projections are blank packed matrices filled by a loader |
+| [`build_packed_with`](#build_packed_with) | register a deferred inference model whose block projections are blank packed matrices whose per-layer formats come from choose(context, layer, ?formats) |
 | [`pack`](#pack) | copy a model for inference with every projection of its blocks packed to eight or four bits |
 | [`bytes`](#bytes) | device storage of a model's weights, dense and packed, without gradients or sessions |
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
@@ -143,6 +145,32 @@ the projections of every block that adapters are trained on
 | `up` | `u1` | perceptron values |
 | `down` | `u1` | perceptron output |
 
+### Formats
+
+```mach
+pub rec Formats {
+    q:    smll.quant.Format;
+    k:    smll.quant.Format;
+    v:    smll.quant.Format;
+    o:    smll.quant.Format;
+    gate: smll.quant.Format;
+    up:   smll.quant.Format;
+    down: smll.quant.Format;
+}
+```
+
+packed format of each projection of one transformer block
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `q` | `smll.quant.Format` | queries |
+| `k` | `smll.quant.Format` | keys |
+| `v` | `smll.quant.Format` | values |
+| `o` | `smll.quant.Format` | attention output |
+| `gate` | `smll.quant.Format` | perceptron gate |
+| `up` | `smll.quant.Format` | perceptron values |
+| `down` | `smll.quant.Format` | perceptron output |
+
 ### Llama
 
 ```mach
@@ -258,6 +286,27 @@ register a deferred inference model whose block projections are blank packed mat
 | `m` | initialized model, placed where the dense and packed weights should live |
 | `c` | dimensions valid accepts |
 | `format` | packed code width for every block projection |
+| **returns** | model owned by m, or nil with a configuration error on m's memory tape when refused |
+
+### build_packed_with
+
+```mach
+pub fun build_packed_with(
+    m: *smll.nn.Model,
+    c: Config,
+    choose: fun(ptr, usize, *Formats) u1,
+    context: ptr) *Llama
+```
+
+register a deferred inference model whose block projections are blank packed matrices whose per-layer formats
+come from choose(context, layer, ?formats)
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model with no registrations, placed where the dense and packed weights should live |
+| `c` | dimensions valid accepts |
+| `choose` | callback filling formats for each layer index in 0..c.layers, returning zero to abort |
+| `context` | opaque pointer forwarded to choose |
 | **returns** | model owned by m, or nil with a configuration error on m's memory tape when refused |
 
 ### pack
