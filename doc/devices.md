@@ -82,8 +82,8 @@ With running statistics, batch normalization is one scale and one shift for each
 | Precision | CPU before | CPU after | Vulkan before | Vulkan after |
 | --- | --- | --- | --- | --- |
 | `single` | 5.60 billion | 4.38 billion | 62 ms | 56 ms |
-| `half` | 7.26 billion | 5.45 billion | | |
-| `bfloat` | 6.71 billion | 5.09 billion | | |
+| `half` | 7.26 billion | 5.45 billion | 86 ms | 80 ms |
+| `bfloat` | 6.71 billion | 5.09 billion | 79 ms | 73 ms |
 
 The Vulkan backend 0.1.1 has no affine command, so it multiplies and then adds.
 
