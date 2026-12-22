@@ -90,7 +90,7 @@ For custom activations, provide an `ops.Unary` value function and derivative to 
 
 ## Optimizers and schedules
 
-Use `optim.assign(?o, parameter, optim.Group{method: optim.adamw(0.0), factor: 0.5})` to exclude a parameter from AdamW decay and halve its scheduled rate. The method must use the optimizer’s algorithm and slot count. Assign the same settings before resuming a checkpoint. Global clipping considers all participating gradients together and scales them before squaring to avoid overflow.
+Use `optim.assign(?o, parameter, optim.Group{method: optim.adamw(0.0), factor: 0.5})` to exclude a parameter from AdamW decay and halve its scheduled rate. The method must use the optimizer’s algorithm and slot count. Assign the same settings before resuming a checkpoint. Global clipping considers all participating gradients together, and measures them again in units of the largest where a square overflows.
 
 `optim.init(?opt, ?model, method, rate)` takes one of these methods. The helpers use the conventional defaults.
 
@@ -103,7 +103,7 @@ Use `optim.assign(?o, parameter, optim.Group{method: optim.adamw(0.0), factor: 0
 
 Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows: `constant`, `steps` (multiply by `gamma` every `every` steps) or `cosine` (a half cosine to `floor` of the base rate over `period` steps, then held at the floor). `optim.rate(?opt)` reports the rate the next step applies.
 
-Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. Each gradient is scaled by `limit / max(norm, limit)` as its rule reads it, on the device with no readback. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
+Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. The norm takes one pass over the gradients and one readback. Over the limit each gradient is scaled by `limit / norm` as its rule reads it. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
 
 ### Automatic mixed precision
 
