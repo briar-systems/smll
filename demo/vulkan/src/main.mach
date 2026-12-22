@@ -6,6 +6,7 @@ use K: smll.kernel;
 use smll.nn;
 use smll.ops;
 use smll.optim;
+use smll.quant;
 use T:      smll.tensor;
 use vulkan: smll_be_vk.device;
 use std.chrono.duration;
@@ -37,6 +38,7 @@ val RATE:        f64   = 0.01;
 val SEED:        u64   = 7;
 val RUNS:        usize = 5;
 val PRODUCTS:    usize = 10;
+val PROJECTIONS: usize = 20;
 val ADDITIONS:   usize = 10000;
 val OUTPUTS:     usize = 64;
 val FIGURES:     f64   = 1000.0;
@@ -57,6 +59,7 @@ val BLOCK_INNER:   usize = 203;
 val BLOCK_COLS:    usize = 150;
 val LARGE_EDGE:    usize = 1030;
 val CROSSING:      usize = 600;
+val LONG_ROW:      usize = 2085;
 
 # a derivative below the smallest positive binary16 value, normal once scaled
 val TINY_GRADIENT:    f64 = 1.0 / 67108864.0;
@@ -872,6 +875,71 @@ fun step(n: *Net, inputs: *f64, targets: *f64) f64 {
     ret T.get(l, 0);
 }
 
+# weights with whole blocks of zeros, all of a row where a row is one block
+fun sparse(i: usize) f64 {
+    if (i / 32 % 3 == 2) { ret 0.0; }
+    ret (i * MIXER % RUN)::f64 / RUN::f64 - 0.5;
+}
+
+# rows activation rows through outputs packed rows on the host and the device, from weights on the host
+fun projection(d: *B.Device, dtype: B.DType, format: quant.Format, inputs: usize, outputs: usize, rows: usize, tolerance: f64) u1 {
+    var h: T.Tape;
+    if (!T.init(?h, 0)) { ret 0; }
+    fin { T.dnit(?h); }
+    var g: T.Tape;
+    if (!T.init(?g, 0)) { ret 0; }
+    fin { T.dnit(?g); }
+    if (!T.place(?g, d)) { ret 0; }
+    h.dtype = dtype;
+    g.dtype = dtype;
+
+    var shape: [2]usize      = [2]usize{outputs, inputs};
+    val w:     *T.Tensor     = ruled_as(?h, ?shape[0], 2, sparse, B.DType.single{});
+    val hm:    *quant.Matrix = quant.pack(?h, w, format);
+    val gm:    *quant.Matrix = quant.pack(?g, w, format);
+    if (hm == nil || gm == nil)                         { ret 0; }
+    if (!exact("packed words", ?h, hm.words, gm.words)) { ret 0; }
+
+    # activations held by column, so the device gathers them before it multiplies
+    var held: [2]usize  = [2]usize{inputs, rows};
+    val x:    *T.Tensor = pattern(?h, ?held[0], 2, 0);
+    val bias: *T.Tensor = pattern(?h, ?shape[0], 1, 0);
+    val gx:   *T.Tensor = T.transfer(?g, x, 0);
+    val gb:   *T.Tensor = T.transfer(?g, bias, 0);
+    if (gb == nil) { ret 0; }
+    val expected: *T.Tensor = quant.linear(?h, T.transpose(?h, x, 0, 1), hm, bias);
+    val actual:   *T.Tensor = quant.linear(?g, T.transpose(?g, gx, 0, 1), gm, gb);
+    print.printf("{} inputs, {} outputs, {} rows, ", inputs, outputs, rows);
+    ret within("packed projection", ?h, expected, actual, tolerance);
+}
+
+# packed weights against the host, over widths around a block, long rows, single rows and every activation precision
+fun packed(d: *B.Device) u1 {
+    var widths: [6]usize = [6]usize{1, 31, 33, BLOCK_INNER, 2048, LONG_ROW};
+    var batch:  [3]usize = [3]usize{1, 3, BLOCK_ROWS};
+    var f:      usize    = 0;
+    for (f < 2) {
+        var format: quant.Format = quant.Format.int8{};
+        if (f == 1) { format = quant.Format.int4{}; }
+
+        var i: usize = 0;
+        for (i < 6) {
+            var r: usize = 0;
+            for (r < 3) {
+                if (!projection(d, B.DType.single{}, format, widths[i], COLS, batch[r], TOLERANCE)) { ret 0; }
+                r = r + 1;
+            }
+            i = i + 1;
+        }
+        if (!projection(d, B.DType.single{}, format, BLOCK_INNER, 1, BLOCK_ROWS, TOLERANCE))       { ret 0; }
+        if (!projection(d, B.DType.half{}, format, BLOCK_INNER, BLOCK_COLS, ROWS, HALF_TOLERANCE)) { ret 0; }
+        if (!projection(d, B.DType.half{}, format, LONG_ROW, COLS, 1, HALF_TOLERANCE))             { ret 0; }
+        if (!projection(d, B.DType.bfloat{}, format, BLOCK_INNER, COLS, ROWS, BFLOAT_TOLERANCE))   { ret 0; }
+        f = f + 1;
+    }
+    ret 1;
+}
+
 # identical networks on both devices follow the same AdamW trajectory
 fun training(d: *B.Device) u1 {
     var cpu: Net;
@@ -944,6 +1012,8 @@ rec Bench {
     net:     *Net;
     data:    *f64;
     goal:    *f64;
+    matrix:  *quant.Matrix;
+    tape:    *T.Tape;
 }
 
 fun multiply(b: *Bench) u1 {
@@ -986,6 +1056,77 @@ fun train(b: *Bench) u1 {
 
 fun rounded(x: f64) f64 {
     ret (x * FIGURES + 0.5)::i64::f64 / FIGURES;
+}
+
+# project through the packed weights, or the dense ones without them. each projection takes the output buffer of the
+# last one, so it waits for it as a layer waits for the layer before
+fun project(b: *Bench) u1 {
+    var i: usize = 0;
+    for (i < b.count) {
+        T.reset(b.tape);
+        val x: *T.Tensor = T.bind(b.tape, b.a);
+        var y: *T.Tensor = nil;
+        if (b.matrix != nil) { y = quant.linear(b.tape, x, b.matrix, nil); }
+        or                   { y = ops.matmul(b.tape, x, T.transpose(b.tape, T.bind(b.tape, b.b), 0, 1)); }
+        if (y == nil)        { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# time one step over the weights of a projection
+fun projected(d: *B.Device, name: *u8, rows: usize, b: *Bench) u1 {
+    b.count = 1;
+    if (!project(b) || !B.sync(d)) { ret 0; }
+    b.count = PROJECTIONS;
+    val ns: i64 = best(d, project, b);
+    if (ns < 0) { ret 0; }
+
+    print.printlnf("{} rows through {} weights: {} us", rows, name, rounded(ns::f64 / PROJECTIONS::f64 / 1000.0));
+    ret 1;
+}
+
+# one token and prompts through the same weights, dense and packed
+fun shaped(d: *B.Device, t: *T.Tape, work: *T.Tape, outputs: usize, inputs: usize) u1 {
+    var shape: [2]usize      = [2]usize{outputs, inputs};
+    val w:     *T.Tensor     = pattern(t, ?shape[0], 2, 0);
+    val int8:  *quant.Matrix = quant.pack(t, w, quant.Format.int8{});
+    val int4:  *quant.Matrix = quant.pack(t, w, quant.Format.int4{});
+    if (int8 == nil || int4 == nil) { ret 0; }
+
+    print.printlnf("{} outputs from {} inputs:", outputs, inputs);
+    var rows: usize = 1;
+    for (rows <= 256) {
+        var xs: [2]usize = [2]usize{rows, inputs};
+        var b:  Bench    = Bench{a: pattern(t, ?xs[0], 2, 0), b: w, tape: work};
+        if (b.a == nil)                       { ret 0; }
+        if (!projected(d, "dense", rows, ?b)) { ret 0; }
+        b.matrix = int8;
+        if (!projected(d, "INT8", rows, ?b)) { ret 0; }
+        b.matrix = int4;
+        if (!projected(d, "INT4", rows, ?b)) { ret 0; }
+        rows = rows * 16;
+    }
+    ret 1;
+}
+
+# projections of the shapes a language model has
+fun projections(d: *B.Device) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+    var work: T.Tape;
+    if (!T.init(?work, 0)) { ret 0; }
+    fin { T.dnit(?work); }
+    if (!T.place(?t, d) || !T.place(?work, d)) { ret 0; }
+    t.dtype    = B.DType.single{};
+    work.dtype = B.DType.single{};
+
+    if (!shaped(d, ?t, ?work, 8192, 2048)) { ret 0; }
+    T.reset(?t);
+    if (!shaped(d, ?t, ?work, 2048, 8192)) { ret 0; }
+    T.reset(?t);
+    ret shaped(d, ?t, ?work, 960, 960);
 }
 
 # square binary32 products, a chain of small dependent additions and an MLP training step on the device
@@ -1104,7 +1245,8 @@ fun main(argc: i64, argv: **u8) i64 {
 
     # the bench argument times the device without the checks
     if (argc > 1 && str_equals(argv[1], "bench")) {
-        if (!throughput(?first)) { ret 12; }
+        if (!throughput(?first))  { ret 12; }
+        if (!projections(?first)) { ret 16; }
         ret 0;
     }
 
@@ -1124,6 +1266,8 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!callbacks(?first))      { ret 10; }
     if (!mixed_training(?first)) { ret 14; }
     if (!training(?first))       { ret 11; }
+    if (!packed(?first))         { ret 15; }
     if (!throughput(?first))     { ret 12; }
+    if (!projections(?first))    { ret 16; }
     ret 0;
 }
