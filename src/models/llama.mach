@@ -167,12 +167,13 @@ pub rec Llama {
 # the state of one generation: the keys and values of every position fed so far, so each new token costs one position
 # ---
 # model:    model the session runs
-# kept:     tape owning the keys and values, never reset
+# kept:     tape owning the keys, values and kept token ids, never reset
 # work:     tape of one pass, reset before each
 # keys:     rotated keys per block, one row per position
 # values:   values per block, one row per position
 # cosine:   cached rotary cosines on the session device
 # sine:     cached rotary sines on the session device
+# ids:      token ids held at positions 0..seen
 # capacity: positions the session can hold
 # seen:     positions fed so far
 pub rec Session {
@@ -183,6 +184,7 @@ pub rec Session {
     values:   **T.Tensor;
     cosine:   *T.Tensor;
     sine:     *T.Tensor;
+    ids:      *usize;
     capacity: usize;
     seen:     usize;
 }
@@ -756,6 +758,7 @@ pub fun open(s: *Session, l: *Llama, dtype: B.DType, capacity: usize) u1 {
     s.model      = l;
     s.capacity   = capacity;
     s.seen       = 0;
+    s.ids        = nil;
     s.kept.dtype = dtype;
     s.work.dtype = dtype;
 
@@ -773,7 +776,8 @@ fun stores(s: *Session) u1 {
     if (!angles(?s.kept, ?s.work, s.model, 0, s.capacity, ?s.cosine, ?s.sine)) { ret 0; }
     s.keys   = T.reserve[*T.Tensor](?s.kept, c.layers);
     s.values = T.reserve[*T.Tensor](?s.kept, c.layers);
-    if (s.keys == nil || s.values == nil) { ret 0; }
+    s.ids    = T.reserve[usize](?s.kept, s.capacity);
+    if (s.keys == nil || s.values == nil || s.ids == nil) { ret 0; }
 
     var i: usize = 0;
     for (i < c.layers) {
@@ -829,26 +833,32 @@ fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 
         }
         at = at + step;
     }
+    var j: usize = s.seen;
+    for (j < count) {
+        s.ids[j] = ids[j];
+        j        = j + 1;
+    }
     s.seen = count;
     ret 1;
 }
 
-# feed a sequence the session has seen a prefix of and report the scores of the token that follows it
+# feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 #
-# only the tokens past the prefix are computed, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. the tokens before s.seen must be the ones fed earlier
+# ids is compared against the token ids held at 0..s.seen. computation starts after the shared prefix, clamped to at most count - 1 so at least one token is scored, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. count may be from 1 to s.capacity (including count <= s.seen). ids == nil, scores == nil, count == 0, count > s.capacity, or any ids[i] >= vocabulary fails with T.Error.bounds before changing session state (after clearing any stale s.work.failure). s.seen is cut to the shared prefix before running the pass, so a failed pass preserves the shared prefix
 # ---
 # s:      open session
 # ids:    count token ids below the vocabulary
-# count:  length of the sequence, above s.seen and at most s.capacity
+# count:  length of the sequence, from 1 to s.capacity
 # scores: receives one score per vocabulary entry for the token after the sequence
 # ret:    one on success, zero with the failure on s.work
 pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
-    if (ids == nil || scores == nil || count <= s.seen || count > s.capacity) {
+    s.work.failure = T.Error.ok{};
+    if (ids == nil || scores == nil || count == 0 || count > s.capacity) {
         T.fail(?s.work, T.Error.bounds{});
         ret 0;
     }
 
-    var i: usize = s.seen;
+    var i: usize = 0;
     for (i < count) {
         if (ids[i] >= s.model.config.vocabulary) {
             T.fail(?s.work, T.Error.bounds{});
@@ -857,6 +867,13 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
         i = i + 1;
     }
 
+    var limit: usize = s.seen;
+    if (count - 1 < limit) { limit = count - 1; }
+    var keep: usize = 0;
+    for (keep < limit && s.ids[keep] == ids[keep]) {
+        keep = keep + 1;
+    }
+    s.seen = keep;
     ret pass(s, ids, count, scores, PREFILL_CHUNK);
 }
 
@@ -1464,4 +1481,312 @@ test build_packed_with_mixes_formats {
     if (nn.buffer(?m_ne, "extra.buf", ?d1[0], 1) == nil) { ret 19; }
     if (build_packed_with(?m_ne, tiny(), choose_mixed, nil) != nil ||
         !sel m_ne.memory.failure.configuration || m_ne.deferred != 0) { ret 20; }
+}
+
+#[testing]
+fun fresh_scores(l: *Llama, ids: *usize, count: usize, out: *f64) u1 {
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, count)) { ret 0; }
+    fin { close(?s); }
+    ret feed(?s, ids, count, out);
+}
+
+#[testing]
+fun ids_match(a: *usize, b: *usize, n: usize) u1 {
+    if (a == nil || b == nil) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (a[i] != b[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test session_prefix_retention {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var a:       [SMALL_TOKENS]usize;
+    var b:       [SMALL_TOKENS]usize;
+    var shorter: [4]usize;
+    var u:       [3]usize;
+    var i:       usize = 0;
+    for (i < SMALL_TOKENS) {
+        a[i] = (5 * i + 2) % c.vocabulary;
+        b[i] = a[i];
+        i    = i + 1;
+    }
+    i = 3;
+    for (i < SMALL_TOKENS) {
+        b[i] = (a[i] + 1) % c.vocabulary;
+        i    = i + 1;
+    }
+    shorter[0] = a[0];
+    shorter[1] = a[1];
+    shorter[2] = (a[2] + 3) % c.vocabulary;
+    shorter[3] = (a[3] + 3) % c.vocabulary;
+    u[0]       = (a[0] + 5) % c.vocabulary;
+    u[1]       = 11;
+    u[2]       = 19;
+
+    var scores: [23]f64;
+    var want:   [23]f64;
+
+    {
+        var s: Session;
+        if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 3; }
+        fin { close(?s); }
+
+        # seed with 6 tokens
+        if (!feed(?s, ?a[0], 6, ?scores[0]) || s.seen != 6 || !ids_match(s.ids, ?a[0], 6)) { ret 4; }
+        if (!fresh_scores(l, ?a[0], 6, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 5; }
+
+        # changed suffix (longer): shares [0, 3), diverges at 3
+        if (!feed(?s, ?b[0], 7, ?scores[0]) || s.seen != 7 || !ids_match(s.ids, ?b[0], 7)) { ret 6; }
+        if (!fresh_scores(l, ?b[0], 7, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 7; }
+
+        # changed suffix (shorter than s.seen): shares [0, 2), diverges at 2
+        if (!feed(?s, ?shorter[0], 4, ?scores[0]) || s.seen != 4 || !ids_match(s.ids, ?shorter[0], 4)) { ret 8; }
+        if (!fresh_scores(l, ?shorter[0], 4, ?want[0]) || !close_to(?scores[0], ?want[0], 23))         { ret 9; }
+
+        # shorter strict prefix: 6 -> 3 -> 1
+        if (!feed(?s, ?a[0], 6, ?scores[0]) || s.seen != 6 || !ids_match(s.ids, ?a[0], 6)) { ret 10; }
+        if (!feed(?s, ?a[0], 3, ?scores[0]) || s.seen != 3 || !ids_match(s.ids, ?a[0], 3)) { ret 11; }
+        if (!fresh_scores(l, ?a[0], 3, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 12; }
+        if (!feed(?s, ?a[0], 1, ?scores[0]) || s.seen != 1 || s.ids[0] != a[0])            { ret 13; }
+        if (!fresh_scores(l, ?a[0], 1, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 14; }
+
+        # same sequence twice: length 4 and length 1
+        if (!feed(?s, ?a[0], 4, ?scores[0]) || s.seen != 4 || !ids_match(s.ids, ?a[0], 4)) { ret 15; }
+        if (!feed(?s, ?a[0], 4, ?scores[0]) || s.seen != 4 || !ids_match(s.ids, ?a[0], 4)) { ret 16; }
+        if (!fresh_scores(l, ?a[0], 4, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 17; }
+        if (!feed(?s, ?a[0], 1, ?scores[0]) || s.seen != 1 || s.ids[0] != a[0])            { ret 18; }
+        if (!feed(?s, ?a[0], 1, ?scores[0]) || s.seen != 1 || s.ids[0] != a[0])            { ret 19; }
+        if (!fresh_scores(l, ?a[0], 1, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 20; }
+
+        # unrelated sequence: u[0] != a[0]
+        if (!feed(?s, ?a[0], 4, ?scores[0]) || s.seen != 4 || !ids_match(s.ids, ?a[0], 4)) { ret 21; }
+        if (!feed(?s, ?u[0], 3, ?scores[0]) || s.seen != 3 || !ids_match(s.ids, ?u[0], 3)) { ret 22; }
+        if (!fresh_scores(l, ?u[0], 3, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 23; }
+
+        # restart forgets everything
+        if (!feed(?s, ?a[0], 4, ?scores[0]) || s.seen != 4) { ret 24; }
+        restart(?s);
+        if (s.seen != 0)                                                                   { ret 25; }
+        if (!feed(?s, ?a[0], 4, ?scores[0]) || s.seen != 4 || !ids_match(s.ids, ?a[0], 4)) { ret 26; }
+        if (!fresh_scores(l, ?a[0], 4, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 27; }
+    }
+
+    # packed int8 tiny model
+    {
+        var pm: nn.Model;
+        if (!nn.init(?pm, 7)) { ret 28; }
+        fin { nn.dnit(?pm); }
+        val pl: *Llama = pack(?pm, l, quant.Format.int8{});
+        if (pl == nil) { ret 29; }
+
+        var ps: Session;
+        if (!open(?ps, pl, B.DType.double{}, SMALL_TOKENS)) { ret 30; }
+        fin { close(?ps); }
+
+        if (!feed(?ps, ?a[0], 6, ?scores[0]) || ps.seen != 6 || !ids_match(ps.ids, ?a[0], 6)) { ret 31; }
+        if (!feed(?ps, ?b[0], 7, ?scores[0]) || ps.seen != 7 || !ids_match(ps.ids, ?b[0], 7)) { ret 32; }
+        if (!fresh_scores(pl, ?b[0], 7, ?want[0]) || !close_to(?scores[0], ?want[0], 23))     { ret 33; }
+        if (!feed(?ps, ?b[0], 3, ?scores[0]) || ps.seen != 3 || !ids_match(ps.ids, ?b[0], 3)) { ret 34; }
+        if (!fresh_scores(pl, ?b[0], 3, ?want[0]) || !close_to(?scores[0], ?want[0], 23))     { ret 35; }
+    }
+
+    # sentinel probe proving shared prefix rows are not rewritten
+    {
+        val kv_width: usize = c.width / c.heads * c.shared;
+        var probe:    Session;
+        if (!open(?probe, l, B.DType.double{}, SMALL_TOKENS)) { ret 36; }
+        fin { close(?probe); }
+
+        if (!feed(?probe, ?a[0], 6, ?scores[0]) || probe.seen != 6) { ret 37; }
+        T.write(probe.keys[0], 0, 12345.0);
+        T.write(probe.keys[0], 2 * kv_width, 67890.0);
+        T.write(probe.keys[0], 3 * kv_width, 67890.0);
+        if (!sel probe.kept.failure.ok) { ret 38; }
+
+        # changed suffix diverging at 3: keep = 3
+        if (!feed(?probe, ?b[0], 7, ?scores[0]) || probe.seen != 7) { ret 39; }
+        if (T.get(probe.keys[0], 0) != 12345.0)                     { ret 40; }
+        if (T.get(probe.keys[0], 2 * kv_width) != 67890.0)          { ret 41; }
+        if (T.get(probe.keys[0], 3 * kv_width) == 67890.0)          { ret 42; }
+        if (!sel probe.kept.failure.ok)                             { ret 43; }
+
+        # shorter prefix count = 3: keep = 2
+        if (!feed(?probe, ?a[0], 3, ?scores[0]) || probe.seen != 3) { ret 44; }
+        if (T.get(probe.keys[0], 0) != 12345.0)                     { ret 45; }
+        if (T.get(probe.keys[0], 2 * kv_width) == 67890.0)          { ret 46; }
+        if (!sel probe.kept.failure.ok)                             { ret 47; }
+
+        # identical sequence count = 3: keep = 2
+        T.write(probe.keys[0], 2 * kv_width, 67890.0);
+        if (!sel probe.kept.failure.ok)                             { ret 48; }
+        if (!feed(?probe, ?a[0], 3, ?scores[0]) || probe.seen != 3) { ret 49; }
+        if (T.get(probe.keys[0], 0) != 12345.0)                     { ret 50; }
+        if (T.get(probe.keys[0], 2 * kv_width) == 67890.0)          { ret 51; }
+        if (!sel probe.kept.failure.ok)                             { ret 52; }
+
+        # unrelated sequence u[0] != a[0]: keep = 0
+        if (!feed(?probe, ?u[0], 3, ?scores[0]) || probe.seen != 3) { ret 53; }
+        if (T.get(probe.keys[0], 0) == 12345.0)                     { ret 54; }
+        if (!sel probe.kept.failure.ok)                             { ret 55; }
+
+        # restart clears prefix retention: keep = 0
+        T.write(probe.keys[0], 0, 12345.0);
+        if (!sel probe.kept.failure.ok) { ret 56; }
+        restart(?probe);
+        if (!feed(?probe, ?u[0], 3, ?scores[0]) || probe.seen != 3) { ret 57; }
+        if (T.get(probe.keys[0], 0) == 12345.0)                     { ret 58; }
+        if (!sel probe.kept.failure.ok)                             { ret 59; }
+    }
+}
+
+test session_prefix_refusal_and_failed_pass {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var ids:     [SMALL_TOKENS]usize;
+    var bad:     [SMALL_TOKENS]usize;
+    var changed: [SMALL_TOKENS]usize;
+    var follow:  [5]usize;
+    var u:       [3]usize;
+    var i:       usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i]     = (5 * i + 2) % c.vocabulary;
+        bad[i]     = ids[i];
+        changed[i] = ids[i];
+        i          = i + 1;
+    }
+    i = 3;
+    for (i < SMALL_TOKENS) {
+        changed[i] = (ids[i] + 1) % c.vocabulary;
+        i          = i + 1;
+    }
+    follow[0] = ids[0];
+    follow[1] = ids[1];
+    follow[2] = ids[2];
+    follow[3] = (ids[3] + 2) % c.vocabulary;
+    follow[4] = (ids[4] + 2) % c.vocabulary;
+    u[0]      = (ids[0] + 5) % c.vocabulary;
+    u[1]      = 11;
+    u[2]      = 19;
+
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 3; }
+    fin { close(?s); }
+
+    var scores: [23]f64;
+    var want:   [23]f64;
+    if (!feed(?s, ?ids[0], 6, ?scores[0]) || s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 4; }
+
+    # 1. count == 0
+    {
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?ids[0], 0, ?scores[0]))             { ret 5; }
+        if (!sel s.work.failure.bounds)                   { ret 6; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 7; }
+    }
+
+    # 2. count > capacity
+    {
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?ids[0], SMALL_TOKENS + 1, ?scores[0])) { ret 8; }
+        if (!sel s.work.failure.bounds)                      { ret 9; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6))    { ret 10; }
+    }
+
+    # 3. ids == nil
+    {
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, nil, 3, ?scores[0]))                 { ret 11; }
+        if (!sel s.work.failure.bounds)                   { ret 12; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 13; }
+    }
+
+    # 4. scores == nil
+    {
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?ids[0], 3, nil))                    { ret 14; }
+        if (!sel s.work.failure.bounds)                   { ret 15; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 16; }
+    }
+
+    # 5. out-of-vocab at index 0
+    {
+        bad[0]         = c.vocabulary;
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?bad[0], 3, ?scores[0]))             { ret 17; }
+        if (!sel s.work.failure.bounds)                   { ret 18; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 19; }
+        bad[0] = ids[0];
+    }
+
+    # 6. out-of-vocab at index 4 (count == 5 <= s.seen)
+    {
+        bad[4]         = c.vocabulary;
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?bad[0], 5, ?scores[0]))             { ret 20; }
+        if (!sel s.work.failure.bounds)                   { ret 21; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 22; }
+        bad[4] = ids[4];
+    }
+
+    # 7. out-of-vocab at index 6 (count == 7 > s.seen)
+    {
+        bad[6]         = c.vocabulary;
+        s.work.failure = T.Error.ok{};
+        if (feed(?s, ?bad[0], 7, ?scores[0]))             { ret 23; }
+        if (!sel s.work.failure.bounds)                   { ret 24; }
+        if (s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 25; }
+        bad[6] = ids[6];
+    }
+
+    # valid follow-up after refusals
+    if (!feed(?s, ?ids[0], 7, ?scores[0]) || s.seen != 7 || !ids_match(s.ids, ?ids[0], 7)) { ret 26; }
+    if (!fresh_scores(l, ?ids[0], 7, ?want[0]) || !close_to(?scores[0], ?want[0], 23))     { ret 27; }
+
+    # mid-pass failure with keep == 3
+    if (!feed(?s, ?ids[0], 6, ?scores[0]) || s.seen != 6 || !ids_match(s.ids, ?ids[0], 6)) { ret 28; }
+    val saved: *T.Tensor = s.keys[1];
+    s.keys[1] = nil;
+    val failed: u1 = feed(?s, ?changed[0], 6, ?scores[0]);
+    s.keys[1] = saved;
+    if (failed)                                       { ret 29; }
+    if (!sel s.work.failure.configuration)            { ret 30; }
+    if (s.seen != 3 || !ids_match(s.ids, ?ids[0], 3)) { ret 31; }
+
+    # stale-failure overwrite check without clearing s.work.failure
+    if (feed(?s, ?ids[0], 0, ?scores[0]))             { ret 32; }
+    if (!sel s.work.failure.bounds)                   { ret 33; }
+    if (s.seen != 3 || !ids_match(s.ids, ?ids[0], 3)) { ret 34; }
+
+    # valid follow-up sharing the surviving prefix
+    if (!feed(?s, ?follow[0], 5, ?scores[0]) || s.seen != 5 || !ids_match(s.ids, ?follow[0], 5)) { ret 35; }
+    if (!fresh_scores(l, ?follow[0], 5, ?want[0]) || !close_to(?scores[0], ?want[0], 23))        { ret 36; }
+
+    # mid-pass failure with keep == 0
+    s.keys[1] = nil;
+    val failed0: u1 = feed(?s, ?u[0], 3, ?scores[0]);
+    s.keys[1] = saved;
+    if (failed0)                           { ret 37; }
+    if (!sel s.work.failure.configuration) { ret 38; }
+    if (s.seen != 0)                       { ret 39; }
+
+    # valid follow-up after keep == 0 failure
+    if (!feed(?s, ?u[0], 3, ?scores[0]) || s.seen != 3 || !ids_match(s.ids, ?u[0], 3)) { ret 40; }
+    if (!fresh_scores(l, ?u[0], 3, ?want[0]) || !close_to(?scores[0], ?want[0], 23))   { ret 41; }
 }

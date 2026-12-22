@@ -35,7 +35,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
-| [`feed`](#feed) | feed a sequence the session has seen a prefix of and report the scores of the token that follows it |
+| [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
 
 ---
 
@@ -208,6 +208,7 @@ pub rec Session {
     values:   **smll.tensor.Tensor;
     cosine:   *smll.tensor.Tensor;
     sine:     *smll.tensor.Tensor;
+    ids:      *usize;
     capacity: usize;
     seen:     usize;
 }
@@ -218,12 +219,13 @@ the state of one generation: the keys and values of every position fed so far, s
 | Field | Type | |
 | :--- | :--- | :--- |
 | `model` | `*Llama` | model the session runs |
-| `kept` | `smll.tensor.Tape` | tape owning the keys and values, never reset |
+| `kept` | `smll.tensor.Tape` | tape owning the keys, values and kept token ids, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `keys` | `**smll.tensor.Tensor` | rotated keys per block, one row per position |
 | `values` | `**smll.tensor.Tensor` | values per block, one row per position |
 | `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the session device |
 | `sine` | `*smll.tensor.Tensor` | cached rotary sines on the session device |
+| `ids` | `*usize` | token ids held at positions 0..seen |
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
 
@@ -452,15 +454,15 @@ forget every position, so the next feed starts a new sequence
 pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 ```
 
-feed a sequence the session has seen a prefix of and report the scores of the token that follows it
+feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 
-only the tokens past the prefix are computed, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. the tokens before s.seen must be the ones fed earlier
+ids is compared against the token ids held at 0..s.seen. computation starts after the shared prefix, clamped to at most count - 1 so at least one token is scored, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. count may be from 1 to s.capacity (including count \<= s.seen). ids == nil, scores == nil, count == 0, count > s.capacity, or any ids[i] >= vocabulary fails with T.Error.bounds before changing session state (after clearing any stale s.work.failure). s.seen is cut to the shared prefix before running the pass, so a failed pass preserves the shared prefix
 
 | Parameter | |
 | :--- | :--- |
 | `s` | open session |
 | `ids` | count token ids below the vocabulary |
-| `count` | length of the sequence, above s.seen and at most s.capacity |
+| `count` | length of the sequence, from 1 to s.capacity |
 | `scores` | receives one score per vocabulary entry for the token after the sequence |
 | **returns** | one on success, zero with the failure on s.work |
 
