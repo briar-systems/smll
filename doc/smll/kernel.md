@@ -12,6 +12,7 @@ Uses types from [`smll.backend`](backend.md).
 | :--- | :--- |
 | [`fill`](#fill) | write alpha into every element of a view |
 | [`pointwise`](#pointwise) | y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y |
+| [`affine`](#affine) | y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of scale and shift to y |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
@@ -56,6 +57,23 @@ y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y
 | `beta` | previous output scale, zero to overwrite |
 | `unary` | scalar map for unary host callbacks, otherwise nil |
 | `binary` | scalar zip for binary host callbacks, otherwise nil |
+| **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### affine
+
+```mach
+pub fun affine(y: *Tensor, x: *Tensor, pair: *Tensor, alpha: f64, beta: f64) u1
+```
+
+y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of scale and shift to y
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view |
+| `x` | input |
+| `pair` | scale at index zero of its first axis and shift at index one, over axes that broadcast to those of y |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
 
 ### adaptive

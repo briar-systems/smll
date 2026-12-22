@@ -121,6 +121,7 @@ pub tag Operation: u8 {
     conv_output;
     conv_image;
     conv_filter;
+    affine;
 }
 ```
 
@@ -168,6 +169,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `conv_output` |  | output channels from an image in a and filters in b, see Convolution |
 | `conv_image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
 | `conv_filter` |  | gradient of the filters from an image in a and an output in b |
+| `affine` |  | a * b + b', where b' is the element b.step after b, so one operand holds a scale and a shift |
 
 ### Buffer
 
@@ -213,7 +215,7 @@ strided addressing of one operand over the output coordinates
 | `buffer` | `*Buffer` | borrowed allocation |
 | `offset` | `usize` | first physical element |
 | `strides` | `[RANK]usize` | element distance per output axis, zero to broadcast |
-| `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations |
+| `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations, and from scale to shift in the second operand of affine |
 
 ### Window
 
@@ -492,7 +494,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products and convolutions |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions and affine |
 
 ### image_dims
 

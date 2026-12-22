@@ -7,6 +7,7 @@
 
 use S: math.scalar;
 use B: smll.backend;
+use smll.backend.cpu.affine;
 use smll.backend.cpu.conv;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
@@ -163,6 +164,7 @@ fun element(c: *B.Command, a: usize, b: usize) f64 {
     val op: B.Operation = c.op;
     if (B.packed(op))                                                    { ret packed.dot(c, a, b); }
     if (sel op.product || sel op.sum || sel op.maximum || sel op.gather) { ret inner(c, a, b); }
+    if (sel op.affine)                                                   { ret read(?c.a, a) * read(?c.b, b) + read(?c.b, b + c.b.step); }
     ret pointwise(c, a, b);
 }
 
@@ -313,11 +315,6 @@ fun evaluate(c: *B.Command) {
     }
 }
 
-# whether a kernel computes in binary32 what storage holds
-fun fits_single(dtype: B.DType) u1 {
-    ret sel dtype.single || narrow.stored(dtype);
-}
-
 # output axis along which only the left operand moves
 fun rows_axis(c: *B.Command) usize {
     if (c.a.strides[3] == 0 && c.b.strides[2] == 0) { ret 2; }
@@ -332,7 +329,7 @@ fun cols_axis(c: *B.Command) usize {
 
 # whether binary32 kernels compute a product, of operands and outputs no wider
 fun in_single(c: *B.Command) u1 {
-    ret fits_single(c.a.buffer.dtype) && fits_single(c.b.buffer.dtype) && fits_single(c.y.buffer.dtype);
+    ret narrow.fits_single(c.a.buffer.dtype) && narrow.fits_single(c.b.buffer.dtype) && narrow.fits_single(c.y.buffer.dtype);
 }
 
 # a product over binary64 storage, or over any narrower, whose last two axes are a matrix product, batched over the first two
@@ -455,6 +452,7 @@ fun serial(c: *B.Command, scratch: ptr) {
     or (packed.covers(c)) { packed.evaluate(c); }
     or (zeroable(c))      { zero(c); }
     or (lanes.covers(c))  { lanes.evaluate(c); }
+    or (affine.covers(c)) { affine.evaluate(c); }
     or                    { evaluate(c); }
 }
 
@@ -1794,16 +1792,67 @@ fun exact_or_nan(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
     c.y.buffer = ?slow;
     if (!scalar(nil, c)) { ret 0; }
 
-    val x: *u16  = fast.mapped;
-    val y: *u16  = slow.mapped;
-    var i: usize = 0;
+    val x:    *u8   = fast.mapped;
+    val y:    *u8   = slow.mapped;
+    val size: usize = B.size(dtype);
+    var i:    usize = 0;
     for (i < n) {
         val got:  f64 = B.load(dtype, x, i);
         val want: f64 = B.load(dtype, y, i);
-        if (x[i] != y[i] && (got == got || want == want)) { ret 0; }
+        if (!memory.raw_equal(?x[i * size], ?y[i * size], size) && (got == got || want == want)) { ret 0; }
         i = i + 1;
     }
     ret 1;
+}
+
+# copies between binary32 and each 16-bit format, of every value one way and of values on every exponent the other, along
+# rows, across them and in rows shorter than a vector
+test converting_copies_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val n:       usize            = SIDE * SIDE;
+    val single:  B.DType          = B.DType.single{};
+    val dtypes:  [2]B.DType       = [2]B.DType{B.DType.half{}, B.DType.bfloat{}};
+    var dims:    [3][B.RANK]usize = [3][B.RANK]usize{[4]usize{1, 1, SIDE, SIDE}, [4]usize{1, 1, SIDE, SIDE}, [4]usize{1, SIDE, SIDE / 4, 4}};
+    var forward: [3][B.RANK]usize = [3][B.RANK]usize{[4]usize{0, 0, SIDE, 1}, [4]usize{0, 0, 1, SIDE}, [4]usize{0, SIDE, 4, 1}};
+    var turned:  [3][B.RANK]usize = [3][B.RANK]usize{[4]usize{0, 0, SIDE, 1}, [4]usize{0, 0, SIDE, 1}, [4]usize{0, SIDE, 4, 1}};
+
+    var d: usize = 0;
+    for (d < 2) {
+        var narrowed: B.Buffer = filled(?alloc, dtypes[d], n, 1);
+        var wide:     B.Buffer = filled(?alloc, single, n, 1);
+        fin {
+            release(nil, ?narrowed);
+            release(nil, ?wide);
+        }
+        val every: *u16  = narrowed.mapped;
+        val bits:  *u32  = wide.mapped;
+        var i:     usize = 0;
+        for (i < n) {
+            every[i] = i::u16;
+            bits[i]  = i::u32 * 65537 + (i::u32 % 3) * 0x0fff;
+            i        = i + 1;
+        }
+
+        var k: usize = 0;
+        for (k < 6) {
+            var c: B.Command = B.command(B.Operation.copy{});
+            c.dims = dims[k % 3];
+            c.a    = B.View{buffer: ?narrowed, strides: forward[k % 3]};
+            c.y    = B.View{strides: turned[k % 3]};
+            if (k >= 3) {
+                c.a.strides = turned[k % 3];
+                c.y.strides = forward[k % 3];
+            }
+            if (!exact_or_nan(?c, ?alloc, single, n)) { ret (10 + 20 * d + k)::i32; }
+            c.a.buffer = ?wide;
+            if (!exact_or_nan(?c, ?alloc, dtypes[d], n)) { ret (20 + 20 * d + k)::i32; }
+            k = k + 1;
+        }
+        d = d + 1;
+    }
 }
 
 # rows of every 16-bit value against the scalar reference bit for bit, alone, with every edge, and with other values in
@@ -1877,6 +1926,128 @@ test narrow_rows_match_over_every_value {
                 i = i + 1;
             }
             k = k + 1;
+        }
+        d = d + 1;
+    }
+}
+
+# binary32 rounds a product and a sum of the values filled gives
+#[testing]
+val AFFINE_TOLERANCE: f64 = 0.0000152587890625;
+
+# distance of the affine rows from the scalar reference, relative to one plus its size
+#[testing]
+fun scaled_near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize, tolerance: f64) u1 {
+    var fast:      B.Buffer = filled(a, dtype, n, 1);
+    var reference: B.Buffer = filled(a, dtype, n, 1);
+    fin {
+        release(nil, ?fast);
+        release(nil, ?reference);
+    }
+
+    c.y.buffer = ?fast;
+    if (!affine.covers(c) || !run(nil, c)) { ret 0; }
+    c.y.buffer = ?reference;
+    if (!scalar(nil, c)) { ret 0; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val x: f64 = B.load(dtype, fast.mapped, i);
+        val y: f64 = B.load(dtype, reference.mapped, i);
+        if (!(F.abs_f64(x - y) <= tolerance * (1.0 + F.abs_f64(y)))) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+val CHANNELS: usize = 5;
+
+# one layout of an affine command over rows of n elements: a pair for each row, a pair for each element of a row, and
+# views that skip elements
+#[testing]
+fun scaled_rows(layout: usize, n: usize) B.Command {
+    var c: B.Command = B.command(B.Operation.affine{});
+    c.dims      = [B.RANK]usize{1, 3, CHANNELS, n};
+    c.a.strides = [B.RANK]usize{0, CHANNELS * n, n, 1};
+    c.y.strides = c.a.strides;
+    c.b.strides = [B.RANK]usize{0, 0, 1, 0};
+    c.b.step    = CHANNELS;
+    if (layout == 1) {
+        c.b.strides = [B.RANK]usize{0, 0, 0, 1};
+        c.b.step    = n;
+    }
+    if (layout == 2) {
+        c.a.strides = [B.RANK]usize{0, 1, 3, 3 * CHANNELS};
+        c.b.strides = [B.RANK]usize{0, 0, 0, 2};
+        c.b.step    = 1;
+        c.y.strides = [B.RANK]usize{0, 2 * CHANNELS * n, 2 * n, 2};
+    }
+    ret c;
+}
+
+test affine_matches_reference {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # images as wide as the output and narrower, and pairs no narrower than binary32. binary64 rounds as the reference
+    val double:     B.DType    = B.DType.double{};
+    val single:     B.DType    = B.DType.single{};
+    val half:       B.DType    = B.DType.half{};
+    val bfloat:     B.DType    = B.DType.bfloat{};
+    var outputs:    [6]B.DType = [6]B.DType{double, single, half, bfloat, single, double};
+    var images:     [6]B.DType = [6]B.DType{double, single, half, bfloat, half, bfloat};
+    var pairs:      [6]B.DType = [6]B.DType{double, single, single, single, bfloat, single};
+    var tolerances: [6]f64     = [6]f64{0.0, AFFINE_TOLERANCE, HALF_PRODUCT_TOLERANCE, BFLOAT_PRODUCT_TOLERANCE, AFFINE_TOLERANCE, 0.0};
+    var widths:     [5]usize   = [5]usize{1, 7, 8, 37, 600};
+    var alphas:     [4]f64     = [4]f64{1.0, 0.5, -1.5, 1.0};
+    var betas:      [4]f64     = [4]f64{0.0, 2.0, 0.0, 1.0};
+
+    var d: usize = 0;
+    for (d < 6) {
+        val most: usize    = 200001;
+        var x:    B.Buffer = filled(?alloc, images[d], most, 4);
+        var pair: B.Buffer = filled(?alloc, pairs[d], 2 * most, 9);
+        fin {
+            release(nil, ?x);
+            release(nil, ?pair);
+        }
+
+        var i: usize = 0;
+        for (i < 60) {
+            val n: usize     = widths[i / 12];
+            var c: B.Command = scaled_rows(i % 3, n);
+            c.a.buffer = ?x;
+            c.b.buffer = ?pair;
+            c.alpha    = alphas[i / 3 % 4];
+            c.beta     = betas[i / 3 % 4];
+            if (!scaled_near(?c, ?alloc, outputs[d], 6 * CHANNELS * n, tolerances[d])) { ret (10 + d)::i32; }
+            i = i + 1;
+        }
+
+        # split between images, and within one long row whose parts start anywhere in a vector
+        var c: B.Command = scaled_rows(0, 9001);
+        c.a.buffer = ?x;
+        c.b.buffer = ?pair;
+        if (!agrees(?c, ?device, ?alloc, outputs[d], 3 * CHANNELS * 9001)) { ret (20 + d)::i32; }
+
+        i = 0;
+        for (i < 2) {
+            c              = B.command(B.Operation.affine{});
+            c.dims[3]      = most;
+            c.a.buffer     = ?x;
+            c.b.buffer     = ?pair;
+            c.b.step       = most;
+            c.a.strides[3] = 1;
+            c.b.strides[3] = i;
+            c.y.strides[3] = 1;
+            if (!agrees(?c, ?device, ?alloc, outputs[d], most)) { ret (30 + d)::i32; }
+            i = i + 1;
         }
         d = d + 1;
     }

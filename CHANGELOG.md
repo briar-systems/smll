@@ -9,10 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
+
 ### Changed
 
 - Mach 8.20.3 or newer in the 8 series is required, because earlier compilers can use wrong values in optimized x86-64 builds ([mirl#1456](https://github.com/briar-systems/mirl/issues/1456)).
 - CPU products, convolutions and elementwise work on `half` and `bfloat` storage run through the vector kernels, which makes large products and convolutions tens of times faster. Products and convolutions with 16-bit outputs sum in binary32 and round once, so a result can differ from earlier versions by about one unit in the last place ([#14](https://github.com/briar-systems/smll/issues/14)).
+- Batch normalization by running statistics scales and shifts its input in one pass and returns a dense tensor, which takes a fifth to a quarter off a ResNet-18 pass on the CPU. Results can differ from earlier versions by rounding ([#56](https://github.com/briar-systems/smll/issues/56)).
+- Casts between `single` and 16-bit storage run in vector lanes on the CPU, many times faster than before.
 
 ## [0.1.0] - 2026-12-21
 
