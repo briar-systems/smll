@@ -14,7 +14,7 @@ Uses types from [`smll.backend`](../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`coalesce`](#coalesce) | drop unit axes, then merge neighbours that every operand walks contiguously |
+| [`coalesce`](#coalesce) | drop unit axes, then merge neighbours that every operand walks contiguously, leaving the kept axes alone |
 | [`injective`](#injective) | a destination must address each element once |
 | [`emit`](#emit) | emit the trailing four axes per command, looping over any leading axes |
 
@@ -40,6 +40,7 @@ pub rec Space {
     inner: usize;
     step:  usize;
     skip:  usize;
+    kept:  usize;
 }
 ```
 
@@ -55,6 +56,7 @@ output axes with operand strides, plus the inner axis of products, reductions an
 | `inner` | `usize` | length of the inner axis, zero for elementwise work |
 | `step` | `usize` | first operand stride along the inner axis |
 | `skip` | `usize` | second operand stride along the inner axis |
+| `kept` | `usize` | trailing axes that stay the last axes of the command as they are |
 
 ## Functions
 
@@ -64,7 +66,7 @@ output axes with operand strides, plus the inner axis of products, reductions an
 pub fun coalesce(s: *Space)
 ```
 
-drop unit axes, then merge neighbours that every operand walks contiguously
+drop unit axes, then merge neighbours that every operand walks contiguously, leaving the kept axes alone
 
 | Parameter | |
 | :--- | :--- |

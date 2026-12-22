@@ -1127,7 +1127,7 @@ pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, fi
 
 causal attention over a suffix of queries against a longer key and value history
 
-long histories stream through bounded tiles. backward reconstructs probabilities from row statistics
+long histories go through a bounded number of scores at a time, which backward computes again
 
 | Parameter | |
 | :--- | :--- |

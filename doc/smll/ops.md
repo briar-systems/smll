@@ -34,6 +34,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`mul`](#mul) | multiply corresponding elements with broadcasting |
 | [`div`](#div) | divide the left operand by the right with broadcasting |
 | [`affine`](#affine) | scale and shift a tensor, x * scale + shift, reading and writing it once where the device has the command |
+| [`spreads`](#spreads) | whether a tensor broadcasts to the shape of another |
 | [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
 | [`sum`](#sum) | sum all elements |
@@ -357,6 +358,20 @@ scale and shift a tensor, x * scale + shift, reading and writing it once where t
 | `scale` | factors whose shape broadcasts to that of x |
 | `shift` | terms of the same shape as scale |
 | **returns** | dense tensor shaped like x or nil on failure |
+
+### spreads
+
+```mach
+pub fun spreads(x: *Tensor, y: *Tensor) u1
+```
+
+whether a tensor broadcasts to the shape of another
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor to stretch |
+| `y` | tensor with the shape to reach |
+| **returns** | one when every axis of x has the extent of y there or one, and y has no fewer axes |
 
 ### operand
 
