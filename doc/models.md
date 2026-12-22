@@ -33,13 +33,16 @@ val opened: err[gguf.Error] = gguf.open(?file, "model.gguf");
 if (sel opened.err) { ret 0; }
 fin { gguf.dnit(?file); }
 
-var tok: tokenizer.Tokenizer;
-val loaded: err[gguf.Error] = tokenizer.load_gguf(?tok, ?file);
+var tok:      tokenizer.Tokenizer;
+var specials: tokenizer_gguf.Specials;
+val loaded:   err[gguf.Error] = tokenizer_gguf.load(?tok, ?file, ?specials);
 if (sel loaded.err) { ret 0; }
 fin { tokenizer.dnit(?tok); }
 ```
 
-`tokenizer.load_gguf(?tok, ?file)` reads the `tokenizer.ggml.*` tables from an open GGUF v3 file and returns `err[gguf.Error]`. For `gpt2` byte-BPE models it supports `gpt-2` (the default), `smollm` (individual digits), `llama3`/`llama-v3`/`llama-bpe` (three-digit runs and whole-piece lookup before merges) and `qwen2`/`deepseek-r1-qwen`/`stablelm2` (single digits). For `llama` SentencePiece models it merges by token score with `<0xXX>` byte fallback and maps `▁` to space. Control and user-defined tokens match whole and re-arm the leading-space prefix. Unsupported pre-tokenizers, normalization flags, malformed byte tokens and nonfinite scores are rejected. The loader records `bos`, `eos`, `unk`, `add_bos` and `add_eos` metadata without injecting BOS or EOS implicitly during `encode`, and `tokenizer.save` returns zero for SentencePiece tokenizers.
+`tokenizer_gguf.load(?tok, ?file, ?specials)` (from `smll.tokenizer.gguf`) reads a `gpt2` byte-level BPE tokenizer from an open GGUF v3 file and returns `err[gguf.Error]`. It supports `gpt-2` (the default), `smollm` (individual digits) and `llama-bpe`/`llama3`/`llama-v3` (three-digit runs and whole-piece lookup before merges), described as `tokenizer.Pattern` values (`tokenizer.GPT2`, `tokenizer.SMOLLM`, `tokenizer.LLAMA3`). Control and user-defined tokens match verbatim in any text, so untrusted text can spell tokens such as `<|im_start|>`. Unsupported pre-tokenizers, normalization flags, malformed byte tokens and missing merges are rejected.
+
+`sentencepiece.load_gguf(?sp, ?file, ?specials)` (from `smll.sentencepiece`) reads a `llama` SentencePiece tokenizer from an open GGUF v3 file and returns `err[gguf.Error]`. It merges by token score when scores are distinct, and falls back to merge rank from `tokenizer.ggml.merges` when scores are missing or all equal (refusing a file with neither). Unknown text falls back to `<0xXX>` byte tokens and then to the unknown token if stated. `decode` maps `▁` to a space and strips the single synthetic leading space when `add_space_prefix` is set; literal `▁` in input text therefore decodes to a space, as in SentencePiece. Control and user-defined tokens match verbatim in any text and re-arm the leading-space prefix. Both loaders fill a separate `Specials` record (`bos`, `eos`, `unk`, `add_bos`, `add_eos`), leaving any id the file omits as `none`, and `encode` never injects BOS or EOS implicitly.
 
 `wordpiece.load` reads a BERT `vocab.txt`. `wordpiece.encode` cleans text of control characters, lowercases it and strips its accents, cuts it at whitespace, punctuation and ideographs and cuts each word into the longest pieces the vocabulary holds, and `wordpiece.sentence` frames the result with `[CLS]` and `[SEP]` and cuts it to a limit. `wordpiece.keep_case` is for a cased vocabulary. The character tables are read out of the Hugging Face `tokenizers` library itself by the generator, since its own are older than current Unicode, and the result gave the same ids as that library on every line of an 8,408-line multilingual test.
 
