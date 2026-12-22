@@ -118,7 +118,12 @@ Softmax used to be a maximum, two subtractions, two exponentials, a sum and a lo
 | Training step, 32 sequences of 64 | 1.22 billion | 1.12 billion | 72 ms | 64 ms |
 | Training step, 4 sequences of 512 | 1.86 billion | 1.31 billion | 124 ms | 84 ms |
 
-The Vulkan backend has neither command yet and computes softmax as before.
+The Vulkan backend has both commands since [smll-be-vulkan#19](https://github.com/briar-systems/smll-be-vulkan/pull/19). SmolLM2 with `bfloat` weights on an RTX 2080 SUPER, before and after:
+
+| Model | Prompt of 512 tokens | Tokens written |
+| --- | --- | --- |
+| 135M | 83 to 62 ms | 60 to 124 a second |
+| 1.7B | 423 to 399 ms | 28 to 34 a second |
 
 ### Activations and normalization on the CPU
 
