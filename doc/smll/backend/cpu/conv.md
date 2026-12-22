@@ -14,6 +14,9 @@ of fixed depth, in order, as smll.backend.cpu.gemm does. results depend on neith
 compute them. a sweep with fewer maps than a register tile has rows, as every depthwise one, reads its operands in
 place a line at a time
 
+a bias joins the sums of the first contraction block before they settle, whichever thread computes them, and the sums of
+later blocks are added to that
+
 operands narrower than the sums are widened as they are packed. 16-bit outputs hold their sums in binary32 from the
 first contraction block to the last, as gemm does, and are rounded once
 

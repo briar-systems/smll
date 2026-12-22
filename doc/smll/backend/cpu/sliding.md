@@ -20,7 +20,7 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`covers`](#covers) | whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap |
+| [`covers`](#covers) | whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap and that add no bias |
 | [`work`](#work) | element operations a command performs, the measure for splitting it |
 | [`evaluate`](#evaluate) | evaluate one part of the outputs of a command |
 | [`reference`](#reference) | evaluate output elements of a pooling command as Convolution defines them, in binary64 with one rounding |
@@ -35,7 +35,8 @@ Uses types from [`smll.backend`](../../backend.md).
 pub fun covers(c: *smll.backend.Command) u1
 ```
 
-whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap
+whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap and that add
+no bias
 
 | Parameter | |
 | :--- | :--- |
