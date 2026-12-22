@@ -167,12 +167,13 @@ pub rec Llama {
 # the state of one generation: the keys and values of every position fed so far, so each new token costs one position
 # ---
 # model:    model the session runs
-# kept:     tape owning the keys and values, never reset
+# kept:     tape owning the keys, values and kept token ids, never reset
 # work:     tape of one pass, reset before each
 # keys:     rotated keys per block, one row per position
 # values:   values per block, one row per position
 # cosine:   cached rotary cosines on the session device
 # sine:     cached rotary sines on the session device
+# ids:      token ids held at positions 0..seen
 # capacity: positions the session can hold
 # seen:     positions fed so far
 pub rec Session {
@@ -183,6 +184,7 @@ pub rec Session {
     values:   **T.Tensor;
     cosine:   *T.Tensor;
     sine:     *T.Tensor;
+    ids:      *usize;
     capacity: usize;
     seen:     usize;
 }
@@ -756,6 +758,7 @@ pub fun open(s: *Session, l: *Llama, dtype: B.DType, capacity: usize) u1 {
     s.model      = l;
     s.capacity   = capacity;
     s.seen       = 0;
+    s.ids        = nil;
     s.kept.dtype = dtype;
     s.work.dtype = dtype;
 
@@ -773,7 +776,8 @@ fun stores(s: *Session) u1 {
     if (!angles(?s.kept, ?s.work, s.model, 0, s.capacity, ?s.cosine, ?s.sine)) { ret 0; }
     s.keys   = T.reserve[*T.Tensor](?s.kept, c.layers);
     s.values = T.reserve[*T.Tensor](?s.kept, c.layers);
-    if (s.keys == nil || s.values == nil) { ret 0; }
+    s.ids    = T.reserve[usize](?s.kept, s.capacity);
+    if (s.keys == nil || s.values == nil || s.ids == nil) { ret 0; }
 
     var i: usize = 0;
     for (i < c.layers) {
@@ -829,26 +833,32 @@ fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 
         }
         at = at + step;
     }
+    var j: usize = s.seen;
+    for (j < count) {
+        s.ids[j] = ids[j];
+        j        = j + 1;
+    }
     s.seen = count;
     ret 1;
 }
 
-# feed a sequence the session has seen a prefix of and report the scores of the token that follows it
+# feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 #
-# only the tokens past the prefix are computed, in causal chunks of up to 512 tokens, resetting s.work between chunks and scoring only the last token. the tokens before s.seen must be the ones fed earlier
+# the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
 # ---
 # s:      open session
 # ids:    count token ids below the vocabulary
-# count:  length of the sequence, above s.seen and at most s.capacity
+# count:  length of the sequence, from 1 to s.capacity
 # scores: receives one score per vocabulary entry for the token after the sequence
 # ret:    one on success, zero with the failure on s.work
 pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
-    if (ids == nil || scores == nil || count <= s.seen || count > s.capacity) {
+    s.work.failure = T.Error.ok{};
+    if (ids == nil || scores == nil || count == 0 || count > s.capacity) {
         T.fail(?s.work, T.Error.bounds{});
         ret 0;
     }
 
-    var i: usize = s.seen;
+    var i: usize = 0;
     for (i < count) {
         if (ids[i] >= s.model.config.vocabulary) {
             T.fail(?s.work, T.Error.bounds{});
@@ -857,6 +867,13 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
         i = i + 1;
     }
 
+    var limit: usize = s.seen;
+    if (count - 1 < limit) { limit = count - 1; }
+    var keep: usize = 0;
+    for (keep < limit && s.ids[keep] == ids[keep]) {
+        keep = keep + 1;
+    }
+    s.seen = keep;
     ret pass(s, ids, count, scores, PREFILL_CHUNK);
 }
 
@@ -1464,4 +1481,77 @@ test build_packed_with_mixes_formats {
     if (nn.buffer(?m_ne, "extra.buf", ?d1[0], 1) == nil) { ret 19; }
     if (build_packed_with(?m_ne, tiny(), choose_mixed, nil) != nil ||
         !sel m_ne.memory.failure.configuration || m_ne.deferred != 0) { ret 20; }
+}
+
+# scores of a sequence from a session that has seen nothing before it
+#[testing]
+fun fresh_scores(l: *Llama, ids: *usize, count: usize, out: *f64) u1 {
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, count)) { ret 0; }
+    fin { close(?s); }
+    ret feed(?s, ids, count, out);
+}
+
+test session_keeps_a_shared_prefix {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    # two sequences that part at the fourth token, and one that shares nothing with them
+    var a: [SMALL_TOKENS]usize;
+    var b: [SMALL_TOKENS]usize;
+    var u: [SMALL_TOKENS]usize;
+    var i: usize = 0;
+    for (i < SMALL_TOKENS) {
+        a[i] = (5 * i + 2) % c.vocabulary;
+        b[i] = a[i];
+        if (i >= 3) { b[i] = (a[i] + 1) % c.vocabulary; }
+        u[i] = (a[i] + 5) % c.vocabulary;
+        i    = i + 1;
+    }
+
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 3; }
+    fin { close(?s); }
+    var scores: [23]f64;
+    var want:   [23]f64;
+
+    # longer, repeated, shorter, longer again, unrelated, and a single token twice
+    var order:  [8]*usize = [8]*usize{?a[0], ?b[0], ?b[0], ?a[0], ?a[0], ?u[0], ?a[0], ?a[0]};
+    var counts: [8]usize  = [8]usize{6, 7, 7, 2, 6, 3, 1, 1};
+    i = 0;
+    for (i < 8) {
+        if (!feed(?s, order[i], counts[i], ?scores[0]) || s.seen != counts[i]) { ret 10 + i::i32; }
+        if (!fresh_scores(l, order[i], counts[i], ?want[0]))                   { ret 20 + i::i32; }
+        if (!close_to(?scores[0], ?want[0], 23))                               { ret 30 + i::i32; }
+        i = i + 1;
+    }
+
+    # a refused sequence changes nothing, even with the bad id inside the held positions
+    if (!feed(?s, ?a[0], 6, ?scores[0])) { ret 40; }
+    val good: usize = b[4];
+    b[4] = c.vocabulary;
+    if (feed(?s, ?b[0], 5, ?scores[0]) || !sel s.work.failure.bounds || s.seen != 6) { ret 41; }
+    b[4] = good;
+    if (feed(?s, ?b[0], 0, ?scores[0]) || !sel s.work.failure.bounds || s.seen != 6) { ret 42; }
+
+    # a failed pass keeps the shared prefix and nothing past it
+    val saved: *T.Tensor = s.keys[1];
+    s.keys[1] = nil;
+    val ran: u1 = feed(?s, ?b[0], 6, ?scores[0]);
+    s.keys[1] = saved;
+    if (ran || s.seen != 3)                                                      { ret 43; }
+    if (!feed(?s, ?a[0], 6, ?scores[0]) || !fresh_scores(l, ?a[0], 6, ?want[0])) { ret 44; }
+    if (!close_to(?scores[0], ?want[0], 23))                                     { ret 45; }
+
+    # rows of the shared prefix are not computed again, the first one past it is
+    val row: usize = c.width / c.heads * c.shared;
+    T.write(s.keys[0], 2 * row, 12345.0);
+    T.write(s.keys[0], 3 * row, 12345.0);
+    if (!feed(?s, ?b[0], 7, ?scores[0]))      { ret 46; }
+    if (T.get(s.keys[0], 2 * row) != 12345.0) { ret 47; }
+    if (T.get(s.keys[0], 3 * row) == 12345.0) { ret 48; }
 }
