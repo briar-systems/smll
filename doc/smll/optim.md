@@ -237,10 +237,10 @@ optimizer state tied to a fixed parameter registry
 | `first` | `*State` | head of the state list |
 | `flag` | `*Tensor` | scalar that turns non-finite when any candidate is non-finite |
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
-| `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger |
-| `norm` | `*Tensor` | norm in units of peak |
-| `limit` | `*Tensor` | scalar holding the clip limit |
-| `scale` | `*Tensor` | scalar factor every gradient of a clipped step takes |
+| `peak` | `*Tensor` | largest gradient magnitude or the clip limit on scaled fallback |
+| `norm` | `*Tensor` | squared gradient norm, or scaled norm on fallback |
+| `limit` | `*Tensor` | scalar holding the clip limit on scaled fallback |
+| `scale` | `*Tensor` | scalar factor every gradient takes on scaled fallback |
 
 ### Group
 
