@@ -164,9 +164,12 @@ allocates only its result. On other devices it packs at most 1,048,576
 patch elements per panel, or one image if larger. It packs them again for the weight gradient. Unit filters
 at stride one use the input directly.
 
-With more than 128 keys, plain and causal attention save the output and
-each row's maximum and exponential sum. Backward rebuilds probabilities
-in tiles of at most 128 queries by 128 keys. This covers grouped queries
-and causal suffixes. Explicit attention biases still use dense scores.
+With more than 128 keys, plain and causal attention save only the output.
+On a device with the softmax commands, such as the CPU, forward and
+backward compute the probabilities of a block of queries over every key
+the block sees, at most 65,536 scores for each head or one query if that
+is more. Other devices also save each row's maximum and exponential sum,
+and rebuild probabilities in tiles of at most 128 queries by 128 keys.
+This covers grouped queries and causal suffixes. Explicit attention biases still use dense scores.
 Higher derivatives keep the differentiable graph and recompute a full
 key prefix for each query block.

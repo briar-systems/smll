@@ -13,6 +13,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`fill`](#fill) | write alpha into every element of a view |
 | [`pointwise`](#pointwise) | y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y |
 | [`affine`](#affine) | y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of scale and shift to y |
+| [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
+| [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
@@ -73,6 +75,41 @@ y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of sc
 | `x` | input |
 | `pair` | scale at index zero of its first axis and shift at index one, over axes that broadcast to those of y |
 | `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### softmax
+
+```mach
+pub fun softmax(y: *Tensor, x: *Tensor, bias: *Tensor, rule: *smll.backend.Softmax, alpha: f64, beta: f64) u1
+```
+
+y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view whose last axis lies side by side |
+| `x` | scores of the same shape and with the same last axis |
+| `bias` | terms broadcast to the scores after their scale, or nil |
+| `rule` | scale of the scores and how many of them a row sees |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### softmax_grad
+
+```mach
+pub fun softmax_grad(y: *Tensor, p: *Tensor, g: *Tensor, alpha: f64, beta: f64) u1
+```
+
+y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view whose last axis lies side by side |
+| `p` | probabilities of the same shape and with the same last axis |
+| `g` | gradient of the probabilities, likewise |
+| `alpha` | result scale, which takes in the scale of the scores |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
 

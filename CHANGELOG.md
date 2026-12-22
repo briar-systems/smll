@@ -13,6 +13,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 - Device commands for a whole convolution and both of its gradients, with a CPU kernel that reads the image where it lies. A device without them still multiplies a matrix of patches ([#48](https://github.com/briar-systems/smll/issues/48)). The Vulkan backend has them from [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13).
 - `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
+- The device commands `softmax` and `softmax_grad`, which normalize whole rows of scores with a scale, a bias and a causal limit, and compute their gradient. A device without them computes softmax as before ([#50](https://github.com/briar-systems/smll/issues/50)).
 
 ### Changed
 
@@ -20,6 +21,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - CPU products, convolutions and elementwise work on `half` and `bfloat` storage run through the vector kernels, which makes large products and convolutions tens of times faster. Products and convolutions with 16-bit outputs sum in binary32 and round once, so a result can differ from earlier versions by about one unit in the last place ([#14](https://github.com/briar-systems/smll/issues/14)).
 - Batch normalization by running statistics scales and shifts its input in one pass and returns a dense tensor, which takes a fifth to a quarter off a ResNet-18 pass on the CPU. Results can differ from earlier versions by rounding ([#56](https://github.com/briar-systems/smll/issues/56)).
 - Casts between `single` and 16-bit storage run in vector lanes on the CPU, many times faster than before.
+- `nn.softmax`, attention and sparse cross-entropy compute whole rows of probabilities in vector lanes on the CPU. A 512-token prompt of SmolLM2-135M takes about a third less time on 16 threads. Results can differ from earlier versions by rounding ([#50](https://github.com/briar-systems/smll/issues/50)).
 
 ## [0.1.0] - 2026-12-21
 

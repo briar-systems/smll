@@ -14,6 +14,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
 | [`Convolution`](#convolution) | `rec` | how filters meet images in the three convolution commands, which share this one relation |
+| [`Softmax`](#softmax) | `rec` | how a softmax reads a row of scores: element k has probability exp(scale * a[k] + b[k]) over the sum of these |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * op(a, b) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
@@ -122,6 +123,8 @@ pub tag Operation: u8 {
     conv_image;
     conv_filter;
     affine;
+    softmax;
+    softmax_grad;
 }
 ```
 
@@ -170,6 +173,8 @@ operations understood by the device dispatcher. a and b address elements at each
 | `conv_image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
 | `conv_filter` |  | gradient of the filters from an image in a and an output in b |
 | `affine` |  | a * b + b', where b' is the element b.step after b, so one operand holds a scale and a shift |
+| `softmax` |  | probabilities of a row of scores, see Softmax |
+| `softmax_grad` |  | a * (b - sum of a * b along the row), the gradient of scores with probabilities a from a gradient b |
 
 ### Buffer
 
@@ -301,6 +306,25 @@ a sequence is an image of height one. every extent, stride and pitch is positive
 | `top` | `usize` | rows of zeros above the image |
 | `left` | `usize` | columns of zeros before the image |
 
+### Softmax
+
+```mach
+pub rec Softmax {
+    scale:   f64;
+    visible: usize;
+}
+```
+
+how a softmax reads a row of scores: element k has probability exp(scale * a[k] + b[k]) over the sum of these
+
+a row past its visible elements has probability zero there, whatever they hold. a row whose visible terms are all
+negative infinity has no distribution and is nan
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scale` | `f64` | factor of the scores |
+| `visible` | `usize` | elements the first row of each matrix sees, at least one, and every row after it sees one more. inner lets every row see all of them |
+
 ### Command
 
 ```mach
@@ -318,6 +342,7 @@ pub rec Command {
     binary:  fun(f64, f64) f64;
     window:  *Window;
     shape:   *Convolution;
+    softmax: *Softmax;
 }
 ```
 
@@ -331,9 +356,10 @@ as row strides and the last strides for columns. rows are distinct, so no two wr
 q4 and q8 multiply inner contiguous features of a by the packed row starting at word b, whose storage is int32.
 a row is one block for every 32 features, the last one padded, laid out as smll.backend.packing says
 
-rowwise commands use [1, 1, rows, 1] and one contiguous input row of inner values per coordinate.
-stride 2 advances between rows. b is a shared gain vector for normalization or one int32 index per
-row for entropy. entropy emits one scalar per row, the other row operations emit inner values
+rowwise commands use [matrices, matrices, rows, 1] and one contiguous row of inner values of a per coordinate.
+b is a gain vector for normalization, one int32 index per row for entropy, an optional row of terms b.step apart
+for softmax and a contiguous row for softmax_grad. entropy emits one scalar per row, the other row operations
+emit inner contiguous values
 
 the strides of every view of a convolution command walk that operand's own four axes in the order Convolution
 lists them, and dims are the extents of the operand it writes. y shares no element with a or b
@@ -353,6 +379,7 @@ lists them, and dims are the extents of the operand it writes. y shares no eleme
 | `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
 | `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
 | `shape` | `*Convolution` | relation of the operands of a convolution, valid until dispatch returns |
+| `softmax` | `*Softmax` | what a softmax does to its scores, valid until dispatch returns |
 
 ### Memory
 
@@ -442,7 +469,7 @@ whether an operation consumes complete dense rows of width inner
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | one for normalization and sparse cross-entropy kernels |
+| **returns** | one for normalization, softmax and sparse cross-entropy kernels |
 
 ### activation_gradient
 

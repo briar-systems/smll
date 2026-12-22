@@ -21,5 +21,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | [`packed`](packed.md) | packing weights, and products of dense activation rows with packed ones, decoding each block where it is used |
 | [`pool`](pool.md) | persistent worker threads that share one job at a time with the thread that submits it |
 | [`rule`](rule.md) | scalar rules of the elementwise operations in binary64, the one definition the reference path and the typed rows share |
+| [`softmax`](softmax.md) | rows of probabilities, their gradient and the sparse cross-entropy built on them, in vector lanes |
+| [`stage`](stage.md) | elements of a command between storage and the precision a CPU kernel computes in, a stage at a time |
 | [`vector`](vector.md) | what the kernels of a CPU device share about its vector units |
 
