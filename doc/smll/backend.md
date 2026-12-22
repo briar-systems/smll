@@ -365,10 +365,8 @@ pub rec Adam {
 
 fused Adam/AdamW step parameters, valid until dispatch returns
 
-adam ignores alpha, beta, b and bias. y, m (more[0]) and v (more[1]) must share one precision in single or double
-and use normal strides over dims; a must be a real tensor no wider than y. when more[2] carries a buffer it must be a
-stride-zero int32 scalar flag raised to one (sticky, never cleared) on any non-finite m, v or w or rounding overflow
-in y or round, leaving y, m and v untouched
+adam ignores alpha, beta, b and bias. y, m (more[0]) and v (more[1]) share single or double precision and use
+normal strides over dims; a is a real tensor no wider than y
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -379,7 +377,7 @@ in y or round, leaving y, m and v untouched
 | `beta2` | `f64` | second moment decay |
 | `step` | `f64` | bias-corrected step size subtracted from the parameter |
 | `epsilon` | `f64` | bias-corrected stabilizer added to the root of the second moment |
-| `round` | `DType` | real precision checked for overflow when more[2] requests check mode |
+| `round` | `DType` | real precision checked for overflow in check mode |
 
 ### Command
 
@@ -439,7 +437,7 @@ no element with a, b or the bias
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
-| `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims except a stride-zero sticky int32 flag in more[2] for adam; unused slots carry no buffer |
+| `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched; unused slots carry no buffer |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
 | `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
 | `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
@@ -616,8 +614,6 @@ pub fun extra_outputs(op: Operation) usize
 ```
 
 number of extra output views in Command.more used by an operation
-
-adam uses three: more[0] for m, more[1] for v, and an optional stride-zero int32 flag in more[2]
 
 | Parameter | |
 | :--- | :--- |
@@ -885,7 +881,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, unexpected extra outputs, foreign buffers or dispatch failure |
 
 ### transfer
 

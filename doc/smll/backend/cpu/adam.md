@@ -4,9 +4,7 @@
 
 fused Adam/AdamW updates and overflow checks over strided rank-four spaces
 
-updates run in binary32 for single storage and binary64 for double storage, with 16-bit gradients widened a stage at a
-time. in check mode (more[2] carries an int32 flag) no tensor is modified and any non-finite m, v or w or rounding
-overflow raises the flag to one without ever clearing it
+updates run in binary32 for single storage and binary64 for double storage, widening 16-bit gradients a stage at a time
 
 Source: [`src/backend/cpu/adam.mach`](../../../../src/backend/cpu/adam.mach)
 

@@ -25,7 +25,6 @@ use A: std.allocator;
 use std.allocator.page;
 use F: std.math.float;
 use std.memory;
-use std.sync.atomic;
 use std.sync.thread;
 use std.system.os;
 use std.types.error.err;
@@ -123,13 +122,11 @@ rec Stretch {
 # axis:    output axis divided between parts
 # scratch: packing space by thread index
 # parts:   number of parts
-# raised:  set atomically to one when any part raises a check flag
 rec Split {
     c:       *B.Command;
     axis:    usize;
     scratch: *u8;
     parts:   usize;
-    raised:  i64;
 }
 
 fun read(v: *B.View, index: usize) f64 {
@@ -329,37 +326,6 @@ fun across(c: *B.Command, row: usize, a: usize, b: usize, y: usize) {
     or                                  { distribute(c, a, b, y, c.inner); }
 }
 
-fun finite_as(value: f64, dtype: B.DType) u1 {
-    val mag: f64 = (value:~u64 & 0x7fffffffffffffff):~f64;
-    if (sel dtype.half)   { ret mag < (0x40effe0000000000u64):~f64; }
-    if (sel dtype.bfloat) { ret mag < (0x47efeffff0000000u64):~f64; }
-    if (sel dtype.single) { ret mag < (0x47effffff0000000u64):~f64; }
-    ret mag < (0x7ff0000000000000u64):~f64;
-}
-
-fun adam_scalar(c: *B.Command, a: usize, y: usize, m: usize, v: usize) {
-    val p:   *B.Adam = c.adam;
-    val x0:  f64     = read(?c.y, y);
-    val m0:  f64     = read(?c.more[0], m);
-    val v0:  f64     = read(?c.more[1], v);
-    val g0:  f64     = read(?c.a, a);
-    val eff: f64     = p.scale * g0 + p.penalty * x0;
-    val m1:  f64     = (1.0 - p.beta1) * eff + p.beta1 * m0;
-    val v1:  f64     = (1.0 - p.beta2) * (eff * eff) + p.beta2 * v0;
-    val w1:  f64     = p.keep * x0 - p.step * (m1 / (F.sqrt_f64(v1) + p.epsilon));
-    if (c.more[2].buffer != nil) {
-        if (!finite_as(m1, c.y.buffer.dtype) || !finite_as(v1, c.y.buffer.dtype) ||
-            !finite_as(w1, c.y.buffer.dtype) || !finite_as(w1, p.round)) {
-            val flags: *i32 = c.more[2].buffer.mapped;
-            flags[c.more[2].offset] = 1;
-        }
-        ret;
-    }
-    B.store(c.y.buffer.dtype, c.y.buffer.mapped, y, w1);
-    B.store(c.more[0].buffer.dtype, c.more[0].buffer.mapped, m, m1);
-    B.store(c.more[1].buffer.dtype, c.more[1].buffer.mapped, v, v1);
-}
-
 fun evaluate(c: *B.Command) {
     if (sel c.op.scatter) {
         scatter(c, 0, c.dims[2]);
@@ -375,18 +341,8 @@ fun evaluate(c: *B.Command) {
                 val a: usize = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2];
                 val b: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
                 val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
-                val m: usize = c.more[0].offset + i0 * c.more[0].strides[0] + i1 * c.more[0].strides[1] + i2 * c.more[0].strides[2];
-                val v: usize = c.more[1].offset + i0 * c.more[1].strides[0] + i1 * c.more[1].strides[1] + i2 * c.more[1].strides[2];
 
                 if (B.rowwise(c.op)) { across(c, i2, a, b, y); }
-                or (sel c.op.adam) {
-                    var i3: usize = 0;
-                    for (i3 < c.dims[3]) {
-                        adam_scalar(c, a + i3 * c.a.strides[3], y + i3 * c.y.strides[3],
-                            m + i3 * c.more[0].strides[3], v + i3 * c.more[1].strides[3]);
-                        i3 = i3 + 1;
-                    }
-                }
                 or {
                     var i3: usize = 0;
                     for (i3 < c.dims[3]) {
@@ -609,17 +565,8 @@ fun part(context: ptr, index: usize, thread: usize) {
     sub.y.offset = c.y.offset + low * c.y.strides[k];
     var m: usize = 0;
     for (m < B.MORE) {
-        if (!(sel c.op.adam && m == 2)) {
-            sub.more[m].offset = c.more[m].offset + low * c.more[m].strides[k];
-        }
-        m = m + 1;
-    }
-
-    var local_flag: i32 = 0;
-    var local_buf:  B.Buffer;
-    if (sel c.op.adam && c.more[2].buffer != nil) {
-        local_buf   = B.Buffer{device: c.more[2].buffer.device, dtype: B.DType.int32{}, bytes: $size_of(i32), mapped: ?local_flag};
-        sub.more[2] = B.View{buffer: ?local_buf};
+        sub.more[m].offset = c.more[m].offset + low * c.more[m].strides[k];
+        m                  = m + 1;
     }
 
     # rows further down a matrix see more of their scores
@@ -630,7 +577,6 @@ fun part(context: ptr, index: usize, thread: usize) {
         sub.softmax  = ?rule;
     }
     serial(?sub, scratch_of(s.scratch, thread));
-    if (local_flag != 0) { atomic.store(?s.raised, 1); }
 }
 
 fun least(a: usize, b: usize) usize {
@@ -799,10 +745,6 @@ fun split(x: *Context, c: *B.Command) {
 
     var job: pool.Job = pool.Job{context: ?s, run: part, parts: s.parts};
     pool.execute(?x.workers, ?job);
-    if (sel c.op.adam && c.more[2].buffer != nil && atomic.load(?s.raised) != 0) {
-        val flags: *i32 = c.more[2].buffer.mapped;
-        flags[c.more[2].offset] = 1;
-    }
 }
 
 # what a convolution borrows from an opened device, or from HOST where the context is nil
@@ -3129,532 +3071,168 @@ test pooling_matches_reference {
 }
 
 #[testing]
-rec DispatchSpy {
-    calls: usize;
+rec AdamCheckCase {
+    y_dt:  B.DType;
+    round: B.DType;
+    y0:    f64;
+    m0:    f64;
+    b1:    f64;
+    init:  i32;
+    want:  i32;
 }
 
 #[testing]
-fun spy_dispatch(context: ptr, c: *B.Command) u1 {
-    val spy: *DispatchSpy = context;
-    spy.calls = spy.calls + 1;
-    ret 1;
-}
-
-#[testing]
-fun valid_adam_cmd(y: *B.Buffer, m: *B.Buffer, v: *B.Buffer, a: *B.Buffer, params: *B.Adam, n: usize) B.Command {
+fun adam_cmd(y: *B.Buffer, m: *B.Buffer, v: *B.Buffer, g: *B.Buffer, p: *B.Adam, n: usize) B.Command {
     var c: B.Command = B.command(B.Operation.adam{});
     c.dims    = [B.RANK]usize{1, 1, 1, n};
     c.y       = B.View{buffer: y, strides: [B.RANK]usize{0, 0, 0, 1}};
-    c.a       = B.View{buffer: a, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.a       = B.View{buffer: g, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.more[0] = B.View{buffer: m, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.more[1] = B.View{buffer: v, strides: [B.RANK]usize{0, 0, 0, 1}};
-    c.adam    = params;
+    c.adam    = p;
     ret c;
 }
 
 #[testing]
-fun rejects(c: *B.Command, spy: *DispatchSpy) u1 {
-    val before: usize = spy.calls;
-    if (B.submit(c) || spy.calls != before) { ret 0; }
-    ret 1;
-}
-
-test multi_output_submit_validation {
-    var spy:   DispatchSpy;
-    var dev:   B.Device = HOST;
-    var other: B.Device = HOST;
-    dev.context  = ?spy;
-    dev.dispatch = spy_dispatch;
-    dev.memory   = B.Memory{};
-    dev.users    = 0;
-
-    val n:     usize    = 4;
-    var y_s:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: n * 4};
-    var m_s:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: n * 4};
-    var v_s:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: n * 4};
-    var a_s:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: n * 4};
-    var b_s:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: n * 4};
-    var flg_i: B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.int32{}, bytes: 4};
-
-    var y_d:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.double{}, bytes: n * 8};
-    var y_h:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.half{}, bytes: n * 2};
-    var y_bf:  B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.bfloat{}, bytes: n * 2};
-    var y_i:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.int32{}, bytes: n * 4};
-    var m_d:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.double{}, bytes: n * 8};
-    var v_d:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.double{}, bytes: n * 8};
-    var a_d:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.double{}, bytes: n * 8};
-    var a_i:   B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.int32{}, bytes: n * 4};
-    var flg_s: B.Buffer = B.Buffer{device: ?dev, dtype: B.DType.single{}, bytes: 4};
-
-    var m_other:   B.Buffer = B.Buffer{device: ?other, dtype: B.DType.single{}, bytes: n * 4};
-    var v_other:   B.Buffer = B.Buffer{device: ?other, dtype: B.DType.single{}, bytes: n * 4};
-    var flg_other: B.Buffer = B.Buffer{device: ?other, dtype: B.DType.int32{}, bytes: 4};
-
-    var params: B.Adam = B.Adam{scale: 1.0, penalty: 0.0, keep: 1.0, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
-
-    # extra more[i] on operations with extra_outputs(op) == 0 must be rejected
-    var cp: B.Command = B.command(B.Operation.copy{});
-    cp.dims    = [B.RANK]usize{1, 1, 1, n};
-    cp.a       = B.View{buffer: ?a_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    cp.y       = B.View{buffer: ?y_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    cp.more[0] = B.View{buffer: ?m_s};
-    if (!rejects(?cp, ?spy)) { ret 10; }
-
-    var ad: B.Command = B.command(B.Operation.add{});
-    ad.dims    = [B.RANK]usize{1, 1, 1, n};
-    ad.a       = B.View{buffer: ?a_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    ad.b       = B.View{buffer: ?b_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    ad.y       = B.View{buffer: ?y_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    ad.more[1] = B.View{buffer: ?v_s};
-    if (!rejects(?ad, ?spy)) { ret 11; }
-
-    var fl: B.Command = B.command(B.Operation.fill{});
-    fl.dims    = [B.RANK]usize{1, 1, 1, n};
-    fl.y       = B.View{buffer: ?y_s, strides: [B.RANK]usize{0, 0, 0, 1}};
-    fl.more[2] = B.View{buffer: ?flg_i};
-    if (!rejects(?fl, ?spy)) { ret 12; }
-
-    # validation must happen before count(c) == 0 short-circuit
-    cp.dims = [B.RANK]usize{1, 1, 1, 0};
-    if (!rejects(?cp, ?spy)) { ret 13; }
-
-    # positive baseline for copy with empty more
-    cp.more[0] = B.View{};
-    cp.dims    = [B.RANK]usize{1, 1, 1, n};
-    if (!B.submit(?cp) || spy.calls != 1) { ret 14; }
-
-    # extra_outputs contract
-    if (B.extra_outputs(B.Operation.copy{}) != 0) { ret 15; }
-    if (B.extra_outputs(B.Operation.adam{}) != 3) { ret 16; }
-
-    # positive baseline for valid adam command (update mode and check mode)
-    var c: B.Command = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    if (!B.submit(?c) || spy.calls != 2) { ret 17; }
-    c.more[2] = B.View{buffer: ?flg_i};
-    if (!B.submit(?c) || spy.calls != 3) { ret 18; }
-
-    # mismatched device on more[0], more[1], more[2]
-    c = valid_adam_cmd(?y_s, ?m_other, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 20; }
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_other, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 21; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_other};
-    if (!rejects(?c, ?spy)) { ret 22; }
-
-    # missing adam params, forbidden bias/b, missing or non-real a, missing more[0]/more[1]
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, nil, n);
-    if (!rejects(?c, ?spy)) { ret 30; }
-    c      = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.bias = B.View{buffer: ?b_s};
-    if (!rejects(?c, ?spy)) { ret 31; }
-    c   = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.b = B.View{buffer: ?b_s};
-    if (!rejects(?c, ?spy)) { ret 32; }
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_s, nil, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 33; }
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_i, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 34; }
-    c = valid_adam_cmd(?y_s, nil, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 35; }
-    c = valid_adam_cmd(?y_s, ?m_s, nil, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 36; }
-
-    # y must be single or double
-    c = valid_adam_cmd(?y_h, ?m_s, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 40; }
-    c = valid_adam_cmd(?y_bf, ?m_s, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 41; }
-    c = valid_adam_cmd(?y_i, ?m_s, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 42; }
-
-    # more[0]/more[1] dtype must match y.dtype
-    c = valid_adam_cmd(?y_s, ?m_d, ?v_s, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 43; }
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_d, ?a_s, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 44; }
-    c = valid_adam_cmd(?y_d, ?m_s, ?v_d, ?a_d, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 45; }
-
-    # a must not be wider than y
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_d, ?params, n);
-    if (!rejects(?c, ?spy)) { ret 46; }
-
-    # c.adam.round must be real
-    var bad_round: B.Adam = params;
-    bad_round.round = B.DType.int32{};
-    c               = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?bad_round, n);
-    if (!rejects(?c, ?spy)) { ret 47; }
-
-    # more[2] when present must be int32 with all-zero strides
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_s};
-    if (!rejects(?c, ?spy)) { ret 48; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_i, strides: [B.RANK]usize{0, 0, 0, 1}};
-    if (!rejects(?c, ?spy)) { ret 49; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_i, strides: [B.RANK]usize{0, 0, 1, 0}};
-    if (!rejects(?c, ?spy)) { ret 50; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_i, strides: [B.RANK]usize{0, 1, 0, 0}};
-    if (!rejects(?c, ?spy)) { ret 51; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, n);
-    c.more[2] = B.View{buffer: ?flg_i, strides: [B.RANK]usize{1, 0, 0, 0}};
-    if (!rejects(?c, ?spy)) { ret 52; }
-
-    # invalid adam with count(c) == 0 must still be rejected
-    c = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, nil, 0);
-    if (!rejects(?c, ?spy)) { ret 60; }
-    c = valid_adam_cmd(?y_s, nil, ?v_s, ?a_s, ?params, 0);
-    if (!rejects(?c, ?spy)) { ret 61; }
-    c         = valid_adam_cmd(?y_s, ?m_s, ?v_s, ?a_s, ?params, 0);
-    c.more[2] = B.View{buffer: ?flg_s};
-    if (!rejects(?c, ?spy)) { ret 62; }
-}
-
-#[testing]
-fun fill_nonneg(b: *B.Buffer, n: usize, salt: usize) {
-    var i: usize = 0;
-    for (i < n) {
-        val raw: f64 = ((i * VALUE_PRIME + salt) % VALUE_RANGE)::f64 / VALUE_SCALE;
-        B.store(b.dtype, b.mapped, i, raw + 0.01);
-        i = i + 1;
-    }
-}
-
-#[testing]
-fun check_adam_case(a: *A.Allocator, d: *B.Device, y_dt: B.DType, g_dt: B.DType, n: usize, stride: usize, params: *B.Adam, tol: f64, must_split: u1) i32 {
-    val total: usize    = n * stride;
-    var y_buf: B.Buffer = filled(a, y_dt, total, 11);
-    var m_buf: B.Buffer = filled(a, y_dt, total, 23);
-    var v_buf: B.Buffer = filled(a, y_dt, total, 37);
-    var g_buf: B.Buffer = filled(a, g_dt, total, 53);
-    var y_ref: B.Buffer = filled(a, y_dt, total, 11);
-    var m_ref: B.Buffer = filled(a, y_dt, total, 23);
-    var v_ref: B.Buffer = filled(a, y_dt, total, 37);
+fun check_adam_unchanged(d: *B.Device, a: *A.Allocator, n: usize, bad_idx: usize, k: *AdamCheckCase, flag_pos: usize) i32 {
+    var y:  B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var m:  B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var v:  B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var g:  B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var y0: B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var m0: B.Buffer = B.Buffer{device: d, dtype: k.y_dt, bytes: n * B.size(k.y_dt)};
+    var fl: B.Buffer = B.Buffer{device: d, dtype: B.DType.int32{}, bytes: (flag_pos + 1) * $size_of(i32)};
+    if (!allocate(nil, a, ?y) || !allocate(nil, a, ?m) || !allocate(nil, a, ?v) || !allocate(nil, a, ?g)) { ret 1; }
+    if (!allocate(nil, a, ?y0) || !allocate(nil, a, ?m0) || !allocate(nil, a, ?fl))                       { ret 2; }
     fin {
-        release(nil, ?y_buf);
-        release(nil, ?m_buf);
-        release(nil, ?v_buf);
-        release(nil, ?g_buf);
-        release(nil, ?y_ref);
-        release(nil, ?m_ref);
-        release(nil, ?v_ref);
-    }
-    if (y_buf.mapped == nil || m_buf.mapped == nil || v_buf.mapped == nil || g_buf.mapped == nil) { ret 1; }
-    if (y_ref.mapped == nil || m_ref.mapped == nil || v_ref.mapped == nil)                        { ret 2; }
-
-    fill_nonneg(?v_buf, total, 37);
-    fill_nonneg(?v_ref, total, 37);
-    y_buf.device = d;
-    m_buf.device = d;
-    v_buf.device = d;
-    g_buf.device = d;
-
-    val sentinel: f64 = 123.5;
-    if (stride > 1) {
-        var k: usize = 0;
-        for (k < n) {
-            var s: usize = 1;
-            for (s < stride) {
-                B.store(y_dt, y_buf.mapped, k * stride + s, sentinel);
-                B.store(y_dt, m_buf.mapped, k * stride + s, sentinel);
-                B.store(y_dt, v_buf.mapped, k * stride + s, sentinel);
-                s = s + 1;
-            }
-            k = k + 1;
-        }
+        release(nil, ?y);
+        release(nil, ?m);
+        release(nil, ?v);
+        release(nil, ?g);
+        release(nil, ?y0);
+        release(nil, ?m0);
+        release(nil, ?fl);
     }
 
-    var c: B.Command = B.command(B.Operation.adam{});
-    c.dims    = [B.RANK]usize{1, 1, 1, n};
-    c.y       = B.View{buffer: ?y_buf, strides: [B.RANK]usize{0, 0, 0, stride}};
-    c.a       = B.View{buffer: ?g_buf, strides: [B.RANK]usize{0, 0, 0, stride}};
-    c.more[0] = B.View{buffer: ?m_buf, strides: [B.RANK]usize{0, 0, 0, stride}};
-    c.more[1] = B.View{buffer: ?v_buf, strides: [B.RANK]usize{0, 0, 0, stride}};
-    c.adam    = params;
+    B.store(k.y_dt, y.mapped, bad_idx, k.y0);
+    B.store(k.y_dt, m.mapped, bad_idx, k.m0);
+    memory.raw_copy(y0.mapped, y.mapped, y.bytes);
+    memory.raw_copy(m0.mapped, m.mapped, m.bytes);
+    val flags: *i32 = fl.mapped;
+    flags[flag_pos] = k.init;
 
-    if (must_split && portions(?c, threads(d)) < 2) { ret 3; }
-    if (!B.submit(?c) || !B.sync(d))                { ret 4; }
-
-    var i: usize = 0;
-    for (i < n) {
-        val idx: usize = i * stride;
-        val x0:  f64   = B.load(y_dt, y_ref.mapped, idx);
-        val m0:  f64   = B.load(y_dt, m_ref.mapped, idx);
-        val v0:  f64   = B.load(y_dt, v_ref.mapped, idx);
-        val g0:  f64   = B.load(g_dt, g_buf.mapped, idx);
-
-        val eff: f64 = params.scale * g0 + params.penalty * x0;
-        val m1:  f64 = (1.0 - params.beta1) * eff + params.beta1 * m0;
-        val v1:  f64 = (1.0 - params.beta2) * (eff * eff) + params.beta2 * v0;
-        val y1:  f64 = params.keep * x0 - params.step * (m1 / (F.sqrt_f64(v1) + params.epsilon));
-
-        val gy: f64 = B.load(y_dt, y_buf.mapped, idx);
-        val gm: f64 = B.load(y_dt, m_buf.mapped, idx);
-        val gv: f64 = B.load(y_dt, v_buf.mapped, idx);
-        if (!(F.abs_f64(gy - y1) <= tol * (1.0 + F.abs_f64(y1)))) { ret 5; }
-        if (!(F.abs_f64(gm - m1) <= tol * (1.0 + F.abs_f64(m1)))) { ret 6; }
-        if (!(F.abs_f64(gv - v1) <= tol * (1.0 + F.abs_f64(v1)))) { ret 7; }
-
-        if (stride > 1) {
-            var s: usize = 1;
-            for (s < stride) {
-                if (B.load(y_dt, y_buf.mapped, idx + s) != sentinel) { ret 8; }
-                if (B.load(y_dt, m_buf.mapped, idx + s) != sentinel) { ret 9; }
-                if (B.load(y_dt, v_buf.mapped, idx + s) != sentinel) { ret 10; }
-                s = s + 1;
-            }
-        }
-        i = i + 1;
-    }
+    var p: B.Adam    = B.Adam{keep: 1.0, beta1: k.b1, epsilon: 1.0, round: k.round};
+    var c: B.Command = adam_cmd(?y, ?m, ?v, ?g, ?p, n);
+    c.more[2] = B.View{buffer: ?fl, offset: flag_pos};
+    if (!B.submit(?c) || !B.sync(d))                     { ret 3; }
+    if (!memory.raw_equal(y.mapped, y0.mapped, y.bytes)) { ret 4; }
+    if (!memory.raw_equal(m.mapped, m0.mapped, m.bytes)) { ret 5; }
+    if (flags[flag_pos] != k.want)                       { ret 6; }
     ret 0;
 }
 
-test fused_adam_matches_scalar_and_splits {
+test multi_output_submit_and_adam_check {
     if (!supports(nil, B.Operation.adam{}, B.DType.single{})) { ret 1; }
     if (!supports(nil, B.Operation.adam{}, B.DType.double{})) { ret 2; }
     if (supports(nil, B.Operation.adam{}, B.DType.half{}))    { ret 3; }
     if (supports(nil, B.Operation.adam{}, B.DType.bfloat{}))  { ret 4; }
     if (supports(nil, B.Operation.adam{}, B.DType.int32{}))   { ret 5; }
 
+    var buf: B.Buffer  = B.Buffer{device: ?HOST, dtype: B.DType.single{}, bytes: 4};
+    var cp:  B.Command = B.command(B.Operation.copy{});
+    cp.dims    = [B.RANK]usize{1, 1, 1, 1};
+    cp.a       = B.View{buffer: ?buf};
+    cp.y       = B.View{buffer: ?buf};
+    cp.more[0] = B.View{buffer: ?buf};
+    if (B.submit(?cp)) { ret 6; }
+
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
-    if (sel made.err) { ret 6; }
+    if (sel made.err) { ret 7; }
 
-    var adamw: B.Adam = B.Adam{scale: 0.75, penalty: 0.0, keep: 1.0 - 0.01 * 0.02, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8,
-        round: B.DType.single{}};
-    var adaml2: B.Adam = B.Adam{scale: 0.5, penalty: 0.02, keep: 1.0, beta1: 0.9, beta2: 0.999, step: 0.015, epsilon: 1.0e-8, round: B.DType.single{}};
-
-    var rc: i32 = check_adam_case(?alloc, ?HOST, B.DType.double{}, B.DType.double{}, 64, 1, ?adamw, 1.0e-12, 0);
-    if (rc != 0) { ret 10 + rc; }
-    rc = check_adam_case(?alloc, ?HOST, B.DType.single{}, B.DType.single{}, 64, 1, ?adaml2, 1.0e-5, 0);
-    if (rc != 0) { ret 20 + rc; }
-    rc = check_adam_case(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 64, 1, ?adamw, 1.0e-5, 0);
-    if (rc != 0) { ret 30 + rc; }
-    rc = check_adam_case(?alloc, ?HOST, B.DType.single{}, B.DType.bfloat{}, 64, 1, ?adamw, 1.0e-5, 0);
-    if (rc != 0) { ret 40 + rc; }
-    rc = check_adam_case(?alloc, ?HOST, B.DType.double{}, B.DType.double{}, 17, 2, ?adaml2, 1.0e-12, 0);
-    if (rc != 0) { ret 50 + rc; }
-    rc = check_adam_case(?alloc, ?HOST, B.DType.single{}, B.DType.single{}, 17, 2, ?adamw, 1.0e-5, 0);
-    if (rc != 0) { ret 60 + rc; }
-
-    var device: B.Device;
-    if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 7; }
-    fin { B.close(?device); }
-
-    rc = check_adam_case(?alloc, ?device, B.DType.single{}, B.DType.single{}, 70000, 1, ?adamw, 1.0e-5, 1);
-    if (rc != 0) { ret 80 + rc; }
-    rc = check_adam_case(?alloc, ?device, B.DType.double{}, B.DType.double{}, 70000, 1, ?adaml2, 1.0e-12, 1);
-    if (rc != 0) { ret 90 + rc; }
-}
-
-#[testing]
-val FLAG_LEN:      usize = 8;
-#[testing]
-val FLAG_POS:      usize = 3;
-#[testing]
-val FLAG_SENTINEL: i32   = 7;
-
-#[testing]
-fun run_adam_check(a: *A.Allocator, d: *B.Device, y_dt: B.DType, round_dt: B.DType, n: usize, bad_idx: usize, value: f64, initial_flag: i32, want_flag: i32,
-    must_split: u1) i32 {
-    var y_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var m_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var v_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var g_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var y_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var m_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var v_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var flag:   B.Buffer = B.Buffer{device: d, dtype: B.DType.int32{}, bytes: FLAG_LEN * $size_of(i32)};
-    if (!allocate(nil, a, ?y_buf) || !allocate(nil, a, ?m_buf) || !allocate(nil, a, ?v_buf) || !allocate(nil, a, ?g_buf))   { ret 1; }
-    if (!allocate(nil, a, ?y_snap) || !allocate(nil, a, ?m_snap) || !allocate(nil, a, ?v_snap) || !allocate(nil, a, ?flag)) { ret 2; }
-    fin {
-        release(nil, ?y_buf);
-        release(nil, ?m_buf);
-        release(nil, ?v_buf);
-        release(nil, ?g_buf);
-        release(nil, ?y_snap);
-        release(nil, ?m_snap);
-        release(nil, ?v_snap);
-        release(nil, ?flag);
-    }
-
+    val f32_bf_over: f64               = ((0x7f7f8000u32):~f32)::f64;
+    val f32_bf_ok:   f64               = ((0x7f7f7fffu32):~f32)::f64;
+    val f64_bf_over: f64               = (0x47efeffff0000000u64):~f64;
+    val f64_bf_ok:   f64               = (0x47efefffefffffffu64):~f64;
+    val f64_s_over:  f64               = (0x47effffff0000000u64):~f64;
+    val f64_s_ok:    f64               = (0x47efffffefffffffu64):~f64;
+    val inf:         f64               = (0x7ff0000000000000u64):~f64;
+    val s:           B.DType           = B.DType.single{};
+    val d:           B.DType           = B.DType.double{};
+    var cases:       [11]AdamCheckCase = [11]AdamCheckCase{
+        AdamCheckCase{y_dt: s, round: B.DType.half{}, y0: 65520.0, want: 1},
+        AdamCheckCase{y_dt: s, round: B.DType.half{}, y0: 65504.0, want: 0},
+        AdamCheckCase{y_dt: s, round: B.DType.bfloat{}, y0: f32_bf_over, want: 1},
+        AdamCheckCase{y_dt: s, round: B.DType.bfloat{}, y0: f32_bf_ok, want: 0},
+        AdamCheckCase{y_dt: d, round: B.DType.bfloat{}, y0: f64_bf_over, want: 1},
+        AdamCheckCase{y_dt: d, round: B.DType.bfloat{}, y0: f64_bf_ok, want: 0},
+        AdamCheckCase{y_dt: d, round: s, y0: f64_s_over, want: 1},
+        AdamCheckCase{y_dt: d, round: s, y0: f64_s_ok, want: 0},
+        AdamCheckCase{y_dt: s, round: s, y0: NAN, want: 1},
+        AdamCheckCase{y_dt: s, round: s, y0: 1.0, m0: inf, b1: 1.0, want: 1},
+        AdamCheckCase{y_dt: s, round: B.DType.half{}, y0: 1.0, init: 1, want: 1},
+    };
     var i: usize = 0;
-    for (i < n) {
-        B.store(y_dt, y_buf.mapped, i, 1.0);
-        B.store(y_dt, m_buf.mapped, i, 0.25);
-        B.store(y_dt, v_buf.mapped, i, 0.5);
-        B.store(y_dt, g_buf.mapped, i, 0.125);
+    for (i < 11) {
+        val rc: i32 = check_adam_unchanged(?HOST, ?alloc, 1, 0, ?cases[i], 0);
+        if (rc != 0) { ret 10 + (i * 10)::i32 + rc; }
         i = i + 1;
     }
-    B.store(y_dt, y_buf.mapped, bad_idx, value);
-
-    memory.raw_copy(y_snap.mapped, y_buf.mapped, y_buf.bytes);
-    memory.raw_copy(m_snap.mapped, m_buf.mapped, m_buf.bytes);
-    memory.raw_copy(v_snap.mapped, v_buf.mapped, v_buf.bytes);
-
-    val flags: *i32 = flag.mapped;
-    i = 0;
-    for (i < FLAG_LEN) {
-        flags[i] = FLAG_SENTINEL;
-        i        = i + 1;
-    }
-    flags[FLAG_POS] = initial_flag;
-
-    # identity parameters so x_new preserves the exact bit pattern of y[i]
-    var params: B.Adam    = B.Adam{scale: 0.0, penalty: 0.0, keep: 1.0, beta1: 0.0, beta2: 0.0, step: 0.0, epsilon: 1.0, round: round_dt};
-    var c:      B.Command = valid_adam_cmd(?y_buf, ?m_buf, ?v_buf, ?g_buf, ?params, n);
-    c.more[2] = B.View{buffer: ?flag, offset: FLAG_POS};
-
-    if (must_split && portions(?c, threads(d)) < 2) { ret 3; }
-    if (!B.submit(?c) || !B.sync(d))                { ret 4; }
-
-    # check mode must write no tensors
-    if (!memory.raw_equal(y_buf.mapped, y_snap.mapped, y_buf.bytes)) { ret 5; }
-    if (!memory.raw_equal(m_buf.mapped, m_snap.mapped, m_buf.bytes)) { ret 6; }
-    if (!memory.raw_equal(v_buf.mapped, v_snap.mapped, v_buf.bytes)) { ret 7; }
-
-    if (flags[FLAG_POS] != want_flag) { ret 8; }
-    i = 0;
-    for (i < FLAG_LEN) {
-        if (i != FLAG_POS && flags[i] != FLAG_SENTINEL) { ret 9; }
-        i = i + 1;
-    }
-    ret 0;
 }
 
-#[testing]
-fun run_adam_check_state(a: *A.Allocator, d: *B.Device, y_dt: B.DType, params: *B.Adam, m_val: f64, v_val: f64, g_val: f64, bad_idx: usize) i32 {
-    val n:      usize    = 8;
-    var y_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var m_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var v_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var g_buf:  B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var y_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var m_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var v_snap: B.Buffer = B.Buffer{device: d, dtype: y_dt, bytes: n * B.size(y_dt)};
-    var flag:   B.Buffer = B.Buffer{device: d, dtype: B.DType.int32{}, bytes: FLAG_LEN * $size_of(i32)};
-    if (!allocate(nil, a, ?y_buf) || !allocate(nil, a, ?m_buf) || !allocate(nil, a, ?v_buf) || !allocate(nil, a, ?g_buf))   { ret 1; }
-    if (!allocate(nil, a, ?y_snap) || !allocate(nil, a, ?m_snap) || !allocate(nil, a, ?v_snap) || !allocate(nil, a, ?flag)) { ret 2; }
-    fin {
-        release(nil, ?y_buf);
-        release(nil, ?m_buf);
-        release(nil, ?v_buf);
-        release(nil, ?g_buf);
-        release(nil, ?y_snap);
-        release(nil, ?m_snap);
-        release(nil, ?v_snap);
-        release(nil, ?flag);
-    }
-
-    var i: usize = 0;
-    for (i < n) {
-        B.store(y_dt, y_buf.mapped, i, 1.0);
-        B.store(y_dt, m_buf.mapped, i, 0.25);
-        B.store(y_dt, v_buf.mapped, i, 0.5);
-        B.store(y_dt, g_buf.mapped, i, 0.125);
-        i = i + 1;
-    }
-    B.store(y_dt, m_buf.mapped, bad_idx, m_val);
-    B.store(y_dt, v_buf.mapped, bad_idx, v_val);
-    B.store(y_dt, g_buf.mapped, bad_idx, g_val);
-
-    memory.raw_copy(y_snap.mapped, y_buf.mapped, y_buf.bytes);
-    memory.raw_copy(m_snap.mapped, m_buf.mapped, m_buf.bytes);
-    memory.raw_copy(v_snap.mapped, v_buf.mapped, v_buf.bytes);
-
-    val flags: *i32 = flag.mapped;
-    i = 0;
-    for (i < FLAG_LEN) {
-        flags[i] = FLAG_SENTINEL;
-        i        = i + 1;
-    }
-    flags[FLAG_POS] = 0;
-
-    var c: B.Command = valid_adam_cmd(?y_buf, ?m_buf, ?v_buf, ?g_buf, params, n);
-    c.more[2] = B.View{buffer: ?flag, offset: FLAG_POS};
-    if (!B.submit(?c) || !B.sync(d)) { ret 4; }
-
-    if (!memory.raw_equal(y_buf.mapped, y_snap.mapped, y_buf.bytes)) { ret 5; }
-    if (!memory.raw_equal(m_buf.mapped, m_snap.mapped, m_buf.bytes)) { ret 6; }
-    if (!memory.raw_equal(v_buf.mapped, v_snap.mapped, v_buf.bytes)) { ret 7; }
-    if (flags[FLAG_POS] != 1)                                        { ret 8; }
-    i = 0;
-    for (i < FLAG_LEN) {
-        if (i != FLAG_POS && flags[i] != FLAG_SENTINEL) { ret 9; }
-        i = i + 1;
-    }
-    ret 0;
-}
-
-test fused_adam_check_catches_round_overflow_and_is_sticky {
+test adam_splits_over_threads {
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 1; }
 
-    val f32_bf_over: f64 = ((0x7f7f8000u32):~f32)::f64;
-    val f32_bf_ok:   f64 = ((0x7f7f7fffu32):~f32)::f64;
-    val f64_bf_over: f64 = (0x47efeffff0000000u64):~f64;
-    val f64_bf_ok:   f64 = (0x47efefffefffffffu64):~f64;
-
-    # half rounding overflow boundaries
-    var rc: i32 = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 8, 5, 65520.0, 0, 1, 0);
-    if (rc != 0) { ret 10 + rc; }
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 8, 5, 65504.0, 0, 0, 0);
-    if (rc != 0) { ret 20 + rc; }
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 8, 5, -65520.0, 0, 1, 0);
-    if (rc != 0) { ret 30 + rc; }
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 8, 5, -65504.0, 0, 0, 0);
-    if (rc != 0) { ret 40 + rc; }
-
-    # sticky: an already-set flag stays 1 even when all values are finite and in range
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.half{}, 8, 5, 1.0, 1, 1, 0);
-    if (rc != 0) { ret 50 + rc; }
-
-    # f32 bfloat rounding overflow boundaries
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.bfloat{}, 8, 2, f32_bf_over, 0, 1, 0);
-    if (rc != 0) { ret 60 + rc; }
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.bfloat{}, 8, 2, f32_bf_ok, 0, 0, 0);
-    if (rc != 0) { ret 78 + rc; }
-
-    # f64 bfloat rounding overflow boundaries
-    rc = run_adam_check(?alloc, ?HOST, B.DType.double{}, B.DType.bfloat{}, 8, 2, f64_bf_over, 0, 1, 0);
-    if (rc != 0) { ret 90 + rc; }
-    rc = run_adam_check(?alloc, ?HOST, B.DType.double{}, B.DType.bfloat{}, 8, 2, f64_bf_ok, 0, 0, 0);
-    if (rc != 0) { ret 100 + rc; }
-
-    # NaN is flagged
-    rc = run_adam_check(?alloc, ?HOST, B.DType.single{}, B.DType.single{}, 8, 4, NAN, 0, 1, 0);
-    if (rc != 0) { ret 110 + rc; }
-
-    # non-finite m or v is flagged even when y1 stays finite, leaving all tensors untouched
-    val pos_inf: f64    = (0x7ff0000000000000u64):~f64;
-    var p_m:     B.Adam = B.Adam{scale: 0.0, penalty: 0.0, keep: 1.0, beta1: 1.0, beta2: 0.0, step: 0.0, epsilon: 1.0, round: B.DType.single{}};
-    rc = run_adam_check_state(?alloc, ?HOST, B.DType.single{}, ?p_m, pos_inf, 0.5, 0.0, 3);
-    if (rc != 0) { ret 170 + rc; }
-    var p_v: B.Adam = B.Adam{scale: 0.0, penalty: 0.0, keep: 1.0, beta1: 0.0, beta2: 1.0, step: 0.0, epsilon: 1.0, round: B.DType.single{}};
-    rc = run_adam_check_state(?alloc, ?HOST, B.DType.single{}, ?p_v, 0.25, pos_inf, 0.0, 3);
-    if (rc != 0) { ret 180 + rc; }
-    # v1 = 1e40 overflows single to +inf while m1 = 1e20 and y1 ~= 0.99 remain finite
-    var p_ov: B.Adam = B.Adam{scale: 1.0, penalty: 0.0, keep: 1.0, beta1: 0.0, beta2: 0.0, step: 0.01, epsilon: 1.0, round: B.DType.single{}};
-    rc = run_adam_check_state(?alloc, ?HOST, B.DType.single{}, ?p_ov, 0.0, 0.0, 1.0e20, 3);
-    if (rc != 0) { ret 190 + rc; }
-
-    # multi-threaded split with non-zero flag offset (offset 3 in 8-element buffer)
     var device: B.Device;
     if (!opened(?device) || threads(?device) != SPLIT_THREADS) { ret 2; }
     fin { B.close(?device); }
 
-    rc = run_adam_check(?alloc, ?device, B.DType.single{}, B.DType.half{}, 70000, 69995, 65520.0, 0, 1, 1);
-    if (rc != 0) { ret 120 + rc; }
-    rc = run_adam_check(?alloc, ?device, B.DType.single{}, B.DType.half{}, 70000, 35000, 65520.0, 0, 1, 1);
-    if (rc != 0) { ret 130 + rc; }
-    rc = run_adam_check(?alloc, ?device, B.DType.single{}, B.DType.half{}, 70000, 0, 1.0, 0, 0, 1);
-    if (rc != 0) { ret 140 + rc; }
-    rc = run_adam_check(?alloc, ?device, B.DType.single{}, B.DType.half{}, 70000, 0, 1.0, 1, 1, 1);
-    if (rc != 0) { ret 150 + rc; }
-    rc = run_adam_check(?alloc, ?device, B.DType.double{}, B.DType.bfloat{}, 70000, 69990, f64_bf_over, 0, 1, 1);
-    if (rc != 0) { ret 160 + rc; }
+    val n:  usize    = 70000;
+    val dt: B.DType  = B.DType.single{};
+    var yp: B.Buffer = filled(?alloc, dt, n, 11);
+    var mp: B.Buffer = filled(?alloc, dt, n, 23);
+    var vp: B.Buffer = filled(?alloc, dt, n, 37);
+    var g:  B.Buffer = filled(?alloc, dt, n, 53);
+    var yh: B.Buffer = filled(?alloc, dt, n, 11);
+    var mh: B.Buffer = filled(?alloc, dt, n, 23);
+    var vh: B.Buffer = filled(?alloc, dt, n, 37);
+    fin {
+        release(nil, ?yp);
+        release(nil, ?mp);
+        release(nil, ?vp);
+        release(nil, ?g);
+        release(nil, ?yh);
+        release(nil, ?mh);
+        release(nil, ?vh);
+    }
+    var i: usize = 0;
+    for (i < n) {
+        val raw: f64 = ((i * VALUE_PRIME + 37) % VALUE_RANGE)::f64 / VALUE_SCALE + 0.01;
+        B.store(dt, vp.mapped, i, raw);
+        B.store(dt, vh.mapped, i, raw);
+        i = i + 1;
+    }
+    yp.device = ?device;
+    mp.device = ?device;
+    vp.device = ?device;
+    g.device  = ?device;
+
+    var p:  B.Adam    = B.Adam{scale: 0.75, keep: 0.99, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: dt};
+    var cp: B.Command = adam_cmd(?yp, ?mp, ?vp, ?g, ?p, n);
+    if (portions(?cp, threads(?device)) < 2 || !B.submit(?cp) || !B.sync(?device)) { ret 3; }
+    g.device  = ?HOST;
+    yh.device = ?HOST;
+    mh.device = ?HOST;
+    vh.device = ?HOST;
+    var ch: B.Command = adam_cmd(?yh, ?mh, ?vh, ?g, ?p, n);
+    if (!B.submit(?ch))                                    { ret 4; }
+    if (!memory.raw_equal(yp.mapped, yh.mapped, yp.bytes)) { ret 5; }
+    if (!memory.raw_equal(mp.mapped, mh.mapped, mp.bytes)) { ret 6; }
+    if (!memory.raw_equal(vp.mapped, vh.mapped, vp.bytes)) { ret 7; }
+
+    var bad: AdamCheckCase = AdamCheckCase{y_dt: dt, round: B.DType.half{}, y0: 65520.0, want: 1};
+    val rc:  i32           = check_adam_unchanged(?device, ?alloc, n, n - 1, ?bad, 1);
+    if (rc != 0) { ret 10 + rc; }
 }

@@ -24,6 +24,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`pool_max_grad`](#pool_max_grad) | y = alpha * gradient of the image under pool_max + beta * y, each window's gradient divided evenly among its ties |
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
 | [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
+| [`adam`](#adam) | submit a fused Adam/AdamW update or check over dense equal-count tensors |
 
 ---
 
@@ -287,4 +288,22 @@ one command per leading coordinate
 | `alpha` | result scale |
 | `beta` | previous output scale |
 | **returns** | one on submission, zero on incompatible shapes |
+
+### adam
+
+```mach
+pub fun adam(y: *Tensor, m: *Tensor, v: *Tensor, g: *Tensor, flag: *Tensor, params: *smll.backend.Adam) u1
+```
+
+submit a fused Adam/AdamW update or check over dense equal-count tensors
+
+| Parameter | |
+| :--- | :--- |
+| `y` | parameter tensor in single or double precision |
+| `m` | first moment tensor matching y in count and precision |
+| `v` | second moment tensor matching y in count and precision |
+| `g` | real gradient tensor matching y in count and no wider than y |
+| `flag` | optional dense scalar int32 flag selecting check mode |
+| `params` | step parameters, valid until dispatch returns |
+| **returns** | one on submission, zero on incompatible arguments or unsupported work |
 
