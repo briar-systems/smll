@@ -2,7 +2,7 @@
 
 # smll.models.llama_cache
 
-host-memory prefix-tree KV cache for llama.Session
+keys and values of past conversations in host memory, for sessions that take turns between several of them
 
 Source: [`src/models/llama_cache.mach`](../../../src/models/llama_cache.mach)
 
@@ -10,15 +10,15 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Store`](#store) | `rec` | host-memory prefix tree of 16-token KV blocks belonging to one model and precision |
+| [`Store`](#store) | `rec` | blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with |
 
 | Functions | |
 | :--- | :--- |
-| [`init`](#init) | initialize a prefix-tree KV cache bound to the model and precision of an open session |
-| [`dnit`](#dnit) | release every stored node and the staging buffer, leaving the store empty |
-| [`lookup`](#lookup) | count the tokens at the start of a sequence held in whole cached blocks |
-| [`restore`](#restore) | load cached blocks matching the start of a sequence past what the session already shares |
-| [`save`](#save) | store the whole 16-token blocks held by a session that the cache lacks |
+| [`init`](#init) | start an empty store for sessions like one that is open |
+| [`dnit`](#dnit) | release every block and the stage |
+| [`lookup`](#lookup) | count the tokens a store could give a session, which counts as no use of them |
+| [`restore`](#restore) | bring a session as far into a sequence as the store can, before llama.feed computes the rest |
+| [`save`](#save) | keep the whole blocks a session holds, dropping those unused for longest where the limit asks for it |
 
 ---
 
@@ -31,7 +31,7 @@ pub rec Store {
     alloc:  *std.allocator.Allocator;
     model:  *smll.models.llama.Llama;
     dtype:  smll.backend.DType;
-    row:    usize;
+    size:   usize;
     limit:  usize;
     used:   usize;
     blocks: usize;
@@ -42,23 +42,23 @@ pub rec Store {
 }
 ```
 
-host-memory prefix tree of 16-token KV blocks belonging to one model and precision
+blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with
 
-empty the store whenever the model's weights change, adapters included. a store is not safe to use from several threads at once
+it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another. every use counts for a whole path from its last block up to its first, so a parent is always newer than its children and the oldest block has none
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `alloc` | `*std.allocator.Allocator` | allocator owning every node and the staging buffer |
-| `model` | `*smll.models.llama.Llama` | model the stored rows belong to |
-| `dtype` | `smll.backend.DType` | precision of the stored rows |
-| `row` | `usize` | bytes of one position in one layer's keys or values |
-| `limit` | `usize` | maximum bytes of stored nodes, apart from the fixed staging buffer |
-| `used` | `usize` | bytes currently held by stored nodes |
-| `blocks` | `usize` | number of stored blocks |
-| `root` | `*Node` | first top-level block of the prefix tree |
-| `oldest` | `*Node` | least recently used block, always a leaf |
-| `newest` | `*Node` | most recently used block |
-| `stage` | `*u8` | fixed host buffer for transferring up to 8 blocks at once |
+| `alloc` | `*std.allocator.Allocator` | allocator of the blocks and the stage |
+| `model` | `*smll.models.llama.Llama` | model of the sessions it serves |
+| `dtype` | `smll.backend.DType` | precision of those sessions |
+| `size` | `usize` | bytes of the keys and values of a block |
+| `limit` | `usize` | most bytes of all blocks |
+| `used` | `usize` | bytes of all blocks |
+| `blocks` | `usize` | number of blocks |
+| `root` | `*Node` | first of the blocks that start a conversation |
+| `oldest` | `*Node` | block unused for longest |
+| `newest` | `*Node` | block used last |
+| `stage` | `*u8` | room for the blocks of one transfer, not counted in used |
 
 ## Functions
 
@@ -68,17 +68,15 @@ empty the store whenever the model's weights change, adapters included. a store 
 pub fun init(c: *Store, a: *std.allocator.Allocator, s: *smll.models.llama.Session, limit: usize) u1
 ```
 
-initialize a prefix-tree KV cache bound to the model and precision of an open session
-
-reserves a fixed host staging buffer for transfers apart from the node byte limit
+start an empty store for sessions like one that is open
 
 | Parameter | |
 | :--- | :--- |
-| `c` | uninitialized store |
-| `a` | allocator for stored nodes and the staging buffer |
-| `s` | open session defining the model and precision |
-| `limit` | maximum bytes of stored nodes |
-| **returns** | one on success, zero leaving c empty |
+| `c` | store to initialize |
+| `a` | allocator that outlives it |
+| `s` | open session, whose model and precision it takes |
+| `limit` | most bytes of blocks, beside room for one transfer |
+| **returns** | one on success |
 
 ### dnit
 
@@ -86,11 +84,11 @@ reserves a fixed host staging buffer for transfers apart from the node byte limi
 pub fun dnit(c: *Store)
 ```
 
-release every stored node and the staging buffer, leaving the store empty
+release every block and the stage
 
 | Parameter | |
 | :--- | :--- |
-| `c` | store to empty, or nil |
+| `c` | initialized store |
 
 ### lookup
 
@@ -98,16 +96,14 @@ release every stored node and the staging buffer, leaving the store empty
 pub fun lookup(c: *Store, ids: *usize, count: usize) usize
 ```
 
-count the tokens at the start of a sequence held in whole cached blocks
-
-does not change eviction order
+count the tokens a store could give a session, which counts as no use of them
 
 | Parameter | |
 | :--- | :--- |
 | `c` | initialized store |
-| `ids` | token ids to match |
-| `count` | number of token ids at ids |
-| **returns** | multiple of 16 tokens matching from position zero |
+| `ids` | sequence |
+| `count` | its tokens |
+| **returns** | tokens from the start of the sequence that lie in stored blocks |
 
 ### restore
 
@@ -115,17 +111,17 @@ does not change eviction order
 pub fun restore(c: *Store, s: *smll.models.llama.Session, ids: *usize, count: usize) u1
 ```
 
-load cached blocks matching the start of a sequence past what the session already shares
+bring a session as far into a sequence as the store can, before llama.feed computes the rest
 
-marks matched blocks as recently used. a mismatch in model or precision fails with T.Error.configuration, a nil id pointer for nonzero count fails with T.Error.bounds
+only blocks past what the session shares with the sequence move, and a session that shares more than is stored stays as it is. a session of another model or precision fails with T.Error.configuration. a failed transfer leaves the session with the blocks before it
 
 | Parameter | |
 | :--- | :--- |
 | `c` | initialized store |
-| `s` | open session for the same model and precision |
-| `ids` | token ids to restore |
-| `count` | number of token ids at ids |
-| **returns** | one on success, zero with the failure on s.work |
+| `s` | open session |
+| `ids` | sequence |
+| `count` | its tokens |
+| **returns** | one on success, also when nothing was stored, zero with the failure on s.work |
 
 ### save
 
@@ -133,13 +129,13 @@ marks matched blocks as recently used. a mismatch in model or precision fails wi
 pub fun save(c: *Store, s: *smll.models.llama.Session) u1
 ```
 
-store the whole 16-token blocks held by a session that the cache lacks
+keep the whole blocks a session holds, dropping those unused for longest where the limit asks for it
 
-evicts least recently used leaves as needed to stay within the byte limit. a mismatch in model or precision fails with T.Error.configuration
+a conversation larger than the limit keeps its beginning. a session of another model or precision fails with T.Error.configuration
 
 | Parameter | |
 | :--- | :--- |
 | `c` | initialized store |
-| `s` | open session for the same model and precision |
+| `s` | open session |
 | **returns** | one on success, zero with the failure on s.work |
 
