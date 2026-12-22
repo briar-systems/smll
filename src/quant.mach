@@ -1,9 +1,10 @@
 # symmetric weight-only quantization for inference on a separate or shared device
 
-use B: smll.backend;
-use P: smll.backend.packing;
-use O: smll.ops;
-use T: smll.tensor;
+use B:    smll.backend;
+use host: smll.backend.cpu.packed;
+use P:    smll.backend.packing;
+use O:    smll.ops;
+use T:    smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
 use A: std.allocator;
@@ -21,9 +22,9 @@ use smll.nn;
 val GROUP:    usize = P.GROUP::usize;
 val INFINITY: f64   = (0x7ff0000000000000u64):~f64;
 
-# blocks packed between transfers, and the words that hold them at the widest precision beside their packed form
+# blocks packed between transfers, and 64-bit words for their weights as stored, in binary32 and packed
 val CHUNK:   usize = 4096;
-val SCRATCH: usize = CHUNK * GROUP + CHUNK * P.Q8_WORDS::usize / 2;
+val SCRATCH: usize = CHUNK * GROUP + CHUNK * GROUP / 2 + CHUNK * P.Q8_WORDS::usize / 2;
 
 # number of bits per weight code
 # ---
@@ -56,50 +57,6 @@ fun blocks(inputs: usize) usize {
 fun width(format: Format) usize {
     if (sel format.int4) { ret P.Q4_WORDS::usize; }
     ret P.Q8_WORDS::usize;
-}
-
-# one block from count weights, the rest padded with zeros. zero for weights that are not finite or beyond binary32
-fun encode(out: *u32, raw: ptr, dtype: B.DType, start: usize, count: usize, format: Format) u1 {
-    var peak:   f64   = 0.0;
-    var values: [GROUP]f64;
-    var i:      usize = 0;
-    for (i < count) {
-        val x: f64 = B.load(dtype, raw, start + i);
-        if (!(F.abs_f64(x) < INFINITY)) { ret 0; }
-        if (F.abs_f64(x) > peak)        { peak = F.abs_f64(x); }
-        values[i] = x;
-        i         = i + 1;
-    }
-
-    var limit: i32 = P.Q8_ZERO;
-    if (sel format.int4) { limit = P.Q4_ZERO; }
-    var scale: f32 = 1.0;
-    if (peak > 0.0)               { scale = (peak / limit::f64)::f32; }
-    if (!(scale::f64 < INFINITY)) { ret 0; }
-
-    # weights too small for a binary32 scale round to zero
-    if (scale == 0.0) { scale = 1.0; }
-    out[0] = scale:~u32;
-
-    val bytes: *u8 = (?out[1])::ptr;
-    i = 0;
-    for (i < GROUP) {
-        var code: i32 = limit;
-        if (i < count) {
-            val n: i32 = (F.abs_f64(values[i]) / scale::f64 + 0.5)::i32;
-            if (values[i] < 0.0)  { code = limit - n; }
-            or                    { code = limit + n; }
-            if (code < 0)         { code = 0; }
-            if (code > 2 * limit) { code = 2 * limit; }
-        }
-        if (sel format.int4 && i >= P.HALF::usize) {
-            val lane: usize = i - P.HALF::usize;
-            bytes[lane] = bytes[lane] | (code::u8 << P.NIBBLE);
-        }
-        or { bytes[i] = code::u8; }
-        i = i + 1;
-    }
-    ret 1;
 }
 
 # pack a dense matrix a bounded stretch at a time. the result is independent of the weights, which may then be released
@@ -144,7 +101,8 @@ pub fun pack(t: *Tape, weight: *Tensor, format: Format) *Matrix {
     val source: *B.Buffer = weight.store.buffer;
     val size:   usize     = B.size(source.dtype);
     val raw:    *u64      = scratch.ok;
-    val packed: *u32      = (?raw[CHUNK * GROUP])::ptr;
+    val values: *f32      = (?raw[CHUNK * GROUP])::ptr;
+    val packed: *u32      = (?values[CHUNK * GROUP])::ptr;
     var at:     usize     = 0;
     for (at < rows * groups) {
         var end: usize = at + CHUNK;
@@ -161,11 +119,12 @@ pub fun pack(t: *Tape, weight: *Tensor, format: Format) *Matrix {
             val col:   usize = i % groups * GROUP;
             var count: usize = inputs - col;
             if (count > GROUP) { count = GROUP; }
-            if (!encode(?packed[(i - at) * stride], raw, source.dtype, i / groups * inputs + col - start, count, format)) {
-                T.fail(t, T.Error.domain{});
-                ret nil;
-            }
+            host.widen(source.dtype, raw, i / groups * inputs + col - start, count, ?values[(i - at) * GROUP]);
             i = i + 1;
+        }
+        if (!host.encode(sel format.int4, values, end - at, packed)) {
+            T.fail(t, T.Error.domain{});
+            ret nil;
         }
         val bytes: usize = stride * $size_of(u32);
         if (!B.transfer(words.store.buffer, at * bytes, packed, (end - at) * bytes, 1)) {
@@ -413,6 +372,37 @@ test projections_match_decoded_weights {
         val wide: i32 = projected(?cpu.HOST, B.DType.double{}, Format.int4{}, WIDTHS[i], 2);
         if (wide != 0) { ret 40 + wide; }
         i = i + 1;
+    }
+}
+
+# weights every precision holds exactly pack to the same words from each
+test precisions_pack_alike {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val kinds: [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var dims:  [2]usize   = [2]usize{2, WEIGHTS_ACROSS};
+    var want:  [36]u32;
+    var got:   [36]u32;
+    var k:     usize      = 0;
+    for (k < 4) {
+        val w: *Tensor = T.zeros_as(?t, ?dims[0], 2, 0, kinds[k]);
+        if (w == nil) { ret 2; }
+        var i: usize = 0;
+        for (i < w.count) {
+            T.write(w, i, ((i * 37 % 101)::f64 - 50.0) / 16.0);
+            i = i + 1;
+        }
+        val m: *Matrix = pack(?t, w, Format.int8{});
+        if (m == nil || m.words.count != 36 || !stored(m, ?got[0])) { ret 3; }
+        if (k == 0)                                                 { want = got; }
+        i = 0;
+        for (i < 36) {
+            if (got[i] != want[i]) { ret 4; }
+            i = i + 1;
+        }
+        k = k + 1;
     }
 }
 

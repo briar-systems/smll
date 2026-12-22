@@ -1,4 +1,4 @@
-# products of dense activation rows with packed weight rows, decoding each block of weights where it is used
+# packing weights, and products of dense activation rows with packed ones, decoding each block where it is used
 #
 # a block is decoded once for up to four activation rows. every output sums its blocks in order in the same lanes
 # whatever rows share the decoding, so the result does not depend on how a caller splits the output
@@ -14,6 +14,13 @@ $if ($mach.build.arch == $mach.arch.x86_64) {
 val GROUP: usize = P.GROUP::usize;
 val HALF:  usize = P.HALF::usize;
 val LANES: usize = 8;
+
+# fields of a binary32
+val SIGN:      u32 = 0x80000000;
+val MAGNITUDE: u32 = 0x7fffffff;
+val INFINITE:  i32 = 0x7f800000;
+val HALF_BITS: u32 = 0x3f000000;            # one half
+val LEAST:     f32 = (0x00800000u32):~f32;  # smallest normal
 
 # activation rows that share one decoding of a block
 val TILE: usize = 4;
@@ -272,4 +279,134 @@ pub fun dot(c: *B.Command, a: usize, b: usize) f64 {
         k     = k + 1;
     }
     ret total;
+}
+
+# widen one block of stored weights to binary32, the rest zeros. weights beyond binary32 become infinite
+# ---
+# dtype: real precision of the weights
+# raw:   stored weights
+# start: first of them
+# count: weights in the block, at most a whole one
+# out:   receives a whole block
+pub fun widen(dtype: B.DType, raw: ptr, start: usize, count: usize, out: *f32) {
+    var i: usize = 0;
+    if (sel dtype.single) {
+        val from: *f32 = raw;
+        for (i < count) {
+            out[i] = from[start + i];
+            i      = i + 1;
+        }
+    }
+    or (sel dtype.bfloat) {
+        val from: *u16 = raw;
+        for (i < count) {
+            out[i] = (from[start + i]::u32 << 16):~f32;
+            i      = i + 1;
+        }
+    }
+    or {
+        for (i < count) {
+            out[i] = B.load(dtype, raw, start + i)::f32;
+            i      = i + 1;
+        }
+    }
+    for (i < GROUP) {
+        out[i] = 0.0;
+        i      = i + 1;
+    }
+}
+
+#[inline("always")]
+fun fill(x: u32) u32x8 {
+    ret u32x8{x, x, x, x, x, x, x, x};
+}
+
+# eight weights over their scale, rounded half away from zero, as codes
+#[inline("always")]
+fun coded(x: f32x8, scale: f32x8, zero: i32x8) u32x8 {
+    val half: f32x8 = ((x:~u32x8 & fill(SIGN)) | fill(HALF_BITS)):~f32x8;
+    ret ((x / scale + half)::i32x8 + zero)::u32x8;
+}
+
+#[inline("always")]
+fun blocks($four: u1, x: *f32, count: usize, out: *u32) u1 {
+    var limit:  i32   = P.Q8_ZERO;
+    var stride: usize = P.Q8_WORDS::usize;
+    $if (four) {
+        limit  = P.Q4_ZERO;
+        stride = P.Q4_WORDS::usize;
+    }
+    val zero: i32x8 = i32x8{limit, limit, limit, limit, limit, limit, limit, limit};
+
+    var g: usize = 0;
+    for (g < count) {
+        # magnitudes order as their bits, with every infinity and NaN above the finite ones
+        var peak: i32x8;
+        var k:    usize = 0;
+        for (k < GROUP) {
+            val bits: i32x8 = (x[g * GROUP + k, LANES]::f32x8:~u32x8 & fill(MAGNITUDE)):~i32x8;
+            val more: u32x8 = bits > peak;
+            peak = ((bits:~u32x8 & more) | (peak:~u32x8 & ~more)):~i32x8;
+            k    = k + LANES;
+        }
+        val lanes: [LANES]i32 = peak::[LANES]i32;
+        var most:  i32        = 0;
+        k = 0;
+        for (k < LANES) {
+            if (lanes[k] > most) { most = lanes[k]; }
+            k = k + 1;
+        }
+        if (most >= INFINITE) { ret 0; }
+
+        # a block of zeros, or of weights too small for a normal scale, is zeros under a scale of one
+        var scale: f32 = most:~f32 / limit::f32;
+        if (scale < LEAST) { scale = 1.0; }
+
+        val block: *u32 = ?out[g * stride];
+        val bytes: *u8  = (?block[1])::ptr;
+        block[0] = scale:~u32;
+        val c0: u32x8 = coded(x[g * GROUP, LANES]::f32x8, splat(scale), zero);
+        val c1: u32x8 = coded(x[g * GROUP + LANES, LANES]::f32x8, splat(scale), zero);
+        val c2: u32x8 = coded(x[g * GROUP + 2 * LANES, LANES]::f32x8, splat(scale), zero);
+        val c3: u32x8 = coded(x[g * GROUP + 3 * LANES, LANES]::f32x8, splat(scale), zero);
+        $if (four) {
+            bytes[0, LANES]     = (c0 | (c2 << P.NIBBLE))::u8x8::[LANES]u8;
+            bytes[LANES, LANES] = (c1 | (c3 << P.NIBBLE))::u8x8::[LANES]u8;
+        }
+        $or {
+            bytes[0, LANES]         = c0::u8x8::[LANES]u8;
+            bytes[LANES, LANES]     = c1::u8x8::[LANES]u8;
+            bytes[2 * LANES, LANES] = c2::u8x8::[LANES]u8;
+            bytes[3 * LANES, LANES] = c3::u8x8::[LANES]u8;
+        }
+        g = g + 1;
+    }
+    ret 1;
+}
+
+#[inline("always")]
+fun either(four: u1, x: *f32, count: usize, out: *u32) u1 {
+    if (four) { ret blocks(1, x, count, out); }
+    ret blocks(0, x, count, out);
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_encode(four: u1, x: *f32, count: usize, out: *u32) u1 {
+        ret either(four, x, count, out);
+    }
+}
+
+# pack whole blocks of weights
+# ---
+# four:  one for four-bit codes, zero for eight
+# x:     count blocks of weights, back to back
+# count: number of blocks
+# out:   receives their scales and codes
+# ret:   one on success, zero if a weight is not finite
+pub fun encode(four: u1, x: *f32, count: usize, out: *u32) u1 {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (cpu.features().avx2) { ret wide_encode(four, x, count, out); }
+    }
+    ret either(four, x, count, out);
 }
