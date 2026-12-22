@@ -70,7 +70,8 @@ the row of a command at one coordinate of its first three axes
 pub fun gather[T](v: *smll.backend.View, at: usize, by: usize, n: usize, to: *T)
 ```
 
-read elements of any storage no wider than the working precision
+read elements of any storage no wider than the working precision. half goes through a call, since the kernels this is
+part of do not know how the processor converts it
 
 | Parameter | |
 | :--- | :--- |

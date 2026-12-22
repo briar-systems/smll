@@ -9,6 +9,7 @@ Source: [`src/backend/cpu/vector.mach`](../../../../src/backend/cpu/vector.mach)
 | Functions | |
 | :--- | :--- |
 | [`wide`](#wide) | whether the processor runs the wide kernels |
+| [`converts`](#converts) | whether the processor runs the wide kernels that convert half with its own instructions |
 | [`each`](#each) | one value in every lane |
 | [`choose`](#choose) | lanes of one vector where a comparison holds and of another elsewhere |
 | [`horner`](#horner) | one step of a polynomial, from its highest coefficient down |
@@ -29,6 +30,19 @@ whether the processor runs the wide kernels
 | Parameter | |
 | :--- | :--- |
 | **returns** | one with avx2 and fma |
+
+### converts
+
+```mach
+pub fun converts() u1
+```
+
+whether the processor runs the wide kernels that convert half with its own instructions. any other leaves half to the
+integer operations of narrow
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | one with f16c beside what wide asks for |
 
 ### each
 

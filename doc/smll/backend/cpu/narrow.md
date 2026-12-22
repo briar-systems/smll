@@ -16,6 +16,10 @@ Source: [`src/backend/cpu/narrow.mach`](../../../../src/backend/cpu/narrow.mach)
 
 Uses types from [`smll.backend`](../../backend.md).
 
+| Type | | |
+| :--- | :--- | :--- |
+| [`Half`](#half) | `rec` | an element of half in the kernels of a processor for which vector.converts holds, where f16 names the same storage converted by integer operations |
+
 | Functions | |
 | :--- | :--- |
 | [`stored`](#stored) | whether storage is one of the 16-bit formats |
@@ -31,6 +35,24 @@ Uses types from [`smll.backend`](../../backend.md).
 | [`widen`](#widen) | turn the bits of a panel into its elements in place |
 
 ---
+
+## Types
+
+### Half
+
+```mach
+pub rec Half {
+    value: f16;
+}
+```
+
+an element of half in the kernels of a processor for which vector.converts holds, where f16 names the same storage
+converted by integer operations. both give the same bits, except that a signalling nan widens to a quiet one here, as
+the scalar conversion has it
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `value` | `f16` | the element |
 
 ## Functions
 
@@ -71,7 +93,7 @@ neighbouring elements of any storage as lanes of the precision they are computed
 
 | Parameter | |
 | :--- | :--- |
-| `[S]` | f16 for half, u16 for bfloat, or the lanes' own type |
+| `[S]` | f16 or Half for half, u16 for bfloat, or the lanes' own type |
 | `[V]` | vector of eight or four binary32 lanes, or any vector of S |
 | `from` | first element |
 | **returns** | one element to a lane |
@@ -87,7 +109,7 @@ one element as lanes widens it
 
 | Parameter | |
 | :--- | :--- |
-| `[S]` | f16 for half, u16 for bfloat, or T |
+| `[S]` | f16 or Half for half, u16 for bfloat, or T |
 | `[T]` | precision it is computed in |
 | `from` | the element |
 | **returns** | its value |
@@ -118,7 +140,7 @@ read as read does, inside a kernel that has chosen its vector unit
 
 | Parameter | |
 | :--- | :--- |
-| `[S]` | f16 for half or u16 for bfloat |
+| `[S]` | f16 or Half for half, or u16 for bfloat |
 | `from` | first element |
 | `by` | elements between neighbours |
 | `n` | element count |
@@ -135,7 +157,7 @@ write as write does, inside a kernel that has chosen its vector unit
 
 | Parameter | |
 | :--- | :--- |
-| `[S]` | f16 for half or u16 for bfloat |
+| `[S]` | f16 or Half for half, or u16 for bfloat |
 | `from` | binary32 elements |
 | `n` | element count |
 | `to` | first element |

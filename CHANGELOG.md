@@ -14,13 +14,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - GGUF tensors stored as `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K` and `Q6_K` load, so the common `Q4_K_M` and `Q5_K_M` files do. Packed loading stores them as `int8`, which takes SmolLM2-135M from 538 to 233 MB ([#40](https://github.com/briar-systems/smll/issues/40)).
 - Commands may carry a bias, one more operand that joins the result of the operation before `alpha`, on devices whose new `backend.Device.biases` accepts it. A backend that does not set it keeps working unchanged and never receives one ([#75](https://github.com/briar-systems/smll/issues/75)).
 - `vision.biased_conv2d` and `vision.biased_conv_transpose2d`, which add a bias to every output channel, and `kernel.biased_convolve` below them ([#75](https://github.com/briar-systems/smll/issues/75)).
-- `llama.save`, `llama.restore` and `llama.state_bytes`, which copy a session's keys, values and token ids for a range of positions to host memory and back in one transfer per layer ([#85](https://github.com/briar-systems/smll/issues/85)).
+- `llama.save`, `llama.restore` and `llama.state_bytes`, which copy a session's keys, values and token ids for a range of positions to host memory and back in one transfer per layer. `llama_cache.Store` keeps many conversations that way, in blocks of 16 tokens up to a byte limit, and what they begin with only once ([#85](https://github.com/briar-systems/smll/issues/85)).
 
 ### Changed
 
 - `llama.feed` compares a sequence with the tokens the session holds and reuses their shared prefix. A sequence may differ from the last one anywhere, or be shorter, where one that changed earlier tokens gave wrong scores before ([#84](https://github.com/briar-systems/smll/issues/84)).
 - Loading checks weights for infinities and NaN by their exponents alone, where the destination holds every finite value of the source. A checked load of SmolLM2-135M from `bfloat` into `single` takes about 0.1 s instead of 0.8 s ([#39](https://github.com/briar-systems/smll/issues/39)).
 - Convolution layers add their bias in the pass that computes the convolution, where the device can. The CPU can. A folded ResNet-18 over 16 images in `half` takes 230 ms instead of 240 on 4 CPU threads, and single layers take up to 39% less. Training holds one image less for each convolution with a bias. Under autocast the output of such a layer now rounds once and keeps the narrow type, as one without a bias does ([#75](https://github.com/briar-systems/smll/issues/75)).
+- On x86-64 processors with AVX2, FMA and F16C the CPU converts between `half` and `single` with F16C instead of integer operations. Widening 1M elements takes half the time, rounding them a ninth and adding two vectors in `half` a third. Results keep their bits, except that a signalling NaN in `half` widens to a quiet one, as the scalar path always had it ([#95](https://github.com/briar-systems/smll/issues/95)).
+- SMLL needs Mach 8.22.0 and mach-std 10.23.0 ([#95](https://github.com/briar-systems/smll/issues/95)).
 
 ### Fixed
 
