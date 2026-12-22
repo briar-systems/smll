@@ -11,7 +11,8 @@ Uses types from [`smll.gguf`](../gguf.md), [`smll.models.llama`](llama.md), [`sm
 | Functions | |
 | :--- | :--- |
 | [`read_gguf`](#read_gguf) | read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts, sliding-window attention, MoE, and rotary scaling |
-| [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed model from llama.build_packed, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
+| [`build_packed_gguf`](#build_packed_gguf) | register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor type via gguf.packed_format |
+| [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed model from llama.build_packed, llama.build_packed_with, or llama_gguf.build_packed_gguf, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
 
 ---
 
@@ -32,6 +33,23 @@ sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on fail
 | `out` | receives the dimensions |
 | **returns** | ok on success, or the gguf.Error reason on failure |
 
+### build_packed_gguf
+
+```mach
+pub fun build_packed_gguf(m: *smll.nn.Model, f: *smll.gguf.File, out: **smll.models.llama.Llama) err[smll.gguf.Error]
+```
+
+register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor
+type via gguf.packed_format. Validates all expected tensors exist and have loadable types before allocating on m;
+fill the result with load_gguf. Leaves @out unchanged on failure and m unchanged on validation failure.
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized empty model placed on the target device and dense precision |
+| `f` | opened GGUF v3 file |
+| `out` | receives the built model on success |
+| **returns** | ok on success, or the gguf.Error reason on failure |
+
 ### load_gguf
 
 ```mach
@@ -39,9 +57,10 @@ pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.gguf.
 ```
 
 validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed
-model from llama.build_packed, unpermuting GGUF interleaved rotary rows in attn_q and attn_k. Packed projections are
-filled directly via gguf.pack_tensor without dense staging. Always validates finiteness and destination
-representability before writing; refuses models with LoRA adapters or extra parameters.
+model from llama.build_packed, llama.build_packed_with, or llama_gguf.build_packed_gguf, unpermuting GGUF
+interleaved rotary rows in attn_q and attn_k. Packed projections are filled directly via gguf.pack_tensor without
+dense staging. Always validates finiteness and destination representability before writing; refuses models with
+LoRA adapters or extra parameters.
 Call before llama.adapt; clears deferred unloaded state via nn.loaded only once the whole load succeeds.
 Matches structural dimensions and tied/untied mode (not exact f32/f64 equality on epsilon or theta).
 Validation failures leave the model unchanged (or unloaded); read or device failures during transfer can
