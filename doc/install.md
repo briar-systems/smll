@@ -4,7 +4,7 @@
 
 ## CPU
 
-From an empty directory, with Mach 8.20.0 or newer in the 8 series:
+From an empty directory, with Mach 8.20.2 or newer in the 8 series:
 
 ```sh
 mach init app

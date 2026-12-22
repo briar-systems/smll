@@ -8,3 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security`, and marks a breaking change inside the entry.
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-21
+
+The first release. It needs Mach 8.20.2 or newer in the 8 series, because earlier compilers can miscompile optimized builds ([mach#5492](https://github.com/briar-systems/mach/issues/5492)).
+
+### Added
+
+- Tensors in binary64, binary32, binary16 and bfloat16 with zero-copy views, and reverse-mode differentiation with gradient checkpointing and Hessian-vector products.
+- Linear, embedding, convolution, normalization, attention, LSTM, GRU and LoRA layers, and the usual regression and classification losses.
+- SGD, momentum, Adam, AdamW and RMSprop with parameter groups, learning rate schedules, gradient clipping and loss scaling.
+- A CPU device that spreads work over threads, with AVX2 and FMA kernels chosen at run time, and an interface for other devices. The Vulkan backend is a package of its own, [smll-be-vulkan](https://github.com/briar-systems/smll-be-vulkan).
+- Llama, BERT, ResNet and Whisper models that load published weights.
+- Weights from safetensors files, whole or sharded, and Llama models from GGUF files stored as F32, F16, BF16, Q8_0, Q4_0 or Q4_1. Training checkpoints that restore the optimizer.
+- INT8 and INT4 weights for inference, for single layers and whole Llama models.
+- Byte-level BPE and WordPiece tokenizers, and sampling by temperature, top-k and top-p.
+- Datasets, transforms and a threaded batch loader, with readers for IDX and WAV files.
+
