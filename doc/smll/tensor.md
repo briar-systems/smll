@@ -24,6 +24,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
 | [`init`](#init) | initialize a page-backed tape |
 | [`place`](#place) | select placement before creating tensors |
+| [`same`](#same) | whether two element types are one |
 | [`lease`](#lease) | open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what persist names |
 | [`persist`](#persist) | keep the storage of a tensor made under its tape's open lease past the reclaim |
 | [`reclaim`](#reclaim) | close a lease, handing the storage taken under it back to the tape for reuse |
@@ -351,6 +352,20 @@ select placement before creating tensors. the device must remain open until tape
 | `t` | initialized empty tape |
 | `d` | live device or the built-in CPU |
 | **returns** | one on success, zero without changing placement on failure |
+
+### same
+
+```mach
+pub fun same(a: smll.backend.DType, b: smll.backend.DType) u1
+```
+
+whether two element types are one
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first type |
+| `b` | second type |
+| **returns** | one when they are |
 
 ### lease
 

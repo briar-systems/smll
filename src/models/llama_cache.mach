@@ -1,0 +1,379 @@
+# keys and values of past conversations in host memory, for sessions that take turns between several of them
+
+use B: smll.backend;
+use smll.models.llama;
+use T: smll.tensor;
+use A: std.allocator;
+use std.memory;
+use std.types.result.res;
+use std.types.size.usize;
+
+#[testing]
+use smll.nn;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.types.error.err;
+
+val BLOCK: usize = 16;  # tokens of a block
+val STAGE: usize = 8;   # blocks that move at once
+
+# one block of a conversation. its keys and values follow it in memory, as llama.save writes them
+# ---
+# parent: block before it, nil at the start of a conversation
+# first:  first of the blocks that continue it
+# next:   another block that continues the same parent
+# older:  block used just before it
+# newer:  block used just after it
+# ids:    its tokens
+rec Node {
+    parent: *Node;
+    first:  *Node;
+    next:   *Node;
+    older:  *Node;
+    newer:  *Node;
+    ids:    [BLOCK]usize;
+}
+
+# blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with
+#
+# it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another. every use counts for a whole path from its last block up to its first, so a parent is always newer than its children and the oldest block has none
+# ---
+# alloc:  allocator of the blocks and the stage
+# model:  model of the sessions it serves
+# dtype:  precision of those sessions
+# size:   bytes of the keys and values of a block
+# limit:  most bytes of all blocks
+# used:   bytes of all blocks
+# blocks: number of blocks
+# root:   first of the blocks that start a conversation
+# oldest: block unused for longest
+# newest: block used last
+# stage:  room for the blocks of one transfer, not counted in used
+pub rec Store {
+    alloc:  *A.Allocator;
+    model:  *llama.Llama;
+    dtype:  B.DType;
+    size:   usize;
+    limit:  usize;
+    used:   usize;
+    blocks: usize;
+    root:   *Node;
+    oldest: *Node;
+    newest: *Node;
+    stage:  *u8;
+}
+
+# places of a node its links and the keys and values after it take
+fun places(c: *Store) usize {
+    ret 1 + (c.size + $size_of(Node) - 1) / $size_of(Node);
+}
+
+# whether a session is one the store serves, with the failure on the session otherwise
+fun serves(c: *Store, s: *llama.Session) u1 {
+    s.work.failure = T.Error.ok{};
+    if (s.model == c.model && T.same(s.kept.dtype, c.dtype)) { ret 1; }
+    T.fail(?s.work, T.Error.configuration{});
+    ret 0;
+}
+
+# follow a sequence through the tree
+# ---
+# ids:    sequence
+# count:  its tokens
+# blocks: receives how many of its whole blocks are stored
+# ret:    last of those, or nil
+fun find(c: *Store, ids: *usize, count: usize, blocks: *usize) *Node {
+    var last: *Node = nil;
+    var n:    *Node = c.root;
+    @blocks = 0;
+    for (n != nil && (@blocks + 1) * BLOCK <= count) {
+        var i: usize = 0;
+        for (i < BLOCK && n.ids[i] == ids[@blocks * BLOCK + i]) { i = i + 1; }
+        if (i == BLOCK) {
+            last    = n;
+            n       = n.first;
+            @blocks = @blocks + 1;
+        }
+        or { n = n.next; }
+    }
+    ret last;
+}
+
+fun unlink(c: *Store, n: *Node) {
+    if (n.older != nil) { n.older.newer = n.newer; }
+    or                  { c.oldest = n.newer; }
+    if (n.newer != nil) { n.newer.older = n.older; }
+    or                  { c.newest = n.older; }
+}
+
+# place a block just before another in the order of use, or last
+fun link(c: *Store, n: *Node, newer: *Node) {
+    n.newer = newer;
+    n.older = c.newest;
+    if (newer != nil) {
+        n.older     = newer.older;
+        newer.older = n;
+    }
+    or                  { c.newest = n; }
+    if (n.older != nil) { n.older.newer = n; }
+    or                  { c.oldest = n; }
+}
+
+# make the path down to a block the newest, its first block last
+fun touch(c: *Store, last: *Node) {
+    var n: *Node = last;
+    for (n != nil) {
+        unlink(c, n);
+        link(c, n, nil);
+        n = n.parent;
+    }
+}
+
+fun drop(c: *Store) {
+    val n:  *Node  = c.oldest;
+    var at: **Node = ?c.root;
+    if (n.parent != nil) { at = ?n.parent.first; }
+    for (@at != n) { at = ?(@at).next; }
+    @at = n.next;
+    unlink(c, n);
+    c.used   = c.used - places(c) * $size_of(Node);
+    c.blocks = c.blocks - 1;
+    A.deallocate[Node](c.alloc, n, places(c));
+}
+
+# copy a block between its place in the stage, where a transfer has each layer's keys and values of all its blocks side by
+# side, and its node
+# ---
+# index: place among the blocks of the transfer
+# count: blocks of the transfer
+# out:   one to fill the stage, zero to fill the node
+fun copy(c: *Store, n: *Node, index: usize, count: usize, out: u1) {
+    val stores: usize = 2 * c.model.config.layers;
+    val each:   usize = c.size / stores;
+    val held:   *u8   = (?n[1])::ptr;
+    var i:      usize = 0;
+    for (i < stores) {
+        val staged: *u8 = ?c.stage[(i * count + index) * each];
+        if (out) { memory.raw_copy(staged, ?held[i * each], each); }
+        or       { memory.raw_copy(?held[i * each], staged, each); }
+        i = i + 1;
+    }
+}
+
+# start an empty store for sessions like one that is open
+# ---
+# c:     store to initialize
+# a:     allocator that outlives it
+# s:     open session, whose model and precision it takes
+# limit: most bytes of blocks, beside room for one transfer
+# ret:   one on success
+pub fun init(c: *Store, a: *A.Allocator, s: *llama.Session, limit: usize) u1 {
+    @c = Store{alloc: a, model: s.model, dtype: s.kept.dtype, size: llama.state_bytes(s, BLOCK), limit: limit};
+    val stage: res[*u8, A.Error] = A.allocate[u8](a, STAGE * c.size);
+    if (sel stage.err) { ret 0; }
+    c.stage = stage.ok;
+    ret 1;
+}
+
+# release every block and the stage
+# ---
+# c: initialized store
+pub fun dnit(c: *Store) {
+    for (c.oldest != nil) { drop(c); }
+    if (c.stage != nil) { A.deallocate[u8](c.alloc, c.stage, STAGE * c.size); }
+    @c = Store{};
+}
+
+# count the tokens a store could give a session, which counts as no use of them
+# ---
+# c:     initialized store
+# ids:   sequence
+# count: its tokens
+# ret:   tokens from the start of the sequence that lie in stored blocks
+pub fun lookup(c: *Store, ids: *usize, count: usize) usize {
+    var blocks: usize;
+    find(c, ids, count, ?blocks);
+    ret blocks * BLOCK;
+}
+
+# bring a session as far into a sequence as the store can, before llama.feed computes the rest
+#
+# only blocks past what the session shares with the sequence move, and a session that shares more than is stored stays as it is. a session of another model or precision fails with T.Error.configuration. a failed transfer leaves the session with the blocks before it
+# ---
+# c:     initialized store
+# s:     open session
+# ids:   sequence
+# count: its tokens
+# ret:   one on success, also when nothing was stored, zero with the failure on s.work
+pub fun restore(c: *Store, s: *llama.Session, ids: *usize, count: usize) u1 {
+    if (!serves(c, s)) { ret 0; }
+    var most: usize = count;
+    if (most > s.capacity) { most = s.capacity; }
+    var blocks: usize = 0;
+    val last:   *Node = find(c, ids, most, ?blocks);
+    touch(c, last);
+
+    var shared: usize = 0;
+    for (shared < s.seen && shared < most && s.ids[shared] == ids[shared]) { shared = shared + 1; }
+    if (blocks * BLOCK <= shared) { ret 1; }
+
+    var at: usize = shared / BLOCK;
+    for (at < blocks) {
+        var some: usize = blocks - at;
+        if (some > STAGE) { some = STAGE; }
+
+        # the blocks of this transfer, from the last up
+        var n: *Node = last;
+        var i: usize = blocks;
+        for (i > at) {
+            i = i - 1;
+            if (i < at + some) { copy(c, n, i - at, some, 1); }
+            n = n.parent;
+        }
+        if (!llama.restore(s, at * BLOCK, some * BLOCK, ?ids[at * BLOCK], c.stage, some * c.size)) { ret 0; }
+        at = at + some;
+    }
+    ret 1;
+}
+
+# keep the whole blocks a session holds, dropping those unused for longest where the limit asks for it
+#
+# a conversation larger than the limit keeps its beginning. a session of another model or precision fails with T.Error.configuration
+# ---
+# c:   initialized store
+# s:   open session
+# ret: one on success, zero with the failure on s.work
+pub fun save(c: *Store, s: *llama.Session) u1 {
+    if (!serves(c, s)) { ret 0; }
+    val bytes: usize = places(c) * $size_of(Node);
+    var whole: usize = s.seen / BLOCK;
+    if (whole > c.limit / bytes) { whole = c.limit / bytes; }
+    var at:   usize = 0;
+    var last: *Node = find(c, s.ids, s.seen, ?at);
+    touch(c, last);
+
+    for (at < whole) {
+        var some: usize = whole - at;
+        if (some > STAGE) { some = STAGE; }
+        var ids: [STAGE * BLOCK]usize;
+        if (!llama.save(s, at * BLOCK, some * BLOCK, ?ids[0], c.stage, some * c.size)) { ret 0; }
+
+        var i: usize = 0;
+        for (i < some) {
+            # the path itself is newest and fits, so what goes is never part of it
+            for (c.used + bytes > c.limit) { drop(c); }
+            val made: res[*Node, A.Error] = A.allocate[Node](c.alloc, places(c));
+            if (sel made.err) {
+                T.fail(?s.work, T.Error.allocation{});
+                ret 0;
+            }
+            val n:  *Node  = made.ok;
+            var to: **Node = ?c.root;
+            if (last != nil) { to = ?last.first; }
+            @n  = Node{parent: last, next: @to};
+            @to = n;
+            memory.raw_copy(?n.ids[0], ?ids[i * BLOCK], BLOCK * $size_of(usize));
+            copy(c, n, i, some, 0);
+            link(c, n, last);
+            c.used   = c.used + bytes;
+            c.blocks = c.blocks + 1;
+            last     = n;
+            i        = i + 1;
+        }
+        at = at + some;
+    }
+    ret 1;
+}
+
+# feed a sequence to a session that computes everything and to one the store brings forward, and compare what they score
+# ---
+# held: tokens the store should give the second
+#[testing]
+fun continues(c: *Store, l: *llama.Llama, ids: *usize, count: usize, held: usize) u1 {
+    var whole: llama.Session;
+    if (!llama.open(?whole, l, c.dtype, count)) { ret 0; }
+    fin { llama.close(?whole); }
+    var brought: llama.Session;
+    if (!llama.open(?brought, l, c.dtype, count)) { ret 0; }
+    fin { llama.close(?brought); }
+
+    var want: [23]f64;
+    var got:  [23]f64;
+    if (lookup(c, ids, count) != held || !restore(c, ?brought, ids, count) || brought.seen != held) { ret 0; }
+    if (!llama.feed(?whole, ids, count, ?want[0]) || !llama.feed(?brought, ids, count, ?got[0]))    { ret 0; }
+    var i: usize = 0;
+    for (i < 23) {
+        val gap: f64 = got[i] - want[i];
+        if (!(gap < 0.0001 && gap > -0.0001)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test store_brings_sessions_forward {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 2; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = llama.build(?m, llama.Config{vocabulary: 23, width: 24, layers: 2, heads: 6, shared: 2, hidden: 40, epsilon: 0.00001, theta: 5000.0});
+    if (l == nil) { ret 3; }
+
+    # a and b share their first block, long shares nothing with them and takes two transfers
+    var a:    [50]usize;
+    var b:    [50]usize;
+    var long: [150]usize;
+    var i:    usize = 0;
+    for (i < 150) {
+        long[i] = (7 * i + 3) % 23;
+        if (i < 50) {
+            a[i] = (5 * i + 2) % 23;
+            b[i] = a[i];
+            if (i >= 20) { b[i] = (a[i] + 1) % 23; }
+        }
+        i = i + 1;
+    }
+
+    var s: llama.Session;
+    if (!llama.open(?s, l, B.DType.single{}, 150)) { ret 4; }
+    fin { llama.close(?s); }
+    var scores: [23]f64;
+    var c:      Store;
+    if (!init(?c, ?alloc, ?s, 1000000)) { ret 5; }
+    fin { dnit(?c); }
+    if (!llama.feed(?s, ?a[0], 50, ?scores[0]) || !save(?c, ?s) || c.blocks != 3)      { ret 10; }
+    if (!llama.feed(?s, ?b[0], 50, ?scores[0]) || !save(?c, ?s) || c.blocks != 5)      { ret 11; }
+    if (!llama.feed(?s, ?long[0], 150, ?scores[0]) || !save(?c, ?s) || c.blocks != 14) { ret 12; }
+    if (!save(?c, ?s) || c.blocks != 14)                                               { ret 13; }
+    if (!continues(?c, l, ?a[0], 50, 48) || !continues(?c, l, ?b[0], 50, 48))          { ret 14; }
+    if (!continues(?c, l, ?long[0], 150, 144) || !continues(?c, l, ?a[1], 40, 0))      { ret 15; }
+
+    # a session that holds the start of a sequence is given only what follows, and one that holds more nothing
+    if (!llama.feed(?s, ?a[0], 50, ?scores[0])) { ret 20; }
+    T.write(s.keys[0], 0, 12345.0);
+    if (!restore(?c, ?s, ?b[0], 50) || s.seen != 48 || T.get(s.keys[0], 0) != 12345.0)         { ret 21; }
+    if (!llama.feed(?s, ?b[0], 50, ?scores[0]) || !restore(?c, ?s, ?b[0], 50) || s.seen != 50) { ret 22; }
+
+    # with room for four blocks the branch unused for longest goes, its last block first
+    val each:  usize = c.used / c.blocks;
+    var small: Store;
+    if (!init(?small, ?alloc, ?s, 4 * each + 1)) { ret 30; }
+    fin { dnit(?small); }
+    llama.restart(?s);
+    if (!llama.feed(?s, ?a[0], 50, ?scores[0]) || !save(?small, ?s))                  { ret 31; }
+    if (!llama.feed(?s, ?b[0], 50, ?scores[0]) || !save(?small, ?s))                  { ret 32; }
+    if (!continues(?small, l, ?a[0], 50, 32) || !continues(?small, l, ?b[0], 50, 48)) { ret 33; }
+
+    # a conversation larger than the limit takes all of it and keeps its beginning
+    if (!llama.feed(?s, ?long[0], 150, ?scores[0]) || !save(?small, ?s)) { ret 34; }
+    if (small.blocks != 4 || !continues(?small, l, ?long[0], 150, 64))   { ret 35; }
+
+    var other: llama.Session;
+    if (!llama.open(?other, l, B.DType.half{}, 50)) { ret 40; }
+    fin { llama.close(?other); }
+    if (!llama.feed(?other, ?a[0], 50, ?scores[0]))                                                  { ret 41; }
+    if (save(?c, ?other) || !sel other.work.failure.configuration || c.blocks != 14)                 { ret 42; }
+    if (restore(?c, ?other, ?b[0], 50) || !sel other.work.failure.configuration || other.seen != 50) { ret 43; }
+}
