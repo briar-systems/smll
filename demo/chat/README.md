@@ -21,7 +21,7 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--compact` | Keep the weights in the 16 bits they are published in |
 | `--pack int8\|int4` | Pack the projections of every block to eight or four bits |
 
-The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. On the host it is several times slower, because CPU products on 16-bit storage are not optimized.
+The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. The host widens the weights as it reads them, so it costs little speed there either.
 
 `--pack` loads the weights on the host, packs the projections onto the device with `llama.pack` and frees the host copy, so the device never holds them dense. The embedding table and the normalizations stay dense, in 16 bits with `--compact`. Packing rounds the weights, so the answers differ from the dense model's and `--check` refuses it.
 

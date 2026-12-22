@@ -12,10 +12,15 @@ blocks may also be computed apart and settled in order, which shares a long cont
 a product with fewer rows or columns than a register tile, such as one row through a layer, is computed in
 place when its inner loops walk contiguous memory, since packing would cost as much as the product
 
+binary32 products take 16-bit operands, which are widened as they are packed or read, and 16-bit outputs, whose sums
+are held in binary32 until the contraction ends and are rounded once
+
 smll.backend.cpu.conv packs convolutions for the same register tiles, so the kernels, the packing loops and the
 loops over contiguous memory are public
 
 Source: [`src/backend/cpu/gemm.mach`](../../../../src/backend/cpu/gemm.mach)
+
+Uses types from [`smll.backend`](../../backend.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -25,15 +30,18 @@ Source: [`src/backend/cpu/gemm.mach`](../../../../src/backend/cpu/gemm.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`wide`](#wide) | whether the processor runs the wide kernels |
 | [`single_kernel`](#single_kernel) | register tiles for binary32, eight lanes to a vector where the processor has them, otherwise four |
 | [`double_kernel`](#double_kernel) | register tiles for binary64, four lanes to a vector where the processor has them, otherwise two |
-| [`group`](#group) | copy STRANDS neighbouring elements in vectors |
+| [`group`](#group) | copy STRANDS neighbouring elements at once |
 | [`interleave`](#interleave) | lay strands of an operand side by side: out[q * width + l] = src[q * along + l * between] |
+| [`lay`](#lay) | lay strands of an operand of any precision into a panel as interleave does, ready for narrow.widen |
 | [`blank`](#blank) | zero strands of a micro-panel that no operand fills |
 | [`tile_width`](#tile_width) | columns of the tile that starts at column j of count: full tiles, then the fewest whole vectors that hold the rest |
 | [`settle_row`](#settle_row) | write one row of sums over a contraction block into the output |
 | [`dot`](#dot) | sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone |
+| [`hold`](#hold) | a product with 16-bit outputs as one that sums a region of them in binary32, starting from what they hold |
+| [`round`](#round) | round the held sums of a region into the 16-bit outputs of a product, once its contraction is complete |
+| [`sums_of`](#sums_of) | space for HOLD sums in the scratch of one thread |
 | [`single`](#single) | compute one region of a binary32 product |
 | [`double`](#double) | compute one region of a binary64 product |
 | [`single_depths`](#single_depths) | contraction blocks of a binary32 product whose sums may be computed apart and settled in order |
@@ -52,7 +60,8 @@ Source: [`src/backend/cpu/gemm.mach`](../../../../src/backend/cpu/gemm.mach)
 | `BLOCK_ROWS` | `usize` | `96` | rows of a packed left block, so it shares a 512 KiB L2 cache with a right block |
 | `BLOCK_COLS` | `usize` | `240` | columns of a packed right block |
 | `TILE` | `usize` | `96` | largest register tile in elements |
-| `SCRATCH` | `usize` | `SINGLE_SCRATCH` where `SINGLE_SCRATCH > DOUBLE_SCRATCH`; `DOUBLE_SCRATCH` otherwise | bytes of packing space one thread needs for either precision |
+| `HOLD` | `usize` | `HOLD_ROWS * BLOCK_COLS` | binary32 sums of 16-bit outputs one thread holds |
+| `SCRATCH` | `usize` | `PACKING + HOLD * SINGLE_BYTES` | bytes one thread needs, for packing and then for held sums |
 | `ROW_UNIT` | `usize` | `TILE_ROWS` | least rows a caller should split off, so a region holds whole register tiles |
 | `COLUMN_UNIT` | `usize` | `TILE_VECTORS * WIDE_SINGLE_LANES` | least columns a caller should split off, so a region holds whole register tiles of every kernel |
 | `STRANDS` | `usize` | `4` | strands of an operand's memory handled together when they lie apart, so their reads advance side by side |
@@ -77,6 +86,9 @@ pub rec Product {
     y_col:   usize;
     alpha:   f64;
     beta:    f64;
+    a_type:  smll.backend.DType;
+    b_type:  smll.backend.DType;
+    y_type:  smll.backend.DType;
 }
 ```
 
@@ -98,6 +110,9 @@ one product y = alpha * a b + beta * y of an m by k matrix and a k by n matrix, 
 | `y_col` | `usize` | distance between columns of y |
 | `alpha` | `f64` | scale of the product |
 | `beta` | `f64` | scale of the previous output, zero to overwrite without reading |
+| `a_type` | `smll.backend.DType` | representation of a |
+| `b_type` | `smll.backend.DType` | representation of b |
+| `y_type` | `smll.backend.DType` | representation of y |
 
 ### Region
 
@@ -142,18 +157,6 @@ register tiles of one to TILE_VECTORS vectors of columns, their contraction bloc
 
 ## Functions
 
-### wide
-
-```mach
-pub fun wide() u1
-```
-
-whether the processor runs the wide kernels
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | one with avx2 and fma |
-
 ### single_kernel
 
 ```mach
@@ -185,11 +188,11 @@ register tiles for binary64, four lanes to a vector where the processor has them
 pub fun group[T](to: *T, from: *T)
 ```
 
-copy STRANDS neighbouring elements in vectors
+copy STRANDS neighbouring elements at once
 
 | Parameter | |
 | :--- | :--- |
-| `[T]` | binary32 or binary64 |
+| `[T]` | binary32 or binary64, or u16 for the bits of a 16-bit format |
 | `to` | destination |
 | `from` | source, which may not overlap it |
 
@@ -212,6 +215,30 @@ lay strands of an operand side by side: out[q * width + l] = src[q * along + l *
 | `width` | elements between the steps in out, at least strands. those past the strands are left alone |
 | `length` | steps q to lay |
 | `out` | destination apart from src |
+
+### lay
+
+```mach
+pub fun lay[T](dtype: smll.backend.DType, data: ptr, first: usize, between: usize, along: i64, strands: usize, width: usize, length: usize, panel: *T, n: usize,
+    at: usize)
+```
+
+lay strands of an operand of any precision into a panel as interleave does, ready for narrow.widen
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | precision of the panel |
+| `dtype` | representation of the operand, no wider than T |
+| `data` | storage of the operand |
+| `first` | first element of the first strand |
+| `between` | elements between neighbouring strands |
+| `along` | elements between the steps of a strand, negative to walk it backwards |
+| `strands` | strands to lay |
+| `width` | elements between the steps in the panel |
+| `length` | steps to lay |
+| `panel` | panel the strands belong to |
+| `n` | elements of the panel |
+| `at` | element of the panel that takes the first element |
 
 ### blank
 
@@ -268,13 +295,14 @@ write one row of sums over a contraction block into the output
 
 ```mach
 #[inline("always")]
-pub fun dot[T, V, L](a: *T, b: *T, n: usize) T
+pub fun dot[S, T, V, L](a: *T, b: *S, n: usize) T
 ```
 
 sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone
 
 | Parameter | |
 | :--- | :--- |
+| `[S]` | storage of b, as narrow.lanes names it |
 | `[T]` | element type |
 | `[V]` | vector of T |
 | `[L]` | array of the lanes of V |
@@ -282,6 +310,48 @@ sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone
 | `b` | second operand |
 | `n` | element count |
 | **returns** | the sum, zero when n is zero |
+
+### hold
+
+```mach
+pub fun hold(p: *Product, r: *Region, to: *f32) Product
+```
+
+a product with 16-bit outputs as one that sums a region of them in binary32, starting from what they hold
+
+| Parameter | |
+| :--- | :--- |
+| `p` | product over 16-bit outputs |
+| `r` | region to hold |
+| `to` | dense row-major space for its sums |
+| **returns** | product to compute over the same region, before round |
+
+### round
+
+```mach
+pub fun round(p: *Product, r: *Region, from: *f32)
+```
+
+round the held sums of a region into the 16-bit outputs of a product, once its contraction is complete
+
+| Parameter | |
+| :--- | :--- |
+| `p` | product over 16-bit outputs |
+| `r` | region hold was given |
+| `from` | its sums |
+
+### sums_of
+
+```mach
+pub fun sums_of(scratch: ptr) *f32
+```
+
+space for HOLD sums in the scratch of one thread
+
+| Parameter | |
+| :--- | :--- |
+| `scratch` | SCRATCH bytes |
+| **returns** | the sums, apart from the packing space |
 
 ### single
 
@@ -293,7 +363,7 @@ compute one region of a binary32 product
 
 | Parameter | |
 | :--- | :--- |
-| `p` | product over binary32 storage |
+| `p` | product over binary32 or 16-bit storage |
 | `r` | rows and columns to write, disjoint from any other region computed concurrently |
 | `scratch` | SCRATCH bytes private to the caller, aligned to a cache line |
 
@@ -321,7 +391,7 @@ contraction blocks of a binary32 product whose sums may be computed apart and se
 
 | Parameter | |
 | :--- | :--- |
-| `p` | product over binary32 storage |
+| `p` | product over binary32 or 16-bit storage |
 | **returns** | number of blocks, zero for a product computed in place |
 
 ### double_depths
@@ -347,7 +417,7 @@ compute the sums of some contraction blocks of a binary32 product without touchi
 
 | Parameter | |
 | :--- | :--- |
-| `p` | product over binary32 storage with single_depths blocks |
+| `p` | product over binary32 or 16-bit storage with single_depths blocks |
 | `first` | first block |
 | `count` | number of blocks |
 | `scratch` | SCRATCH bytes private to the caller, aligned to a cache line |
@@ -379,7 +449,7 @@ blend block sums into the output of a binary32 product. settling every block onc
 
 | Parameter | |
 | :--- | :--- |
-| `p` | product over binary32 storage |
+| `p` | product over binary32 outputs, or the one hold makes of 16-bit ones |
 | `from` | sums written by single_sums for the same blocks |
 | `first` | first block |
 | `count` | number of blocks |
