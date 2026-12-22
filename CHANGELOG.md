@@ -9,8 +9,15 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+Faster on the CPU, with device commands that let a GPU do the same work in fewer passes. GGUF files load with their tokenizer and straight into packed weights. The Vulkan backend needs version 0.2.0 to go with it.
+
 ### Added
 
+- Tokenizers from GGUF files: `smll.tokenizer.gguf` reads GPT-2, SmolLM and Llama 3 vocabularies, and `smll.sentencepiece` those of Llama models before them ([#41](https://github.com/briar-systems/smll/issues/41)).
+- `llama.build_packed`, which `llama_gguf.load_gguf` fills from a GGUF file without holding dense weights. `Q4_0` into `int4` and `Q8_0` into `int8` are exact. Peak device memory for SmolLM2-135M falls from 717 to 179 MB ([#53](https://github.com/briar-systems/smll/issues/53)).
+- `llama_gguf.build_packed_gguf`, which takes the packed format of each projection from the type of its tensor, and `llama.build_packed_with`, which asks a callback. On the `Q4_0` file of SmolLM2-135M-Instruct, which stores three weights as `Q4_1`, the score error falls from 0.47 to 0.04 ([#55](https://github.com/briar-systems/smll/issues/55)).
 - Device commands for a whole convolution and both of its gradients, with a CPU kernel that reads the image where it lies. A device without them still multiplies a matrix of patches ([#48](https://github.com/briar-systems/smll/issues/48)). The Vulkan backend has them from [smll-be-vulkan#13](https://github.com/briar-systems/smll-be-vulkan/pull/13).
 - `ops.affine` and the device command behind it, which scale and shift a tensor by broadcast factors and terms in one pass. A device without the command multiplies and then adds ([#56](https://github.com/briar-systems/smll/issues/56)).
 - The device commands `softmax` and `softmax_grad`, which normalize whole rows of scores with a scale, a bias and a causal limit, and compute their gradient. A device without them computes softmax as before ([#50](https://github.com/briar-systems/smll/issues/50)).
@@ -19,6 +26,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- A Llama session reads a long prompt in chunks of 512 tokens, so its working memory no longer grows with the prompt. Token ids outside the vocabulary are refused. A prompt of 2,000 tokens took 15 to 20% longer on Vulkan when this was measured ([#51](https://github.com/briar-systems/smll/issues/51)).
 - Batch normalization by the statistics of the batch reads its input in the order it is stored and computes its gradient in closed form, in 8 passes over the image instead of 32. A ResNet-18 training step over 16 images takes 56 ms instead of 97 on an RTX 2080 SUPER and 855 ms instead of 1203 on 4 CPU threads, and holds 1.10 GB instead of 1.88. Second derivatives still work. Results can differ from earlier versions by rounding ([#62](https://github.com/briar-systems/smll/issues/62)).
 - Products whose outputs share no row or column, such as the dot products of matching rows, sums of 16-bit elements into binary32, and scales and shifts of short rows run through vector kernels on the CPU ([#62](https://github.com/briar-systems/smll/issues/62)).
 - Convolutions add their bias in place where no gradient is recorded, which holds one image less in memory.
