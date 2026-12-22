@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 
 - GGUF tensors stored as `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K` and `Q6_K` load, so the common `Q4_K_M` and `Q5_K_M` files do. Packed loading stores them as `int8`, which takes SmolLM2-135M from 538 to 233 MB ([#40](https://github.com/briar-systems/smll/issues/40)).
