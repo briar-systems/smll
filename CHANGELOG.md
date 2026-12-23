@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- `sentencepiece.from_tokens`, `set_scores`, `add_merge` and `set_unk` build a SentencePiece tokenizer without a file ([#46](https://github.com/briar-systems/smll/issues/46)).
+
+### Changed
+
+- **Breaking:** `sentencepiece.load_gguf` is now `load` in `smll.sentencepiece.gguf`, and `sentencepiece.Specials` is `smll.tokenizer.meta.Specials`, the one record that both tokenizer loaders fill ([#46](https://github.com/briar-systems/smll/issues/46)).
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

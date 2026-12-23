@@ -151,6 +151,8 @@ pub fun from_tokens(
 
 build a SentencePiece vocabulary from pre-loaded token bytes, spans and kinds
 
+encode merges nothing until set_scores or add_merge states what to merge
+
 | Parameter | |
 | :--- | :--- |
 | `sp` | destination, reset on entry and released with dnit on success |
@@ -175,9 +177,9 @@ install per-token scores and switch bigram priority to score order
 | Parameter | |
 | :--- | :--- |
 | `sp` | initialized tokenizer built with from_tokens |
-| `scores` | array of n token scores |
+| `scores` | array of n finite token scores |
 | `n` | number of scores (must equal sp.count) |
-| **returns** | one on success, zero on invalid arguments or allocation failure |
+| **returns** | one on success, zero with sp unchanged on invalid arguments or allocation failure |
 
 ### add_merge
 
