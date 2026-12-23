@@ -76,6 +76,12 @@ val BFLOAT_TOLERANCE: f64 = 0.016;
 # two units in the last place of binary32, where a fused and an unfused result differ by at most one
 val FUSED_TOLERANCE: f64 = 1.0 / 4194304.0;
 
+# cooperative matrices on some devices (such as Radeon 8060S under RADV) round binary32 sums by a few ULPs even on exact
+# integer inputs; 2^-24 * 36 per inner element (36 is the largest product of two small() inputs, scaled by alpha) covers that
+# without hiding real bugs: inputs are integers so a missing or misread product shifts a result by at least 0.5, whereas the
+# bound on the longest case (inner = 5000) is about 0.01. do not widen this for another cause
+val MATRIX_BOUND: f64 = 36.0 / 16777216.0;
+
 # axes of a scaled image, and elements that hold every operand of one side by side
 val AXES:  usize = 5;
 val JOINT: usize = 8000;
@@ -242,6 +248,42 @@ fun exact(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor) u
         i = i + 1;
     }
     print.printlnf("{}: {} values exact", name, expected.count);
+    ret 1;
+}
+
+# round a value to one storage precision and widen it back
+fun represent(dtype: B.DType, value: f64) f64 {
+    var slot: u64 = 0;
+    B.store(dtype, ?slot, 0, value);
+    ret B.load(dtype, ?slot, 0);
+}
+
+# compare every value of a host and a device tensor within a symmetric bound, both ends rounded to the output precision
+fun bounded(name: *u8, scratch: *T.Tape, expected: *T.Tensor, actual: *T.Tensor, bound: f64) u1 {
+    if (expected == nil || actual == nil || expected.count != actual.count) {
+        print.printlnf("{}: missing result", name);
+        ret 0;
+    }
+
+    val e: *f64 = T.reserve[f64](scratch, expected.count);
+    val a: *f64 = T.reserve[f64](scratch, actual.count);
+    if (a == nil || !T.download(expected, e, expected.count) || !T.download(actual, a, actual.count)) {
+        print.printlnf("{}: download failed", name);
+        ret 0;
+    }
+
+    val dtype: B.DType = actual.store.buffer.dtype;
+    var i:     usize   = 0;
+    for (i < expected.count) {
+        val low:  f64 = represent(dtype, e[i] - bound);
+        val high: f64 = represent(dtype, e[i] + bound);
+        if (!(a[i] >= low && a[i] <= high)) {
+            print.printlnf("{}: element {} expected {} (in {}..{}) found {}", name, i, e[i], low, high, a[i]);
+            ret 0;
+        }
+        i = i + 1;
+    }
+    print.printlnf("{}: {} values matched", name, expected.count);
     ret 1;
 }
 
@@ -1253,24 +1295,28 @@ fun matrices(t: *T.Tape, c: *Dense, batch: usize, rows: usize, cols: usize, turn
 
 # the output of a case on one tape
 # ---
-# dtype: storage of both operands, half or bfloat
-fun multiplied(t: *T.Tape, c: *Dense, dtype: B.DType) *T.Tensor {
+# dtype:     storage of both operands, half or bfloat
+# unrounded: whether to keep the output in single so exact sums are not rounded before comparison
+fun multiplied(t: *T.Tape, c: *Dense, dtype: B.DType, unrounded: u1) *T.Tensor {
     var store: B.DType = dtype;
     if (sel c.into.single)                    { store = B.DType.single{}; }
     if (sel c.into.other && sel dtype.half)   { store = B.DType.bfloat{}; }
     if (sel c.into.other && sel dtype.bfloat) { store = B.DType.half{}; }
+    if (unrounded)                            { store = B.DType.single{}; }
     var seconds: usize = c.batch;
     if (c.shared) { seconds = 1; }
     var a: *T.Tensor;
     var b: *T.Tensor;
     var y: *T.Tensor;
     if (c.joint) {
-        var ad:    [3]usize  = [3]usize{c.batch, c.rows, c.inner};
-        var bd:    [3]usize  = [3]usize{c.batch, c.inner, c.cols};
-        var yd:    [3]usize  = [3]usize{c.batch, c.rows, c.cols};
-        var n:     usize     = c.batch * (c.rows * c.inner + c.inner * c.cols + c.rows * c.cols);
-        var at:    usize     = 0;
-        val whole: *T.Tensor = ruled_as(t, ?n, 1, small, dtype);
+        var ad:          [3]usize = [3]usize{c.batch, c.rows, c.inner};
+        var bd:          [3]usize = [3]usize{c.batch, c.inner, c.cols};
+        var yd:          [3]usize = [3]usize{c.batch, c.rows, c.cols};
+        var n:           usize    = c.batch * (c.rows * c.inner + c.inner * c.cols + c.rows * c.cols);
+        var at:          usize    = 0;
+        var whole_dtype: B.DType  = dtype;
+        if (unrounded) { whole_dtype = store; }
+        val whole: *T.Tensor = ruled_as(t, ?n, 1, small, whole_dtype);
         if (whole == nil) { ret nil; }
         a = carve(t, whole, ?ad[0], 3, ?at);
         b = carve(t, whole, ?bd[0], 3, ?at);
@@ -1294,7 +1340,10 @@ fun dense(d: *B.Device, dtype: B.DType, label: *u8) u1 {
         if (!open_as(?p, d, dtype)) { ret 0; }
         fin { close(?p); }
 
-        val good: u1 = exact(DENSE[i].name, ?p.host, multiplied(?p.host, ?DENSE[i], dtype), multiplied(?p.gpu, ?DENSE[i], dtype));
+        var scale: f64 = DENSE[i].alpha;
+        if (scale < 0.0) { scale = -scale; }
+        val bound: f64 = MATRIX_BOUND * DENSE[i].inner::f64 * scale;
+        val good:  u1  = bounded(DENSE[i].name, ?p.host, multiplied(?p.host, ?DENSE[i], dtype, 1), multiplied(?p.gpu, ?DENSE[i], dtype, 0), bound);
         if (!good) { ret 0; }
         i = i + 1;
     }
