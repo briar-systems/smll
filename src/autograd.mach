@@ -194,7 +194,10 @@ fun leave(t: *Tape, y: *Tensor, tracked: u1) *Tensor {
 fun replay(parent: *Tensor, local: *Tensor) u1 {
     val g: *Tensor = T.gradient(local);
     if (g == nil) { ret sel local.tape.failure.ok; }
-    ret O.merge_gradient(parent, g, 1.0);
+    val copied: *Tensor = leave(parent.tape, g, 0);
+    if (copied == nil) { ret 0; }
+    O.give(parent, copied);
+    ret sel parent.tape.failure.ok;
 }
 
 fun checkpoint_pull(n: *Node) {
@@ -215,13 +218,23 @@ fun checkpoint_pull(n: *Node) {
     fin { T.dnit(?s); }
 
     s.autocast = seg.autocast;
-    val input:  *Tensor = enter(?s, n.left);
+    val input: *Tensor = enter(?s, n.left);
+    if (input == nil) {
+        T.fail(t, s.failure);
+        ret;
+    }
     val start:  T.Mark  = T.mark(?s);
     var output: *Tensor = seg.f(?s, seg.context, input);
 
     # the segment's tape is out of reach, so only its own rules read what it made
     if (output != nil && !T.rewind(?s, start, ?output, 1)) { output = nil; }
-    if (output == nil || !T.tracked(output) || output.count != n.output.count) {
+    var same_shape: u1    = output != nil && T.tracked(output) && output.rank == n.output.rank;
+    var i:          usize = 0;
+    for (same_shape && i < output.rank) {
+        same_shape = output.dims[i] == n.output.dims[i];
+        i          = i + 1;
+    }
+    if (!same_shape) {
         if (sel s.failure.ok) { T.fail(t, T.Error.configuration{}); }
         or                    { T.fail(t, s.failure); }
         ret;
@@ -266,7 +279,9 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
     if (!scratch(?s, t)) { ret T.fail(t, T.Error.allocation{}); }
     fin { T.dnit(?s); }
 
-    val output: *Tensor = f(?s, context, enter(?s, input));
+    val entered: *Tensor = enter(?s, input);
+    if (entered == nil) { ret T.fail(t, s.failure); }
+    val output: *Tensor = f(?s, context, entered);
     if (output == nil) {
         if (sel s.failure.ok) { ret T.fail(t, T.Error.configuration{}); }
         ret T.fail(t, s.failure);
@@ -306,7 +321,7 @@ pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) 
     val g:      *Tensor = T.gradient(x);
     var change: *Tensor;
     if (T.tracked(g)) {
-        val inner: *Tensor = O.sum(t, O.mul(t, g, direction));
+        val inner: *Tensor = O.sum(t, O.mul(t, g, O.detach(t, direction)));
         if (inner == nil) { ret nil; }
 
         t.consumed = 0;
@@ -1569,4 +1584,164 @@ test failed_sweep_discards_checkpoint_gradients {
     val loss:    *Tensor = checkpoint(?t, scaled_segment, p, earlier);
     if (loss == nil || backward(?t, loss) || !sel t.failure.backend) { ret 4; }
     if (T.gradient(p) != nil)                                        { ret 5; }
+}
+
+test hessian_vector_detaches_direction {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val x: *Tensor = T.zeros(?t, nil, 0, 1);
+    if (x == nil) { ret 2; }
+    T.write(x, 0, 3.0);
+    val loss: *Tensor = O.sum(?t, O.mul(?t, x, x));
+    if (loss == nil) { ret 3; }
+
+    # for f(x) = x^2, f''(x) = 2, so H * x = 6 (not H * x + f'(x) = 12)
+    val hv: *Tensor = hessian_vector(?t, loss, x, x);
+    if (hv == nil || F.abs_f64(T.get(hv, 0) - 6.0) > GRAD_TOLERANCE) { ret 4; }
+}
+
+test softplus_stable_and_half {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # slope at 0 is 0.5
+    val z: *Tensor = T.zeros(?t, nil, 0, 1);
+    if (z == nil) { ret 2; }
+    val zy: *Tensor = O.softplus(?t, z);
+    if (zy == nil || !backward(?t, zy) || F.abs_f64(grad(z, 0) - 0.5) > GRAD_TOLERANCE) { ret 3; }
+
+    # slope at 20 is close to 1
+    T.reset(?t);
+    val x: *Tensor = T.zeros(?t, nil, 0, 1);
+    if (x == nil) { ret 4; }
+    T.write(x, 0, 20.0);
+    val y: *Tensor = O.softplus(?t, x);
+    if (y == nil || !backward(?t, y) || F.abs_f64(grad(x, 0) - 1.0) > 1.0e-6) { ret 5; }
+
+    # half tape does not overflow at 15
+    var h: Tape;
+    if (!T.init(?h, 1)) { ret 6; }
+    fin { T.dnit(?h); }
+    h.dtype = B.DType.half{};
+    val hx: *Tensor = T.zeros(?h, nil, 0, 1);
+    if (hx == nil) { ret 7; }
+    T.write(hx, 0, 15.0);
+    val hy: *Tensor = O.softplus(?h, hx);
+    if (hy == nil || !backward(?h, hy))                                               { ret 8; }
+    if (F.abs_f64(T.get(hy, 0) - 15.0) > 0.01 || F.abs_f64(grad(hx, 0) - 1.0) > 0.01) { ret 9; }
+}
+
+test clamp_bounds_infinities_and_nan {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val pos_inf: f64 = -NEG_INFINITY;
+    val nan:     f64 = 0.0 / 0.0;
+
+    # infinite bounds keep finite input unchanged
+    val c1: *Tensor = O.clamp(?t, T.scalar(?t, 2.0), NEG_INFINITY, pos_inf);
+    if (c1 == nil || T.get(c1, 0) != 2.0) { ret 2; }
+
+    # infinite input clamps to finite bound
+    val c2: *Tensor = O.clamp(?t, T.scalar(?t, pos_inf), -1.0, 3.0);
+    if (c2 == nil || T.get(c2, 0) != 3.0) { ret 3; }
+
+    # NaN stays NaN
+    val c3: *Tensor = O.clamp(?t, T.scalar(?t, nan), -1.0, 3.0);
+    if (c3 == nil) { ret 4; }
+    val v3: f64 = T.get(c3, 0);
+    if (v3 == v3) { ret 5; }
+
+    # slope at both bounds stays 1
+    var d: usize   = 2;
+    var v: [2]f64  = [2]f64{-1.0, 3.0};
+    val x: *Tensor = T.from(?t, ?d, 1, ?v[0], 2, 1);
+    val y: *Tensor = O.clamp(?t, x, -1.0, 3.0);
+    if (y == nil || !backward(?t, O.sum(?t, y))) { ret 6; }
+    if (grad(x, 0) != 1.0 || grad(x, 1) != 1.0)  { ret 7; }
+}
+
+test backward_scaled_half_loss_allows_tape_scale {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    t.dtype = B.DType.single{};
+
+    val x: *Tensor = T.zeros(?t, nil, 0, 1);
+    if (x == nil) { ret 2; }
+    T.write(x, 0, 3.0);
+    val loss: *Tensor = O.cast(?t, x, B.DType.half{});
+    if (loss == nil || !backward_scaled(?t, loss, 65536.0)) { ret 3; }
+    if (F.abs_f64(grad(x, 0) - 65536.0) > 1.0e-3)           { ret 4; }
+}
+
+test checkpoint_matches_gradient_precision {
+    # half tape: checkpointed parameter gradient matches non-checkpointed half dtype
+    var hm: Tape;
+    if (!T.init(?hm, 1)) { ret 1; }
+    fin { T.dnit(?hm); }
+    hm.dtype = B.DType.half{};
+    val hp0: *Tensor = T.zeros(?hm, nil, 0, 1);
+    val hp1: *Tensor = T.zeros(?hm, nil, 0, 1);
+    if (hp0 == nil || hp1 == nil) { ret 2; }
+    T.write(hp0, 0, 2.0);
+    T.write(hp1, 0, 2.0);
+
+    var ht: Tape;
+    if (!T.init(?ht, 1)) { ret 3; }
+    fin { T.dnit(?ht); }
+    ht.dtype = B.DType.half{};
+    val hx0: *Tensor = T.zeros(?ht, nil, 0, 1);
+    if (hx0 == nil) { ret 4; }
+    T.write(hx0, 0, 3.0);
+    val hl0: *Tensor = scaled_segment(?ht, hp0, hx0);
+    if (hl0 == nil || !backward(?ht, hl0)) { ret 5; }
+
+    T.reset(?ht);
+    val hx1: *Tensor = T.zeros(?ht, nil, 0, 1);
+    if (hx1 == nil) { ret 6; }
+    T.write(hx1, 0, 3.0);
+    val hl1: *Tensor = checkpoint(?ht, scaled_segment, hp1, hx1);
+    if (hl1 == nil || !backward(?ht, hl1)) { ret 7; }
+
+    val hg0: *Tensor = T.gradient(hp0);
+    val hg1: *Tensor = T.gradient(hp1);
+    if (hg0 == nil || hg1 == nil)                                { ret 8; }
+    if (!T.same(hg0.store.buffer.dtype, hg1.store.buffer.dtype)) { ret 9; }
+    if (T.get(hg0, 0) != T.get(hg1, 0))                          { ret 10; }
+
+    # half weight on a single tape with autocast: checkpointed gradient matches non-checkpointed dtype and value
+    var at: Tape;
+    if (!T.init(?at, 1)) { ret 11; }
+    fin { T.dnit(?at); }
+    at.dtype    = B.DType.single{};
+    at.autocast = T.Autocast.half{};
+    val ap0: *Tensor = T.zeros(?hm, nil, 0, 1);
+    val ap1: *Tensor = T.zeros(?hm, nil, 0, 1);
+    if (ap0 == nil || ap1 == nil) { ret 12; }
+    T.write(ap0, 0, 2.0);
+    T.write(ap1, 0, 2.0);
+
+    val ax0: *Tensor = T.zeros(?at, nil, 0, 1);
+    if (ax0 == nil) { ret 13; }
+    T.write(ax0, 0, 3.0);
+    val al0: *Tensor = scaled_segment(?at, ap0, ax0);
+    if (al0 == nil || !backward(?at, al0)) { ret 14; }
+
+    T.reset(?at);
+    val ax1: *Tensor = T.zeros(?at, nil, 0, 1);
+    if (ax1 == nil) { ret 15; }
+    T.write(ax1, 0, 3.0);
+    val al1: *Tensor = checkpoint(?at, scaled_segment, ap1, ax1);
+    if (al1 == nil || !backward(?at, al1)) { ret 16; }
+
+    val ag0: *Tensor = T.gradient(ap0);
+    val ag1: *Tensor = T.gradient(ap1);
+    if (ag0 == nil || ag1 == nil)                                { ret 17; }
+    if (!T.same(ag0.store.buffer.dtype, ag1.store.buffer.dtype)) { ret 18; }
+    if (T.get(ag0, 0) != T.get(ag1, 0))                          { ret 19; }
 }

@@ -60,7 +60,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`silu`](#silu) | apply the sigmoid linear unit, x times the logistic function of x |
 | [`leaky_relu`](#leaky_relu) | apply the leaky rectifier: x where it is positive and slope times x elsewhere, zero included |
 | [`elu`](#elu) | apply the exponential linear unit: x where it is positive and alpha (exp(x) - 1) elsewhere |
-| [`softplus`](#softplus) | apply the smooth rectifier ln(1 + exp(x)), which is x itself past SOFTPLUS_LINEAR as in PyTorch's Softplus |
+| [`softplus`](#softplus) | apply the smooth rectifier ln(1 + exp(x)) as max(x, 0) + ln(1 + exp(-\|x\|)) so no precision overflows |
 | [`gelu`](#gelu) | apply the Gaussian error linear unit in its tanh approximation |
 | [`erf`](#erf) | approximate the error function and differentiate with its analytic Gaussian derivative |
 | [`gelu_erf`](#gelu_erf) | apply x times the normal distribution function at x, the GELU used by BERT and Whisper |
@@ -767,7 +767,7 @@ apply the exponential linear unit: x where it is positive and alpha (exp(x) - 1)
 pub fun softplus(t: *Tape, x: *Tensor) *Tensor
 ```
 
-apply the smooth rectifier ln(1 + exp(x)), which is x itself past SOFTPLUS_LINEAR as in PyTorch's Softplus
+apply the smooth rectifier ln(1 + exp(x)) as max(x, 0) + ln(1 + exp(-|x|)) so no precision overflows
 
 | Parameter | |
 | :--- | :--- |
