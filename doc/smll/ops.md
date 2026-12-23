@@ -66,6 +66,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`gelu_erf`](#gelu_erf) | apply x times the normal distribution function at x, the GELU used by BERT and Whisper |
 | [`sum_to`](#sum_to) | reduce a broadcast contribution to the shape of x by summing expanded axes |
 | [`accumulate`](#accumulate) | add a contribution to the gradient of x during backward |
+| [`give`](#give) | add a contribution that its rule gives away, so that its storage can become the gradient without a copy |
 | [`accumulate_affine`](#accumulate_affine) | add c * scale + shift to the gradient of x, in the one pass that writes it unless the backward pass is recorded |
 | [`accumulate_product`](#accumulate_product) | add the product of a contribution and a factor to a gradient without a buffer for the product |
 | [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
@@ -842,6 +843,23 @@ add a contribution to the gradient of x during backward
 c is reduced over any axes it broadcasts x along, or expanded along any axes x broadcasts it along.
 while the running pass records its graph the gradient is replaced by a new tensor, otherwise it is
 updated in place. a missing contribution or untracked x does nothing
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor whose gradient grows, possibly a view |
+| `c` | contribution on the tape running backward, nil after an earlier failure |
+
+### give
+
+```mach
+pub fun give(x: *Tensor, c: *Tensor)
+```
+
+add a contribution that its rule gives away, so that its storage can become the gradient without a copy
+
+a rule may give what it computed or the gradient of its output, as long as it reads neither that tensor nor another
+view of it afterwards. the storage is taken over by the first contribution to a gradient of the same size and
+precision on the same tape. any other contribution is added as accumulate adds it
 
 | Parameter | |
 | :--- | :--- |

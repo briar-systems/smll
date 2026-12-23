@@ -110,12 +110,10 @@ fun reverse(t: *Tape, loss: *Tensor, graph: u1, scale: f64) u1 {
     ret sweep(t, loss, O.constant(t, scale), graph);
 }
 
-# hand back the gradient of a rule's output when the rule made the storage and the gradient is the tape's own
-fun spend(node: *Node) {
+# whether the gradient of a rule's output goes with the rule, which made the storage, and is the tape's own
+fun spent(node: *Node) u1 {
     val s: *T.Storage = node.output.store;
-    if (s.maker != node || s.grad == nil || !s.exclusive || s.grad.tape != node.output.tape) { ret; }
-    T.drop(s.grad);
-    s.grad = nil;
+    ret s.maker == node && s.exclusive && s.grad.tape == node.output.tape;
 }
 
 # seed root's gradient and run every older rule whose output received a gradient, consuming the tape
@@ -131,16 +129,18 @@ fun sweep(t: *Tape, root: *Tensor, seed: *Tensor, graph: u1) u1 {
     O.accumulate(root, seed);
 
     # a rule's intermediates are dead once it returns, and so is its output's gradient once the rule that made the
-    # output has run, since every reader of the output is newer. what a rewind gave up goes after the last rule that
-    # reads it. a recorded graph references them all, and keeps them
+    # output has run, since every reader of the output is newer. the rule may give either to the gradient of an input.
+    # what a rewind gave up goes after the last rule that reads it. a recorded graph references them all, and keeps them
     val frees: u1    = !graph && !t.retain;
     var node:  *Node = last;
     for (node != nil && sel t.failure.ok) {
         if (T.gradient(node.output) != nil) {
+            val goes: u1 = frees && spent(node);
             if (frees) { T.lease(t); }
+            if (goes)  { T.lend(node.output.store.grad); }
             node.pull(node);
             T.reclaim(t);
-            if (frees) { spend(node); }
+            if (goes) { node.output.store.grad = nil; }
         }
         if (frees) { T.settle(t, node); }
         node = node.prev;
@@ -241,7 +241,7 @@ fun checkpoint_pull(n: *Node) {
     }
     if (T.tracked(n.left)) {
         val g: *Tensor = T.gradient(input);
-        if (g != nil) { O.accumulate(n.left, leave(t, g, 0)); }
+        if (g != nil) { O.give(n.left, leave(t, g, 0)); }
     }
 }
 
@@ -395,6 +395,95 @@ test backward_releases_what_it_passes {
     if (!T.rewind(?t, point, ?short, 1) || !T.rewind(?kept, other, ?long, 1))    { ret 11; }
     if (middle.store.released || !backward(?t, short) || !backward(?kept, long)) { ret 12; }
     if (!middle.store.released || held.store.released)                           { ret 13; }
+}
+
+#[testing]
+fun count_copies(context: ptr, c: *B.Command) u1 {
+    val copies: *usize = context;
+    if (sel c.op.copy) { @copies = @copies + 1; }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+# rules that give away the gradient of their output and what they computed, to tensors that are used once and again
+#[testing]
+fun reused(t: *Tape, x: *Tensor, w: *Tensor) *Tensor {
+    val s:    *Tensor  = O.add(t, x, w);
+    val q:    *Tensor  = O.mul(t, s, s);
+    val r:    *Tensor  = O.sub(t, O.add(t, q, s), O.add(t, x, x));
+    var flat: [2]usize = [2]usize{2, 3};
+    ret O.sum(t, O.mul(t, T.reshape(t, r, ?flat[0], 2), T.reshape(t, w, ?flat[0], 2)));
+}
+
+test given_contributions_become_gradients {
+    var copies: [2]usize;
+    var grads:  [2][12]f64;
+    var i:      usize = 0;
+    for (i < 2) {
+        var d: B.Device = cpu.HOST;
+        d.context  = ?copies[i];
+        d.dispatch = count_copies;
+        d.memory   = B.Memory{};
+        d.users    = 0;
+
+        # a tape that retains its gradients takes nothing over
+        var t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?d)) { ret 1; }
+        fin { T.dnit(?t); }
+        t.retain = i::u1;
+
+        var n: usize   = 6;
+        val x: *Tensor = leaf(?t, ?n, 1, 0.3);
+        val w: *Tensor = leaf(?t, ?n, 1, 0.7);
+        val l: *Tensor = reused(?t, x, w);
+        copies[i] = 0;
+        if (l == nil || !backward(?t, l)) { ret 2; }
+
+        val a: *Tensor = T.gradient(x);
+        val b: *Tensor = T.gradient(w);
+        if (a == nil || b == nil || a.store.buffer == b.store.buffer)           { ret 3; }
+        if (a.store.released || b.store.released)                               { ret 4; }
+        if (!T.download(a, ?grads[i][0], n) || !T.download(b, ?grads[i][6], n)) { ret 5; }
+
+        # a second forward pass writes into every buffer the first left free, and into no gradient
+        val again: *Tensor = reused(?t, x, w);
+        var k:     usize   = 0;
+        for (k < n) {
+            if (again == nil || T.get(a, k) != grads[i][k] || T.get(b, k) != grads[i][6 + k]) { ret 6; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < 12) {
+        if (grads[0][i] != grads[1][i] || grads[0][i] == 0.0) { ret 7; }
+        i = i + 1;
+    }
+    if (copies[0] >= copies[1]) { ret 8; }
+}
+
+#[testing]
+fun lasting_pull(n: *Node) {
+    O.give(n.left, n.context);
+}
+
+test given_tensors_that_live_on_are_copied {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # the rule gives a tensor older than itself, which the second contribution to x must not reach
+    var n:    usize   = 4;
+    val x:    *Tensor = leaf(?t, ?n, 1, 0.3);
+    val kept: *Tensor = O.full(?t, ?n, 1, 2.0);
+    val z:    *Tensor = O.scale(?t, x, 3.0);
+    val y:    *Tensor = O.attach(?t, O.detach(?t, x), x, nil, kept, lasting_pull);
+    val l:    *Tensor = O.sum(?t, O.add(?t, z, y));
+    if (l == nil || !backward(?t, l)) { ret 2; }
+
+    val g: *Tensor = T.gradient(x);
+    if (g == nil || g.store.buffer == kept.store.buffer) { ret 3; }
+    if (T.get(kept, 1) != 2.0 || T.get(g, 1) != 5.0)     { ret 4; }
 }
 
 test axis_reductions {

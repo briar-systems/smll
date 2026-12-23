@@ -27,7 +27,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`place`](#place) | select placement before creating tensors |
 | [`same`](#same) | whether two element types are one |
 | [`lease`](#lease) | open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what persist names |
-| [`persist`](#persist) | keep the storage of a tensor made under its tape's open lease past the reclaim |
+| [`lend`](#lend) | let the open lease hand back the storage of one older tensor as well, unless persist names it |
+| [`persist`](#persist) | keep the storage of a tensor that its tape's open lease would hand back past the reclaim |
 | [`reclaim`](#reclaim) | close a lease, handing the storage taken under it back to the tape for reuse |
 | [`drop`](#drop) | hand the storage of one tensor back to its tape for reuse |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
@@ -168,6 +169,7 @@ pub rec Tape {
     leasing:     u1;
     floor:       *Storage;
     held:        *Storage;
+    lent:        *Storage;
     memory:      smll.backend.Memory;
     autocast:    Autocast;
 }
@@ -204,6 +206,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `leasing` | `u1` | whether a lease is open |
 | `floor` | `*Storage` | newest storage when the open lease began |
 | `held` | `*Storage` | storage made under the open lease that outlives it |
+| `lent` | `*Storage` | older storage that the open lease hands back too, nil for none |
 | `memory` | `smll.backend.Memory` | device buffer usage including spares |
 | `autocast` | `Autocast` | forward product precision, preserved across reset |
 
@@ -428,17 +431,31 @@ persist names. backward leases the tape around each rule, whose intermediates no
 | :--- | :--- |
 | `t` | tape with no lease open |
 
+### lend
+
+```mach
+pub fun lend(x: *Tensor)
+```
+
+let the open lease hand back the storage of one older tensor as well, unless persist names it. backward lends the
+gradient of a rule's output to the lease around the rule
+
+| Parameter | |
+| :--- | :--- |
+| `x` | dense tensor made on the tape before its open lease |
+
 ### persist
 
 ```mach
-pub fun persist(x: *Tensor)
+pub fun persist(x: *Tensor) u1
 ```
 
-keep the storage of a tensor made under its tape's open lease past the reclaim. without a lease it does nothing
+keep the storage of a tensor that its tape's open lease would hand back past the reclaim
 
 | Parameter | |
 | :--- | :--- |
 | `x` | dense tensor |
+| **returns** | one when the storage was the lease's and outlives it now, zero without a lease or for any other tensor |
 
 ### reclaim
 
