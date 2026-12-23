@@ -88,7 +88,7 @@ The conversations cover digits, accented text, a blank line inside a question an
 
 ## Tokenizer
 
-SmolLM2 uses a byte-level BPE tokenizer like GPT-2's with three differences, all handled by `smll.tokenizer`:
+SmolLM2 uses a byte-level BPE tokenizer like GPT-2's with three differences, all handled by `smll.text.tokenizer`:
 
 - Every digit is a piece of its own (`tokenizer.isolate_digits`).
 - The vocabulary lacks 21 of the 256 bytes. A byte without a token is dropped.

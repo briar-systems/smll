@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/tokenizer/unicode.mach, the character tables of the tokenizers.
+"""Generate src/text/unicode.mach, the character tables of the tokenizers.
 
 For byte-level BPE the classes are \\p{L}, \\p{N} and \\s as the Hugging Face
 tokenizers library evaluates them. Its tables follow the Unicode version named
@@ -26,7 +26,7 @@ SURROGATES = range(0xD800, 0xE000)
 HANGUL = range(0xAC00, 0xD7A4)
 LIMIT = 0x110000
 PER_LINE = 4
-OUTPUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "tokenizer" / "unicode.mach"
+OUTPUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "text" / "unicode.mach"
 
 # White_Space in PropList.txt is every separator plus these control characters
 SPACE_CONTROLS = {0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x85}

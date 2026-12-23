@@ -1,0 +1,644 @@
+# GGUF v3 loader for GPT-2, SmolLM2 and Llama 3 byte-level BPE tokenizers
+
+use smll.format.gguf;
+use smll.text.tokenizer;
+use meta: smll.text.tokenizer_meta;
+use A:    std.allocator;
+use std.allocator.page;
+use std.collections.slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+#[testing]
+use fs: std.filesystem;
+#[testing]
+use std.memory;
+#[testing]
+use std.text.string.str_free;
+#[testing]
+use std.types.string.str_len;
+
+fwd smll.text.tokenizer_meta.Specials;
+
+rec TokenCtx {
+    raw:     *Vector[u8];
+    offsets: *usize;
+    lengths: *usize;
+    kinds:   *u8;
+    count:   usize;
+    seen:    usize;
+}
+
+rec MergeCtx {
+    tok: *tokenizer.Tokenizer;
+    oom: u1;
+}
+
+fun load_header(f: *gguf.File, pattern: *tokenizer.Pattern, sp: *Specials) err[gguf.Error] {
+    var model: gguf.Str;
+    if (!gguf.kv_str(f, "tokenizer.ggml.model", ?model) || !gguf.str_equals(model, "gpt2")) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+
+    @pattern   = tokenizer.GPT2;
+    sp.add_bos = 0;
+    sp.add_eos = 0;
+
+    if (gguf.kv_find(f, "tokenizer.ggml.pre") != nil) {
+        var pre: gguf.Str;
+        if (!gguf.kv_str(f, "tokenizer.ggml.pre", ?pre)) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+        if (gguf.str_equals(pre, "gpt-2"))  { @pattern = tokenizer.GPT2; }
+        or (gguf.str_equals(pre, "smollm")) { @pattern = tokenizer.SMOLLM; }
+        or (gguf.str_equals(pre, "llama-bpe") || gguf.str_equals(pre, "llama3") || gguf.str_equals(pre, "llama-v3")) {
+            @pattern   = tokenizer.LLAMA3;
+            sp.add_bos = 1;
+        }
+        or { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    }
+
+    val sp_err: err[gguf.Error] = meta.check_false_bool(f, "tokenizer.ggml.add_space_prefix");
+    if (sel sp_err.err) { ret sp_err; }
+
+    if (gguf.kv_find(f, "tokenizer.ggml.metaspace.prepend_scheme") != nil) {
+        var scheme: gguf.Str;
+        if (!gguf.kv_str(f, "tokenizer.ggml.metaspace.prepend_scheme", ?scheme) ||
+            !gguf.str_equals(scheme, "never")) {
+            ret err[gguf.Error].err{gguf.Error.format{}};
+        }
+    }
+
+    ret meta.check_normalizers(f);
+}
+
+fun visit_token(ctx_ptr: ptr, index: usize, s: *u8, slen: usize) err[gguf.Error] {
+    val ctx: *TokenCtx = ctx_ptr::*TokenCtx;
+    if (index >= ctx.count) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    val off: usize = ctx.raw.len;
+    ctx.offsets[index] = off;
+
+    if (ctx.kinds[index] == tokenizer.KIND_BYTE) {
+        var b: u8 = 0;
+        if (!meta.parse_byte_token(s, slen, ?b)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        val pushed: res[usize, A.Error] = vector.push[u8](ctx.raw, b);
+        if (sel pushed.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        ctx.lengths[index] = 1;
+    }
+    or (slen > 0) {
+        if (slen > (~(0::usize)) - off) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        val added: res[usize, A.Error] = vector.extend[u8](ctx.raw, slice.make[u8](s, slen));
+        if (sel added.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        ctx.lengths[index] = slen;
+    }
+    or {
+        ctx.lengths[index] = 0;
+    }
+
+    ctx.seen = ctx.seen + 1;
+    ret err[gguf.Error].ok{};
+}
+
+fun visit_merge(ctx_ptr: ptr, index: usize, s: *u8, slen: usize) err[gguf.Error] {
+    val ctx: *MergeCtx = ctx_ptr::*MergeCtx;
+    var oom: u1        = 0;
+    if (!tokenizer.add_merge(ctx.tok, s, slen, index, ?oom)) {
+        ctx.oom = oom;
+        if (oom) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    ret err[gguf.Error].ok{};
+}
+
+fun load_inner(tok: *tokenizer.Tokenizer, f: *gguf.File, sp: *Specials) err[gguf.Error] {
+    var pattern: tokenizer.Pattern = tokenizer.GPT2;
+    val he:      err[gguf.Error]   = load_header(f, ?pattern, sp);
+    if (sel he.err) { ret he; }
+
+    var tinfo: gguf.ArrayInfo;
+    if (!gguf.kv_array_info(f, "tokenizer.ggml.tokens", ?tinfo) ||
+        tinfo.elem_type != gguf.STRING ||
+        tinfo.count == 0 ||
+        tinfo.count > gguf.ARRAY_MAX::u64 ||
+        tinfo.count > (~(0::usize))::u64) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    val n_tokens: usize = tinfo.count::usize;
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+
+    val offsets: res[*usize, A.Error] = A.allocate[usize](?alloc, n_tokens);
+    if (sel offsets.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { A.deallocate[usize](?alloc, offsets.ok, n_tokens); }
+
+    val lengths: res[*usize, A.Error] = A.allocate[usize](?alloc, n_tokens);
+    if (sel lengths.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { A.deallocate[usize](?alloc, lengths.ok, n_tokens); }
+
+    val kinds: res[*u8, A.Error] = A.allocate[u8](?alloc, n_tokens);
+    if (sel kinds.err) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { A.deallocate[u8](?alloc, kinds.ok, n_tokens); }
+
+    val te: err[gguf.Error] = meta.load_types(?alloc, f, kinds.ok, n_tokens);
+    if (sel te.err) { ret te; }
+
+    var raw: Vector[u8] = vector.init[u8](?alloc);
+    fin { vector.dnit[u8](?raw); }
+
+    var tctx: TokenCtx = TokenCtx{
+        raw:     ?raw,
+        offsets: offsets.ok,
+        lengths: lengths.ok,
+        kinds:   kinds.ok,
+        count:   n_tokens,
+        seen:    0,
+    };
+    val se: err[gguf.Error] = gguf.each_string(f, "tokenizer.ggml.tokens", ?tctx, visit_token);
+    if (sel se.err)            { ret se; }
+    if (tctx.seen != n_tokens) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+
+    var oom: u1 = 0;
+    if (!tokenizer.from_tokens(tok, raw.data, raw.len, offsets.ok, lengths.ok, kinds.ok, n_tokens, pattern, ?oom)) {
+        if (oom) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+
+    var minfo: gguf.ArrayInfo;
+    if (!gguf.kv_array_info(f, "tokenizer.ggml.merges", ?minfo) || minfo.elem_type != gguf.STRING) {
+        ret err[gguf.Error].err{gguf.Error.format{}};
+    }
+    var mctx: MergeCtx        = MergeCtx{tok: tok, oom: 0};
+    val me:   err[gguf.Error] = gguf.each_string(f, "tokenizer.ggml.merges", ?mctx, visit_merge);
+    if (sel me.err) { ret me; }
+
+    ret meta.load_specials(f, n_tokens, sp);
+}
+
+# load a byte-level BPE tokenizer from an open GGUF v3 file
+#
+# accepts tokenizer.ggml.model "gpt2" with pre-tokenizer absent/"gpt-2", "smollm", or
+# "llama-bpe"/"llama3"/"llama-v3". rejects other pre-tokenizers, normalization flags and
+# malformed byte tokens. writes out_specials only on success; omitted ids remain none
+# ---
+# tok:          destination, reset on entry and released with tokenizer.dnit on success
+# f:            open GGUF file holding tokenizer.ggml.* metadata
+# out_specials: optional destination receiving BOS, EOS, UNK and add_bos/add_eos flags
+# ret:          ok on success, or the gguf.Error explaining the refusal with nothing held
+pub fun load(tok: *tokenizer.Tokenizer, f: *gguf.File, out_specials: *Specials) err[gguf.Error] {
+    if (tok != nil) { @tok = tokenizer.Tokenizer{}; }
+    meta.reset_specials(out_specials, 0);
+    if (tok == nil || f == nil || sel f.source.none) { ret err[gguf.Error].err{gguf.Error.io{}}; }
+
+    var sp: Specials;
+    meta.reset_specials(?sp, 0);
+
+    val r: err[gguf.Error] = load_inner(tok, f, ?sp);
+    if (sel r.err) {
+        tokenizer.dnit(tok);
+        meta.reset_specials(out_specials, 0);
+        ret r;
+    }
+    if (out_specials != nil) { @out_specials = sp; }
+    ret err[gguf.Error].ok{};
+}
+
+#[testing]
+fun specials_empty(sp: *Specials) u1 {
+    ret sel sp.bos.none && sel sp.eos.none && sel sp.unk.none && sp.add_bos == 0 && sp.add_eos == 0;
+}
+
+#[testing]
+fun specials_dirty() Specials {
+    ret Specials{
+        bos:     opt[usize].some{7},
+        eos:     opt[usize].some{8},
+        unk:     opt[usize].some{9},
+        add_bos: 1,
+        add_eos: 1,
+    };
+}
+
+#[testing]
+fun opt_eq(o: opt[usize], want: usize) u1 {
+    if (sel o.some) { ret o.some == want; }
+    ret 0;
+}
+
+#[testing]
+fun check_roundtrip(tok: *tokenizer.Tokenizer, a: *A.Allocator, text: *u8, want: *usize, n: usize) u1 {
+    var ids: Vector[usize] = vector.init[usize](a);
+    fin { vector.dnit[usize](?ids); }
+    val tlen: usize = str_len(text);
+    if (!tokenizer.encode(tok, text, tlen, ?ids) || ids.len != n) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (ids.data[i] != want[i]) { ret 0; }
+        i = i + 1;
+    }
+    var back: Vector[u8] = vector.init[u8](a);
+    fin { vector.dnit[u8](?back); }
+    if (!tokenizer.decode(tok, ids.data, ids.len, ?back)) { ret 0; }
+    ret back.len == tlen && (tlen == 0 || memory.equal[u8](back.data, text, tlen));
+}
+
+#[testing]
+fun reject_is(b: *gguf.Buf, want: gguf.Error) u1 {
+    var f:  gguf.File;
+    val oe: err[gguf.Error] = gguf.open_bytes(?f, gguf.buf_bytes(b));
+    if (sel oe.err) { ret 0; }
+    fin { gguf.dnit(?f); }
+
+    var dummy: u8                  = 0;
+    var tok:   tokenizer.Tokenizer = tokenizer.Tokenizer{pool: ?dummy, count: 99};
+    var sp:    Specials            = specials_dirty();
+    val r:     err[gguf.Error]     = load(?tok, ?f, ?sp);
+    if (sel r.ok) {
+        tokenizer.dnit(?tok);
+        ret 0;
+    }
+    ret gguf.err_eq(r, want) && tok.pool == nil && tok.count == 0 && specials_empty(?sp);
+}
+
+#[testing]
+fun load_pre_check(pre: *u8) u1 {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 0; }
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 256)) { ret 0; }
+    fin { gguf.buf_dnit(?b); }
+
+    var toks:   [1]*u8 = [1]*u8{"a"};
+    var merges: [1]*u8;
+    if (!gguf.buf_header(?b, 0, 4) ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", pre) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?toks[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?merges[0], 0)) { ret 0; }
+
+    var f: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?b)))) { ret 0; }
+    fin { gguf.dnit(?f); }
+
+    var tok: tokenizer.Tokenizer;
+    var sp:  Specials;
+    if (gguf.is_err(load(?tok, ?f, ?sp))) { ret 0; }
+    fin { tokenizer.dnit(?tok); }
+    ret tok.pattern.ignore_merges == 1 && tok.pattern.fold_contractions == 1 && tok.pattern.digit_limit == 3 &&
+        sp.add_bos == 1 && sp.add_eos == 0 && sel sp.bos.none && sel sp.eos.none && sel sp.unk.none;
+}
+
+test load_bpe_variants {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+
+    {
+        var b: gguf.Buf;
+        if (!gguf.buf_init(?b, ?a, 512)) { ret 2; }
+        fin { gguf.buf_dnit(?b); }
+
+        var toks:   [8]*u8 = [8]*u8{"a", "1", "2", "12", "<|bos|>", "<|im_end|>", "<|unk|>", "<|im end\xc3\xa9|>"};
+        var types:  [8]i32 = [8]i32{1, 1, 1, 1, 3, 3, 2, 3};
+        var merges: [1]*u8 = [1]*u8{"1 2"};
+        if (!gguf.buf_header(?b, 0, 8) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "smollm") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?toks[0], 8) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?types[0], 8) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?merges[0], 1) ||
+            !gguf.buf_kv_u32(?b, "tokenizer.ggml.bos_token_id", 4) ||
+            !gguf.buf_kv_u32(?b, "tokenizer.ggml.eos_token_id", 5) ||
+            !gguf.buf_kv_u32(?b, "tokenizer.ggml.unknown_token_id", 6)) { ret 3; }
+
+        var f: gguf.File;
+        if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?b)))) { ret 4; }
+        fin { gguf.dnit(?f); }
+
+        var tok: tokenizer.Tokenizer;
+        var sp:  Specials;
+        if (gguf.is_err(load(?tok, ?f, ?sp))) { ret 5; }
+        fin { tokenizer.dnit(?tok); }
+
+        if (!opt_eq(sp.bos, 4) || !opt_eq(sp.eos, 5) || !opt_eq(sp.unk, 6)) { ret 6; }
+        if (sp.add_bos != 0 || sp.add_eos != 0 || tok.pattern.apart != 1)   { ret 7; }
+
+        var want: [5]usize = [5]usize{0, 1, 2, 7, 5};
+        if (!check_roundtrip(?tok, ?a, "a12<|im end\xc3\xa9|><|im_end|>", ?want[0], 5)) { ret 8; }
+    }
+
+    {
+        var b: gguf.Buf;
+        if (!gguf.buf_init(?b, ?a, 512)) { ret 9; }
+        fin { gguf.buf_dnit(?b); }
+
+        var toks: [14]*u8 = [14]*u8{
+            "a", "b", "c", "ab", "bc", "abc",
+            "d", "e", "f", "de", "ef",
+            "1", "2", "3",
+        };
+        var extra: [4]*u8 = [4]*u8{"4", "12", "123", "34"};
+        var all:   [18]*u8;
+        var i:     usize  = 0;
+        for (i < 14) {
+            all[i] = toks[i];
+            i      = i + 1;
+        }
+        i = 0;
+        for (i < 4) {
+            all[14 + i] = extra[i];
+            i           = i + 1;
+        }
+        var merges: [8]*u8 = [8]*u8{"a b", "b c", "e f", "d e", "e f", "1 2", "12 3", "3 4"};
+        if (!gguf.buf_header(?b, 0, 4) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "llama-bpe") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?all[0], 18) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?merges[0], 8)) { ret 10; }
+
+        var f: gguf.File;
+        if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?b)))) { ret 11; }
+        fin { gguf.dnit(?f); }
+
+        var tok: tokenizer.Tokenizer;
+        var sp:  Specials;
+        if (gguf.is_err(load(?tok, ?f, ?sp))) { ret 12; }
+        fin { tokenizer.dnit(?tok); }
+
+        if (tok.pattern.ignore_merges != 1 || sp.add_bos != 1 || sp.add_eos != 0) { ret 13; }
+        if (!sel sp.bos.none || !sel sp.eos.none || !sel sp.unk.none)             { ret 14; }
+
+        var w_abc: [1]usize = [1]usize{5};
+        var w_def: [2]usize = [2]usize{6, 10};
+        var w_num: [2]usize = [2]usize{16, 14};
+        if (!check_roundtrip(?tok, ?a, "abc", ?w_abc[0], 1))          { ret 15; }
+        if (!check_roundtrip(?tok, ?a, "def", ?w_def[0], 2))          { ret 16; }
+        if (!check_roundtrip(?tok, ?a, "1234", ?w_num[0], 2))         { ret 17; }
+        if (!load_pre_check("llama3") || !load_pre_check("llama-v3")) { ret 18; }
+    }
+
+    {
+        var b: gguf.Buf;
+        if (!gguf.buf_init(?b, ?a, 512)) { ret 19; }
+        fin { gguf.buf_dnit(?b); }
+
+        var toks:   [11]*u8 = [11]*u8{"<0x61>", "a", "b", "<0x62>", "<0x0A>", "", "", "<|x|>", "<|x|>", "<|x", "|x|>"};
+        var types:  [11]i32 = [11]i32{6, 1, 1, 6, 6, 1, 5, 3, 3, 4, 4};
+        var merges: [1]*u8;
+        if (!gguf.buf_header(?b, 0, 11) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", "gpt-2") ||
+            !gguf.buf_kv_bool(?b, "tokenizer.ggml.add_space_prefix", 0) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.metaspace.prepend_scheme", "never") ||
+            !gguf.buf_kv_bool(?b, "tokenizer.ggml.normalizer.nfc", 0) ||
+            !gguf.buf_kv_bool(?b, "tokenizer.ggml.normalizer.lowercase", 0) ||
+            !gguf.buf_kv_bool(?b, "tokenizer.ggml.normalizer.strip_accents", 0) ||
+            !meta.buf_kv_u8_arr(?b, "tokenizer.ggml.precompiled_charsmap", nil, 0) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?toks[0], 11) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?types[0], 11) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?merges[0], 0)) { ret 20; }
+
+        var tmp: res[fs.TempFile, fs.FsError] = fs.temp_create(?a, "smll_bpe_gguf");
+        if (sel tmp.err) { ret 21; }
+        fin {
+            fs.temp_close_and_remove(?tmp.ok);
+            str_free(?a, tmp.ok.path);
+        }
+        val we: err[fs.FsError] = fs.write_bytes(tmp.ok.path, b.data, b.len, 0o600);
+        if (sel we.err) { ret 22; }
+
+        var f: gguf.File;
+        if (gguf.is_err(gguf.open(?f, tmp.ok.path))) { ret 23; }
+        fin { gguf.dnit(?f); }
+
+        var tok: tokenizer.Tokenizer;
+        var sp:  Specials;
+        if (gguf.is_err(load(?tok, ?f, ?sp))) { ret 24; }
+        fin { tokenizer.dnit(?tok); }
+
+        if (tok.pattern.ignore_merges != 0 || sp.add_bos != 0 || sp.add_eos != 0)          { ret 25; }
+        if (tok.base['a'::usize] != 1 || tok.base['b'::usize] != 2 || tok.base[0x0a] != 4) { ret 26; }
+        if (tok.specials.len != 3)                                                         { ret 27; }
+
+        var w_ab:  [3]usize = [3]usize{1, 2, 4};
+        var w_ov1: [1]usize = [1]usize{7};
+        var w_ov2: [2]usize = [2]usize{9, 10};
+        if (!check_roundtrip(?tok, ?a, "ab\n", ?w_ab[0], 3))     { ret 28; }
+        if (!check_roundtrip(?tok, ?a, "<|x|>", ?w_ov1[0], 1))   { ret 29; }
+        if (!check_roundtrip(?tok, ?a, "<|x|x|>", ?w_ov2[0], 2)) { ret 30; }
+    }
+
+    {
+        var b: gguf.Buf;
+        if (!gguf.buf_init(?b, ?a, 256)) { ret 31; }
+        fin { gguf.buf_dnit(?b); }
+
+        var toks:   [2]*u8 = [2]*u8{"<|s|>", "<|s|>"};
+        var types:  [2]i32 = [2]i32{3, 3};
+        var merges: [1]*u8;
+        if (!gguf.buf_header(?b, 0, 4) ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?toks[0], 2) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?types[0], 2) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?merges[0], 0)) { ret 32; }
+
+        var f: gguf.File;
+        if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?b)))) { ret 33; }
+        fin { gguf.dnit(?f); }
+
+        var tok: tokenizer.Tokenizer;
+        var sp:  Specials;
+        if (gguf.is_err(load(?tok, ?f, ?sp))) { ret 34; }
+        fin { tokenizer.dnit(?tok); }
+
+        if (tok.pattern.ignore_merges != 0 || sp.add_bos != 0 || tok.specials.len != 1) { ret 35; }
+    }
+}
+
+test load_bpe_rejects_invalid {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+
+    var sp_nil: Specials = specials_dirty();
+    if (!gguf.err_eq(load(nil, nil, ?sp_nil), gguf.Error.io{}) || !specials_empty(?sp_nil)) { ret 2; }
+
+    var dummy: u8                  = 0;
+    var tok_d: tokenizer.Tokenizer = tokenizer.Tokenizer{pool: ?dummy, count: 99};
+    var sp_d:  Specials            = specials_dirty();
+    if (!gguf.err_eq(load(?tok_d, nil, ?sp_d), gguf.Error.io{}) ||
+        tok_d.pool != nil || tok_d.count != 0 || !specials_empty(?sp_d)) { ret 3; }
+
+    var closed: gguf.File;
+    tok_d = tokenizer.Tokenizer{pool: ?dummy, count: 99};
+    sp_d  = specials_dirty();
+    if (!gguf.err_eq(load(?tok_d, ?closed, ?sp_d), gguf.Error.io{}) ||
+        tok_d.pool != nil || tok_d.count != 0 || !specials_empty(?sp_d)) { ret 4; }
+
+    var b: gguf.Buf;
+    if (!gguf.buf_init(?b, ?a, 512)) { ret 5; }
+    fin { gguf.buf_dnit(?b); }
+
+    var t1: [1]*u8 = [1]*u8{"a"};
+    var t2: [3]*u8 = [3]*u8{"a", "b", "<s>"};
+    var m0: [1]*u8;
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) || !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 6; }
+
+    var bad_models: [2]*u8 = [2]*u8{"bert", "llama"};
+    var i:          usize  = 0;
+    for (i < 2) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 3) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", bad_models[i]) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) ||
+            !reject_is(?b, gguf.Error.format{})) { ret 7; }
+        i = i + 1;
+    }
+
+    var bad_pres: [5]*u8 = [5]*u8{"qwen2", "deepseek-r1-qwen", "stablelm2", "default", "tekken"};
+    i = 0;
+    for (i < 5) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_str(?b, "tokenizer.ggml.pre", bad_pres[i]) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) ||
+            !reject_is(?b, gguf.Error.format{})) { ret 8; }
+        i = i + 1;
+    }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 9; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 0) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 10; }
+
+    var ints: [1]i32 = [1]i32{1};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.tokens", ?ints[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 11; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 2) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) || !reject_is(?b, gguf.Error.format{})) { ret 12; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.merges", ?ints[0], 1) || !reject_is(?b, gguf.Error.format{})) { ret 13; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.token_type", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 14; }
+
+    var tt2: [2]i32 = [2]i32{1, 1};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?tt2[0], 2) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.shape{})) { ret 15; }
+
+    var bad_tt: [2]i32 = [2]i32{-1, 7};
+    i = 0;
+    for (i < 2) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?bad_tt[i], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 16; }
+        i = i + 1;
+    }
+
+    var id_keys: [3]*u8 = [3]*u8{"tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id", "tokenizer.ggml.unknown_token_id"};
+    i = 0;
+    for (i < 3) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) ||
+            !gguf.buf_kv_u32(?b, id_keys[i], 1) || !reject_is(?b, gguf.Error.format{})) { ret 17; }
+        i = i + 1;
+    }
+
+    var bad_bytes: [2]*u8 = [2]*u8{"<0xGG>", "<0x1>"};
+    var bt_type:   [1]i32 = [1]i32{6};
+    i = 0;
+    for (i < 2) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?bad_bytes[i], 1) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?bt_type[0], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 18; }
+        i = i + 1;
+    }
+
+    var tt_abs:     [3]i32 = [3]i32{1, 1, 3};
+    var bad_merges: [7]*u8 = [7]*u8{"", "a", " a", "a ", "a z", "a <s>", "a b"};
+    i = 0;
+    for (i < 7) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t2[0], 3) ||
+            !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.token_type", ?tt_abs[0], 3) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?bad_merges[i], 1) ||
+            !reject_is(?b, gguf.Error.format{})) { ret 19; }
+        i = i + 1;
+    }
+
+    var dup_toks: [2]*u8 = [2]*u8{"a", "a"};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 3) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?dup_toks[0], 2) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 20; }
+
+    var bad_bools: [4]*u8 = [4]*u8{
+        "tokenizer.ggml.add_space_prefix",
+        "tokenizer.ggml.normalizer.nfc",
+        "tokenizer.ggml.normalizer.lowercase",
+        "tokenizer.ggml.normalizer.strip_accents",
+    };
+    i = 0;
+    for (i < 4) {
+        b.len = 0;
+        if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+            !gguf.buf_kv_bool(?b, bad_bools[i], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+            !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 21; }
+        i = i + 1;
+    }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !gguf.buf_kv_str(?b, "tokenizer.ggml.metaspace.prepend_scheme", "first") ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 22; }
+
+    var cmap_one: [1]u8 = [1]u8{1};
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_u8_arr(?b, "tokenizer.ggml.precompiled_charsmap", ?cmap_one[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 23; }
+
+    b.len = 0;
+    if (!gguf.buf_header(?b, 0, 4) || !gguf.buf_kv_str(?b, "tokenizer.ggml.model", "gpt2") ||
+        !meta.buf_kv_i32_arr(?b, "tokenizer.ggml.precompiled_charsmap", nil, 0) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.tokens", ?t1[0], 1) ||
+        !meta.buf_kv_str_arr(?b, "tokenizer.ggml.merges", ?m0[0], 0) || !reject_is(?b, gguf.Error.format{})) { ret 24; }
+}

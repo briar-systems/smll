@@ -1,0 +1,653 @@
+# shuffled mini-batches assembled by worker threads ahead of one consumer. batch content and order depend only on the seed and epoch
+
+use B: smll.backend;
+use smll.data;
+use smll.data.Dataset;
+use smll.data.Example;
+use smll.data.Layout;
+use smll.data.transform;
+use smll.data.transform.Transform;
+use T: smll.tensor;
+use smll.tensor.Tape;
+use smll.tensor.Tensor;
+use A: std.allocator;
+use std.rand;
+use std.sync.condition;
+use std.sync.condition.Condition;
+use std.sync.mutex;
+use std.sync.mutex.Mutex;
+use std.sync.thread;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.allocator.testing;
+#[testing]
+use std.memory;
+
+val MAX_BYTES:   usize = ~(0::usize);
+val FREE:        u8    = 0;
+val FILLING:     u8    = 1;
+val READY:       u8    = 2;
+val FAILED:      u8    = 3;
+val ORDER:       u64   = 0xffffffffffffffff;
+val INDEX_LIMIT: f64   = 2147483647.0;
+
+# how targets reach the tape
+# ---
+# real:  values in the tape precision
+# index: int32 class indices for cross-entropy, gathers and embeddings
+pub tag Targets: u8 {
+    real;
+    index;
+}
+
+# loader settings
+# ---
+# batch:   positive examples per batch
+# workers: threads preparing batches, zero to prepare each batch on the consumer
+# depth:   batches prepared ahead of the consumer, positive with workers
+# seed:    run seed for the order and every transform stream
+# shuffle: draw a new order every epoch, otherwise dataset order
+# partial: keep a final batch smaller than batch
+# targets: target representation on the tape
+pub rec Options {
+    batch:   usize;
+    workers: usize;
+    depth:   usize;
+    seed:    u64;
+    shuffle: u1;
+    partial: u1;
+    targets: Targets;
+}
+
+# reason a loader could not start
+# ---
+# configuration: invalid options or an empty dataset
+# layout:        a transform rejected its input or the staging sizes overflow
+# allocation:    staging could not be allocated
+# thread:        a worker could not be started
+pub tag Error: u8 {
+    configuration;
+    layout;
+    allocation;
+    thread;
+}
+
+# reason a batch could not be delivered
+# ---
+# dataset: an example failed to load or transform, ending the epoch
+# target:  an index target is not an integer in the int32 range, ending the epoch
+# tape:    allocation or upload failed on the tape, the batch is kept for a retry after reset
+pub tag Failure: u8 {
+    dataset;
+    target;
+    tape;
+}
+
+# tensors of one batch on the consumer's tape
+# ---
+# features: dense [count, features...] in the tape precision
+# targets:  dense [count, target...] as real or int32 values
+# count:    examples in the batch
+pub rec Batch {
+    features: *Tensor;
+    targets:  *Tensor;
+    count:    usize;
+}
+
+# outcome of asking for the next batch
+# ---
+# failed: no batch, with the reason
+# done:   the epoch has no more batches
+# batch:  the next batch in order
+pub tag Step: u8 {
+    failed: Failure;
+    done;
+    batch: Batch;
+}
+
+rec Slot {
+    state:    u8;
+    batch:    usize;
+    count:    usize;
+    features: *f64;
+    targets:  *f64;
+}
+
+rec Worker {
+    loader:  *Loader;
+    thread:  thread.Thread;
+    source:  Example;
+    spare:   Example;
+    scratch: *u8;
+}
+
+# batch pipeline over a dataset. keep its address stable and use it from one consumer thread
+# ---
+# alloc:    allocator owning every buffer
+# dataset:  borrowed source
+# stages:   borrowed transforms applied to each example in order
+# count:    number of stages
+# layouts:  owned layouts before and after each stage
+# options:  settings fixed at init
+# width:    values per output example's features
+# depth:    values per output example's target
+# buffer:   widest example between stages
+# order:    owned example order of the current epoch
+# slots:    owned ring of depth staging batches
+# staging:  owned values behind every slot
+# workers:  owned worker states, one for the consumer without threads
+# buffers:  owned pipeline buffers of every worker
+# scratch:  owned dataset scratch of every worker
+# lock:     guards the counters, states and stop flag
+# ready:    signalled when a slot is filled
+# space:    signalled when a slot frees or an epoch begins
+# epoch:    current epoch number
+# total:    batches claimable in the current epoch
+# claimed:  next batch a worker takes
+# consumed: next batch the consumer takes
+# filling:  slots being filled outside the lock
+# started:  running worker threads
+# stop:     set once to end the workers
+pub rec Loader {
+    alloc:    A.Allocator;
+    dataset:  Dataset;
+    stages:   *Transform;
+    count:    usize;
+    layouts:  *Layout;
+    options:  Options;
+    width:    usize;
+    depth:    usize;
+    buffer:   Layout;
+    order:    *usize;
+    slots:    *Slot;
+    staging:  *f64;
+    workers:  *Worker;
+    buffers:  *f64;
+    scratch:  *u8;
+    lock:     Mutex;
+    ready:    Condition;
+    space:    Condition;
+    epoch:    u64;
+    total:    usize;
+    claimed:  usize;
+    consumed: usize;
+    filling:  usize;
+    started:  usize;
+    stop:     u1;
+}
+
+fun ring(o: Options) usize {
+    if (o.workers == 0) { ret 1; }
+    ret o.depth;
+}
+
+fun crew(o: Options) usize {
+    if (o.workers == 0) { ret 1; }
+    ret o.workers;
+}
+
+fun spans(l: *Loader) usize {
+    ret data.size(l.buffer.features) + data.size(l.buffer.target);
+}
+
+# allocate staging and start the workers. call begin before the first batch and release with dnit
+# ---
+# l:       destination at a stable address
+# a:       allocator whose backing outlives the loader
+# d:       dataset view that outlives the loader
+# stages:  n transforms that outlive the loader, nil for none
+# n:       number of transforms
+# options: loader settings
+# ret:     the reason with nothing retained on failure
+pub fun init(l: *Loader, a: *A.Allocator, d: Dataset, stages: *Transform, n: usize, options: Options) err[Error] {
+    if (d.fill == nil || d.count == 0 || options.batch == 0 || (options.workers != 0 && options.depth == 0)) {
+        ret err[Error].err{Error.configuration{}};
+    }
+
+    if (n == MAX_BYTES || (n != 0 && stages == nil)) { ret err[Error].err{Error.configuration{}}; }
+
+    @l = Loader{alloc: @a, dataset: d, stages: stages, count: n, options: options, lock: mutex.make(),
+        ready: condition.make(), space: condition.make()};
+
+    val prepared: err[Error] = prepare(l);
+    if (sel prepared.err) {
+        dnit(l);
+        ret prepared;
+    }
+    ret err[Error].ok{};
+}
+
+fun prepare(l: *Loader) err[Error] {
+    val layouts: res[*Layout, A.Error] = A.allocate[Layout](?l.alloc, l.count + 1);
+    if (sel layouts.err) { ret err[Error].err{Error.allocation{}}; }
+    l.layouts = layouts.ok;
+    if (!transform.plan(l.stages, l.count, l.dataset.layout, l.layouts)) { ret err[Error].err{Error.layout{}}; }
+
+    val last: Layout = l.layouts[l.count];
+    l.width  = data.size(last.features);
+    l.depth  = data.size(last.target);
+    l.buffer = transform.widest(l.layouts, l.count);
+
+    # check sizes before combining dimensions into allocation counts and worker offsets
+    val workers_count: usize = crew(l.options);
+    if (l.width + l.depth > data.MAX_VALUES / l.options.batch / ring(l.options) ||
+        spans(l) > data.MAX_VALUES / workers_count / 2 ||
+        l.dataset.scratch > MAX_BYTES / workers_count) {
+        ret err[Error].err{Error.layout{}};
+    }
+
+    val order: res[*usize, A.Error] = A.allocate[usize](?l.alloc, l.dataset.count);
+    if (sel order.err) { ret err[Error].err{Error.allocation{}}; }
+    l.order = order.ok;
+
+    val slots: res[*Slot, A.Error] = A.zallocate[Slot](?l.alloc, ring(l.options));
+    if (sel slots.err) { ret err[Error].err{Error.allocation{}}; }
+    l.slots = slots.ok;
+
+    val per:     usize              = l.options.batch * (l.width + l.depth);
+    val staging: res[*f64, A.Error] = A.allocate[f64](?l.alloc, ring(l.options) * per);
+    if (sel staging.err) { ret err[Error].err{Error.allocation{}}; }
+    l.staging = staging.ok;
+
+    var i: usize = 0;
+    for (i < ring(l.options)) {
+        l.slots[i].features = ?l.staging[i * per];
+        l.slots[i].targets  = ?l.staging[i * per + l.options.batch * l.width];
+        i                   = i + 1;
+    }
+
+    val workers: res[*Worker, A.Error] = A.zallocate[Worker](?l.alloc, crew(l.options));
+    if (sel workers.err) { ret err[Error].err{Error.allocation{}}; }
+    l.workers = workers.ok;
+
+    if (l.count != 0) {
+        val buffers: res[*f64, A.Error] = A.allocate[f64](?l.alloc, crew(l.options) * 2 * spans(l));
+        if (sel buffers.err) { ret err[Error].err{Error.allocation{}}; }
+        l.buffers = buffers.ok;
+    }
+    if (l.dataset.scratch != 0) {
+        val scratch: res[*u8, A.Error] = A.allocate[u8](?l.alloc, crew(l.options) * l.dataset.scratch);
+        if (sel scratch.err) { ret err[Error].err{Error.allocation{}}; }
+        l.scratch = scratch.ok;
+    }
+
+    val features: usize = data.size(l.buffer.features);
+    i = 0;
+    for (i < crew(l.options)) {
+        val w: *Worker = ?l.workers[i];
+        w.loader = l;
+        if (l.count != 0) {
+            val base: *f64 = ?l.buffers[i * 2 * spans(l)];
+            w.source = Example{features: base, target: ?base[features]};
+            w.spare  = Example{features: ?base[spans(l)], target: ?base[spans(l) + features]};
+        }
+        if (l.dataset.scratch != 0) { w.scratch = ?l.scratch[i * l.dataset.scratch]; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < l.options.workers) {
+        val spawned: thread.Operation = thread.spawn_with(work, (?l.workers[i])::*u8, ?l.workers[i].thread);
+        if (sel spawned.err) { ret err[Error].err{Error.thread{}}; }
+        l.started = l.started + 1;
+        i         = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# stop the workers after their current batch and release every buffer
+# ---
+# l: loader from init, at any point of an epoch
+pub fun dnit(l: *Loader) {
+    mutex.lock(?l.lock);
+    l.stop = 1;
+    condition.broadcast(?l.space);
+    mutex.unlock(?l.lock);
+
+    var i: usize = 0;
+    for (i < l.started) {
+        thread.join(?l.workers[i].thread);
+        i = i + 1;
+    }
+
+    val o: Options = l.options;
+    if (l.scratch != nil) { A.deallocate[u8](?l.alloc, l.scratch, crew(o) * l.dataset.scratch); }
+    if (l.buffers != nil) { A.deallocate[f64](?l.alloc, l.buffers, crew(o) * 2 * spans(l)); }
+    if (l.workers != nil) { A.deallocate[Worker](?l.alloc, l.workers, crew(o)); }
+    if (l.staging != nil) { A.deallocate[f64](?l.alloc, l.staging, ring(o) * o.batch * (l.width + l.depth)); }
+    if (l.slots != nil)   { A.deallocate[Slot](?l.alloc, l.slots, ring(o)); }
+    if (l.order != nil)   { A.deallocate[usize](?l.alloc, l.order, l.dataset.count); }
+    if (l.layouts != nil) { A.deallocate[Layout](?l.alloc, l.layouts, l.count + 1); }
+    @l = Loader{};
+}
+
+# number of batches in every epoch
+# ---
+# l:   loader from init
+# ret: full batches, plus one partial batch when kept
+pub fun batches(l: *Loader) usize {
+    val n: usize = l.dataset.count / l.options.batch;
+    if (l.options.partial && l.dataset.count % l.options.batch != 0) { ret n + 1; }
+    ret n;
+}
+
+# shape of each example after the transforms
+# ---
+# l:   loader from init
+# ret: layout of the uploaded features and targets per example
+pub fun layout(l: *Loader) Layout {
+    ret l.layouts[l.count];
+}
+
+# start an epoch, discarding batches prepared for the previous one
+# ---
+# l:     loader from init
+# epoch: epoch number selecting the order and transform streams
+pub fun begin(l: *Loader, epoch: u64) {
+    mutex.lock(?l.lock);
+    l.total = l.claimed;
+    for (l.filling != 0) {
+        condition.wait(?l.ready, ?l.lock);
+    }
+
+    var i: usize = 0;
+    for (i < ring(l.options)) {
+        l.slots[i].state = FREE;
+        i                = i + 1;
+    }
+
+    i = 0;
+    for (i < l.dataset.count) {
+        l.order[i] = i;
+        i          = i + 1;
+    }
+    if (l.options.shuffle) {
+        var rng: rand.Rng = transform.stream(l.options.seed, epoch, ORDER);
+        rand.shuffle[usize](?rng, l.order, l.dataset.count);
+    }
+
+    l.epoch    = epoch;
+    l.total    = batches(l);
+    l.claimed  = 0;
+    l.consumed = 0;
+    condition.broadcast(?l.space);
+    mutex.unlock(?l.lock);
+}
+
+fun work(arg: *u8) {
+    val w: *Worker = arg::*Worker;
+    val l: *Loader = w.loader;
+
+    mutex.lock(?l.lock);
+    for (!l.stop) {
+        if (l.claimed < l.total && l.claimed - l.consumed < l.options.depth) {
+            val b:    usize = l.claimed;
+            val slot: *Slot = ?l.slots[b % ring(l.options)];
+            slot.state = FILLING;
+            slot.batch = b;
+            l.claimed  = b + 1;
+            l.filling  = l.filling + 1;
+            mutex.unlock(?l.lock);
+
+            val ok: u1 = produce(l, w, slot, b);
+
+            mutex.lock(?l.lock);
+            slot.state = FAILED;
+            if (ok) { slot.state = READY; }
+            l.filling = l.filling - 1;
+            condition.broadcast(?l.ready);
+            cnt;
+        }
+        condition.wait(?l.space, ?l.lock);
+    }
+    mutex.unlock(?l.lock);
+}
+
+fun produce(l: *Loader, w: *Worker, slot: *Slot, b: usize) u1 {
+    val start: usize = b * l.options.batch;
+    var n:     usize = l.dataset.count - start;
+    if (n > l.options.batch) { n = l.options.batch; }
+
+    var j: usize = 0;
+    for (j < n) {
+        val out: Example = Example{features: ?slot.features[j * l.width], target: ?slot.targets[j * l.depth]};
+        if (!example(l, w, l.order[start + j], start + j, out)) { ret 0; }
+        j = j + 1;
+    }
+
+    slot.count = n;
+    ret 1;
+}
+
+fun example(l: *Loader, w: *Worker, index: usize, position: usize, out: Example) u1 {
+    if (l.count == 0) { ret data.fill(?l.dataset, index, out, w.scratch); }
+
+    if (!data.fill(?l.dataset, index, w.source, w.scratch)) { ret 0; }
+    var rng: rand.Rng = transform.stream(l.options.seed, l.epoch, position::u64);
+    ret transform.run(l.stages, l.layouts, l.count, w.source, w.spare, out, ?rng);
+}
+
+# upload the next batch of the epoch to a tape on any device
+# ---
+# l:   loader with a begun epoch
+# t:   consumer tape receiving the batch tensors
+# ret: the batch, the end of the epoch, or the failure
+pub fun next(l: *Loader, t: *Tape) Step {
+    if (l.consumed == l.total) { ret Step.done{}; }
+
+    val slot: *Slot = ?l.slots[l.consumed % ring(l.options)];
+    if (l.options.workers == 0 && slot.state == FREE) {
+        slot.batch = l.consumed;
+        slot.state = FAILED;
+        if (produce(l, ?l.workers[0], slot, l.consumed)) { slot.state = READY; }
+    }
+
+    mutex.lock(?l.lock);
+    for (slot.batch != l.consumed || (slot.state != READY && slot.state != FAILED)) {
+        condition.wait(?l.ready, ?l.lock);
+    }
+    mutex.unlock(?l.lock);
+    if (slot.state == FAILED) { ret Step.failed{Failure.dataset{}}; }
+
+    val layout: Layout = l.layouts[l.count];
+    if (sel l.options.targets.index && !integral(slot.targets, slot.count * l.depth)) {
+        ret Step.failed{Failure.target{}};
+    }
+
+    val features: *Tensor = upload(t, slot.features, slot.count, layout.features, t.dtype);
+    var dtype:    B.DType = t.dtype;
+    if (sel l.options.targets.index) { dtype = B.DType.int32{}; }
+    val targets: *Tensor = upload(t, slot.targets, slot.count, layout.target, dtype);
+    if (features == nil || targets == nil) { ret Step.failed{Failure.tape{}}; }
+
+    val count: usize = slot.count;
+    mutex.lock(?l.lock);
+    slot.state = FREE;
+    l.consumed = l.consumed + 1;
+    condition.broadcast(?l.space);
+    mutex.unlock(?l.lock);
+    ret Step.batch{Batch{features: features, targets: targets, count: count}};
+}
+
+fun integral(values: *f64, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        val v: f64 = values[i];
+        if (!(v >= -INDEX_LIMIT - 1.0 && v <= INDEX_LIMIT) || v != v::i64::f64) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun upload(t: *Tape, values: *f64, count: usize, s: data.Shape, dtype: B.DType) *Tensor {
+    var dims: [T.MAX_RANK]usize;
+    dims[0] = count;
+
+    var i: usize = 0;
+    for (i < s.rank) {
+        dims[i + 1] = s.dims[i];
+        i           = i + 1;
+    }
+
+    val x: *Tensor = T.blank_as(t, ?dims[0], s.rank + 1, 0, dtype);
+    if (x == nil || !T.upload(x, values, x.count)) { ret nil; }
+    ret x;
+}
+
+#[testing]
+val EXAMPLES: usize = 37;
+#[testing]
+val PIXELS:   usize = 16;
+#[testing]
+val WIDTH:    usize = 5;
+
+#[testing]
+rec Fixture {
+    features: [EXAMPLES * PIXELS]f64;
+    targets:  [EXAMPLES]f64;
+    arrays:   data.Arrays;
+    crop:     transform.Crop;
+    flip:     transform.Flip;
+    stages:   [2]Transform;
+}
+
+#[testing]
+fun fixture(f: *Fixture) u1 {
+    var i: usize = 0;
+    for (i < EXAMPLES * PIXELS) {
+        f.features[i] = i::f64;
+        i             = i + 1;
+    }
+    i = 0;
+    for (i < EXAMPLES) {
+        f.targets[i] = (i % 3)::f64;
+        i            = i + 1;
+    }
+
+    var dims: [3]usize        = [3]usize{1, 4, 4};
+    val made: err[data.Error] = data.arrays(?f.arrays, ?f.features[0], ?f.targets[0], EXAMPLES, Layout{features: data.shape(?dims[0], 3)});
+    f.stages[0] = transform.crop(?f.crop, 4, 4, 1);
+    f.stages[1] = transform.flip(?f.flip, 0.5);
+    ret !sel made.err;
+}
+
+# every value of two epochs, batch by batch
+#[testing]
+fun record(f: *Fixture, workers: usize, out: *f64) u1 {
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) { ret 0; }
+
+    var l:       Loader;
+    val options: Options    = Options{batch: WIDTH, workers: workers, depth: 3, seed: 5, shuffle: 1, partial: 1, targets: Targets.index{}};
+    val started: err[Error] = init(?l, ?a, f.arrays.dataset, ?f.stages[0], 2, options);
+    if (sel started.err) { ret 0; }
+    fin { dnit(?l); }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    var at:    usize = 0;
+    var epoch: u64   = 0;
+    for (epoch < 2) {
+        begin(?l, epoch);
+        for {
+            T.reset(?t);
+            val step: Step = next(?l, ?t);
+            if (sel step.done)   { brk; }
+            if (!sel step.batch) { ret 0; }
+            val b: Batch = step.batch;
+            if (!T.download(b.features, ?out[at], b.count * PIXELS))          { ret 0; }
+            if (!T.download(b.targets, ?out[at + b.count * PIXELS], b.count)) { ret 0; }
+            if (!sel b.targets.store.buffer.dtype.int32)                      { ret 0; }
+            at = at + b.count * (PIXELS + 1);
+        }
+        epoch = epoch + 1;
+    }
+    ret at == 2 * EXAMPLES * (PIXELS + 1);
+}
+
+test deterministic_across_workers {
+    var f: Fixture;
+    if (!fixture(?f)) { ret 1; }
+
+    var inline:   [2 * EXAMPLES * (PIXELS + 1)]f64;
+    var single:   [2 * EXAMPLES * (PIXELS + 1)]f64;
+    var parallel: [2 * EXAMPLES * (PIXELS + 1)]f64;
+    if (!record(?f, 0, ?inline[0]))   { ret 2; }
+    if (!record(?f, 1, ?single[0]))   { ret 3; }
+    if (!record(?f, 4, ?parallel[0])) { ret 4; }
+
+    val n: usize = 2 * EXAMPLES * (PIXELS + 1);
+    if (!memory.equal[f64](?inline[0], ?single[0], n))   { ret 5; }
+    if (!memory.equal[f64](?single[0], ?parallel[0], n)) { ret 6; }
+
+    # the two epochs draw different orders
+    if (memory.equal[f64](?single[0], ?single[n / 2], n / 2)) { ret 7; }
+}
+
+test shutdown_mid_epoch {
+    var f: Fixture;
+    if (!fixture(?f)) { ret 1; }
+
+    var checker: testing.Testing;
+    val armed:   err[A.Error] = testing.init(?checker);
+    if (sel armed.err) { ret 2; }
+    fin { testing.dnit(?checker); }
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var l:       Loader;
+    val options: Options    = Options{batch: WIDTH, workers: 4, depth: 2, seed: 1, shuffle: 1, targets: Targets.real{}};
+    val started: err[Error] = init(?l, testing.allocator_of(?checker), f.arrays.dataset, nil, 0, options);
+    if (sel started.err)                 { ret 4; }
+    if (batches(?l) != EXAMPLES / WIDTH) { ret 5; }
+
+    begin(?l, 3);
+    val first: Step = next(?l, ?t);
+    if (!(sel first.batch && first.batch.count == WIDTH)) { ret 6; }
+    begin(?l, 4);
+    val again: Step = next(?l, ?t);
+    if (!sel again.batch) { ret 7; }
+    dnit(?l);
+    if (!testing.clean(?checker)) { ret 8; }
+}
+
+test reject_invalid_staging_before_starting_workers {
+    var f: Fixture;
+    if (!fixture(?f)) { ret 1; }
+
+    var checker: testing.Testing;
+    val armed:   err[A.Error] = testing.init(?checker);
+    if (sel armed.err) { ret 2; }
+    fin { testing.dnit(?checker); }
+
+    var l:     Loader;
+    val alloc: *A.Allocator = testing.allocator_of(?checker);
+    var d:     Dataset      = f.arrays.dataset;
+    var o:     Options      = Options{batch: data.MAX_VALUES, workers: 2, depth: 2};
+    val batch: err[Error]   = init(?l, alloc, d, nil, 0, o);
+    if (!(sel batch.err && sel batch.err.layout)) { ret 3; }
+
+    o.batch   = WIDTH;
+    d.scratch = MAX_BYTES;
+    val scratch: err[Error] = init(?l, alloc, d, nil, 0, o);
+    if (!(sel scratch.err && sel scratch.err.layout)) { ret 4; }
+
+    d.scratch = 0;
+    val missing: err[Error] = init(?l, alloc, d, nil, 1, o);
+    if (!(sel missing.err && sel missing.err.configuration)) { ret 5; }
+
+    f.stages[0] = transform.crop(?f.crop, 1, 1, MAX_BYTES);
+    val padded: err[Error] = init(?l, alloc, d, ?f.stages[0], 1, o);
+    if (!(sel padded.err && sel padded.err.layout)) { ret 6; }
+    if (!testing.clean(?checker))                   { ret 7; }
+}
