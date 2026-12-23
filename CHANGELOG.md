@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - `sentencepiece.from_tokens`, `set_scores`, `add_merge` and `set_unk` build a SentencePiece tokenizer without a file ([#46](https://github.com/briar-systems/smll/issues/46)).
