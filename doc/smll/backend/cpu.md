@@ -101,7 +101,7 @@ CPU adapter factory with explicit options. where the target refuses threads the 
 
 | Parameter | |
 | :--- | :--- |
-| `config` | options read during open |
+| `config` | options read during open, nil for defaults |
 | **returns** | a driver exposing the host at index zero |
 
 ### threads
