@@ -22,11 +22,38 @@ mach build demo/vulkan
 mach run demo/vulkan
 ```
 
-[The demo](../demo/vulkan/src/main.mach) checks every mode, every precision, hazard ordering, gradients, host callbacks and a full AdamW training run against the host device. `mach run demo/vulkan --profile release -- bench` times products, small commands and a training step.
+[The demo](../demo/vulkan/src/main.mach) runs the [shared checks for backends](#check-a-backend) with cases for the sizes at which its kernels change, then checks hazard ordering, gradients, host callbacks and a full AdamW training run against the host device. `mach run demo/vulkan --profile release -- bench` times products, small commands and a training step.
 
 ### Other backends
 
 To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](../src/backend/cpu.mach) shows for every operation. Its `kind` field is a [`backend.Kind`](smll/backend.md) tagged union whose 16 families hold every operation-specific payload by value (with no sidecar pointers on `Command`); call `backend.operation(?c.kind)` when a `backend.Operation` tag is needed for capability matching or reporting. The three convolution commands are the exception to the common space: a [`backend.Convolution`](smll/backend.md) names the extents, strides, gaps and border of an image, a filter bank and an output, and each command computes one of the three from the other two. The two pooling commands, `pool_max` and `pool_max_grad`, lay the windows of the same record over an image without a filter. An average needs no command of its own: it is a convolution of single channels whose filter repeats one stored tap through strides of zero, so a backend must accept such an operand. SMLL checks shapes, bounds and overlap before it submits, so a backend validates nothing. A backend whose `supports` refuses the convolution operations still convolves, through copies of every patch and a product, and one without the pooling commands copies every window before it takes the maximum. One without the affine command multiplies and then adds. `backend.Device.supports` receives a `*backend.Query` describing one exact command — its operation and every operand slot's precision, with `none` meaning no buffer in that slot — and is called only through `backend.supports`, which validates operand slots and fixed index precisions first; the device may not keep the pointer to the query after returning. Whether a `conv_output` or `conv_image` command may carry a bias (a third operand that joins the result before `alpha`) is answered by the same callback with `bias` set: if it refuses, `backend.submit` rejects the command, and SMLL adds the bias of a convolution in a command of its own. One without `softmax` and `softmax_grad` computes probabilities from maxima, sums and exponentials, and attention over long histories a tile of keys at a time. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. `backend.Device.dispatch` may not retain any pointer into the `Command` (including into its family payload) after returning; copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
+
+### Check a backend
+
+[`backend.conformance`](smll/backend/conformance.md) checks that a device computes what the contract says. It runs every operation over dense, transposed, spaced, repeated and shared operands, in every mix of precisions the device claims, and compares the whole storage of each output with a scalar reference. It also checks partial transfers, the order of queued commands and that a refused optimizer update writes nothing. The CPU passes it in the unit tests, on one thread and on several.
+
+```mach
+var s: conformance.Suite = conformance.Suite{device: ?device, alloc: ?alloc, note: tell};
+if (!conformance.run(?s)) { ret 1; }
+```
+
+`note` receives every outcome, and `s` counts them. An operation the device does not claim counts as `unsupported`, not as a failure, so look at that count too.
+
+Add a case wherever a kernel of the backend changes, such as the size of a block or of a workgroup. A case states the command and how its operands lie, and `conformance.check` does the rest:
+
+```mach
+var c: conformance.Case = conformance.Case{
+    name:  "one row more than a block",
+    kind:  B.Kind.contract{B.Contraction.product{}},
+    dims:  [B.RANK]usize{1, 1, 17, 80},
+    inner: 512,
+    b:     conformance.Operand{order: conformance.Order.swapped{}, at: 3},
+    alpha: 1.0
+};
+conformance.check(?s, ?c);
+```
+
+`conformance.convolutions` and `conformance.poolings` check one shape as the command for each of its operands.
 
 ## Performance
 
