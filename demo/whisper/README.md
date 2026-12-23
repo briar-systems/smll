@@ -31,14 +31,14 @@ A recording is any WAV file of 8, 16, 24 or 32-bit integer samples or 32 or 64-b
 
 ## What the model needs
 
-The model is `smll.models.whisper` in the library and the sound handling is `smll.audio`. Together they are:
+The model is `smll.models.whisper` in the library and the sound handling is `smll.data.audio`. Together they are:
 
 - `audio.load` and `audio.resample`: a WAV file as one channel of samples, and a windowed sinc filter that brings it to 16 kHz.
 - `audio.log_mel`: 25 ms frames every 10 ms under a Hann window, the power of each frequency gathered into 80 mel bands, and the logarithm of that. The spectra are two matrix products on the host.
 - An encoder of two convolutions over the features (`nn.conv1d`), the second halving the frame rate, fixed sinusoidal positions and four blocks of attention, each read through its normalization.
 - A decoder of four blocks that attend to the tokens so far and to the encoder, with an output projection tied to the token vectors.
 - `whisper.likeliest`, which picks the likeliest of the language tokens after the start token, and `whisper.transcribe`, which decodes greedily under the model's lists of tokens that are never said and not said first.
-- The byte-level BPE vocabulary of `smll.tokenizer`, which turns the tokens back into text.
+- The byte-level BPE vocabulary of `smll.text.tokenizer`, which turns the tokens back into text.
 
 A recording longer than thirty seconds is heard in windows. Each window ends at the quietest fortieth of a second of its last five seconds, so that a cut falls in a pause and not inside a word.
 

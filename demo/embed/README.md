@@ -33,7 +33,7 @@ Neither query shares a content word with its answer. The passages are the 60 lin
 
 ## What the model needs
 
-The encoder is `smll.models.bert` in the library and the tokenizer is `smll.wordpiece`. Together they are:
+The encoder is `smll.models.bert` in the library and the tokenizer is `smll.text.wordpiece`. Together they are:
 
 - Token, position and segment vectors summed and normalized.
 - Six blocks of bidirectional attention and a perceptron, each added to its input and then normalized, with the exact GELU (`ops.gelu_erf`).

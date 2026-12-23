@@ -6,7 +6,7 @@ model parameters, layers and differentiable losses. keep the model alive until a
 
 Source: [`src/nn.mach`](../../src/nn.mach)
 
-Uses types from [`smll.backend`](backend.md), [`smll.vision`](vision.md).
+Uses types from [`smll.backend`](backend.md), [`smll.nn.vision`](nn/vision.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -260,7 +260,7 @@ cross-correlation of sequences shaped [batch, channels, length] with learned fil
 pub rec Conv2d {
     weight:    *Parameter;
     bias:      *Parameter;
-    placement: smll.vision.Placement;
+    placement: smll.nn.vision.Placement;
     groups:    usize;
     folded:    u1;
 }
@@ -272,7 +272,7 @@ cross-correlation of images shaped [batch, channels, height, width] with learned
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | filters shaped [outputs, inputs / groups, height, width] |
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
-| `placement` | `smll.vision.Placement` | strides, zero border and gaps of the filters |
+| `placement` | `smll.nn.vision.Placement` | strides, zero border and gaps of the filters |
 | `groups` | `usize` | positive number of channel groups, each read by its own run of filters |
 | `folded` | `u1` | whether the layer has taken over a normalization |
 
@@ -282,7 +282,7 @@ cross-correlation of images shaped [batch, channels, height, width] with learned
 pub rec ConvTranspose2d {
     weight: *Parameter;
     bias:   *Parameter;
-    spread: smll.vision.Transposition;
+    spread: smll.nn.vision.Transposition;
     groups: usize;
     folded: u1;
 }
@@ -294,7 +294,7 @@ transposed cross-correlation spreading every pixel through learned filters, in P
 | :--- | :--- | :--- |
 | `weight` | `*Parameter` | filters shaped [inputs, outputs / groups, height, width] |
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
-| `spread` | `smll.vision.Transposition` | placement of the reversed convolution and the rows and columns added beyond it |
+| `spread` | `smll.nn.vision.Transposition` | placement of the reversed convolution and the rows and columns added beyond it |
 | `groups` | `usize` | positive number of channel groups, each spread by its own run of filters |
 | `folded` | `u1` | whether the layer has taken over a normalization |
 
@@ -768,7 +768,7 @@ a configuration error on a training tape
 ### conv2d
 
 ```mach
-pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: smll.vision.Placement, bias: u1) *Conv2d
+pub fun conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, height: usize, width: usize, placement: smll.nn.vision.Placement, bias: u1) *Conv2d
 ```
 
 register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default
@@ -824,7 +824,7 @@ cross-correlate sequences with the filters of a layer and add its bias
 
 ```mach
 pub fun grouped_conv2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
-    placement: smll.vision.Placement, bias: u1) *Conv2d
+    placement: smll.nn.vision.Placement, bias: u1) *Conv2d
 ```
 
 register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is
@@ -862,7 +862,7 @@ slide the filters over zero-padded images and add each filter's bias to its chan
 
 ```mach
 pub fun conv_transpose2d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, height: usize, width: usize,
-    spread: smll.vision.Transposition, bias: u1) *ConvTranspose2d
+    spread: smll.nn.vision.Transposition, bias: u1) *ConvTranspose2d
 ```
 
 register a transposed convolution with weights and bias uniform within one over the square root of the fan-in

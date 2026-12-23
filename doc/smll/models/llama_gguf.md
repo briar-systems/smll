@@ -6,7 +6,7 @@ standalone GGUF v3 loader for Llama-style models using only the public llama and
 
 Source: [`src/models/llama_gguf.mach`](../../../src/models/llama_gguf.mach)
 
-Uses types from [`smll.gguf`](../gguf.md), [`smll.models.llama`](llama.md), [`smll.nn`](../nn.md).
+Uses types from [`smll.format.gguf`](../format/gguf.md), [`smll.models.llama`](llama.md), [`smll.nn`](../nn.md).
 
 | Functions | |
 | :--- | :--- |
@@ -21,7 +21,7 @@ Uses types from [`smll.gguf`](../gguf.md), [`smll.models.llama`](llama.md), [`sm
 ### read_gguf
 
 ```mach
-pub fun read_gguf(f: *smll.gguf.File, out: *smll.models.llama.Config) err[smll.gguf.Error]
+pub fun read_gguf(f: *smll.format.gguf.File, out: *smll.models.llama.Config) err[smll.format.gguf.Error]
 ```
 
 read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts,
@@ -36,7 +36,7 @@ sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on fail
 ### build_packed_gguf
 
 ```mach
-pub fun build_packed_gguf(m: *smll.nn.Model, f: *smll.gguf.File, out: **smll.models.llama.Llama) err[smll.gguf.Error]
+pub fun build_packed_gguf(m: *smll.nn.Model, f: *smll.format.gguf.File, out: **smll.models.llama.Llama) err[smll.format.gguf.Error]
 ```
 
 register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor
@@ -53,7 +53,7 @@ fill the result with load_gguf. Leaves @out unchanged on failure and m unchanged
 ### load_gguf
 
 ```mach
-pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.gguf.File) err[smll.gguf.Error]
+pub fun load_gguf(m: *smll.nn.Model, l: *smll.models.llama.Llama, f: *smll.format.gguf.File) err[smll.format.gguf.Error]
 ```
 
 validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed

@@ -9,6 +9,30 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** reorganized ecosystem modules into layered directories (`nn/`, `data/`, `format/`, `text/`), changing only module paths and imports ([#132](https://github.com/briar-systems/smll/issues/132)).
+
+  | Old module | New module |
+  | --- | --- |
+  | `smll.vision` | `smll.nn.vision` |
+  | `smll.sample` | `smll.nn.sample` |
+  | `smll.audio` | `smll.data.audio` |
+  | `smll.loader` | `smll.data.loader` |
+  | `smll.transform` | `smll.data.transform` |
+  | `smll.idx` | `smll.data.idx` |
+  | `smll.io` | `smll.format.io` |
+  | `smll.payload` | `smll.format.payload` |
+  | `smll.safetensors` | `smll.format.safetensors` |
+  | `smll.gguf` | `smll.format.gguf` |
+  | `smll.tokenizer` | `smll.text.tokenizer` |
+  | `smll.tokenizer.unicode` | `smll.text.unicode` |
+  | `smll.tokenizer.meta` | `smll.text.tokenizer_meta` |
+  | `smll.tokenizer.gguf` | `smll.text.tokenizer_gguf` |
+  | `smll.sentencepiece` | `smll.text.sentencepiece` |
+  | `smll.sentencepiece.gguf` | `smll.text.sentencepiece_gguf` |
+  | `smll.wordpiece` | `smll.text.wordpiece` |
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

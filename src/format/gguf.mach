@@ -1,0 +1,4691 @@
+# fail-closed GGUF v3 reader with positioned tensor reads and strict validation caps
+
+use B:    smll.backend;
+use host: smll.backend.cpu.packed;
+use P:    smll.backend.packing;
+use smll.format.io.Bytes;
+use PL: smll.format.payload;
+use smll.quant;
+use T: smll.tensor;
+use A: std.allocator;
+use std.allocator.arena;
+use std.allocator.page;
+use std.collections.map;
+use std.collections.sort;
+use std.crypto.hash.siphash;
+use fs: std.filesystem;
+use E:  std.io.error;
+use std.io.stream;
+use std.memory;
+use std.text.utf8;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.path.Path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+#[testing]
+use O: smll.ops;
+#[testing]
+use F: std.math.float;
+#[testing]
+use std.text.string.str_free;
+
+# hard validation caps
+pub val FILE_MAX:          u64   = 1 << 40;
+pub val HEADER_MAX:        u64   = 128 << 20;
+pub val KV_MAX:            usize = 65536;
+pub val TENSOR_MAX:        usize = 65536;
+pub val KEY_MAX:           usize = 65535;
+pub val TENSOR_NAME_MAX:   usize = 256;
+pub val STRING_MAX:        usize = 16 << 20;
+pub val ARRAY_MAX:         usize = 1 << 20;
+pub val ARRAY_DEPTH_MAX:   usize = 8;
+pub val ARRAY_TOTAL_MAX:   usize = 4 << 20;
+pub val ALIGNMENT_DEFAULT: u64   = 32;
+pub val ALIGNMENT_MAX:     u64   = 1 << 20;
+pub val VERSION:           u32   = 3;
+pub val MAX_DIMS:          usize = 4;
+
+# GGUF v3 metadata value type codes
+pub val UINT8:   u32 = 0;
+pub val INT8:    u32 = 1;
+pub val UINT16:  u32 = 2;
+pub val INT16:   u32 = 3;
+pub val UINT32:  u32 = 4;
+pub val INT32:   u32 = 5;
+pub val FLOAT32: u32 = 6;
+pub val BOOL:    u32 = 7;
+pub val STRING:  u32 = 8;
+pub val ARRAY:   u32 = 9;
+pub val UINT64:  u32 = 10;
+pub val INT64:   u32 = 11;
+pub val FLOAT64: u32 = 12;
+
+# GGML tensor element/block type codes
+pub val F32:  u32 = 0;
+pub val F16:  u32 = 1;
+pub val Q4_0: u32 = 2;
+pub val Q4_1: u32 = 3;
+pub val Q5_0: u32 = 6;
+pub val Q5_1: u32 = 7;
+pub val Q8_0: u32 = 8;
+pub val Q8_1: u32 = 9;
+pub val Q2_K: u32 = 10;
+pub val Q3_K: u32 = 11;
+pub val Q4_K: u32 = 12;
+pub val Q5_K: u32 = 13;
+pub val Q6_K: u32 = 14;
+pub val Q8_K: u32 = 15;
+pub val I8:   u32 = 24;
+pub val I16:  u32 = 25;
+pub val I32:  u32 = 26;
+pub val I64:  u32 = 27;
+pub val F64:  u32 = 28;
+pub val BF16: u32 = 30;
+
+# reason a GGUF file, metadata query, or tensor read failed
+pub tag Error: u8 {
+    io;
+    limit;
+    magic;
+    endian;
+    version: u32;
+    header_limit;
+    kv_limit;
+    tensor_limit;
+    string_limit;
+    array_limit;
+    array_depth;
+    array_total;
+    utf8;
+    nul;
+    bool_value;
+    duplicate_key;
+    duplicate_tensor;
+    alignment;
+    dtype: u32;
+    shape;
+    overflow;
+    overlap;
+    bounds;
+    foreign;
+    nonfinite;
+    unsupported_dtype: u32;
+    allocation;
+    format;
+}
+
+# backing storage kind for an opened GGUF file
+pub tag SourceKind: u8 {
+    none;
+    file;
+    bytes;
+    custom;
+}
+
+# borrowed UTF-8 byte slice with explicit length (may contain embedded NUL in values)
+pub rec Str {
+    data: *u8;
+    len:  usize;
+}
+
+# location and shape of a top-level metadata array payload inside the header
+pub rec ArrayInfo {
+    elem_type:   u32;
+    count:       u64;
+    data_offset: u64;
+    byte_len:    u64;
+}
+
+# parsed metadata key-value entry
+pub rec Kv {
+    key:        Str;
+    value_type: u32;
+    u64_val:    u64;
+    f64_val:    f64;
+    str_val:    Str;
+    array:      ArrayInfo;
+}
+
+# validated metadata describing one tensor in the data section
+pub rec TensorInfo {
+    name:      Str;
+    n_dims:    u32;
+    ne:        [MAX_DIMS]u64;
+    dtype:     u32;
+    offset:    u64;
+    byte_size: u64;
+}
+
+# open, validated GGUF v3 file handle
+pub rec File {
+    source:         SourceKind;
+    fd:             stream.File;
+    bytes:          Bytes;
+    custom:         PL.Payload;
+    file_size:      u64;
+    alignment:      u64;
+    data_offset:    u64;
+    version:        u32;
+    kvs:            *Kv;
+    kv_count:       usize;
+    kv_index:       map.MapKeyed[str, usize];
+    kv_indexed:     u1;
+    tensors:        *TensorInfo;
+    tensor_count:   usize;
+    tensor_index:   map.MapKeyed[str, usize];
+    tensor_indexed: u1;
+    pool:           arena.Arena;
+    alloc:          A.Allocator;
+}
+
+val HEADER_BUF_BYTES: usize = 64 << 10;
+val U64_MAX:          u64   = 0xffffffffffffffff;
+val HEADER_FIXED_LEN: usize = 24;
+val BIG_ENDIAN_V3:    u32   = 0x03000000;
+val MIN_KV_BYTES:     u64   = 13;  # 8B key_len + 1B key + 4B value_type
+val MIN_TENSOR_BYTES: u64   = 25;  # 8B name_len + 1B name + 4B n_dims + 4B dtype + 8B offset
+val ARENA_CHUNK_MIN:  usize = 8192;
+val Q8_0_BLOCK:       usize = 32;
+val Q8_0_BYTES:       usize = 34;
+val Q4_0_BLOCK:       usize = 32;
+val Q4_0_BYTES:       usize = 18;
+val Q4_1_BLOCK:       usize = 32;
+val Q4_1_BYTES:       usize = 20;
+val Q5_0_BLOCK:       usize = 32;
+val Q5_0_BYTES:       usize = 22;
+val Q5_1_BLOCK:       usize = 32;
+val Q5_1_BYTES:       usize = 24;
+val Q4_K_BLOCK:       usize = 256;
+val Q4_K_BYTES:       usize = 144;
+val Q5_K_BLOCK:       usize = 256;
+val Q5_K_BYTES:       usize = 176;
+val Q6_K_BLOCK:       usize = 256;
+val Q6_K_BYTES:       usize = 210;
+
+rec Range {
+    first: u64;
+    last:  u64;
+}
+
+fun compare_range(a: *Range, b: *Range) i64 {
+    if (a.first < b.first) { ret -1; }
+    if (a.first > b.first) { ret 1; }
+    ret 0;
+}
+
+fun u64_add(a: u64, b: u64, out: *u64) u1 {
+    if (b > U64_MAX - a) { ret 0; }
+    @out = a + b;
+    ret 1;
+}
+
+fun u64_mul(a: u64, b: u64, out: *u64) u1 {
+    if (a != 0 && b > U64_MAX / a) { ret 0; }
+    @out = a * b;
+    ret 1;
+}
+
+fun is_pow2_u64(v: u64) u1 {
+    ret v != 0 && (v & (v - 1)) == 0;
+}
+
+fun align_up_u64(v: u64, align: u64, out: *u64) u1 {
+    if (!is_pow2_u64(align)) { ret 0; }
+    val rem: u64 = v % align;
+    if (rem == 0) {
+        @out = v;
+        ret 1;
+    }
+    ret u64_add(v, align - rem, out);
+}
+
+fun min_u64(a: u64, b: u64) u64 {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+fun min_usize(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+fun decode_u16_le(p: *u8) u16 {
+    ret p[0]::u16 | (p[1]::u16 << 8);
+}
+
+fun decode_u32_le(p: *u8) u32 {
+    ret p[0]::u32
+        | (p[1]::u32 << 8)
+        | (p[2]::u32 << 16)
+        | (p[3]::u32 << 24);
+}
+
+fun decode_u64_le(p: *u8) u64 {
+    ret p[0]::u64
+        | (p[1]::u64 << 8)
+        | (p[2]::u64 << 16)
+        | (p[3]::u64 << 24)
+        | (p[4]::u64 << 32)
+        | (p[5]::u64 << 40)
+        | (p[6]::u64 << 48)
+        | (p[7]::u64 << 56);
+}
+
+fun kv_is_valid_type(vtype: u32) u1 {
+    ret vtype <= FLOAT64;
+}
+
+fun kv_scalar_size(vtype: u32) u64 {
+    if (vtype == UINT8 || vtype == INT8 || vtype == BOOL)      { ret 1; }
+    if (vtype == UINT16 || vtype == INT16)                     { ret 2; }
+    if (vtype == UINT32 || vtype == INT32 || vtype == FLOAT32) { ret 4; }
+    if (vtype == UINT64 || vtype == INT64 || vtype == FLOAT64) { ret 8; }
+    ret 0;
+}
+
+fun kv_min_elem_bytes(vtype: u32) u64 {
+    if (vtype == STRING) { ret 8; }
+    if (vtype == ARRAY)  { ret 12; }
+    ret kv_scalar_size(vtype);
+}
+
+rec TypeSpec {
+    dtype:      u32;
+    block_size: u64;
+    type_size:  u64;
+    name:       *u8;
+}
+
+val GGML_TYPES: [20]TypeSpec = [20]TypeSpec{
+    TypeSpec{dtype: F32, block_size: 1, type_size: 4, name: "F32"},
+    TypeSpec{dtype: F16, block_size: 1, type_size: 2, name: "F16"},
+    TypeSpec{dtype: Q4_0, block_size: 32, type_size: 18, name: "Q4_0"},
+    TypeSpec{dtype: Q4_1, block_size: 32, type_size: 20, name: "Q4_1"},
+    TypeSpec{dtype: Q5_0, block_size: 32, type_size: 22, name: "Q5_0"},
+    TypeSpec{dtype: Q5_1, block_size: 32, type_size: 24, name: "Q5_1"},
+    TypeSpec{dtype: Q8_0, block_size: 32, type_size: 34, name: "Q8_0"},
+    TypeSpec{dtype: Q8_1, block_size: 32, type_size: 36, name: "Q8_1"},
+    TypeSpec{dtype: Q2_K, block_size: 256, type_size: 84, name: "Q2_K"},
+    TypeSpec{dtype: Q3_K, block_size: 256, type_size: 110, name: "Q3_K"},
+    TypeSpec{dtype: Q4_K, block_size: 256, type_size: 144, name: "Q4_K"},
+    TypeSpec{dtype: Q5_K, block_size: 256, type_size: 176, name: "Q5_K"},
+    TypeSpec{dtype: Q6_K, block_size: 256, type_size: 210, name: "Q6_K"},
+    TypeSpec{dtype: Q8_K, block_size: 256, type_size: 292, name: "Q8_K"},
+    TypeSpec{dtype: I8, block_size: 1, type_size: 1, name: "I8"},
+    TypeSpec{dtype: I16, block_size: 1, type_size: 2, name: "I16"},
+    TypeSpec{dtype: I32, block_size: 1, type_size: 4, name: "I32"},
+    TypeSpec{dtype: I64, block_size: 1, type_size: 8, name: "I64"},
+    TypeSpec{dtype: F64, block_size: 1, type_size: 8, name: "F64"},
+    TypeSpec{dtype: BF16, block_size: 1, type_size: 2, name: "BF16"}
+};
+
+fun ggml_type_info(dtype: u32, block_size: *u64, type_size: *u64) u1 {
+    var i: usize = 0;
+    for (i < 20) {
+        if (GGML_TYPES[i].dtype == dtype) {
+            @block_size = GGML_TYPES[i].block_size;
+            @type_size  = GGML_TYPES[i].type_size;
+            ret 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# human-readable name for a GGML tensor type code, or "unknown"
+pub fun dtype_name(dtype: u32) *u8 {
+    var i: usize = 0;
+    for (i < 20) {
+        if (GGML_TYPES[i].dtype == dtype) { ret GGML_TYPES[i].name; }
+        i = i + 1;
+    }
+    ret "unknown";
+}
+
+fun payload_of(f: *File) PL.Payload {
+    if (sel f.source.file)   { ret PL.file_payload(?f.fd, f.file_size); }
+    if (sel f.source.bytes)  { ret PL.memory_payload(?f.bytes); }
+    if (sel f.source.custom) { ret f.custom; }
+    ret PL.Payload{};
+}
+
+rec HeaderCursor {
+    payload:      PL.Payload;
+    direct:       *u8;
+    buf:          *u8;
+    buf_cap:      usize;
+    buf_pos:      u64;
+    buf_len:      usize;
+    pos:          u64;
+    header_limit: u64;
+    file_size:    u64;
+    alloc:        *A.Allocator;
+    owns_buf:     u1;
+}
+
+fun cursor_init(
+    c: *HeaderCursor,
+    payload: PL.Payload,
+    start: u64,
+    limit: u64,
+    file_size: u64,
+    alloc: *A.Allocator) err[Error] {
+    @c = HeaderCursor{
+        payload:      payload,
+        pos:          start,
+        buf_pos:      start,
+        header_limit: limit,
+        file_size:    file_size,
+        alloc:        alloc
+    };
+    if (start > limit) { ret err[Error].err{Error.bounds{}}; }
+    val avail_u64: u64 = limit - start;
+    if (avail_u64 == 0) { ret err[Error].ok{}; }
+
+    val usize_max: u64 = (~(0::usize))::u64;
+    if (avail_u64 <= usize_max) {
+        val direct: *u8 = payload.read(payload.context, nil, start, avail_u64::usize);
+        if (direct != nil) {
+            c.direct = direct;
+            ret err[Error].ok{};
+        }
+    }
+
+    val cap: usize             = min_u64(HEADER_BUF_BYTES::u64, avail_u64)::usize;
+    val got: res[*u8, A.Error] = A.allocate[u8](alloc, cap);
+    if (sel got.err) { ret err[Error].err{Error.allocation{}}; }
+    c.buf      = got.ok;
+    c.buf_cap  = cap;
+    c.owns_buf = 1;
+    ret err[Error].ok{};
+}
+
+fun cursor_dnit(c: *HeaderCursor) {
+    if (c == nil) { ret; }
+    if (c.owns_buf && c.buf != nil && c.alloc != nil) {
+        A.deallocate[u8](c.alloc, c.buf, c.buf_cap);
+    }
+    @c = HeaderCursor{};
+}
+
+fun cursor_remaining(c: *HeaderCursor) u64 {
+    ret c.header_limit - c.pos;
+}
+
+fun cursor_over_limit(c: *HeaderCursor) Error {
+    if (c.header_limit < c.file_size) { ret Error.header_limit{}; }
+    ret Error.bounds{};
+}
+
+fun cursor_skip(c: *HeaderCursor, n: u64) err[Error] {
+    if (n > cursor_remaining(c)) { ret err[Error].err{cursor_over_limit(c)}; }
+    c.pos = c.pos + n;
+    ret err[Error].ok{};
+}
+
+fun cursor_refill(c: *HeaderCursor) err[Error] {
+    val avail: u64 = cursor_remaining(c);
+    if (avail == 0) { ret err[Error].err{cursor_over_limit(c)}; }
+    val take: usize = min_u64(c.buf_cap::u64, avail)::usize;
+    val got:  *u8   = c.payload.read(c.payload.context, c.buf, c.pos, take);
+    if (got == nil)   { ret err[Error].err{Error.io{}}; }
+    if (got != c.buf) { memory.raw_copy(c.buf, got, take); }
+    c.buf_pos = c.pos;
+    c.buf_len = take;
+    ret err[Error].ok{};
+}
+
+# return a contiguous slice of at least 1 byte and at most max_n bytes, advancing pos
+fun cursor_chunk(c: *HeaderCursor, max_n: u64, out_ptr: **u8, out_len: *usize) err[Error] {
+    val rem: u64 = cursor_remaining(c);
+    if (rem == 0) { ret err[Error].err{cursor_over_limit(c)}; }
+    val want: u64 = min_u64(max_n, rem);
+
+    if (c.direct != nil) {
+        val off:  usize = (c.pos - c.buf_pos)::usize;
+        val take: usize = min_u64(want, (~(0::usize))::u64)::usize;
+        @out_ptr = ?c.direct[off];
+        @out_len = take;
+        c.pos    = c.pos + take::u64;
+        ret err[Error].ok{};
+    }
+
+    if (c.pos < c.buf_pos || c.pos >= c.buf_pos + c.buf_len::u64) {
+        val rf: err[Error] = cursor_refill(c);
+        if (sel rf.err) { ret rf; }
+    }
+    val in_buf: usize = (c.pos - c.buf_pos)::usize;
+    val avail:  usize = c.buf_len - in_buf;
+    val take:   usize = min_u64(want, avail::u64)::usize;
+    @out_ptr = ?c.buf[in_buf];
+    @out_len = take;
+    c.pos    = c.pos + take::u64;
+    ret err[Error].ok{};
+}
+
+fun cursor_read_exact(c: *HeaderCursor, out: *u8, n: usize) err[Error] {
+    if (n == 0)                       { ret err[Error].ok{}; }
+    if (n::u64 > cursor_remaining(c)) { ret err[Error].err{cursor_over_limit(c)}; }
+
+    if (c.direct != nil) {
+        val off: usize = (c.pos - c.buf_pos)::usize;
+        memory.raw_copy(out, ?c.direct[off], n);
+        c.pos = c.pos + n::u64;
+        ret err[Error].ok{};
+    }
+
+    var done: usize = 0;
+    for (done < n) {
+        if (c.pos >= c.buf_pos && c.pos < c.buf_pos + c.buf_len::u64) {
+            val in_buf: usize = (c.pos - c.buf_pos)::usize;
+            val take:   usize = min_usize(n - done, c.buf_len - in_buf);
+            memory.raw_copy(?out[done], ?c.buf[in_buf], take);
+            c.pos = c.pos + take::u64;
+            done  = done + take;
+            cnt;
+        }
+        val want: usize = n - done;
+        if (want >= c.buf_cap) {
+            val got: *u8 = c.payload.read(c.payload.context, ?out[done], c.pos, want);
+            if (got == nil)        { ret err[Error].err{Error.io{}}; }
+            if (got != ?out[done]) { memory.raw_copy(?out[done], got, want); }
+            c.pos = c.pos + want::u64;
+            done  = done + want;
+            cnt;
+        }
+        val rf: err[Error] = cursor_refill(c);
+        if (sel rf.err) { ret rf; }
+    }
+    ret err[Error].ok{};
+}
+
+fun cursor_read_u8(c: *HeaderCursor, out: *u8) err[Error] {
+    ret cursor_read_exact(c, out, 1);
+}
+
+fun cursor_read_u16(c: *HeaderCursor, out: *u16) err[Error] {
+    var tmp: [2]u8;
+    val e:   err[Error] = cursor_read_exact(c, ?tmp[0], 2);
+    if (sel e.err) { ret e; }
+    @out = decode_u16_le(?tmp[0]);
+    ret err[Error].ok{};
+}
+
+fun cursor_read_u32(c: *HeaderCursor, out: *u32) err[Error] {
+    var tmp: [4]u8;
+    val e:   err[Error] = cursor_read_exact(c, ?tmp[0], 4);
+    if (sel e.err) { ret e; }
+    @out = decode_u32_le(?tmp[0]);
+    ret err[Error].ok{};
+}
+
+fun cursor_read_u64(c: *HeaderCursor, out: *u64) err[Error] {
+    var tmp: [8]u8;
+    val e:   err[Error] = cursor_read_exact(c, ?tmp[0], 8);
+    if (sel e.err) { ret e; }
+    @out = decode_u64_le(?tmp[0]);
+    ret err[Error].ok{};
+}
+
+# validate len bytes of UTF-8 across chunk boundaries without buffering the whole string
+fun utf8_stream_check(c: *HeaderCursor, len: u64) err[Error] {
+    if (len > cursor_remaining(c)) { ret err[Error].err{cursor_over_limit(c)}; }
+    if (len == 0)                  { ret err[Error].ok{}; }
+
+    if (c.direct != nil) {
+        val off: usize = (c.pos - c.buf_pos)::usize;
+        if (!utf8.validate(?c.direct[off], len::usize)) { ret err[Error].err{Error.utf8{}}; }
+        c.pos = c.pos + len;
+        ret err[Error].ok{};
+    }
+
+    var rem:      u64   = len;
+    var lead:     [4]u8;
+    var lead_len: usize = 0;
+    var seq_need: usize = 0;
+    for (rem > 0) {
+        var chunk: *u8        = nil;
+        var take:  usize      = 0;
+        val ce:    err[Error] = cursor_chunk(c, rem, ?chunk, ?take);
+        if (sel ce.err) { ret ce; }
+
+        var i: usize = 0;
+        if (lead_len > 0) {
+            for (i < take && lead_len < seq_need) {
+                lead[lead_len] = chunk[i];
+                lead_len       = lead_len + 1;
+                i              = i + 1;
+            }
+            if (lead_len == seq_need) {
+                if (!utf8.validate(?lead[0], seq_need)) { ret err[Error].err{Error.utf8{}}; }
+                lead_len = 0;
+                seq_need = 0;
+            }
+        }
+
+        if (take > i) {
+            var tail_start: usize = take;
+            var back:       usize = 1;
+            for (back <= 3 && back <= take - i) {
+                val b: u8 = chunk[take - back];
+                if (!utf8.is_continuation(b)) {
+                    val sl: usize = utf8.byte_len(b);
+                    if (sl == 0)   { ret err[Error].err{Error.utf8{}}; }
+                    if (back < sl) { tail_start = take - back; }
+                    brk;
+                }
+                back = back + 1;
+            }
+            if (tail_start > i) {
+                if (!utf8.validate(?chunk[i], tail_start - i)) { ret err[Error].err{Error.utf8{}}; }
+            }
+            if (tail_start < take) {
+                val part: usize = take - tail_start;
+                lead_len = part;
+                seq_need = utf8.byte_len(chunk[tail_start]);
+                memory.raw_copy(?lead[0], ?chunk[tail_start], part);
+            }
+        }
+        rem = rem - take::u64;
+    }
+    if (lead_len != 0) { ret err[Error].err{Error.utf8{}}; }
+    ret err[Error].ok{};
+}
+
+fun has_nul_byte(data: *u8, len: usize) u1 {
+    var i: usize = 0;
+    for (i < len) {
+        if (data[i] == 0) { ret 1; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun read_name_str(c: *HeaderCursor, pool_alloc: *A.Allocator, max_len: usize, out: *Str) err[Error] {
+    var n_u64: u64        = 0;
+    val le:    err[Error] = cursor_read_u64(c, ?n_u64);
+    if (sel le.err)                  { ret le; }
+    if (n_u64 == 0)                  { ret err[Error].err{Error.format{}}; }
+    if (n_u64 > max_len::u64)        { ret err[Error].err{Error.string_limit{}}; }
+    if (n_u64 > cursor_remaining(c)) { ret err[Error].err{cursor_over_limit(c)}; }
+
+    val n:   usize             = n_u64::usize;
+    val mem: res[*u8, A.Error] = A.allocate[u8](pool_alloc, n + 1);
+    if (sel mem.err) { ret err[Error].err{Error.allocation{}}; }
+    val buf: *u8 = mem.ok;
+
+    val re: err[Error] = cursor_read_exact(c, buf, n);
+    if (sel re.err) { ret re; }
+    buf[n] = 0;
+
+    if (has_nul_byte(buf, n))   { ret err[Error].err{Error.nul{}}; }
+    if (!utf8.validate(buf, n)) { ret err[Error].err{Error.utf8{}}; }
+
+    @out = Str{data: buf, len: n};
+    ret err[Error].ok{};
+}
+
+fun read_value_str(c: *HeaderCursor, pool_alloc: *A.Allocator, out: *Str) err[Error] {
+    var n_u64: u64        = 0;
+    val le:    err[Error] = cursor_read_u64(c, ?n_u64);
+    if (sel le.err)                  { ret le; }
+    if (n_u64 > STRING_MAX::u64)     { ret err[Error].err{Error.string_limit{}}; }
+    if (n_u64 > cursor_remaining(c)) { ret err[Error].err{cursor_over_limit(c)}; }
+    if (n_u64 == 0) {
+        @out = Str{data: nil, len: 0};
+        ret err[Error].ok{};
+    }
+
+    val n:   usize             = n_u64::usize;
+    val mem: res[*u8, A.Error] = A.allocate[u8](pool_alloc, n + 1);
+    if (sel mem.err) { ret err[Error].err{Error.allocation{}}; }
+    val buf: *u8 = mem.ok;
+
+    val re: err[Error] = cursor_read_exact(c, buf, n);
+    if (sel re.err) { ret re; }
+    buf[n] = 0;
+
+    if (!utf8.validate(buf, n)) { ret err[Error].err{Error.utf8{}}; }
+
+    @out = Str{data: buf, len: n};
+    ret err[Error].ok{};
+}
+
+fun validate_bool_array(c: *HeaderCursor, count: u64) err[Error] {
+    var rem: u64 = count;
+    for (rem > 0) {
+        var chunk: *u8        = nil;
+        var take:  usize      = 0;
+        val ce:    err[Error] = cursor_chunk(c, rem, ?chunk, ?take);
+        if (sel ce.err) { ret ce; }
+        var i: usize = 0;
+        for (i < take) {
+            if (chunk[i] > 1) { ret err[Error].err{Error.bool_value{}}; }
+            i = i + 1;
+        }
+        rem = rem - take::u64;
+    }
+    ret err[Error].ok{};
+}
+
+fun validate_string_array(c: *HeaderCursor, count: u64) err[Error] {
+    var i: u64 = 0;
+    for (i < count) {
+        var slen: u64        = 0;
+        val le:   err[Error] = cursor_read_u64(c, ?slen);
+        if (sel le.err)             { ret le; }
+        if (slen > STRING_MAX::u64) { ret err[Error].err{Error.string_limit{}}; }
+        val ve: err[Error] = utf8_stream_check(c, slen);
+        if (sel ve.err) { ret ve; }
+        i = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun validate_array(c: *HeaderCursor, depth: usize, total_elems: *u64, out_info: *ArrayInfo) err[Error] {
+    if (depth > ARRAY_DEPTH_MAX) { ret err[Error].err{Error.array_depth{}}; }
+
+    var elem_type: u32        = 0;
+    var count:     u64        = 0;
+    val te:        err[Error] = cursor_read_u32(c, ?elem_type);
+    if (sel te.err) { ret te; }
+    val ce: err[Error] = cursor_read_u64(c, ?count);
+    if (sel ce.err) { ret ce; }
+
+    if (!kv_is_valid_type(elem_type)) { ret err[Error].err{Error.format{}}; }
+    if (count > ARRAY_MAX::u64)       { ret err[Error].err{Error.array_limit{}}; }
+
+    var next_total: u64 = 0;
+    if (!u64_add(@total_elems, count, ?next_total) || next_total > ARRAY_TOTAL_MAX::u64) {
+        ret err[Error].err{Error.array_total{}};
+    }
+    @total_elems = next_total;
+
+    val min_sz: u64 = kv_min_elem_bytes(elem_type);
+    if (min_sz == 0) { ret err[Error].err{Error.format{}}; }
+    if (count > cursor_remaining(c) / min_sz) {
+        ret err[Error].err{cursor_over_limit(c)};
+    }
+
+    val start_pos: u64 = c.pos;
+
+    if (elem_type == BOOL) {
+        val be: err[Error] = validate_bool_array(c, count);
+        if (sel be.err) { ret be; }
+    }
+    or (elem_type == STRING) {
+        val se: err[Error] = validate_string_array(c, count);
+        if (sel se.err) { ret se; }
+    }
+    or (elem_type == ARRAY) {
+        var i: u64 = 0;
+        for (i < count) {
+            val ae: err[Error] = validate_array(c, depth + 1, total_elems, nil);
+            if (sel ae.err) { ret ae; }
+            i = i + 1;
+        }
+    }
+    or {
+        var byte_len: u64 = 0;
+        if (!u64_mul(count, min_sz, ?byte_len)) { ret err[Error].err{Error.overflow{}}; }
+        val ke: err[Error] = cursor_skip(c, byte_len);
+        if (sel ke.err) { ret ke; }
+    }
+
+    if (out_info != nil) {
+        @out_info = ArrayInfo{
+            elem_type:   elem_type,
+            count:       count,
+            data_offset: start_pos,
+            byte_len:    c.pos - start_pos
+        };
+    }
+
+    ret err[Error].ok{};
+}
+
+fun parse_kv_value(c: *HeaderCursor, pool_alloc: *A.Allocator, kv: *Kv, total_array_elems: *u64) err[Error] {
+    val vt: u32 = kv.value_type;
+    if (vt == UINT8 || vt == INT8) {
+        var b: u8         = 0;
+        val e: err[Error] = cursor_read_u8(c, ?b);
+        if (sel e.err) { ret e; }
+        kv.u64_val = b::u64;
+        ret err[Error].ok{};
+    }
+    if (vt == BOOL) {
+        var b: u8         = 0;
+        val e: err[Error] = cursor_read_u8(c, ?b);
+        if (sel e.err) { ret e; }
+        if (b > 1)     { ret err[Error].err{Error.bool_value{}}; }
+        kv.u64_val = b::u64;
+        ret err[Error].ok{};
+    }
+    if (vt == UINT16 || vt == INT16) {
+        var v: u16        = 0;
+        val e: err[Error] = cursor_read_u16(c, ?v);
+        if (sel e.err) { ret e; }
+        kv.u64_val = v::u64;
+        ret err[Error].ok{};
+    }
+    if (vt == UINT32 || vt == INT32) {
+        var v: u32        = 0;
+        val e: err[Error] = cursor_read_u32(c, ?v);
+        if (sel e.err) { ret e; }
+        kv.u64_val = v::u64;
+        ret err[Error].ok{};
+    }
+    if (vt == FLOAT32) {
+        var bits: u32        = 0;
+        val e:    err[Error] = cursor_read_u32(c, ?bits);
+        if (sel e.err) { ret e; }
+        kv.u64_val = bits::u64;
+        kv.f64_val = (bits:~f32)::f64;
+        ret err[Error].ok{};
+    }
+    if (vt == UINT64 || vt == INT64) {
+        ret cursor_read_u64(c, ?kv.u64_val);
+    }
+    if (vt == FLOAT64) {
+        var bits: u64        = 0;
+        val e:    err[Error] = cursor_read_u64(c, ?bits);
+        if (sel e.err) { ret e; }
+        kv.u64_val = bits;
+        kv.f64_val = bits:~f64;
+        ret err[Error].ok{};
+    }
+    if (vt == STRING) {
+        ret read_value_str(c, pool_alloc, ?kv.str_val);
+    }
+    if (vt == ARRAY) {
+        ret validate_array(c, 1, total_array_elems, ?kv.array);
+    }
+    ret err[Error].err{Error.format{}};
+}
+
+fun parse_kvs(
+    c: *HeaderCursor,
+    out: *File,
+    pool_alloc: *A.Allocator,
+    backing: *A.Allocator,
+    kv_count: usize) err[Error] {
+    if (kv_count == 0) { ret err[Error].ok{}; }
+    if (kv_count::u64 > cursor_remaining(c) / MIN_KV_BYTES) {
+        ret err[Error].err{cursor_over_limit(c)};
+    }
+
+    val mem: res[*Kv, A.Error] = A.allocate[Kv](pool_alloc, kv_count);
+    if (sel mem.err) { ret err[Error].err{Error.allocation{}}; }
+    out.kvs      = mem.ok;
+    out.kv_count = kv_count;
+    memory.raw_zero(out.kvs::ptr, kv_count * $size_of(Kv));
+
+    val hash_key: opt[siphash.Key] = siphash.random_key();
+    if (sel hash_key.none) { ret err[Error].err{Error.io{}}; }
+    out.kv_index   = map.init_keyed[str, usize](backing, hash_key.some);
+    out.kv_indexed = 1;
+
+    var total_array_elems: u64   = 0;
+    var i:                 usize = 0;
+    for (i < kv_count) {
+        val kv: *Kv        = ?out.kvs[i];
+        val ke: err[Error] = read_name_str(c, pool_alloc, KEY_MAX, ?kv.key);
+        if (sel ke.err) { ret ke; }
+
+        val added: res[u1, A.Error] = map.insert_keyed[str, usize](?out.kv_index, kv.key.data::str, i);
+        if (sel added.err) { ret err[Error].err{Error.allocation{}}; }
+        if (!added.ok)     { ret err[Error].err{Error.duplicate_key{}}; }
+
+        val te: err[Error] = cursor_read_u32(c, ?kv.value_type);
+        if (sel te.err)                       { ret te; }
+        if (!kv_is_valid_type(kv.value_type)) { ret err[Error].err{Error.format{}}; }
+
+        val is_align: u1 = str_equals(kv.key, "general.alignment");
+        if (is_align && kv.value_type != UINT32) {
+            ret err[Error].err{Error.alignment{}};
+        }
+
+        val ve: err[Error] = parse_kv_value(c, pool_alloc, kv, ?total_array_elems);
+        if (sel ve.err) { ret ve; }
+
+        if (is_align) {
+            val a: u64 = kv.u64_val;
+            if (a == 0 || !is_pow2_u64(a) || a > ALIGNMENT_MAX) {
+                ret err[Error].err{Error.alignment{}};
+            }
+            out.alignment = a;
+        }
+        i = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun parse_tensor_entry(
+    c: *HeaderCursor,
+    out: *File,
+    pool_alloc: *A.Allocator,
+    index: usize,
+    ti: *TensorInfo) err[Error] {
+    val ne_err: err[Error] = read_name_str(c, pool_alloc, TENSOR_NAME_MAX, ?ti.name);
+    if (sel ne_err.err) { ret ne_err; }
+
+    val added: res[u1, A.Error] = map.insert_keyed[str, usize](?out.tensor_index, ti.name.data::str, index);
+    if (sel added.err) { ret err[Error].err{Error.allocation{}}; }
+    if (!added.ok)     { ret err[Error].err{Error.duplicate_tensor{}}; }
+
+    var n_dims: u32        = 0;
+    val de:     err[Error] = cursor_read_u32(c, ?n_dims);
+    if (sel de.err)                            { ret de; }
+    if (n_dims == 0 || n_dims > MAX_DIMS::u32) { ret err[Error].err{Error.shape{}}; }
+    ti.n_dims = n_dims;
+
+    var d: u32 = 0;
+    for (d < MAX_DIMS::u32) {
+        ti.ne[d] = 0;
+        d        = d + 1;
+    }
+    d = 0;
+    for (d < n_dims) {
+        val dim_e: err[Error] = cursor_read_u64(c, ?ti.ne[d]);
+        if (sel dim_e.err) { ret dim_e; }
+        if (ti.ne[d] == 0) { ret err[Error].err{Error.shape{}}; }
+        d = d + 1;
+    }
+
+    var raw_dtype: u32        = 0;
+    var offset:    u64        = 0;
+    val dt_e:      err[Error] = cursor_read_u32(c, ?raw_dtype);
+    if (sel dt_e.err) { ret dt_e; }
+    val of_e: err[Error] = cursor_read_u64(c, ?offset);
+    if (sel of_e.err) { ret of_e; }
+
+    var block_size: u64 = 0;
+    var type_size:  u64 = 0;
+    if (!ggml_type_info(raw_dtype, ?block_size, ?type_size)) {
+        ret err[Error].err{Error.dtype{raw_dtype}};
+    }
+    if (ti.ne[0] % block_size != 0) { ret err[Error].err{Error.shape{}}; }
+
+    var n_elems: u64 = 1;
+    d = 0;
+    for (d < n_dims) {
+        if (!u64_mul(n_elems, ti.ne[d], ?n_elems)) { ret err[Error].err{Error.overflow{}}; }
+        d = d + 1;
+    }
+    val blocks:    u64 = n_elems / block_size;
+    var byte_size: u64 = 0;
+    if (!u64_mul(blocks, type_size, ?byte_size)) { ret err[Error].err{Error.overflow{}}; }
+    if (offset % out.alignment != 0)             { ret err[Error].err{Error.alignment{}}; }
+
+    ti.dtype     = raw_dtype;
+    ti.offset    = offset;
+    ti.byte_size = byte_size;
+    ret err[Error].ok{};
+}
+
+fun parse_tensors(
+    c: *HeaderCursor,
+    out: *File,
+    pool_alloc: *A.Allocator,
+    backing: *A.Allocator,
+    tensor_count: usize) err[Error] {
+    if (tensor_count == 0) {
+        out.data_offset = c.pos;
+        ret err[Error].ok{};
+    }
+    if (tensor_count::u64 > cursor_remaining(c) / MIN_TENSOR_BYTES) {
+        ret err[Error].err{cursor_over_limit(c)};
+    }
+
+    val mem: res[*TensorInfo, A.Error] = A.allocate[TensorInfo](pool_alloc, tensor_count);
+    if (sel mem.err) { ret err[Error].err{Error.allocation{}}; }
+    out.tensors      = mem.ok;
+    out.tensor_count = tensor_count;
+    memory.raw_zero(out.tensors::ptr, tensor_count * $size_of(TensorInfo));
+
+    val hash_key: opt[siphash.Key] = siphash.random_key();
+    if (sel hash_key.none) { ret err[Error].err{Error.io{}}; }
+    out.tensor_index   = map.init_keyed[str, usize](backing, hash_key.some);
+    out.tensor_indexed = 1;
+
+    var i: usize = 0;
+    for (i < tensor_count) {
+        val te: err[Error] = parse_tensor_entry(c, out, pool_alloc, i, ?out.tensors[i]);
+        if (sel te.err) { ret te; }
+        i = i + 1;
+    }
+
+    var data_off: u64 = 0;
+    if (!align_up_u64(c.pos, out.alignment, ?data_off)) { ret err[Error].err{Error.overflow{}}; }
+    if (data_off > c.header_limit)                      { ret err[Error].err{cursor_over_limit(c)}; }
+    out.data_offset = data_off;
+
+    val rmem: res[*Range, A.Error] = A.allocate[Range](backing, tensor_count);
+    if (sel rmem.err) { ret err[Error].err{Error.allocation{}}; }
+    val ranges: *Range = rmem.ok;
+    fin { A.deallocate[Range](backing, ranges, tensor_count); }
+
+    i = 0;
+    for (i < tensor_count) {
+        val ti:    *TensorInfo = ?out.tensors[i];
+        var start: u64         = 0;
+        var end:   u64         = 0;
+        if (!u64_add(out.data_offset, ti.offset, ?start) ||
+            !u64_add(start, ti.byte_size, ?end)) {
+            ret err[Error].err{Error.overflow{}};
+        }
+        if (end > out.file_size) { ret err[Error].err{Error.bounds{}}; }
+        ranges[i] = Range{first: start, last: end};
+        i         = i + 1;
+    }
+
+    sort.sort_by[Range](ranges, tensor_count, compare_range);
+    i = 1;
+    for (i < tensor_count) {
+        if (ranges[i].first < ranges[i - 1].last) { ret err[Error].err{Error.overlap{}}; }
+        i = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun open_common(out: *File) err[Error] {
+    out.alignment = ALIGNMENT_DEFAULT;
+
+    var backing: A.Allocator;
+    val mk:      err[A.Error] = page.make(?backing);
+    if (sel mk.err) { ret err[Error].err{Error.allocation{}}; }
+    out.alloc = backing;
+
+    val ai: err[A.Error] = arena.init(?out.pool, ?out.alloc, 0);
+    if (sel ai.err) { ret err[Error].err{Error.allocation{}}; }
+    out.pool.default_cap = ARENA_CHUNK_MIN;
+
+    var pool_alloc: A.Allocator;
+    val pa:         err[A.Error] = arena.allocator(?pool_alloc, ?out.pool);
+    if (sel pa.err) { ret err[Error].err{Error.allocation{}}; }
+
+    val header_limit: u64        = min_u64(HEADER_MAX, out.file_size);
+    var cur:          HeaderCursor;
+    val ci:           err[Error] = cursor_init(?cur, payload_of(out), 0, header_limit, out.file_size, ?out.alloc);
+    if (sel ci.err) { ret ci; }
+    fin { cursor_dnit(?cur); }
+
+    var hdr: [HEADER_FIXED_LEN]u8;
+    val he:  err[Error] = cursor_read_exact(?cur, ?hdr[0], HEADER_FIXED_LEN);
+    if (sel he.err) { ret he; }
+
+    if (hdr[0] != 'G' || hdr[1] != 'G' || hdr[2] != 'U' || hdr[3] != 'F') {
+        ret err[Error].err{Error.magic{}};
+    }
+    val version: u32 = decode_u32_le(?hdr[4]);
+    if (version == BIG_ENDIAN_V3) { ret err[Error].err{Error.endian{}}; }
+    if (version != VERSION)       { ret err[Error].err{Error.version{version}}; }
+    out.version = version;
+
+    val tensor_count_u64: u64 = decode_u64_le(?hdr[8]);
+    val kv_count_u64:     u64 = decode_u64_le(?hdr[16]);
+    if (tensor_count_u64 > TENSOR_MAX::u64) { ret err[Error].err{Error.tensor_limit{}}; }
+    if (kv_count_u64 > KV_MAX::u64)         { ret err[Error].err{Error.kv_limit{}}; }
+
+    val kve: err[Error] = parse_kvs(?cur, out, ?pool_alloc, ?out.alloc, kv_count_u64::usize);
+    if (sel kve.err) { ret kve; }
+
+    ret parse_tensors(?cur, out, ?pool_alloc, ?out.alloc, tensor_count_u64::usize);
+}
+
+# open and validate a GGUF v3 file up to FILE_MAX bytes.
+# Follows symlinks; the backing file must remain unmodified while File is open.
+pub fun open(out: *File, path: Path) err[Error] {
+    if (out == nil) { ret err[Error].err{Error.io{}}; }
+    @out = File{};
+    if (path == nil) { ret err[Error].err{Error.io{}}; }
+
+    val opened: res[stream.File, E.Error] = fs.open(path);
+    if (sel opened.err) { ret err[Error].err{Error.io{}}; }
+    out.source = SourceKind.file{};
+    out.fd     = opened.ok;
+
+    val st: res[fs.Metadata, E.Error] = fs.stat_of(out.fd);
+    if (sel st.err) {
+        dnit(out);
+        ret err[Error].err{Error.io{}};
+    }
+    if (st.ok.kind != fs.KIND_FILE) {
+        dnit(out);
+        ret err[Error].err{Error.io{}};
+    }
+    val sz: u64 = st.ok.size::u64;
+    if (sz > FILE_MAX) {
+        dnit(out);
+        ret err[Error].err{Error.limit{}};
+    }
+    out.file_size = sz;
+
+    val e: err[Error] = open_common(out);
+    if (sel e.err) {
+        dnit(out);
+        ret e;
+    }
+    ret err[Error].ok{};
+}
+
+# open and validate an in-memory GGUF v3 archive up to FILE_MAX bytes
+pub fun open_bytes(out: *File, bytes: Bytes) err[Error] {
+    if (out == nil) { ret err[Error].err{Error.io{}}; }
+    @out = File{};
+    if (bytes.length::u64 > FILE_MAX)          { ret err[Error].err{Error.limit{}}; }
+    if (bytes.length > 0 && bytes.data == nil) { ret err[Error].err{Error.io{}}; }
+
+    out.source    = SourceKind.bytes{};
+    out.bytes     = bytes;
+    out.file_size = bytes.length::u64;
+
+    val e: err[Error] = open_common(out);
+    if (sel e.err) {
+        dnit(out);
+        ret e;
+    }
+    ret err[Error].ok{};
+}
+
+# module-private payload entry point for synthetic stream and Pass-2 failure tests
+fun open_payload(out: *File, payload: PL.Payload, limit: u64) err[Error] {
+    if (out == nil) { ret err[Error].err{Error.io{}}; }
+    @out = File{};
+    if (limit == 0 || limit > FILE_MAX) { ret err[Error].err{Error.limit{}}; }
+    if (payload.read == nil)            { ret err[Error].err{Error.io{}}; }
+    if (payload.size > limit)           { ret err[Error].err{Error.limit{}}; }
+
+    out.source    = SourceKind.custom{};
+    out.custom    = payload;
+    out.file_size = payload.size;
+
+    val e: err[Error] = open_common(out);
+    if (sel e.err) {
+        dnit(out);
+        ret e;
+    }
+    ret err[Error].ok{};
+}
+
+# release resources held by f and reset it to empty (idempotent)
+pub fun dnit(f: *File) {
+    if (f == nil) { ret; }
+    if (f.kv_indexed) {
+        f.kv_index.alloc = ?f.alloc;
+        map.dnit_keyed[str, usize](?f.kv_index);
+    }
+    if (f.tensor_indexed) {
+        f.tensor_index.alloc = ?f.alloc;
+        map.dnit_keyed[str, usize](?f.tensor_index);
+    }
+    if (sel f.source.file) {
+        stream.close(?f.fd);
+    }
+    if (f.pool.chunk != nil) {
+        arena.dnit(?f.pool);
+    }
+    @f = File{};
+}
+
+fun str_equals_len(s: Str, lit: *u8, n: usize) u1 {
+    if (s.len != n)                  { ret 0; }
+    if (n == 0)                      { ret 1; }
+    if (s.data == nil || lit == nil) { ret 0; }
+    ret memory.equal[u8](s.data, lit, n);
+}
+
+# compare a length-delimited Str with a NUL-terminated literal byte for byte
+pub fun str_equals(s: Str, lit: *u8) u1 {
+    ret str_equals_len(s, lit, str_len(lit));
+}
+
+# look up a metadata KV entry by exact key name
+pub fun kv_find(f: *File, key: *u8) *Kv {
+    if (f == nil || key == nil || f.kvs == nil || !f.kv_indexed || f.kv_count == 0) { ret nil; }
+    val lookup: str         = key::str;
+    val hit:    opt[*usize] = map.get_keyed[str, usize](?f.kv_index, ?lookup);
+    if (sel hit.none) { ret nil; }
+    val idx: usize = @hit.some;
+    if (idx >= f.kv_count)                                  { ret nil; }
+    if (!str_equals_len(f.kvs[idx].key, key, str_len(key))) { ret nil; }
+    ret ?f.kvs[idx];
+}
+
+# read a UINT32 metadata value
+pub fun kv_u32(f: *File, key: *u8, out: *u32) u1 {
+    if (out == nil) { ret 0; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != UINT32) { ret 0; }
+    @out = kv.u64_val::u32;
+    ret 1;
+}
+
+# read a FLOAT32 metadata value
+pub fun kv_f32(f: *File, key: *u8, out: *f32) u1 {
+    if (out == nil) { ret 0; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != FLOAT32) { ret 0; }
+    @out = (kv.u64_val::u32):~f32;
+    ret 1;
+}
+
+# read a STRING metadata value
+pub fun kv_str(f: *File, key: *u8, out: *Str) u1 {
+    if (out == nil) { ret 0; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != STRING) { ret 0; }
+    @out = kv.str_val;
+    ret 1;
+}
+
+# read a BOOL metadata value
+pub fun kv_bool(f: *File, key: *u8, out: *u1) u1 {
+    if (out == nil) { ret 0; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != BOOL) { ret 0; }
+    @out = (kv.u64_val != 0)::u1;
+    ret 1;
+}
+
+# read shape and header payload bounds for an ARRAY metadata value
+pub fun kv_array_info(f: *File, key: *u8, out: *ArrayInfo) u1 {
+    if (out == nil) { ret 0; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != ARRAY) { ret 0; }
+    @out = kv.array;
+    ret 1;
+}
+
+fun array_cursor(f: *File, key: *u8, expected_elem: u32, out_cur: *HeaderCursor, out_count: *u64) err[Error] {
+    if (f == nil || sel f.source.none || key == nil) { ret err[Error].err{Error.io{}}; }
+    val kv: *Kv = kv_find(f, key);
+    if (kv == nil || kv.value_type != ARRAY || kv.array.elem_type != expected_elem) {
+        ret err[Error].err{Error.format{}};
+    }
+    var end: u64 = 0;
+    if (!u64_add(kv.array.data_offset, kv.array.byte_len, ?end) || end > f.file_size) {
+        ret err[Error].err{Error.bounds{}};
+    }
+    val ce: err[Error] = cursor_init(out_cur, payload_of(f), kv.array.data_offset, end, end, ?f.alloc);
+    if (sel ce.err) { ret ce; }
+    @out_count = kv.array.count;
+    ret err[Error].ok{};
+}
+
+fun array_cursor_fixed(
+    f: *File,
+    key: *u8,
+    expected_elem: u32,
+    count: usize,
+    elem_size: u64,
+    out_non_nil: u1,
+    out_cur: *HeaderCursor) err[Error] {
+    if (count > 0 && !out_non_nil) { ret err[Error].err{Error.io{}}; }
+    var need_bytes: u64 = 0;
+    if (!u64_mul(count::u64, elem_size, ?need_bytes)) { ret err[Error].err{Error.overflow{}}; }
+    var arr_count: u64        = 0;
+    val ae:        err[Error] = array_cursor(f, key, expected_elem, out_cur, ?arr_count);
+    if (sel ae.err) { ret ae; }
+    if (arr_count != count::u64) {
+        cursor_dnit(out_cur);
+        ret err[Error].err{Error.shape{}};
+    }
+    if (need_bytes != cursor_remaining(out_cur)) {
+        cursor_dnit(out_cur);
+        ret err[Error].err{Error.format{}};
+    }
+    ret err[Error].ok{};
+}
+
+# visit each element of a STRING metadata array in order without retaining the array in memory
+pub fun each_string(f: *File, key: *u8, ctx: ptr, visit: fun(ptr, usize, *u8, usize) err[Error]) err[Error] {
+    if (visit == nil) { ret err[Error].err{Error.io{}}; }
+    var cur:   HeaderCursor;
+    var count: u64        = 0;
+    val ae:    err[Error] = array_cursor(f, key, STRING, ?cur, ?count);
+    if (sel ae.err) { ret ae; }
+    fin { cursor_dnit(?cur); }
+
+    if (count > (~(0::usize))::u64) { ret err[Error].err{Error.array_limit{}}; }
+
+    var scratch: *u8   = nil;
+    var cap:     usize = 0;
+    fin {
+        if (scratch != nil) {
+            A.deallocate[u8](?f.alloc, scratch, cap);
+        }
+    }
+
+    val n: usize = count::usize;
+    var i: usize = 0;
+    for (i < n) {
+        var slen_u64: u64        = 0;
+        val le:       err[Error] = cursor_read_u64(?cur, ?slen_u64);
+        if (sel le.err)                        { ret le; }
+        if (slen_u64 > STRING_MAX::u64)        { ret err[Error].err{Error.string_limit{}}; }
+        if (slen_u64 > cursor_remaining(?cur)) { ret err[Error].err{Error.bounds{}}; }
+
+        val slen: usize = slen_u64::usize;
+        if (slen == 0) {
+            val ve: err[Error] = visit(ctx, i, "", 0);
+            if (sel ve.err) { ret ve; }
+        }
+        or (cur.direct != nil) {
+            val off: usize = (cur.pos - cur.buf_pos)::usize;
+            if (!utf8.validate(?cur.direct[off], slen)) { ret err[Error].err{Error.utf8{}}; }
+            cur.pos = cur.pos + slen_u64;
+            val ve: err[Error] = visit(ctx, i, ?cur.direct[off], slen);
+            if (sel ve.err) { ret ve; }
+        }
+        or {
+            if (slen > cap) {
+                var new_cap: usize = cap;
+                if (new_cap == 0) { new_cap = slen; }
+                for (new_cap < slen) {
+                    if (new_cap > STRING_MAX / 2) {
+                        new_cap = STRING_MAX;
+                        brk;
+                    }
+                    new_cap = new_cap * 2;
+                }
+                if (new_cap > STRING_MAX) { new_cap = STRING_MAX; }
+                if (scratch != nil) {
+                    A.deallocate[u8](?f.alloc, scratch, cap);
+                    scratch = nil;
+                    cap     = 0;
+                }
+                val mem: res[*u8, A.Error] = A.allocate[u8](?f.alloc, new_cap);
+                if (sel mem.err) { ret err[Error].err{Error.allocation{}}; }
+                scratch = mem.ok;
+                cap     = new_cap;
+            }
+            val re: err[Error] = cursor_read_exact(?cur, scratch, slen);
+            if (sel re.err)                    { ret re; }
+            if (!utf8.validate(scratch, slen)) { ret err[Error].err{Error.utf8{}}; }
+            val ve: err[Error] = visit(ctx, i, scratch, slen);
+            if (sel ve.err) { ret ve; }
+        }
+        i = i + 1;
+    }
+
+    if (cursor_remaining(?cur) != 0) { ret err[Error].err{Error.format{}}; }
+    ret err[Error].ok{};
+}
+
+# read an INT32 metadata array into caller-provided buffer of exact length count
+pub fun read_array_i32(f: *File, key: *u8, out: *i32, count: usize) err[Error] {
+    var cur: HeaderCursor;
+    val ae:  err[Error] = array_cursor_fixed(f, key, INT32, count, 4, out != nil, ?cur);
+    if (sel ae.err) { ret ae; }
+    fin { cursor_dnit(?cur); }
+
+    var i: usize = 0;
+    for (i < count) {
+        var w: u32        = 0;
+        val e: err[Error] = cursor_read_u32(?cur, ?w);
+        if (sel e.err) { ret e; }
+        out[i] = w:~i32;
+        i      = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# read a FLOAT32 metadata array into caller-provided buffer of exact length count
+pub fun read_array_f32(f: *File, key: *u8, out: *f32, count: usize) err[Error] {
+    var cur: HeaderCursor;
+    val ae:  err[Error] = array_cursor_fixed(f, key, FLOAT32, count, 4, out != nil, ?cur);
+    if (sel ae.err) { ret ae; }
+    fin { cursor_dnit(?cur); }
+
+    var i: usize = 0;
+    for (i < count) {
+        var w: u32        = 0;
+        val e: err[Error] = cursor_read_u32(?cur, ?w);
+        if (sel e.err) { ret e; }
+        out[i] = w:~f32;
+        i      = i + 1;
+    }
+    ret err[Error].ok{};
+}
+
+# look up a tensor descriptor by exact name
+pub fun tensor_find(f: *File, name: *u8) *TensorInfo {
+    if (f == nil || name == nil || f.tensors == nil || !f.tensor_indexed || f.tensor_count == 0) { ret nil; }
+    val lookup: str         = name::str;
+    val hit:    opt[*usize] = map.get_keyed[str, usize](?f.tensor_index, ?lookup);
+    if (sel hit.none) { ret nil; }
+    val idx: usize = @hit.some;
+    if (idx >= f.tensor_count)                                     { ret nil; }
+    if (!str_equals_len(f.tensors[idx].name, name, str_len(name))) { ret nil; }
+    ret ?f.tensors[idx];
+}
+
+fun tensor_owned(f: *File, info: *TensorInfo) u1 {
+    if (f == nil || info == nil || f.tensors == nil || f.tensor_count == 0 || sel f.source.none) {
+        ret 0;
+    }
+    val stride: usize = $size_of(TensorInfo);
+    val base:   usize = f.tensors::usize;
+    val span:   usize = f.tensor_count * stride;
+    val addr:   usize = info::usize;
+    ret addr >= base && addr - base < span && (addr - base) % stride == 0;
+}
+
+fun f16_bits_nonfinite(bits: u16) u1 {
+    ret (bits & 0x7c00) == 0x7c00;
+}
+
+# aligned 2-byte read and binary16 -> binary32 conversion via backend
+fun load_f16(src: *u8, out_bits: *u16) f32 {
+    var bits: u16 = 0;
+    memory.raw_copy(?bits, src, $size_of(u16));
+    if (out_bits != nil) { @out_bits = bits; }
+    ret B.load(B.DType.half{}, ?bits, 0)::f32;
+}
+
+# loadable GGUF dtypes: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, and Q6_K only
+fun loadable_dtype(dtype: u32, out_dtype: *B.DType, out_quant: *u1, out_block: *usize, out_bytes: *usize) u1 {
+    var stage: B.DType = B.DType.single{};
+    val quant: u1      = dtype == Q8_0 || dtype == Q4_0 || dtype == Q4_1 || dtype == Q5_0 || dtype == Q5_1 || dtype == Q4_K ||
+        dtype == Q5_K || dtype == Q6_K;
+    if (dtype == F16)           { stage = B.DType.half{}; }
+    or (dtype == BF16)          { stage = B.DType.bfloat{}; }
+    or (dtype != F32 && !quant) { ret 0; }
+
+    var block: u64 = 0;
+    var bytes: u64 = 0;
+    if (!ggml_type_info(dtype, ?block, ?bytes)) { ret 0; }
+    @out_dtype = stage;
+    @out_quant = quant;
+    @out_block = block::usize;
+    @out_bytes = bytes::usize;
+    ret 1;
+}
+
+# packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 uses int4 (exact), while
+# Q8_0 (exact), Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and floating-point types use int8
+# ---
+# dtype: GGML tensor type constant
+# out:   receives the chosen packed format
+# ret:   one for loadable types, zero for unsupported types or nil out, leaving @out unchanged
+pub fun packed_format(dtype: u32, out: *quant.Format) u1 {
+    if (out == nil) { ret 0; }
+    if (dtype == Q4_0) {
+        @out = quant.Format.int4{};
+        ret 1;
+    }
+    if (dtype == Q8_0 || dtype == Q4_1 || dtype == Q5_0 || dtype == Q5_1 ||
+        dtype == Q4_K || dtype == Q5_K || dtype == Q6_K ||
+        dtype == F32 || dtype == F16 || dtype == BF16) {
+        @out = quant.Format.int8{};
+        ret 1;
+    }
+    ret 0;
+}
+
+fun dequant_q8_0(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:  *u8   = ?src[b * Q8_0_BYTES];
+        val d:   f32   = load_f16(bp, nil);
+        val qs:  *u8   = ?bp[2];
+        val out: *f32  = ?dst[b * Q8_0_BLOCK];
+        var j:   usize = 0;
+        for (j < Q8_0_BLOCK) {
+            out[j] = (qs[j]:~i8)::f32 * d;
+            j      = j + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q4_0(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:  *u8   = ?src[b * Q4_0_BYTES];
+        val d:   f32   = load_f16(bp, nil);
+        val qs:  *u8   = ?bp[2];
+        val out: *f32  = ?dst[b * Q4_0_BLOCK];
+        var j:   usize = 0;
+        for (j < 16) {
+            val byte: u8  = qs[j];
+            val lo:   i32 = (byte & 0x0f)::i32 - 8;
+            val hi:   i32 = (byte >> 4)::i32 - 8;
+            out[j]      = lo::f32 * d;
+            out[j + 16] = hi::f32 * d;
+            j           = j + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q4_1(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:  *u8   = ?src[b * Q4_1_BYTES];
+        val d:   f32   = load_f16(bp, nil);
+        val m:   f32   = load_f16(?bp[2], nil);
+        val qs:  *u8   = ?bp[4];
+        val out: *f32  = ?dst[b * Q4_1_BLOCK];
+        var j:   usize = 0;
+        for (j < 16) {
+            val byte: u8 = qs[j];
+            out[j]      = (byte & 0x0f)::f32 * d + m;
+            out[j + 16] = (byte >> 4)::f32 * d + m;
+            j           = j + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q5_0(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:  *u8   = ?src[b * Q5_0_BYTES];
+        val d:   f32   = load_f16(bp, nil);
+        val qh:  u32   = decode_u32_le(?bp[2]);
+        val qs:  *u8   = ?bp[6];
+        val out: *f32  = ?dst[b * Q5_0_BLOCK];
+        var j:   usize = 0;
+        for (j < 16) {
+            val xh0: u32 = ((qh >> j::u32) << 4) & 0x10;
+            val xh1: u32 = (qh >> (j::u32 + 12)) & 0x10;
+            val x0:  i32 = ((qs[j] & 0x0f)::u32 | xh0)::i32 - 16;
+            val x1:  i32 = ((qs[j] >> 4)::u32 | xh1)::i32 - 16;
+            out[j]      = x0::f32 * d;
+            out[j + 16] = x1::f32 * d;
+            j           = j + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q5_1(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:  *u8   = ?src[b * Q5_1_BYTES];
+        val d:   f32   = load_f16(bp, nil);
+        val m:   f32   = load_f16(?bp[2], nil);
+        val qh:  u32   = decode_u32_le(?bp[4]);
+        val qs:  *u8   = ?bp[8];
+        val out: *f32  = ?dst[b * Q5_1_BLOCK];
+        var j:   usize = 0;
+        for (j < 16) {
+            val xh0: u32 = ((qh >> j::u32) << 4) & 0x10;
+            val xh1: u32 = (qh >> (j::u32 + 12)) & 0x10;
+            val x0:  u32 = (qs[j] & 0x0f)::u32 | xh0;
+            val x1:  u32 = (qs[j] >> 4)::u32 | xh1;
+            out[j]      = x0::f32 * d + m;
+            out[j + 16] = x1::f32 * d + m;
+            j           = j + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun get_scale_min_k4(j: usize, q: *u8, d: *u8, m: *u8) {
+    if (j < 4) {
+        @d = q[j] & 63;
+        @m = q[j + 4] & 63;
+        ret;
+    }
+    @d = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+    @m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+}
+
+fun dequant_q4_K(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:     *u8   = ?src[b * Q4_K_BYTES];
+        val d:      f32   = load_f16(bp, nil);
+        val dmin:   f32   = load_f16(?bp[2], nil);
+        val scales: *u8   = ?bp[4];
+        val qs:     *u8   = ?bp[16];
+        val out:    *f32  = ?dst[b * Q4_K_BLOCK];
+        var g:      usize = 0;
+        for (g < 4) {
+            val is:  usize = g * 2;
+            val j:   usize = g * 64;
+            val qg:  *u8   = ?qs[g * 32];
+            var sc0: u8    = 0;
+            var m0:  u8    = 0;
+            var sc1: u8    = 0;
+            var m1:  u8    = 0;
+            get_scale_min_k4(is, scales, ?sc0, ?m0);
+            get_scale_min_k4(is + 1, scales, ?sc1, ?m1);
+            val d1:  f32   = d * sc0::f32;
+            val mm1: f32   = dmin * m0::f32;
+            val d2:  f32   = d * sc1::f32;
+            val mm2: f32   = dmin * m1::f32;
+            var l:   usize = 0;
+            for (l < 32) {
+                out[j + l]      = d1 * (qg[l] & 0x0f)::f32 - mm1;
+                out[j + 32 + l] = d2 * (qg[l] >> 4)::f32 - mm2;
+                l               = l + 1;
+            }
+            g = g + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q5_K(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:     *u8   = ?src[b * Q5_K_BYTES];
+        val d:      f32   = load_f16(bp, nil);
+        val dmin:   f32   = load_f16(?bp[2], nil);
+        val scales: *u8   = ?bp[4];
+        val qh:     *u8   = ?bp[16];
+        val qs:     *u8   = ?bp[48];
+        val out:    *f32  = ?dst[b * Q5_K_BLOCK];
+        var g:      usize = 0;
+        for (g < 4) {
+            val is:  usize = g * 2;
+            val j:   usize = g * 64;
+            val qlg: *u8   = ?qs[g * 32];
+            val u1:  u8    = (1::u32 << (g * 2)::u32)::u8;
+            val u2:  u8    = (2::u32 << (g * 2)::u32)::u8;
+            var sc0: u8    = 0;
+            var m0:  u8    = 0;
+            var sc1: u8    = 0;
+            var m1:  u8    = 0;
+            get_scale_min_k4(is, scales, ?sc0, ?m0);
+            get_scale_min_k4(is + 1, scales, ?sc1, ?m1);
+            val d1:  f32   = d * sc0::f32;
+            val mm1: f32   = dmin * m0::f32;
+            val d2:  f32   = d * sc1::f32;
+            val mm2: f32   = dmin * m1::f32;
+            var l:   usize = 0;
+            for (l < 32) {
+                var h1: u32 = 0;
+                if ((qh[l] & u1) != 0) { h1 = 16; }
+                var h2: u32 = 0;
+                if ((qh[l] & u2) != 0) { h2 = 16; }
+                out[j + l]      = d1 * ((qlg[l] & 0x0f)::u32 + h1)::f32 - mm1;
+                out[j + 32 + l] = d2 * ((qlg[l] >> 4)::u32 + h2)::f32 - mm2;
+                l               = l + 1;
+            }
+            g = g + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_q6_K(src: *u8, dst: *f32, blocks: usize) {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp:   *u8   = ?src[b * Q6_K_BYTES];
+        val d:    f32   = load_f16(?bp[208], nil);
+        val out:  *f32  = ?dst[b * Q6_K_BLOCK];
+        var half: usize = 0;
+        for (half < 2) {
+            val n:   usize = half * 128;
+            val qlh: *u8   = ?bp[half * 64];
+            val qhh: *u8   = ?bp[128 + half * 32];
+            val sch: *u8   = ?bp[192 + half * 8];
+            var l:   usize = 0;
+            for (l < 32) {
+                val is: usize = l / 16;
+                val q1: i32   = ((qlh[l] & 0x0f)::u32 | (((qhh[l] >> 0) & 3)::u32 << 4))::i32 - 32;
+                val q2: i32   = ((qlh[l + 32] & 0x0f)::u32 | (((qhh[l] >> 2) & 3)::u32 << 4))::i32 - 32;
+                val q3: i32   = ((qlh[l] >> 4)::u32 | (((qhh[l] >> 4) & 3)::u32 << 4))::i32 - 32;
+                val q4: i32   = ((qlh[l + 32] >> 4)::u32 | (((qhh[l] >> 6) & 3)::u32 << 4))::i32 - 32;
+                out[n + l]      = d * (sch[is + 0]:~i8)::f32 * q1::f32;
+                out[n + l + 32] = d * (sch[is + 2]:~i8)::f32 * q2::f32;
+                out[n + l + 64] = d * (sch[is + 4]:~i8)::f32 * q3::f32;
+                out[n + l + 96] = d * (sch[is + 6]:~i8)::f32 * q4::f32;
+                l               = l + 1;
+            }
+            half = half + 1;
+        }
+        b = b + 1;
+    }
+}
+
+fun dequant_blocks(dtype: u32, src: *u8, dst: *f32, blocks: usize) {
+    if (dtype == Q8_0) { dequant_q8_0(src, dst, blocks); }
+    or (dtype == Q4_0) { dequant_q4_0(src, dst, blocks); }
+    or (dtype == Q4_1) { dequant_q4_1(src, dst, blocks); }
+    or (dtype == Q5_0) { dequant_q5_0(src, dst, blocks); }
+    or (dtype == Q5_1) { dequant_q5_1(src, dst, blocks); }
+    or (dtype == Q4_K) { dequant_q4_K(src, dst, blocks); }
+    or (dtype == Q5_K) { dequant_q5_K(src, dst, blocks); }
+    or                 { dequant_q6_K(src, dst, blocks); }
+}
+
+# dual-bounded block count keeping BOTH raw and dequantized f32 buffers <= PL.CHUNK_BYTES
+fun quant_max_blocks(block_size: usize, type_size: usize) usize {
+    if (block_size == 0 || type_size == 0) { ret 0; }
+    val max_src: usize = PL.CHUNK_BYTES / type_size;
+    val max_dst: usize = (PL.CHUNK_BYTES / $size_of(f32)) / block_size;
+    ret min_usize(max_src, max_dst);
+}
+
+fun check_rope_shape(x: *T.Tensor, head_dim: usize) u1 {
+    if (x == nil || x.rank != 2 || head_dim == 0 || (head_dim & 1) != 0) { ret 0; }
+    ret x.dims[0] % head_dim == 0;
+}
+
+rec LoadPlan {
+    dtype:       u32;
+    stage_dtype: B.DType;
+    dst_dtype:   B.DType;
+    block_size:  usize;
+    type_size:   usize;
+    count:       usize;
+    quant:       u1;
+    base_off:    u64;
+    payload:     PL.Payload;
+}
+
+fun tensor_writable(x: *T.Tensor) u1 {
+    if (x == nil || x.store == nil || x.store.buffer == nil) { ret 0; }
+    ret x.tape != nil && T.dense(x);
+}
+
+fun check_expected_bytes(
+    info: *TensorInfo,
+    count: usize,
+    quant: u1,
+    block_size: usize,
+    type_size: usize) err[Error] {
+    val count_u64: u64 = count::u64;
+    var expected:  u64 = 0;
+    if (quant) {
+        if (count_u64 % block_size::u64 != 0) { ret err[Error].err{Error.shape{}}; }
+        if (!u64_mul(count_u64 / block_size::u64, type_size::u64, ?expected) || expected != info.byte_size) {
+            ret err[Error].err{Error.bounds{}};
+        }
+        ret err[Error].ok{};
+    }
+    if (!u64_mul(count_u64, type_size::u64, ?expected) || expected != info.byte_size) {
+        ret err[Error].err{Error.bounds{}};
+    }
+    ret err[Error].ok{};
+}
+
+fun match_dims_count(info: *TensorInfo, dims: *usize, rank: usize, out_count: *usize) err[Error] {
+    if (dims == nil || rank == 0 || rank > MAX_DIMS || rank != info.n_dims::usize) {
+        ret err[Error].err{Error.shape{}};
+    }
+    val max_usize: usize = ~(0::usize);
+    var count:     usize = 1;
+    var i:         usize = 0;
+    for (i < rank) {
+        val d: usize = dims[i];
+        if (d::u64 != info.ne[rank - 1 - i]) { ret err[Error].err{Error.shape{}}; }
+        if (d != 0 && count > max_usize / d) { ret err[Error].err{Error.overflow{}}; }
+        count = count * d;
+        i     = i + 1;
+    }
+    @out_count = count;
+    ret err[Error].ok{};
+}
+
+fun prepare_load_spec(
+    f: *File,
+    info: *TensorInfo,
+    dims: *usize,
+    rank: usize,
+    dst_dtype: B.DType,
+    out: *LoadPlan) err[Error] {
+    if (!tensor_owned(f, info)) { ret err[Error].err{Error.foreign{}}; }
+
+    var count: usize      = 0;
+    val ce:    err[Error] = match_dims_count(info, dims, rank, ?count);
+    if (sel ce.err) { ret ce; }
+
+    var stage_dtype: B.DType;
+    var quant:       u1    = 0;
+    var block_size:  usize = 0;
+    var type_size:   usize = 0;
+    if (!loadable_dtype(info.dtype, ?stage_dtype, ?quant, ?block_size, ?type_size)) {
+        ret err[Error].err{Error.unsupported_dtype{info.dtype}};
+    }
+
+    var base_off: u64 = 0;
+    var abs_end:  u64 = 0;
+    if (!u64_add(f.data_offset, info.offset, ?base_off) ||
+        !u64_add(base_off, info.byte_size, ?abs_end)) {
+        ret err[Error].err{Error.overflow{}};
+    }
+    if (abs_end > f.file_size) { ret err[Error].err{Error.bounds{}}; }
+
+    val be: err[Error] = check_expected_bytes(info, count, quant, block_size, type_size);
+    if (sel be.err) { ret be; }
+
+    val p: PL.Payload = payload_of(f);
+    if (p.read == nil) { ret err[Error].err{Error.io{}}; }
+
+    @out = LoadPlan{
+        dtype:       info.dtype,
+        stage_dtype: stage_dtype,
+        dst_dtype:   dst_dtype,
+        block_size:  block_size,
+        type_size:   type_size,
+        count:       count,
+        quant:       quant,
+        base_off:    base_off,
+        payload:     p
+    };
+    ret err[Error].ok{};
+}
+
+fun prepare_load(f: *File, info: *TensorInfo, x: *T.Tensor, out: *LoadPlan) err[Error] {
+    if (!tensor_owned(f, info)) { ret err[Error].err{Error.foreign{}}; }
+    if (!tensor_writable(x))    { ret err[Error].err{Error.shape{}}; }
+    ret prepare_load_spec(f, info, ?x.dims[0], x.rank, x.store.buffer.dtype, out);
+}
+
+fun alloc_page_buf[E](alloc: *A.Allocator, count: usize, out: **E) err[Error] {
+    val ready: err[A.Error] = page.make(alloc);
+    if (sel ready.err) { ret err[Error].err{Error.allocation{}}; }
+    val got: res[*E, A.Error] = A.allocate[E](alloc, count);
+    if (sel got.err) { ret err[Error].err{Error.allocation{}}; }
+    @out = got.ok;
+    ret err[Error].ok{};
+}
+
+fun alloc_f32_buf(alloc: *A.Allocator, count: usize, out: **f32) err[Error] {
+    ret alloc_page_buf[f32](alloc, count, out);
+}
+
+fun alloc_u32_buf(alloc: *A.Allocator, count: usize, out: **u32) err[Error] {
+    ret alloc_page_buf[u32](alloc, count, out);
+}
+
+fun check_quant_scales(dtype: u32, src: *u8, blocks: usize, type_size: usize) u1 {
+    var b: usize = 0;
+    for (b < blocks) {
+        val bp: *u8 = ?src[b * type_size];
+        if (dtype == Q6_K) {
+            if (f16_bits_nonfinite(decode_u16_le(?bp[208]))) { ret 0; }
+        }
+        or {
+            if (f16_bits_nonfinite(decode_u16_le(bp))) { ret 0; }
+            if ((dtype == Q4_1 || dtype == Q5_1 || dtype == Q4_K || dtype == Q5_K) &&
+                f16_bits_nonfinite(decode_u16_le(?bp[2]))) {
+                ret 0;
+            }
+        }
+        b = b + 1;
+    }
+    ret 1;
+}
+
+fun process_quant_chunk(
+    plan: *LoadPlan,
+    x: *T.Tensor,
+    f32_buf: *f32,
+    got: *u8,
+    done: u64,
+    take: usize,
+    write: u1,
+    need_dequant: u1) err[Error] {
+    if (!check_quant_scales(plan.dtype, got, take, plan.type_size)) { ret err[Error].err{Error.nonfinite{}}; }
+    if (!need_dequant)                                              { ret err[Error].ok{}; }
+
+    val take_elems: usize = take * plan.block_size;
+    dequant_blocks(plan.dtype, got, f32_buf, take);
+    if (write) {
+        val elem_at: usize = (done * plan.block_size::u64)::usize;
+        if (!T.unpack_range(x, elem_at, B.DType.single{}, f32_buf, take_elems)) {
+            ret err[Error].err{Error.io{}};
+        }
+        ret err[Error].ok{};
+    }
+    if (!PL.representable_slice(f32_buf::*u8, B.DType.single{}, plan.dst_dtype, take_elems)) {
+        ret err[Error].err{Error.nonfinite{}};
+    }
+    ret err[Error].ok{};
+}
+
+fun process_quant(plan: *LoadPlan, x: *T.Tensor, write: u1) err[Error] {
+    val blocks:     u64   = plan.count::u64 / plan.block_size::u64;
+    val max_blocks: usize = quant_max_blocks(plan.block_size, plan.type_size);
+    if (max_blocks == 0) { ret err[Error].err{Error.overflow{}}; }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[Error].err{Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    var chunk_slot: *u8 = nil;
+
+    # finite Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K values always fit in single, bfloat, and double; only half/int32 can overflow
+    val need_dequant: u1    = write || sel plan.dst_dtype.half || sel plan.dst_dtype.int32;
+    var f32_alloc:    A.Allocator;
+    var f32_buf:      *f32  = nil;
+    var f32_cap:      usize = 0;
+    if (need_dequant) {
+        val chunk_blocks: usize = min_u64(blocks, max_blocks::u64)::usize;
+        f32_cap = chunk_blocks * plan.block_size;
+        val ae: err[Error] = alloc_f32_buf(?f32_alloc, f32_cap, ?f32_buf);
+        if (sel ae.err) { ret ae; }
+    }
+    fin {
+        if (f32_buf != nil) { A.deallocate[f32](?f32_alloc, f32_buf, f32_cap); }
+    }
+
+    var done: u64 = 0;
+    for (done < blocks) {
+        val take:  usize = min_u64(blocks - done, max_blocks::u64)::usize;
+        val bytes: usize = take * plan.type_size;
+        val off:   u64   = plan.base_off + done * plan.type_size::u64;
+        val got:   *u8   = PL.read_stretch(plan.payload, ?chunk_slot, ?scratch, off, bytes);
+        if (got == nil) { ret err[Error].err{Error.io{}}; }
+        val ce: err[Error] = process_quant_chunk(plan, x, f32_buf, got, done, take, write, need_dequant);
+        if (sel ce.err) { ret ce; }
+        done = done + take::u64;
+    }
+    ret err[Error].ok{};
+}
+
+# validate tensor shape, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability without a destination tensor
+pub fun validate_tensor_as(f: *File, info: *TensorInfo, dims: *usize, rank: usize, dst_dtype: B.DType) err[Error] {
+    var plan: LoadPlan;
+    val pe:   err[Error] = prepare_load_spec(f, info, dims, rank, dst_dtype, ?plan);
+    if (sel pe.err) { ret pe; }
+    if (plan.quant) { ret process_quant(?plan, nil, 0); }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[Error].err{Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    var chunk_slot: *u8      = nil;
+    val checked:    PL.Check = PL.verify_payload_representable(
+        plan.payload, ?chunk_slot, ?scratch, plan.base_off, plan.stage_dtype, plan.dst_dtype, plan.count);
+    if (sel checked.read)    { ret err[Error].err{Error.io{}}; }
+    if (sel checked.invalid) { ret err[Error].err{Error.nonfinite{}}; }
+    ret err[Error].ok{};
+}
+
+# validate tensor shape, density, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability pre-write
+pub fun validate_tensor(f: *File, info: *TensorInfo, x: *T.Tensor) err[Error] {
+    if (!tensor_owned(f, info)) { ret err[Error].err{Error.foreign{}}; }
+    if (!tensor_writable(x))    { ret err[Error].err{Error.shape{}}; }
+    ret validate_tensor_as(f, info, ?x.dims[0], x.rank, x.store.buffer.dtype);
+}
+
+# stream tensor data into x after validate_tensor
+pub fun transfer_tensor(f: *File, info: *TensorInfo, x: *T.Tensor) err[Error] {
+    var plan: LoadPlan;
+    val pe:   err[Error] = prepare_load(f, info, x, ?plan);
+    if (sel pe.err) { ret pe; }
+    if (plan.quant) { ret process_quant(?plan, x, 1); }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[Error].err{Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    var chunk_slot: *u8 = nil;
+    if (!PL.transfer_tensor(
+        plan.payload, ?chunk_slot, ?scratch, x, plan.base_off, plan.stage_dtype, x.count)) {
+        ret err[Error].err{Error.io{}};
+    }
+    ret err[Error].ok{};
+}
+
+# stream 2D tensor data into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor
+pub fun transfer_tensor_rope_unpermute(f: *File, info: *TensorInfo, x: *T.Tensor, head_dim: usize) err[Error] {
+    var plan: LoadPlan;
+    val pe:   err[Error] = prepare_load(f, info, x, ?plan);
+    if (sel pe.err)                     { ret pe; }
+    if (!check_rope_shape(x, head_dim)) { ret err[Error].err{Error.shape{}}; }
+
+    val rows: usize = x.dims[0];
+    val cols: usize = x.dims[1];
+    val half: usize = head_dim / 2;
+    if (plan.quant && cols % plan.block_size != 0) { ret err[Error].err{Error.shape{}}; }
+
+    var src_row_bytes_u64: u64 = 0;
+    if (plan.quant) {
+        if (!u64_mul((cols / plan.block_size)::u64, plan.type_size::u64, ?src_row_bytes_u64)) {
+            ret err[Error].err{Error.overflow{}};
+        }
+    }
+    or {
+        if (!u64_mul(cols::u64, plan.type_size::u64, ?src_row_bytes_u64)) {
+            ret err[Error].err{Error.overflow{}};
+        }
+    }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[Error].err{Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    var chunk_slot: *u8 = nil;
+
+    if (plan.quant) {
+        val max_blocks: usize = quant_max_blocks(plan.block_size, plan.type_size);
+        if (max_blocks == 0) { ret err[Error].err{Error.overflow{}}; }
+        val row_blocks:   usize = cols / plan.block_size;
+        val chunk_blocks: usize = min_usize(row_blocks, max_blocks);
+
+        var f32_alloc: A.Allocator;
+        var f32_buf:   *f32       = nil;
+        val f32_cap:   usize      = chunk_blocks * plan.block_size;
+        val ae:        err[Error] = alloc_f32_buf(?f32_alloc, f32_cap, ?f32_buf);
+        if (sel ae.err) { ret ae; }
+        fin { A.deallocate[f32](?f32_alloc, f32_buf, f32_cap); }
+
+        var r: usize = 0;
+        for (r < rows) {
+            val h:       usize = r / head_dim;
+            val local:   usize = r % head_dim;
+            val dst_row: usize = h * head_dim + local / 2 + (local & 1) * half;
+            val row_off: u64   = plan.base_off + r::u64 * src_row_bytes_u64;
+            var blk_at:  usize = 0;
+            for (blk_at < row_blocks) {
+                val take_blocks: usize = min_usize(row_blocks - blk_at, max_blocks);
+                val bytes:       usize = take_blocks * plan.type_size;
+                val off:         u64   = row_off + (blk_at * plan.type_size)::u64;
+                val got:         *u8   = PL.read_stretch(plan.payload, ?chunk_slot, ?scratch, off, bytes);
+                if (got == nil)                                                        { ret err[Error].err{Error.io{}}; }
+                if (!check_quant_scales(plan.dtype, got, take_blocks, plan.type_size)) { ret err[Error].err{Error.nonfinite{}}; }
+                dequant_blocks(plan.dtype, got, f32_buf, take_blocks);
+                val elem_at:    usize = blk_at * plan.block_size;
+                val take_elems: usize = take_blocks * plan.block_size;
+                if (!T.unpack_range(x, dst_row * cols + elem_at, B.DType.single{}, f32_buf, take_elems)) {
+                    ret err[Error].err{Error.io{}};
+                }
+                blk_at = blk_at + take_blocks;
+            }
+            r = r + 1;
+        }
+        ret err[Error].ok{};
+    }
+
+    val max_elems: usize = PL.CHUNK_BYTES / plan.type_size;
+    if (max_elems == 0) { ret err[Error].err{Error.overflow{}}; }
+
+    var r: usize = 0;
+    for (r < rows) {
+        val h:       usize = r / head_dim;
+        val local:   usize = r % head_dim;
+        val dst_row: usize = h * head_dim + local / 2 + (local & 1) * half;
+        val row_off: u64   = plan.base_off + r::u64 * src_row_bytes_u64;
+        var col_at:  usize = 0;
+        for (col_at < cols) {
+            val take:  usize = min_usize(cols - col_at, max_elems);
+            val bytes: usize = take * plan.type_size;
+            val off:   u64   = row_off + (col_at * plan.type_size)::u64;
+            val got:   *u8   = PL.read_stretch(plan.payload, ?chunk_slot, ?scratch, off, bytes);
+            if (got == nil) { ret err[Error].err{Error.io{}}; }
+            if (!T.unpack_range(x, dst_row * cols + col_at, plan.stage_dtype, got, take)) {
+                ret err[Error].err{Error.io{}};
+            }
+            col_at = col_at + take;
+        }
+        r = r + 1;
+    }
+    ret err[Error].ok{};
+}
+
+fun transcode_q4_0_block(bp: *u8, dst: *u32) u1 {
+    if (f16_bits_nonfinite(decode_u16_le(bp))) { ret 0; }
+    val neg: f32 = -load_f16(bp, nil);
+    dst[0] = neg:~u32;
+    val out: *u8   = (?dst[1])::ptr;
+    var j:   usize = 0;
+    for (j < 16) {
+        out[j] = ~bp[2 + j];
+        j      = j + 1;
+    }
+    ret 1;
+}
+
+fun transcode_q8_0_block(bp: *u8, dst: *u32) u1 {
+    if (f16_bits_nonfinite(decode_u16_le(bp))) { ret 0; }
+    val neg: f32 = -load_f16(bp, nil);
+    dst[0] = neg:~u32;
+    val out: *u8   = (?dst[1])::ptr;
+    var j:   usize = 0;
+    for (j < 32) {
+        out[j] = bp[2 + j] ^ 0x7f;
+        j      = j + 1;
+    }
+    ret 1;
+}
+
+fun widen_unaligned_block(dtype: B.DType, src: *u8, count: usize, out: *f32) {
+    val elem_bytes: usize = B.size(dtype);
+    var k:          usize = 0;
+    for (k < count) {
+        var word: u32 = 0;
+        memory.raw_copy(?word, ?src[k * elem_bytes], elem_bytes);
+        out[k] = B.load(dtype, ?word, 0)::f32;
+        k      = k + 1;
+    }
+    for (k < P.GROUP::usize) {
+        out[k] = 0.0;
+        k      = k + 1;
+    }
+}
+
+fun rope_dst_row(r: usize, head_dim: usize, half: usize) usize {
+    val h:     usize = r / head_dim;
+    val local: usize = r % head_dim;
+    ret h * head_dim + local / 2 + (local & 1) * half;
+}
+
+fun pack_rows_encode(
+    plan: *LoadPlan,
+    m: *quant.Matrix,
+    got: *u8,
+    take: usize,
+    groups: usize,
+    src_row_bytes: usize,
+    f32_buf: *f32,
+    out_buf: *u32) err[Error] {
+    val blocks: usize = take * groups;
+    if (plan.quant) {
+        val src_blocks: usize = take * (m.inputs / plan.block_size);
+        if (!check_quant_scales(plan.dtype, got, src_blocks, plan.type_size)) {
+            ret err[Error].err{Error.nonfinite{}};
+        }
+        dequant_blocks(plan.dtype, got, f32_buf, src_blocks);
+    }
+    or {
+        var dr: usize = 0;
+        for (dr < take) {
+            val src_row: *u8   = ?got[dr * src_row_bytes];
+            var g:       usize = 0;
+            for (g < groups) {
+                val col:     usize = g * P.GROUP::usize;
+                val count:   usize = min_usize(m.inputs - col, P.GROUP::usize);
+                val dst_blk: usize = dr * groups + g;
+                widen_unaligned_block(
+                    plan.stage_dtype, ?src_row[col * plan.type_size], count, ?f32_buf[dst_blk * P.GROUP::usize]);
+                g = g + 1;
+            }
+            dr = dr + 1;
+        }
+    }
+    if (!host.encode(sel m.format.int4, f32_buf, blocks, out_buf)) {
+        ret err[Error].err{Error.nonfinite{}};
+    }
+    ret err[Error].ok{};
+}
+
+fun pack_rows_exact(dtype: u32, got: *u8, blocks: usize, blk_words: usize, out_buf: *u32) u1 {
+    var b: usize = 0;
+    if (dtype == Q4_0) {
+        for (b < blocks) {
+            if (!transcode_q4_0_block(?got[b * Q4_0_BYTES], ?out_buf[b * blk_words])) { ret 0; }
+            b = b + 1;
+        }
+        ret 1;
+    }
+    for (b < blocks) {
+        if (!transcode_q8_0_block(?got[b * Q8_0_BYTES], ?out_buf[b * blk_words])) { ret 0; }
+        b = b + 1;
+    }
+    ret 1;
+}
+
+# stream a 2D GGUF tensor directly into an allocated quant.Matrix, unpermuting interleaved RoPE rows when head_dim > 0
+# ---
+# f:        opened GGUF v3 file
+# info:     tensor descriptor owned by f
+# m:        preallocated packed destination shaped [outputs, blocks(inputs) * width(format)]
+# head_dim: RoPE head width for row unpermutation, or zero to copy rows in order
+# ret:      ok on success, or the gguf.Error reason on failure
+pub fun pack_tensor(f: *File, info: *TensorInfo, m: *quant.Matrix, head_dim: usize) err[Error] {
+    if (!tensor_owned(f, info)) { ret err[Error].err{Error.foreign{}}; }
+    if (m == nil || m.words == nil || m.outputs == 0 || m.inputs == 0 ||
+        m.words.store == nil || m.words.store.buffer == nil ||
+        !T.dense(m.words) || m.words.rank != 2 || !sel m.words.store.buffer.dtype.int32 ||
+        m.words.dims[0] != m.outputs) {
+        ret err[Error].err{Error.shape{}};
+    }
+
+    var dims: [2]usize   = [2]usize{m.outputs, m.inputs};
+    var plan: LoadPlan;
+    val pe:   err[Error] = prepare_load_spec(f, info, ?dims[0], 2, B.DType.single{}, ?plan);
+    if (sel pe.err)                                                         { ret pe; }
+    if (head_dim > 0 && ((head_dim & 1) != 0 || m.outputs % head_dim != 0)) { ret err[Error].err{Error.shape{}}; }
+    if (plan.quant && (plan.block_size == 0 || plan.block_size % P.GROUP::usize != 0 || m.inputs % plan.block_size != 0)) {
+        ret err[Error].err{Error.shape{}};
+    }
+
+    val max_usize: usize = ~(0::usize);
+    val groups:    usize = (m.inputs - 1) / P.GROUP::usize + 1;
+    var blk_words: usize = P.Q8_WORDS::usize;
+    if (sel m.format.int4)                     { blk_words = P.Q4_WORDS::usize; }
+    if (groups > max_usize / blk_words)        { ret err[Error].err{Error.overflow{}}; }
+    if (m.words.dims[1] != groups * blk_words) { ret err[Error].err{Error.shape{}}; }
+
+    var src_row_bytes: u64 = 0;
+    if (plan.quant) {
+        if (!u64_mul((m.inputs / plan.block_size)::u64, plan.type_size::u64, ?src_row_bytes)) {
+            ret err[Error].err{Error.overflow{}};
+        }
+    }
+    or (!u64_mul(m.inputs::u64, plan.type_size::u64, ?src_row_bytes)) {
+        ret err[Error].err{Error.overflow{}};
+    }
+    if (src_row_bytes == 0 || src_row_bytes > PL.CHUNK_BYTES::u64) { ret err[Error].err{Error.overflow{}}; }
+    if (m.words.dims[1] > max_usize / $size_of(u32))               { ret err[Error].err{Error.overflow{}}; }
+    val dst_row_bytes: usize = m.words.dims[1] * $size_of(u32);
+    if (dst_row_bytes > PL.CHUNK_BYTES) { ret err[Error].err{Error.overflow{}}; }
+
+    val exact:       u1    = (plan.dtype == Q4_0 && sel m.format.int4) || (plan.dtype == Q8_0 && !sel m.format.int4);
+    val f32_per_blk: usize = P.GROUP::usize * $size_of(f32);
+    if (!exact && groups > PL.CHUNK_BYTES / f32_per_blk) { ret err[Error].err{Error.overflow{}}; }
+
+    var max_rows: usize = 1;
+    if (head_dim == 0) {
+        max_rows = min_usize(m.outputs, min_usize(PL.CHUNK_BYTES / src_row_bytes::usize, PL.CHUNK_BYTES / dst_row_bytes));
+        if (!exact) { max_rows = min_usize(max_rows, PL.CHUNK_BYTES / (groups * f32_per_blk)); }
+    }
+    if (max_rows == 0) { ret err[Error].err{Error.overflow{}}; }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[Error].err{Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    var chunk_slot: *u8 = nil;
+
+    var out_alloc: A.Allocator;
+    var out_buf:   *u32       = nil;
+    val out_cap:   usize      = max_rows * m.words.dims[1];
+    val oe:        err[Error] = alloc_u32_buf(?out_alloc, out_cap, ?out_buf);
+    if (sel oe.err) { ret oe; }
+    fin { A.deallocate[u32](?out_alloc, out_buf, out_cap); }
+
+    var f32_alloc: A.Allocator;
+    var f32_buf:   *f32  = nil;
+    var f32_cap:   usize = 0;
+    if (!exact) {
+        f32_cap = max_rows * groups * P.GROUP::usize;
+        val ae: err[Error] = alloc_f32_buf(?f32_alloc, f32_cap, ?f32_buf);
+        if (sel ae.err) { ret ae; }
+    }
+    fin {
+        if (f32_buf != nil) { A.deallocate[f32](?f32_alloc, f32_buf, f32_cap); }
+    }
+
+    val half: usize = head_dim / 2;
+    var r:    usize = 0;
+    for (r < m.outputs) {
+        val take: usize = min_usize(m.outputs - r, max_rows);
+        val off:  u64   = plan.base_off + r::u64 * src_row_bytes;
+        val got:  *u8   = PL.read_stretch(plan.payload, ?chunk_slot, ?scratch, off, take * src_row_bytes::usize);
+        if (got == nil) { ret err[Error].err{Error.io{}}; }
+        if (exact) {
+            if (!pack_rows_exact(plan.dtype, got, take * groups, blk_words, out_buf)) {
+                ret err[Error].err{Error.nonfinite{}};
+            }
+        }
+        or {
+            val ee: err[Error] = pack_rows_encode(?plan, m, got, take, groups, src_row_bytes::usize, f32_buf, out_buf);
+            if (sel ee.err) { ret ee; }
+        }
+        var dst_row: usize = r;
+        if (head_dim > 0)                            { dst_row = rope_dst_row(r, head_dim, half); }
+        if (!quant.write(m, dst_row, take, out_buf)) { ret err[Error].err{Error.io{}}; }
+        r = r + take;
+    }
+    ret err[Error].ok{};
+}
+
+#[testing]
+pub rec Buf {
+    alloc: *A.Allocator;
+    data:  *u8;
+    len:   usize;
+    cap:   usize;
+}
+
+#[testing]
+pub fun buf_init(b: *Buf, a: *A.Allocator, cap: usize) u1 {
+    var init_cap: usize = cap;
+    if (init_cap < 256) { init_cap = 256; }
+    val p: res[*u8, A.Error] = A.allocate[u8](a, init_cap);
+    if (sel p.err) { ret 0; }
+    @b = Buf{alloc: a, data: p.ok, len: 0, cap: init_cap};
+    ret 1;
+}
+
+#[testing]
+pub fun buf_dnit(b: *Buf) {
+    if (b.data != nil && b.alloc != nil) { A.deallocate[u8](b.alloc, b.data, b.cap); }
+    @b = Buf{};
+}
+
+#[testing]
+pub fun buf_grow(b: *Buf, need: usize) u1 {
+    if (need <= b.cap - b.len) { ret 1; }
+    var next: usize = b.cap;
+    if (next == 0) { next = 256; }
+    for (next - b.len < need) {
+        if (next > 64 << 20) { ret 0; }
+        next = next * 2;
+    }
+    val p: res[*u8, A.Error] = A.allocate[u8](b.alloc, next);
+    if (sel p.err) { ret 0; }
+    if (b.len > 0) { memory.raw_copy(p.ok, b.data, b.len); }
+    A.deallocate[u8](b.alloc, b.data, b.cap);
+    b.data = p.ok;
+    b.cap  = next;
+    ret 1;
+}
+
+#[testing]
+pub fun buf_raw(b: *Buf, p: *u8, n: usize) u1 {
+    if (n == 0)          { ret 1; }
+    if (!buf_grow(b, n)) { ret 0; }
+    memory.raw_copy(?b.data[b.len], p, n);
+    b.len = b.len + n;
+    ret 1;
+}
+
+#[testing]
+pub fun buf_le(b: *Buf, v: u64, n: usize) u1 {
+    var tmp: [8]u8;
+    var i:   usize = 0;
+    for (i < n) {
+        tmp[i] = ((v >> (i * 8)) & 0xff)::u8;
+        i      = i + 1;
+    }
+    ret buf_raw(b, ?tmp[0], n);
+}
+
+#[testing]
+pub fun buf_u8(b: *Buf, v: u8) u1 {
+    ret buf_le(b, v::u64, 1);
+}
+
+#[testing]
+pub fun buf_u16(b: *Buf, v: u16) u1 {
+    ret buf_le(b, v::u64, 2);
+}
+
+#[testing]
+pub fun buf_u32(b: *Buf, v: u32) u1 {
+    ret buf_le(b, v::u64, 4);
+}
+
+#[testing]
+pub fun buf_u64(b: *Buf, v: u64) u1 {
+    ret buf_le(b, v, 8);
+}
+
+#[testing]
+pub fun buf_f32(b: *Buf, v: f32) u1 {
+    ret buf_u32(b, v:~u32);
+}
+
+#[testing]
+pub fun buf_str(b: *Buf, p: *u8, n: usize) u1 {
+    ret buf_u64(b, n::u64) && buf_raw(b, p, n);
+}
+
+#[testing]
+pub fun buf_cstr(b: *Buf, s: *u8) u1 {
+    ret buf_str(b, s, str_len(s));
+}
+
+#[testing]
+pub fun buf_zeros(b: *Buf, n: usize) u1 {
+    if (n == 0)          { ret 1; }
+    if (!buf_grow(b, n)) { ret 0; }
+    memory.raw_zero(?b.data[b.len], n);
+    b.len = b.len + n;
+    ret 1;
+}
+
+#[testing]
+pub fun buf_pad(b: *Buf, align: usize) u1 {
+    val rem: usize = b.len % align;
+    if (rem == 0) { ret 1; }
+    ret buf_zeros(b, align - rem);
+}
+
+#[testing]
+pub fun buf_header(b: *Buf, tc: u64, kc: u64) u1 {
+    ret buf_raw(b, "GGUF", 4) && buf_u32(b, VERSION) && buf_u64(b, tc) && buf_u64(b, kc);
+}
+
+#[testing]
+pub fun buf_kv_head(b: *Buf, k: *u8, vt: u32) u1 {
+    ret buf_cstr(b, k) && buf_u32(b, vt);
+}
+
+#[testing]
+pub fun buf_kv_u32(b: *Buf, k: *u8, v: u32) u1 {
+    ret buf_kv_head(b, k, UINT32) && buf_u32(b, v);
+}
+
+#[testing]
+pub fun buf_kv_f32(b: *Buf, k: *u8, v: f32) u1 {
+    ret buf_kv_head(b, k, FLOAT32) && buf_f32(b, v);
+}
+
+#[testing]
+pub fun buf_kv_str(b: *Buf, k: *u8, v: *u8) u1 {
+    ret buf_kv_head(b, k, STRING) && buf_cstr(b, v);
+}
+
+#[testing]
+pub fun buf_kv_bool(b: *Buf, k: *u8, v: u1) u1 {
+    ret buf_kv_head(b, k, BOOL) && buf_u8(b, v::u8);
+}
+
+#[testing]
+pub fun buf_tensor_info(b: *Buf, name: *u8, nd: u32, ne0: u64, ne1: u64, dt: u32, off: u64) u1 {
+    var ne: [2]u64 = [2]u64{ne0, ne1};
+    if (!buf_cstr(b, name) || !buf_u32(b, nd)) { ret 0; }
+    var i: u32 = 0;
+    for (i < nd) {
+        if (!buf_u64(b, ne[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret buf_u32(b, dt) && buf_u64(b, off);
+}
+
+#[testing]
+pub fun buf_bytes(b: *Buf) Bytes {
+    ret Bytes{data: b.data, length: b.len};
+}
+
+#[testing]
+fun put_le(dst: *u8, v: u64, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        dst[i] = ((v >> (i * 8)) & 0xff)::u8;
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun cstr_eq(a: *u8, b: *u8) u1 {
+    if (a == nil || b == nil) { ret 0; }
+    val na: usize = str_len(a);
+    ret na == str_len(b) && (na == 0 || memory.equal[u8](a, b, na));
+}
+
+#[testing]
+fun next_off(off: u64, sz: u64) u64 {
+    val n: u64 = off + sz;
+    val r: u64 = n % ALIGNMENT_DEFAULT;
+    if (r != 0) { ret n + (ALIGNMENT_DEFAULT - r); }
+    ret n;
+}
+
+#[testing]
+fun fill_sent(x: *T.Tensor, v: f64) {
+    val b: *B.Buffer = x.store.buffer;
+    var i: usize     = 0;
+    for (i < x.count) {
+        B.store(b.dtype, b.mapped, i, v);
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun check_sent(x: *T.Tensor, v: f64) u1 {
+    val b: *B.Buffer = x.store.buffer;
+    var i: usize     = 0;
+    for (i < x.count) {
+        if (B.load(b.dtype, b.mapped, i) != v) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun t_load(f: *File, info: *TensorInfo, x: *T.Tensor) err[Error] {
+    val vr: err[Error] = validate_tensor(f, info, x);
+    if (sel vr.err) { ret vr; }
+    ret transfer_tensor(f, info, x);
+}
+
+#[testing]
+fun t_load_rope(f: *File, info: *TensorInfo, x: *T.Tensor, hd: usize) err[Error] {
+    val vr: err[Error] = validate_tensor(f, info, x);
+    if (sel vr.err) { ret vr; }
+    ret transfer_tensor_rope_unpermute(f, info, x, hd);
+}
+
+#[testing]
+rec TestCtx {
+    bytes:      Bytes;
+    hdr_len:    usize;
+    ehdr:       *u8;
+    ehdr_len:   usize;
+    stride:     u64;
+    size:       u64;
+    fill:       u8;
+    mode:       u8;  # 0=copy, 1=synth, 2=rope_fb
+    fail_reads: u1;
+    fail_at:    usize;
+    calls:      usize;
+}
+
+#[testing]
+fun fb_q4_elem(row: usize, col: usize) f32 {
+    val blk: usize = col / 32;
+    val inb: usize = col % 32;
+    var s:   f32   = 0.5;
+    if ((row & 1) != 0) { s = 1.0; }
+    if (inb < 16)       { ret s * (((row + blk + inb) & 15)::i32 - 8)::f32; }
+    ret s * (((row * 3 + blk * 5 + (inb - 16) + 7) & 15)::i32 - 8)::f32;
+}
+
+#[testing]
+fun test_read(context: ptr, buf: *u8, off: u64, len: usize) *u8 {
+    if (context == nil || buf == nil) { ret nil; }
+    val c: *TestCtx = context;
+    c.calls = c.calls + 1;
+    if (c.fail_reads || (c.fail_at > 0 && c.calls >= c.fail_at)) { ret nil; }
+    if (c.mode == 0) {
+        if (off > c.bytes.length::u64 || len::u64 > c.bytes.length::u64 - off) { ret nil; }
+        if (len > 0)                                                           { memory.raw_copy(buf, ?c.bytes.data[off::usize], len); }
+        ret buf;
+    }
+    if (off > c.size || len::u64 > c.size - off) { ret nil; }
+    var i: usize = 0;
+    for (i < len) {
+        val pos: u64 = off + i::u64;
+        if (pos < c.hdr_len::u64) { buf[i] = c.bytes.data[pos::usize]; }
+        or (c.mode == 1) {
+            if (c.stride == 0) { buf[i] = c.fill; }
+            or {
+                val rel: u64 = pos - c.hdr_len::u64;
+                val ro:  u64 = rel % c.stride;
+                if (ro == 8 && c.ehdr_len > 8) { buf[i] = ('0'::u64 + ((rel / c.stride) % 10))::u8; }
+                or (ro < c.ehdr_len::u64)      { buf[i] = c.ehdr[ro::usize]; }
+                or                             { buf[i] = c.fill; }
+            }
+        }
+        or (pos < c.stride) { buf[i] = 0; }
+        or {
+            val rel:  u64   = pos - c.stride;
+            val row:  usize = (rel / (1025 * 18))::usize;
+            val boff: usize = (rel % (1025 * 18))::usize % 18;
+            if (boff == 0) { buf[i] = 0; }
+            or (boff == 1) {
+                if ((row & 1) != 0) { buf[i] = 0x3c; }
+                or                  { buf[i] = 0x38; }
+            }
+            or {
+                val j:   usize = boff - 2;
+                val blk: usize = ((rel % (1025 * 18))::usize) / 18;
+                buf[i] = ((row + blk + j) & 15)::u8 | (((row * 3 + blk * 5 + j + 7) & 15)::u8 << 4);
+            }
+        }
+        i = i + 1;
+    }
+    ret buf;
+}
+
+#[testing]
+pub fun is_err(r: err[Error]) u1 {
+    ret sel r.err;
+}
+
+#[testing]
+pub fun err_eq(r: err[Error], want: Error) u1 {
+    if (!sel r.err) { ret 0; }
+    val e: Error = r.err;
+    if (sel want.io)     { ret sel e.io; }
+    if (sel want.magic)  { ret sel e.magic; }
+    if (sel want.endian) { ret sel e.endian; }
+    if (sel want.version) {
+        if (sel e.version) { ret e.version == want.version; }
+        ret 0;
+    }
+    if (sel want.header_limit)     { ret sel e.header_limit; }
+    if (sel want.kv_limit)         { ret sel e.kv_limit; }
+    if (sel want.tensor_limit)     { ret sel e.tensor_limit; }
+    if (sel want.string_limit)     { ret sel e.string_limit; }
+    if (sel want.array_limit)      { ret sel e.array_limit; }
+    if (sel want.array_depth)      { ret sel e.array_depth; }
+    if (sel want.array_total)      { ret sel e.array_total; }
+    if (sel want.utf8)             { ret sel e.utf8; }
+    if (sel want.nul)              { ret sel e.nul; }
+    if (sel want.bool_value)       { ret sel e.bool_value; }
+    if (sel want.duplicate_key)    { ret sel e.duplicate_key; }
+    if (sel want.duplicate_tensor) { ret sel e.duplicate_tensor; }
+    if (sel want.alignment)        { ret sel e.alignment; }
+    if (sel want.shape)            { ret sel e.shape; }
+    if (sel want.overflow)         { ret sel e.overflow; }
+    if (sel want.overlap)          { ret sel e.overlap; }
+    if (sel want.bounds)           { ret sel e.bounds; }
+    if (sel want.foreign)          { ret sel e.foreign; }
+    if (sel want.nonfinite)        { ret sel e.nonfinite; }
+    if (sel want.unsupported_dtype) {
+        if (sel e.unsupported_dtype) { ret e.unsupported_dtype == want.unsupported_dtype; }
+        ret 0;
+    }
+    if (sel want.format) { ret sel e.format; }
+    ret 0;
+}
+
+#[testing]
+fun open_is(f: *File, b: *Buf, want: Error) u1 {
+    val r: err[Error] = open_bytes(f, buf_bytes(b));
+    if (sel r.ok) {
+        dnit(f);
+        ret 0;
+    }
+    ret err_eq(r, want);
+}
+
+test header_and_metadata_refusals {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, (64 << 10) + 1024)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var f: File;
+
+    # bad magic, big-endian v3, wrong versions, kv/tensor count caps
+    var raw: [24]u8;
+    memory.raw_copy(?raw[0], "NOPE", 4);
+    put_le(?raw[4], VERSION::u64, 4);
+    if (!err_eq(open_bytes(?f, Bytes{data: ?raw[0], length: 24}), Error.magic{})) { ret 3; }
+    memory.raw_copy(?raw[0], "GGUF", 4);
+    put_le(?raw[4], 0x03000000, 4);
+    if (!err_eq(open_bytes(?f, Bytes{data: ?raw[0], length: 24}), Error.endian{})) { ret 4; }
+    put_le(?raw[4], 2, 4);
+    if (!err_eq(open_bytes(?f, Bytes{data: ?raw[0], length: 24}), Error.version{2})) { ret 5; }
+    put_le(?raw[4], VERSION::u64, 4);
+    put_le(?raw[16], (KV_MAX + 1)::u64, 8);
+    if (!err_eq(open_bytes(?f, Bytes{data: ?raw[0], length: 24}), Error.kv_limit{})) { ret 6; }
+    put_le(?raw[8], (TENSOR_MAX + 1)::u64, 8);
+    put_le(?raw[16], 0, 8);
+    if (!err_eq(open_bytes(?f, Bytes{data: ?raw[0], length: 24}), Error.tensor_limit{})) { ret 7; }
+
+    # key/string/array/tensor_name/header/array_total caps via open_payload
+    var pre: [64]u8;
+    memory.raw_copy(?pre[0], "GGUF", 4);
+    put_le(?pre[4], VERSION::u64, 4);
+    put_le(?pre[16], 1, 8);
+    put_le(?pre[24], (KEY_MAX + 1)::u64, 8);
+    var c: TestCtx = TestCtx{bytes: Bytes{data: ?pre[0], length: 64}, hdr_len: 32, size: 1 << 20, fill: 'a', mode: 1};
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.string_limit{})) { ret 8; }
+    put_le(?pre[24], 1, 8);
+    pre[32] = 'k';
+    put_le(?pre[33], STRING::u64, 4);
+    put_le(?pre[37], (STRING_MAX + 1)::u64, 8);
+    c.hdr_len = 45;
+    c.size    = 64 << 20;
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.string_limit{})) { ret 9; }
+    put_le(?pre[33], ARRAY::u64, 4);
+    put_le(?pre[37], UINT8::u64, 4);
+    put_le(?pre[41], (ARRAY_MAX + 1)::u64, 8);
+    c.hdr_len = 49;
+    c.size    = 16 << 20;
+    c.fill    = 0;
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.array_limit{})) { ret 10; }
+    put_le(?pre[8], 1, 8);
+    put_le(?pre[16], 0, 8);
+    put_le(?pre[24], (TENSOR_NAME_MAX + 1)::u64, 8);
+    c.hdr_len = 32;
+    c.size    = 4096;
+    c.fill    = 't';
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.string_limit{})) { ret 11; }
+
+    var eh: [25]u8;
+    put_le(?eh[0], 1, 8);
+    eh[8] = 'a';
+    put_le(?eh[9], STRING::u64, 4);
+    put_le(?eh[13], STRING_MAX::u64, 8);
+    put_le(?pre[8], 0, 8);
+    put_le(?pre[16], 9, 8);
+    c = TestCtx{bytes: Bytes{data: ?pre[0], length: 24}, hdr_len: 24, ehdr: ?eh[0], ehdr_len: 21, stride: 21 + STRING_MAX::u64, size: 24 + 9 * (21 + STRING_MAX::u64), fill: 'a', mode: 1};
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.header_limit{})) { ret 12; }
+    put_le(?pre[16], 5, 8);
+    put_le(?eh[9], ARRAY::u64, 4);
+    put_le(?eh[13], UINT8::u64, 4);
+    put_le(?eh[17], ARRAY_MAX::u64, 8);
+    c.ehdr_len = 25;
+    c.stride   = 25 + ARRAY_MAX::u64;
+    c.size     = 24 + 5 * c.stride;
+    c.fill     = 1;
+    if (!err_eq(open_payload(?f, PL.Payload{context: ?c, size: c.size, read: test_read}, FILE_MAX), Error.array_total{})) { ret 13; }
+
+    # depth-9 nested array, UTF-8/NUL, BOOL=2, duplicates, alignment, shape/overflow/bounds/overlap
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_kv_head(?b, "d", ARRAY);
+    var i: usize = 0;
+    for (i < ARRAY_DEPTH_MAX) {
+        buf_u32(?b, ARRAY);
+        buf_u64(?b, 1);
+        i = i + 1;
+    }
+    buf_u32(?b, UINT32);
+    buf_u64(?b, 1);
+    buf_u32(?b, 1);
+    if (!open_is(?f, ?b, Error.array_depth{})) { ret 14; }
+
+    var bad_utf8: [2]u8 = [2]u8{0xff, 0xfe};
+    var nul_key:  [3]u8 = "a\x00b";
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_str(?b, ?bad_utf8[0], 2);
+    buf_u32(?b, UINT8);
+    buf_u8(?b, 1);
+    if (!open_is(?f, ?b, Error.utf8{})) { ret 15; }
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_str(?b, ?nul_key[0], 3);
+    buf_u32(?b, UINT8);
+    buf_u8(?b, 1);
+    if (!open_is(?f, ?b, Error.nul{})) { ret 16; }
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_kv_head(?b, "s", STRING);
+    buf_str(?b, ?bad_utf8[0], 2);
+    if (!open_is(?f, ?b, Error.utf8{})) { ret 17; }
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_kv_head(?b, "b", BOOL);
+    buf_u8(?b, 2);
+    if (!open_is(?f, ?b, Error.bool_value{})) { ret 18; }
+    b.len = 0;
+    buf_header(?b, 0, 2);
+    buf_kv_u32(?b, "dup", 1);
+    buf_kv_u32(?b, "dup", 2);
+    if (!open_is(?f, ?b, Error.duplicate_key{})) { ret 19; }
+    b.len = 0;
+    buf_header(?b, 2, 0);
+    buf_tensor_info(?b, "dup", 1, 4, 0, F32, 0);
+    buf_tensor_info(?b, "dup", 1, 4, 0, F32, 32);
+    if (!open_is(?f, ?b, Error.duplicate_tensor{})) { ret 20; }
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_kv_head(?b, "general.alignment", UINT64);
+    buf_u64(?b, 64);
+    if (!open_is(?f, ?b, Error.alignment{})) { ret 21; }
+    var bad_al: [2]u32 = [2]u32{0, 3};
+    i = 0;
+    for (i < 2) {
+        b.len = 0;
+        buf_header(?b, 0, 1);
+        buf_kv_u32(?b, "general.alignment", bad_al[i]);
+        if (!open_is(?f, ?b, Error.alignment{})) { ret 22; }
+        i = i + 1;
+    }
+    b.len = 0;
+    buf_header(?b, 0, 1);
+    buf_kv_str(?b, "general.name", "x");
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 23; }
+    dnit(?f);
+
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 2, 16, 2, Q4_0, 0);
+    if (!open_is(?f, ?b, Error.shape{})) { ret 24; }
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 2, 16, 2, Q4_1, 0);
+    if (!open_is(?f, ?b, Error.shape{})) { ret 25; }
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 2, 0x1000000000000000u64, 32, F32, 0);
+    if (!open_is(?f, ?b, Error.overflow{})) { ret 26; }
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 1, 4, 0, F32, 16);
+    buf_pad(?b, 32);
+    buf_zeros(?b, 64);
+    if (!open_is(?f, ?b, Error.alignment{})) { ret 27; }
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 1, 4, 0, F32, 0);
+    buf_pad(?b, 32);
+    buf_zeros(?b, 15);
+    if (!open_is(?f, ?b, Error.bounds{})) { ret 28; }
+    b.len = 0;
+    buf_header(?b, 1, 0);
+    buf_tensor_info(?b, "t", 1, 4, 0, F32, 0xffffffffffffffe0u64);
+    buf_pad(?b, 32);
+    buf_zeros(?b, 64);
+    if (!open_is(?f, ?b, Error.overflow{})) { ret 29; }
+    b.len = 0;
+    buf_header(?b, 2, 0);
+    buf_tensor_info(?b, "a", 1, 16, 0, F32, 0);
+    buf_tensor_info(?b, "b", 1, 4, 0, F32, 32);
+    buf_pad(?b, 32);
+    buf_zeros(?b, 128);
+    if (!open_is(?f, ?b, Error.overlap{})) { ret 30; }
+
+    # valid multi-KV file: query APIs, byte-by-byte truncation, temp-file open + idempotent dnit
+    b.len = 0;
+    buf_header(?b, 2, 3);
+    buf_kv_str(?b, "general.name", "tiny");
+    buf_kv_u32(?b, "layers", 2);
+    buf_kv_f32(?b, "eps", 0.25);
+    buf_tensor_info(?b, "w0", 1, 4, 0, F32, 0);
+    buf_tensor_info(?b, "w1", 1, 4, 0, F32, 32);
+    buf_pad(?b, 32);
+    buf_zeros(?b, 48);
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 31; }
+    var sv: Str;
+    var uv: u32 = 0;
+    var fv: f32 = 0.0;
+    if (!kv_str(?f, "general.name", ?sv) || !str_equals(sv, "tiny") || !kv_u32(?f, "layers", ?uv) || uv != 2 || !kv_f32(?f, "eps", ?fv) || fv != 0.25 || kv_find(?f, "no") != nil) { ret 32; }
+    dnit(?f);
+    var n: usize = 0;
+    for (n < b.len) {
+        if (!is_err(open_bytes(?f, Bytes{data: b.data, length: n}))) {
+            dnit(?f);
+            ret 33;
+        }
+        n = n + 1;
+    }
+    val made: res[fs.TempFile, fs.FsError] = fs.temp_create(?a, "smll_gguf");
+    if (sel made.err) { ret 34; }
+    var tmp: fs.TempFile = made.ok;
+    fin {
+        fs.temp_close_and_remove(?tmp);
+        str_free(?a, tmp.path);
+    }
+    val wb: err[fs.FsError] = fs.write_bytes(fs.temp_path(?tmp), b.data, b.len, 0o600);
+    if (sel wb.err || is_err(open(?f, fs.temp_path(?tmp)))) { ret 35; }
+    dnit(?f);
+    dnit(?f);
+
+    # 64 KiB streaming UTF-8 straddle (valid + invalid)
+    var valid3: [3]u8 = [3]u8{0xe2, 0x82, 0xac};
+    var over3:  [3]u8 = [3]u8{0xe0, 0x80, 0xaf};
+    var k:      usize = 0;
+    for (k < 2) {
+        b.len = 0;
+        buf_header(?b, 0, 1);
+        buf_kv_head(?b, "u", STRING);
+        val plen: usize = (64 << 10) - 2 - (b.len + 8);
+        buf_u64(?b, (plen + 13)::u64);
+        buf_grow(?b, plen + 13);
+        memory.raw_fill(?b.data[b.len], 'x', plen);
+        b.len = b.len + plen;
+        if (k == 0) { buf_raw(?b, ?valid3[0], 3); }
+        or          { buf_raw(?b, ?over3[0], 3); }
+        memory.raw_fill(?b.data[b.len], 'y', 10);
+        b.len = b.len + 10;
+        c     = TestCtx{bytes: buf_bytes(?b), mode: 0};
+        val rs: err[Error] = open_payload(?f, PL.Payload{context: ?c, size: c.bytes.length::u64, read: test_read}, FILE_MAX);
+        if (k == 0) {
+            if (sel rs.err) { ret 36; }
+            dnit(?f);
+        }
+        or {
+            if (!err_eq(rs, Error.utf8{})) { ret 37; }
+        }
+        k = k + 1;
+    }
+}
+
+test load_supported_types_and_refuse_unsupported {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 8192)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+
+    if (!cstr_eq(dtype_name(F32), "F32") || !cstr_eq(dtype_name(F16), "F16") || !cstr_eq(dtype_name(BF16), "BF16") ||
+        !cstr_eq(dtype_name(Q4_0), "Q4_0") || !cstr_eq(dtype_name(Q4_1), "Q4_1") || !cstr_eq(dtype_name(Q8_0), "Q8_0") ||
+        !cstr_eq(dtype_name(Q5_0), "Q5_0") || !cstr_eq(dtype_name(Q5_1), "Q5_1") || !cstr_eq(dtype_name(Q4_K), "Q4_K") ||
+        !cstr_eq(dtype_name(Q5_K), "Q5_K") || !cstr_eq(dtype_name(Q6_K), "Q6_K") || !cstr_eq(dtype_name(Q2_K), "Q2_K") ||
+        !cstr_eq(dtype_name(Q8_1), "Q8_1") || !cstr_eq(dtype_name(F64), "F64") || !cstr_eq(dtype_name(I32), "I32")) {
+        ret 4;
+    }
+
+    var ne3:  [3]u64  = [3]u64{4, 3, 2};
+    var tsz:  [18]u64 = [18]u64{32, 96, 16, 16, 18, 40, 34, 84, 32, 16, 16, 16, 34, 18, 20, 20, 34, 20};
+    var toff: [18]u64;
+    var off:  u64     = 0;
+    var ti:   usize   = 0;
+    for (ti < 18) {
+        toff[ti] = off;
+        off      = next_off(off, tsz[ti]);
+        ti       = ti + 1;
+    }
+    val o_f32: u64 = toff[0];
+    val o_3d:  u64 = toff[1];
+    val o_f16: u64 = toff[2];
+    val o_bf:  u64 = toff[3];
+    val o_q40: u64 = toff[4];
+    val o_q41: u64 = toff[5];
+    val o_q80: u64 = toff[6];
+    val o_nan: u64 = toff[10];
+    val o_inf: u64 = toff[11];
+    val o_b8:  u64 = toff[12];
+    val o_b4:  u64 = toff[13];
+    val o_b1s: u64 = toff[14];
+    val o_b1m: u64 = toff[15];
+    val o_ov8: u64 = toff[16];
+    val o_ov1: u64 = toff[17];
+
+    var tnms: [18]*u8 = [18]*u8{
+        "f32", "f3d", "f16", "bf", "q40", "q41", "q80", "q2k", "f64",
+        "i32", "nan", "inf", "b8", "b4", "b1s", "b1m", "ov8", "ov1"
+    };
+    var tdts: [18]u32 = [18]u32{
+        F32, F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q2_K, F64,
+        I32, F32, F32, Q8_0, Q4_0, Q4_1, Q4_1, Q8_0, Q4_1
+    };
+    var tne0: [18]u64 = [18]u64{4, 4, 4, 4, 32, 64, 32, 256, 4, 4, 4, 4, 32, 32, 32, 32, 32, 32};
+    buf_header(?b, 18, 0);
+    ti = 0;
+    for (ti < 18) {
+        if (ti == 1) {
+            buf_cstr(?b, tnms[1]);
+            buf_u32(?b, 3);
+            buf_u64(?b, ne3[0]);
+            buf_u64(?b, ne3[1]);
+            buf_u64(?b, ne3[2]);
+            buf_u32(?b, F32);
+            buf_u64(?b, o_3d);
+        }
+        or (ti == 0 || ti == 2 || ti == 3) { buf_tensor_info(?b, tnms[ti], 2, 4, 2, tdts[ti], toff[ti]); }
+        or                                 { buf_tensor_info(?b, tnms[ti], 1, tne0[ti], 0, tdts[ti], toff[ti]); }
+        ti = ti + 1;
+    }
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    val f32b: [8]u32 = [8]u32{0x3fc00000, 0xbf800000, 0x80000000, 0x00000001, 0x42f6e979, 0xc0490fdb, 0x007fffff, 0x33800000};
+    val f16b: [8]u16 = [8]u16{0x3c00, 0xc000, 0x3800, 0xba00, 0x4200, 0x0001, 0x8000, 0x4500};
+    val bfb:  [8]u16 = [8]u16{0x3f80, 0xc020, 0x4050, 0x0000, 0xbe00, 0x40d0, 0xc100, 0x3e80};
+    var i:    usize  = 0;
+    for (i < 8) {
+        put_le(?b.data[ds + o_f32::usize + i * 4], f32b[i]::u64, 4);
+        put_le(?b.data[ds + o_f16::usize + i * 2], f16b[i]::u64, 2);
+        put_le(?b.data[ds + o_bf::usize + i * 2], bfb[i]::u64, 2);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 24) {
+        put_le(?b.data[ds + o_3d::usize + i * 4], (((i::i32 * 2 - 5)::f32 * 0.5):~u32)::u64, 4);
+        i = i + 1;
+    }
+    put_le(?b.data[ds + o_nan::usize], 0x7fc00000, 4);
+    put_le(?b.data[ds + o_inf::usize], 0x7f800000, 4);
+
+    var q4a: [16]u8;
+    var q4b: [16]u8;
+    var q8q: [32]i8;
+    i = 0;
+    for (i < 16) {
+        q4a[i] = i::u8 | ((15 - i)::u8 << 4);
+        q4b[i] = ((i * 3 + 5) & 15)::u8 | (((i * 7 + 1) & 15)::u8 << 4);
+        i      = i + 1;
+    }
+    i = 0;
+    for (i < 32) {
+        q8q[i] = (i::i32 * 7 - 100)::i8;
+        i      = i + 1;
+    }
+    q8q[0] = -128;
+    q8q[1] = -1;
+    q8q[2] = 0;
+    q8q[3] = 1;
+    q8q[4] = 127;
+    put_le(?b.data[ds + o_q80::usize], 0x3800, 2);
+    memory.raw_copy(?b.data[ds + o_q80::usize + 2], ?q8q[0], 32);
+    put_le(?b.data[ds + o_q40::usize], 0x3400, 2);
+    memory.raw_copy(?b.data[ds + o_q40::usize + 2], ?q4a[0], 16);
+    # Q4_1 blk0: scale=0.5, min=-2.0; blk1: scale=-0.25, min=1.5
+    put_le(?b.data[ds + o_q41::usize], 0x3800, 2);
+    put_le(?b.data[ds + o_q41::usize + 2], 0xc000, 2);
+    memory.raw_copy(?b.data[ds + o_q41::usize + 4], ?q4a[0], 16);
+    put_le(?b.data[ds + o_q41::usize + 20], 0xb400, 2);
+    put_le(?b.data[ds + o_q41::usize + 22], 0x3e00, 2);
+    memory.raw_copy(?b.data[ds + o_q41::usize + 24], ?q4b[0], 16);
+    put_le(?b.data[ds + o_b8::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_b4::usize], 0xfc00, 2);
+    put_le(?b.data[ds + o_b1s::usize], 0x7c01, 2);
+    put_le(?b.data[ds + o_b1m::usize], 0x3800, 2);
+    put_le(?b.data[ds + o_b1m::usize + 2], 0x7e00, 2);
+    put_le(?b.data[ds + o_ov8::usize], 0x7b53, 2);
+    memory.raw_copy(?b.data[ds + o_ov8::usize + 2], ?q8q[0], 32);
+    var ovs: u16 = 0;
+    B.store(B.DType.half{}, ?ovs, 0, 5000.0);
+    put_le(?b.data[ds + o_ov1::usize], ovs::u64, 2);
+    memory.raw_fill(?b.data[ds + o_ov1::usize + 4], 0xff, 16);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 5; }
+    fin { dnit(?f); }
+
+    var d2:   [2]usize  = [2]usize{2, 4};
+    var d3:   [3]usize  = [3]usize{2, 3, 4};
+    var d4:   [1]usize  = [1]usize{4};
+    var d32:  [1]usize  = [1]usize{32};
+    var d64:  [1]usize  = [1]usize{64};
+    var d256: [1]usize  = [1]usize{256};
+    val xf32: *T.Tensor = T.blank_as(?tape, ?d2[0], 2, 0, B.DType.single{});
+    xf32.store.unloaded = 1;
+    if (is_err(t_load(?f, tensor_find(?f, "f32"), xf32))) { ret 6; }
+    val p32: *u32 = xf32.store.buffer.mapped;
+    i = 0;
+    for (i < 8) {
+        if (p32[i] != f32b[i]) { ret 6; }
+        i = i + 1;
+    }
+    val x3d: *T.Tensor = T.blank_as(?tape, ?d3[0], 3, 0, B.DType.single{});
+    if (is_err(t_load(?f, tensor_find(?f, "f3d"), x3d))) { ret 7; }
+    i = 0;
+    for (i < 24) {
+        if (T.read(x3d, i) != ((i::i32 * 2 - 5)::f32 * 0.5)::f64) { ret 7; }
+        i = i + 1;
+    }
+
+    val xf16: *T.Tensor = T.blank_as(?tape, ?d2[0], 2, 0, B.DType.single{});
+    val xbf:  *T.Tensor = T.blank_as(?tape, ?d2[0], 2, 0, B.DType.single{});
+    if (is_err(t_load(?f, tensor_find(?f, "f16"), xf16)) || is_err(t_load(?f, tensor_find(?f, "bf"), xbf))) { ret 8; }
+    i = 0;
+    for (i < 8) {
+        var w: u16 = f16b[i];
+        if (T.read(xf16, i) != B.load(B.DType.half{}, ?w, 0) || T.read(xbf, i) != (bfb[i]::u32 << 16):~f32::f64) { ret 8; }
+        i = i + 1;
+    }
+
+    val x32: *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.single{});
+    val x64: *T.Tensor = T.blank_as(?tape, ?d64[0], 1, 0, B.DType.single{});
+    if (is_err(t_load(?f, tensor_find(?f, "q40"), x32))) { ret 9; }
+    i = 0;
+    for (i < 16) {
+        if (T.read(x32, i) != (0.25 * ((q4a[i] & 15)::i32 - 8)::f32)::f64 || T.read(x32, i + 16) != (0.25 * ((q4a[i] >> 4)::i32 - 8)::f32)::f64) { ret 9; }
+        i = i + 1;
+    }
+    if (is_err(t_load(?f, tensor_find(?f, "q41"), x64))) { ret 10; }
+    i = 0;
+    for (i < 16) {
+        if (T.read(x64, i) != ((q4a[i] & 15)::f32 * 0.5 - 2.0)::f64 || T.read(x64, i + 16) != ((q4a[i] >> 4)::f32 * 0.5 - 2.0)::f64 ||
+            T.read(x64, i + 32) != ((q4b[i] & 15)::f32 * -0.25 + 1.5)::f64 || T.read(x64, i + 48) != ((q4b[i] >> 4)::f32 * -0.25 + 1.5)::f64) { ret 10; }
+        i = i + 1;
+    }
+    if (is_err(t_load(?f, tensor_find(?f, "q80"), x32))) { ret 11; }
+    i = 0;
+    for (i < 32) {
+        if (T.read(x32, i) != (0.5 * q8q[i]::f32)::f64) { ret 11; }
+        i = i + 1;
+    }
+
+    # unsupported dtypes, non-dense view, non-finite F32/Q8_0/Q4_0/Q4_1, half overflow (sentinel untouched)
+    val x256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.single{});
+    val x4:   *T.Tensor = T.blank_as(?tape, ?d4[0], 1, 0, B.DType.single{});
+    fill_sent(x256, -77.5);
+    if (!err_eq(t_load(?f, tensor_find(?f, "q2k"), x256), Error.unsupported_dtype{Q2_K}) || !check_sent(x256, -77.5)) { ret 12; }
+    fill_sent(x4, -77.5);
+    if (!err_eq(t_load(?f, tensor_find(?f, "f64"), x4), Error.unsupported_dtype{F64}) ||
+        !err_eq(t_load(?f, tensor_find(?f, "i32"), x4), Error.unsupported_dtype{I32}) || !check_sent(x4, -77.5)) { ret 13; }
+
+    var dsw: [2]usize  = [2]usize{4, 2};
+    val xsw: *T.Tensor = T.blank_as(?tape, ?dsw[0], 2, 0, B.DType.single{});
+    fill_sent(xsw, -77.5);
+    if (!err_eq(t_load(?f, tensor_find(?f, "f32"), T.transpose(?tape, xsw, 0, 1)), Error.shape{}) || !check_sent(xsw, -77.5))                                               { ret 14; }
+    if (!err_eq(t_load(?f, tensor_find(?f, "nan"), x4), Error.nonfinite{}) || !err_eq(t_load(?f, tensor_find(?f, "inf"), x4), Error.nonfinite{}) || !check_sent(x4, -77.5)) { ret 15; }
+
+    var bnames: [4]*u8 = [4]*u8{"b8", "b4", "b1s", "b1m"};
+    i = 0;
+    for (i < 4) {
+        fill_sent(x32, -77.5);
+        if (!err_eq(t_load(?f, tensor_find(?f, bnames[i]), x32), Error.nonfinite{}) || !check_sent(x32, -77.5)) { ret 16; }
+        i = i + 1;
+    }
+    val xh: *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.half{});
+    fill_sent(xh, -77.5);
+    if (!err_eq(t_load(?f, tensor_find(?f, "ov8"), xh), Error.nonfinite{}) || !err_eq(t_load(?f, tensor_find(?f, "ov1"), xh), Error.nonfinite{}) || !check_sent(xh, -77.5)) { ret 17; }
+}
+
+test rope_row_order_and_pass2_failure {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 8192)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+
+    val rows:  usize = 16;
+    val cols:  usize = 32;
+    val hd:    usize = 8;
+    var off:   u64   = 0;
+    val o_f32: u64   = off;
+    off = next_off(off, 16 * 32 * 4);
+    val o_q40: u64 = off;
+    off = next_off(off, 16 * 18);
+    val o_q41: u64 = off;
+    off = next_off(off, 16 * 20);
+    val o_q80: u64 = off;
+    off = next_off(off, 16 * 34);
+    val o_1d: u64 = off;
+    off = next_off(off, 32 * 4);
+    buf_header(?b, 5, 0);
+    buf_tensor_info(?b, "w_f32", 2, 32, 16, F32, o_f32);
+    buf_tensor_info(?b, "w_q40", 2, 32, 16, Q4_0, o_q40);
+    buf_tensor_info(?b, "w_q41", 2, 32, 16, Q4_1, o_q41);
+    buf_tensor_info(?b, "w_q80", 2, 32, 16, Q8_0, o_q80);
+    buf_tensor_info(?b, "w_1d", 1, 32, 0, F32, o_1d);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    var scales: [4]u16 = [4]u16{0x3400, 0x3800, 0xb400, 0x3c00};
+    var mins:   [4]u16 = [4]u16{0xbc00, 0x3800, 0x4000, 0xc200};
+    var e40:    [512]f32;
+    var e41:    [512]f32;
+    var e80:    [512]f32;
+    var r:      usize  = 0;
+    for (r < rows) {
+        var sw: u16 = scales[r % 4];
+        var mw: u16 = mins[r % 4];
+        val sf: f32 = B.load(B.DType.half{}, ?sw, 0)::f32;
+        val mf: f32 = B.load(B.DType.half{}, ?mw, 0)::f32;
+        put_le(?b.data[ds + o_q40::usize + r * 18], sw::u64, 2);
+        put_le(?b.data[ds + o_q41::usize + r * 20], sw::u64, 2);
+        put_le(?b.data[ds + o_q41::usize + r * 20 + 2], mw::u64, 2);
+        put_le(?b.data[ds + o_q80::usize + r * 34], sw::u64, 2);
+        var c: usize = 0;
+        for (c < cols) {
+            put_le(?b.data[ds + o_f32::usize + (r * cols + c) * 4], ((r * 64 + c + 1)::f32:~u32)::u64, 4);
+            val q: i8 = ((r * 7 + c * 3) % 127)::i8 - 63;
+            b.data[ds + o_q80::usize + r * 34 + 2 + c] = q:~u8;
+            e80[r * cols + c]                          = sf * q::f32;
+            c                                          = c + 1;
+        }
+        var j: usize = 0;
+        for (j < 16) {
+            val lo: u8 = ((r * 3 + j) & 15)::u8;
+            val hi: u8 = ((r * 5 + j + 7) & 15)::u8;
+            val pk: u8 = lo | (hi << 4);
+            b.data[ds + o_q40::usize + r * 18 + 2 + j] = pk;
+            b.data[ds + o_q41::usize + r * 20 + 4 + j] = pk;
+            e40[r * cols + j]                          = sf * (lo::i32 - 8)::f32;
+            e40[r * cols + j + 16]                     = sf * (hi::i32 - 8)::f32;
+            e41[r * cols + j]                          = lo::f32 * sf + mf;
+            e41[r * cols + j + 16]                     = hi::f32 * sf + mf;
+            j                                          = j + 1;
+        }
+        r = r + 1;
+    }
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 4; }
+    fin { dnit(?f); }
+    var dm:  [2]usize    = [2]usize{16, 32};
+    var d1:  [1]usize    = [1]usize{32};
+    val xf:  *T.Tensor   = T.blank_as(?tape, ?dm[0], 2, 0, B.DType.single{});
+    val x40: *T.Tensor   = T.blank_as(?tape, ?dm[0], 2, 0, B.DType.single{});
+    val x41: *T.Tensor   = T.blank_as(?tape, ?dm[0], 2, 0, B.DType.single{});
+    val x80: *T.Tensor   = T.blank_as(?tape, ?dm[0], 2, 0, B.DType.single{});
+    val tf:  *TensorInfo = tensor_find(?f, "w_f32");
+    if (is_err(t_load_rope(?f, tf, xf, hd)) || is_err(t_load_rope(?f, tensor_find(?f, "w_q40"), x40, hd)) ||
+        is_err(t_load_rope(?f, tensor_find(?f, "w_q41"), x41, hd)) || is_err(t_load_rope(?f, tensor_find(?f, "w_q80"), x80, hd))) { ret 5; }
+
+    var h: usize = 0;
+    for (h < 2) {
+        var j: usize = 0;
+        for (j < 4) {
+            val de:  usize = h * hd + j;
+            val d_o: usize = de + 4;
+            val se:  usize = h * hd + 2 * j;
+            val so:  usize = se + 1;
+            var c:   usize = 0;
+            for (c < cols) {
+                if (T.read(xf, de * cols + c) != (se * 64 + c + 1)::f32::f64 || T.read(xf, d_o * cols + c) != (so * 64 + c + 1)::f32::f64 ||
+                    T.read(x40, de * cols + c) != e40[se * cols + c]::f64 || T.read(x40, d_o * cols + c) != e40[so * cols + c]::f64 ||
+                    T.read(x41, de * cols + c) != e41[se * cols + c]::f64 || T.read(x41, d_o * cols + c) != e41[so * cols + c]::f64 ||
+                    T.read(x80, de * cols + c) != e80[se * cols + c]::f64 || T.read(x80, d_o * cols + c) != e80[so * cols + c]::f64) { ret 6; }
+                c = c + 1;
+            }
+            j = j + 1;
+        }
+        h = h + 1;
+    }
+
+    # invalid head_dim / non-2D refusal pre-write
+    var bad_hd: [3]usize = [3]usize{0, 3, 6};
+    var hi:     usize    = 0;
+    fill_sent(xf, -123.5);
+    for (hi < 3) {
+        if (!err_eq(transfer_tensor_rope_unpermute(?f, tf, xf, bad_hd[hi]), Error.shape{}) || !check_sent(xf, -123.5)) { ret 7; }
+        hi = hi + 1;
+    }
+    val x1d: *T.Tensor = T.blank_as(?tape, ?d1[0], 1, 0, B.DType.single{});
+    fill_sent(x1d, -123.5);
+    if (!err_eq(transfer_tensor_rope_unpermute(?f, tensor_find(?f, "w_1d"), x1d, 4), Error.shape{}) || !check_sent(x1d, -123.5)) { ret 8; }
+
+    # Pass-2 mid-transfer read failure + Q4_0 [32, 32800] row-by-row fallback
+    var tc: TestCtx = TestCtx{bytes: buf_bytes(?b), mode: 0};
+    var fp: File;
+    if (is_err(open_payload(?fp, PL.Payload{context: ?tc, size: tc.bytes.length::u64, read: test_read}, FILE_MAX))) { ret 9; }
+    fin { dnit(?fp); }
+    val tp: *TensorInfo = tensor_find(?fp, "w_f32");
+    if (is_err(validate_tensor(?fp, tp, xf))) { ret 10; }
+    tc.fail_reads = 1;
+    if (!err_eq(transfer_tensor(?fp, tp, xf), Error.io{}) || !err_eq(transfer_tensor_rope_unpermute(?fp, tp, xf, hd), Error.io{})) { ret 11; }
+
+    var bfb: Buf;
+    if (!buf_init(?bfb, ?a, 256)) { ret 12; }
+    fin { buf_dnit(?bfb); }
+    buf_header(?bfb, 1, 0);
+    buf_tensor_info(?bfb, "fb", 2, 32800, 32, Q4_0, 0);
+    buf_pad(?bfb, 32);
+    var fc: TestCtx = TestCtx{bytes: buf_bytes(?bfb), hdr_len: bfb.len, stride: bfb.len::u64, size: bfb.len::u64 + 32 * 1025 * 18, mode: 2};
+    var ff: File;
+    if (is_err(open_payload(?ff, PL.Payload{context: ?fc, size: fc.size, read: test_read}, FILE_MAX))) { ret 13; }
+    fin { dnit(?ff); }
+    val tfb: *TensorInfo = tensor_find(?ff, "fb");
+    var dfb: [2]usize    = [2]usize{32, 32800};
+    val xfb: *T.Tensor   = T.blank_as(?tape, ?dfb[0], 2, 0, B.DType.single{});
+    if (is_err(t_load_rope(?ff, tfb, xfb, 32))) { ret 14; }
+    var scols: [5]usize = [5]usize{0, 15, 16, 16384, 32799};
+    var j:     usize    = 0;
+    for (j < 16) {
+        var si: usize = 0;
+        for (si < 5) {
+            val sc: usize = scols[si];
+            if (T.read(xfb, j * 32800 + sc) != fb_q4_elem(2 * j, sc)::f64 || T.read(xfb, (16 + j) * 32800 + sc) != fb_q4_elem(2 * j + 1, sc)::f64) { ret 15; }
+            si = si + 1;
+        }
+        j = j + 1;
+    }
+    if (is_err(validate_tensor(?ff, tfb, xfb))) { ret 16; }
+    fc.calls   = 0;
+    fc.fail_at = 2;
+    if (!err_eq(transfer_tensor_rope_unpermute(?ff, tfb, xfb, 32), Error.io{})) { ret 17; }
+}
+
+#[testing]
+rec StrVisitCtx {
+    count:    usize;
+    fail_at:  i64;
+    bad:      u1;
+    want_ptr: **u8;
+    want_len: *usize;
+    want_n:   usize;
+    base:     *u8;
+    base_len: usize;
+}
+
+#[testing]
+fun visit_check_str(ctx: ptr, idx: usize, data: *u8, len: usize) err[Error] {
+    val c: *StrVisitCtx = ctx;
+    if (c.fail_at >= 0 && idx::i64 == c.fail_at) {
+        c.count = c.count + 1;
+        ret err[Error].err{Error.nonfinite{}};
+    }
+    if (idx >= c.want_n || idx != c.count || len != c.want_len[idx]) {
+        c.bad = 1;
+        ret err[Error].err{Error.shape{}};
+    }
+    if (len > 0) {
+        if (data == nil || !memory.equal[u8](data, c.want_ptr[idx], len)) {
+            c.bad = 1;
+            ret err[Error].err{Error.shape{}};
+        }
+        if (c.base != nil && (data::usize < c.base::usize || data::usize - c.base::usize + len > c.base_len)) {
+            c.bad = 1;
+            ret err[Error].err{Error.bounds{}};
+        }
+    }
+    c.count = c.count + 1;
+    ret err[Error].ok{};
+}
+
+#[testing]
+fun visit_noop(ctx: ptr, idx: usize, data: *u8, len: usize) err[Error] {
+    ret err[Error].ok{};
+}
+
+test kv_bool_and_array_info {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 1024)) { ret 2; }
+    fin { buf_dnit(?b); }
+
+    buf_header(?b, 0, 8);
+    buf_kv_bool(?b, "bt", 1);
+    buf_kv_bool(?b, "bf", 0);
+    buf_kv_u32(?b, "u", 7);
+    buf_kv_str(?b, "s", "hi");
+    buf_kv_head(?b, "sa", ARRAY);
+    buf_u32(?b, STRING);
+    buf_u64(?b, 2);
+    val off_sa: u64 = b.len::u64;
+    buf_cstr(?b, "hi");
+    buf_cstr(?b, "");
+    val len_sa: u64 = b.len::u64 - off_sa;
+    buf_kv_head(?b, "ia", ARRAY);
+    buf_u32(?b, INT32);
+    buf_u64(?b, 2);
+    val off_ia: u64 = b.len::u64;
+    val iv0:    i32 = -1;
+    val iv1:    i32 = 42;
+    buf_u32(?b, iv0:~u32);
+    buf_u32(?b, iv1:~u32);
+    val len_ia: u64 = b.len::u64 - off_ia;
+    buf_kv_head(?b, "fa", ARRAY);
+    buf_u32(?b, FLOAT32);
+    buf_u64(?b, 3);
+    val off_fa: u64 = b.len::u64;
+    buf_f32(?b, 0.25);
+    buf_f32(?b, -0.5);
+    buf_f32(?b, 1.5);
+    val len_fa: u64 = b.len::u64 - off_fa;
+    buf_kv_head(?b, "ea", ARRAY);
+    buf_u32(?b, INT32);
+    buf_u64(?b, 0);
+    val off_ea: u64 = b.len::u64;
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 3; }
+    fin { dnit(?f); }
+
+    var bv: u1 = 0;
+    if (!kv_bool(?f, "bt", ?bv) || bv != 1) { ret 4; }
+    bv = 1;
+    if (!kv_bool(?f, "bf", ?bv) || bv != 0)                                             { ret 5; }
+    if (kv_bool(?f, "missing", ?bv) || kv_bool(?f, "u", ?bv) || kv_bool(?f, "bt", nil)) { ret 6; }
+
+    var ai: ArrayInfo;
+    if (!kv_array_info(?f, "sa", ?ai) || ai.elem_type != STRING || ai.count != 2 ||
+        ai.data_offset != off_sa || ai.data_offset <= HEADER_FIXED_LEN::u64 ||
+        ai.byte_len != len_sa || ai.byte_len == 0) { ret 7; }
+    if (!kv_array_info(?f, "ia", ?ai) || ai.elem_type != INT32 || ai.count != 2 ||
+        ai.data_offset != off_ia || ai.data_offset <= HEADER_FIXED_LEN::u64 ||
+        ai.byte_len != len_ia || ai.byte_len != 8) { ret 8; }
+    if (!kv_array_info(?f, "fa", ?ai) || ai.elem_type != FLOAT32 || ai.count != 3 ||
+        ai.data_offset != off_fa || ai.data_offset <= HEADER_FIXED_LEN::u64 ||
+        ai.byte_len != len_fa || ai.byte_len != 12) { ret 9; }
+    if (!kv_array_info(?f, "ea", ?ai) || ai.elem_type != INT32 || ai.count != 0 ||
+        ai.data_offset != off_ea || ai.byte_len != 0) { ret 10; }
+    if (kv_array_info(?f, "missing", ?ai) || kv_array_info(?f, "s", ?ai) || kv_array_info(?f, "sa", nil)) { ret 11; }
+}
+
+test each_string_direct_and_file {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 1024)) { ret 2; }
+    fin { buf_dnit(?b); }
+
+    var s0:       [1]u8    = [1]u8{0};
+    var s1:       [5]u8    = "ascii";
+    var s2:       [8]u8    = [8]u8{0xe2, 0x96, 0x81, 'h', 'e', 'l', 'l', 'o'};
+    var want_ptr: [3]*u8   = [3]*u8{?s0[0], ?s1[0], ?s2[0]};
+    var want_len: [3]usize = [3]usize{0, 5, 8};
+
+    val big_len: usize = HEADER_BUF_BYTES + 17;
+    buf_header(?b, 0, 3);
+    buf_kv_head(?b, "toks", ARRAY);
+    buf_u32(?b, STRING);
+    buf_u64(?b, 3);
+    buf_str(?b, ?s0[0], 0);
+    buf_str(?b, ?s1[0], 5);
+    buf_str(?b, ?s2[0], 8);
+    buf_kv_head(?b, "nums", ARRAY);
+    buf_u32(?b, INT32);
+    buf_u64(?b, 1);
+    buf_u32(?b, 7);
+    buf_kv_head(?b, "big", ARRAY);
+    buf_u32(?b, STRING);
+    buf_u64(?b, 1);
+    buf_u64(?b, big_len::u64);
+    if (!buf_grow(?b, big_len)) { ret 2; }
+    val big_off: usize = b.len;
+    memory.raw_fill(?b.data[big_off], 'x', big_len);
+    b.len = b.len + big_len;
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 3; }
+    fin { dnit(?f); }
+
+    var vc: StrVisitCtx = StrVisitCtx{
+        count:    0, fail_at: -1, bad: 0,
+        want_ptr: ?want_ptr[0], want_len: ?want_len[0], want_n: 3,
+        base:     b.data, base_len: b.len,
+    };
+    if (is_err(each_string(?f, "toks", ?vc, visit_check_str)) || vc.bad || vc.count != 3) { ret 4; }
+
+    vc.count   = 0;
+    vc.bad     = 0;
+    vc.fail_at = 1;
+    val ra: err[Error] = each_string(?f, "toks", ?vc, visit_check_str);
+    if (!err_eq(ra, Error.nonfinite{}) || vc.count != 2) { ret 5; }
+
+    var empty: File;
+    if (!err_eq(each_string(?f, "toks", ?vc, nil), Error.io{}))               { ret 6; }
+    if (!err_eq(each_string(?f, "missing", ?vc, visit_noop), Error.format{})) { ret 7; }
+    if (!err_eq(each_string(?f, "nums", ?vc, visit_noop), Error.format{}))    { ret 8; }
+    if (!err_eq(each_string(?empty, "toks", ?vc, visit_noop), Error.io{}))    { ret 9; }
+
+    val made: res[fs.TempFile, fs.FsError] = fs.temp_create(?a, "smll_gguf_str");
+    if (sel made.err) { ret 10; }
+    var tmp: fs.TempFile = made.ok;
+    fin {
+        fs.temp_close_and_remove(?tmp);
+        str_free(?a, tmp.path);
+    }
+    val wb: err[fs.FsError] = fs.write_bytes(fs.temp_path(?tmp), b.data, b.len, 0o600);
+    if (sel wb.err) { ret 11; }
+    var ff: File;
+    if (is_err(open(?ff, fs.temp_path(?tmp)))) { ret 12; }
+    fin { dnit(?ff); }
+
+    vc = StrVisitCtx{
+        count:    0, fail_at: -1, bad: 0,
+        want_ptr: ?want_ptr[0], want_len: ?want_len[0], want_n: 3,
+        base:     nil, base_len: 0,
+    };
+    if (is_err(each_string(?ff, "toks", ?vc, visit_check_str)) || vc.bad || vc.count != 3) { ret 13; }
+
+    vc.count   = 0;
+    vc.bad     = 0;
+    vc.fail_at = 1;
+    val raf: err[Error] = each_string(?ff, "toks", ?vc, visit_check_str);
+    if (!err_eq(raf, Error.nonfinite{}) || vc.count != 2) { ret 14; }
+
+    var want_big_ptr: [1]*u8   = [1]*u8{?b.data[big_off]};
+    var want_big_len: [1]usize = [1]usize{big_len};
+    vc = StrVisitCtx{
+        count:    0, fail_at: -1, bad: 0,
+        want_ptr: ?want_big_ptr[0], want_len: ?want_big_len[0], want_n: 1,
+        base:     nil, base_len: 0,
+    };
+    if (is_err(each_string(?ff, "big", ?vc, visit_check_str)) || vc.bad || vc.count != 1) { ret 15; }
+
+    var bm: Buf;
+    if (!buf_init(?bm, ?a, 256)) { ret 16; }
+    fin { buf_dnit(?bm); }
+    buf_header(?bm, 0, 2);
+    buf_kv_head(?bm, "m", ARRAY);
+    buf_u32(?bm, STRING);
+    buf_u64(?bm, 2);
+    val len0_off: usize = bm.len;
+    buf_cstr(?bm, "ab");
+    val len1_off: usize = bm.len;
+    buf_cstr(?bm, "cd");
+    buf_kv_u32(?bm, "tail", 1);
+
+    var tc: TestCtx = TestCtx{bytes: buf_bytes(?bm), mode: 0};
+    var fp: File;
+    if (is_err(open_payload(?fp, PL.Payload{context: ?tc, size: tc.bytes.length::u64, read: test_read}, FILE_MAX))) { ret 17; }
+    fin { dnit(?fp); }
+
+    var mai: ArrayInfo;
+    if (!kv_array_info(?fp, "m", ?mai) || mai.data_offset + mai.byte_len >= fp.file_size) { ret 18; }
+
+    put_le(?bm.data[len0_off], 99, 8);
+    val rm1: err[Error] = each_string(?fp, "m", nil, visit_noop);
+    if (!err_eq(rm1, Error.bounds{}) || err_eq(rm1, Error.header_limit{})) { ret 19; }
+
+    put_le(?bm.data[len0_off], 2, 8);
+    put_le(?bm.data[len1_off], 1, 8);
+    val rm2: err[Error] = each_string(?fp, "m", nil, visit_noop);
+    if (!err_eq(rm2, Error.format{})) { ret 20; }
+}
+
+test read_array_i32_and_f32 {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 1024)) { ret 2; }
+    fin { buf_dnit(?b); }
+
+    var ivals: [4]i32 = [4]i32{-1, 0, 42, -1024};
+    var fvals: [5]f32 = [5]f32{-2.5, -0.5, 0.0, 0.25, 1.5};
+    buf_header(?b, 0, 4);
+    buf_kv_head(?b, "ints", ARRAY);
+    buf_u32(?b, INT32);
+    buf_u64(?b, 4);
+    var i: usize = 0;
+    for (i < 4) {
+        buf_u32(?b, ivals[i]:~u32);
+        i = i + 1;
+    }
+    buf_kv_head(?b, "floats", ARRAY);
+    buf_u32(?b, FLOAT32);
+    buf_u64(?b, 5);
+    i = 0;
+    for (i < 5) {
+        buf_f32(?b, fvals[i]);
+        i = i + 1;
+    }
+    buf_kv_head(?b, "empty_i", ARRAY);
+    buf_u32(?b, INT32);
+    buf_u64(?b, 0);
+    buf_kv_head(?b, "empty_f", ARRAY);
+    buf_u32(?b, FLOAT32);
+    buf_u64(?b, 0);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 3; }
+    fin { dnit(?f); }
+
+    var iout: [5]i32;
+    var fout: [6]f32;
+    if (is_err(read_array_i32(?f, "ints", ?iout[0], 4))) { ret 4; }
+    i = 0;
+    for (i < 4) {
+        if (iout[i] != ivals[i]) { ret 5; }
+        i = i + 1;
+    }
+    if (is_err(read_array_f32(?f, "floats", ?fout[0], 5))) { ret 6; }
+    i = 0;
+    for (i < 5) {
+        if (fout[i] != fvals[i]) { ret 7; }
+        i = i + 1;
+    }
+    if (is_err(read_array_i32(?f, "empty_i", nil, 0)) || is_err(read_array_f32(?f, "empty_f", nil, 0))) { ret 8; }
+
+    if (!err_eq(read_array_i32(?f, "ints", ?iout[0], 3), Error.shape{}) ||
+        !err_eq(read_array_i32(?f, "ints", ?iout[0], 5), Error.shape{})) { ret 9; }
+    if (!err_eq(read_array_f32(?f, "floats", ?fout[0], 4), Error.shape{}) ||
+        !err_eq(read_array_f32(?f, "floats", ?fout[0], 6), Error.shape{})) { ret 10; }
+    if (!err_eq(read_array_i32(?f, "floats", ?iout[0], 5), Error.format{}) ||
+        !err_eq(read_array_f32(?f, "ints", ?fout[0], 4), Error.format{}) ||
+        !err_eq(read_array_i32(?f, "missing", ?iout[0], 1), Error.format{}) ||
+        !err_eq(read_array_f32(?f, "missing", ?fout[0], 1), Error.format{})) { ret 11; }
+    if (!err_eq(read_array_i32(?f, "ints", nil, 4), Error.io{}) ||
+        !err_eq(read_array_f32(?f, "floats", nil, 5), Error.io{})) { ret 12; }
+
+    var empty: File;
+    if (!err_eq(read_array_i32(?empty, "ints", ?iout[0], 4), Error.io{}) ||
+        !err_eq(read_array_f32(?empty, "floats", ?fout[0], 5), Error.io{})) { ret 13; }
+
+    var tc: TestCtx = TestCtx{bytes: buf_bytes(?b), mode: 0};
+    var fp: File;
+    if (is_err(open_payload(?fp, PL.Payload{context: ?tc, size: tc.bytes.length::u64, read: test_read}, FILE_MAX))) { ret 14; }
+    fin { dnit(?fp); }
+
+    memory.raw_zero(?iout[0], $size_of(i32) * 4);
+    memory.raw_zero(?fout[0], $size_of(f32) * 5);
+    if (is_err(read_array_i32(?fp, "ints", ?iout[0], 4)) || is_err(read_array_f32(?fp, "floats", ?fout[0], 5))) { ret 15; }
+    i = 0;
+    for (i < 4) {
+        if (iout[i] != ivals[i]) { ret 16; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 5) {
+        if (fout[i] != fvals[i]) { ret 17; }
+        i = i + 1;
+    }
+    if (!err_eq(read_array_i32(?fp, "ints", nil, 4), Error.io{}) ||
+        !err_eq(read_array_f32(?fp, "floats", nil, 5), Error.io{})) { ret 18; }
+}
+
+#[testing]
+fun q_read_words(m: *quant.Matrix, out: *u32) u1 {
+    ret m != nil && m.words != nil && B.transfer(m.words.store.buffer, 0, out, quant.bytes(m), 0);
+}
+
+#[testing]
+fun q_code4(words: *u32, k: usize) u32 {
+    val block: *u32 = ?words[k / 32 * 5];
+    val word:  u32  = block[1 + k % 16 / 4];
+    ret (word >> (8 * (k % 4) + 4 * (k % 32 / 16))::u32) & 15;
+}
+
+#[testing]
+fun q_code8(words: *u32, k: usize) u32 {
+    val block: *u32 = ?words[k / 32 * 9];
+    ret (block[1 + k % 32 / 4] >> (8 * (k % 4))::u32) & 255;
+}
+
+#[testing]
+fun q_decode_word(words: *u32, four: u1, k: usize) f64 {
+    if (four) {
+        val block: *u32 = ?words[k / 32 * 5];
+        ret block[0]:~f32::f64 * (q_code4(words, k)::f64 - 7.0);
+    }
+    val block: *u32 = ?words[k / 32 * 9];
+    ret block[0]:~f32::f64 * (q_code8(words, k)::f64 - 127.0);
+}
+
+#[testing]
+fun q_words_eq(a: *u32, b: *u32, count: usize) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        if (a[i] != b[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun q_put_f16(dst: *u8, v: f64) {
+    var bits: u16 = 0;
+    B.store(B.DType.half{}, ?bits, 0, v);
+    put_le(dst, bits::u64, 2);
+}
+
+#[testing]
+fun q_put_f32(dst: *u8, v: f32) {
+    put_le(dst, (v:~u32)::u64, 4);
+}
+
+#[testing]
+fun q_linear_max_diff(t: *T.Tape, x: *T.Tensor, w: *T.Tensor, m: *quant.Matrix, out: *f64) u1 {
+    val yp: *T.Tensor = quant.linear(t, x, m, nil);
+    val yr: *T.Tensor = O.matmul(t, x, T.transpose(t, w, 0, 1));
+    if (yp == nil || yr == nil || yp.count != yr.count) { ret 0; }
+    var worst: f64   = 0.0;
+    var i:     usize = 0;
+    for (i < yp.count) {
+        val d: f64 = F.abs_f64(T.read(yp, i) - T.read(yr, i));
+        if (!(d >= 0.0)) { ret 0; }
+        if (d > worst)   { worst = d; }
+        i = i + 1;
+    }
+    @out = worst;
+    ret 1;
+}
+
+#[testing]
+fun q_fill_q40_full(dst: *u8, scale: f64, shift: usize) {
+    q_put_f16(dst, scale);
+    var j: usize = 0;
+    for (j < 16) {
+        val lo: u8 = ((j + shift) & 15)::u8;
+        val hi: u8 = ((15 - j + shift) & 15)::u8;
+        dst[2 + j] = lo | (hi << 4);
+        j          = j + 1;
+    }
+}
+
+#[testing]
+fun q_fill_q80_full(dst: *u8, scale: f64, seed: usize) {
+    q_put_f16(dst, scale);
+    val edge: [6]u8 = [6]u8{0x80, 0x81, 0xff, 0x00, 0x01, 0x7f};
+    var c:    usize = 0;
+    for (c < 32) {
+        var byte: u8 = ((c * 19 + seed * 31) & 255)::u8;
+        if (c < 6) { byte = edge[c]; }
+        dst[2 + c] = byte;
+        c          = c + 1;
+    }
+}
+
+test pack_tensor_exact_and_general {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 8192)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var off:   u64 = 0;
+    val o_q40: u64 = off;
+    off = next_off(off, 2 * 18);
+    val o_q80: u64 = off;
+    off = next_off(off, 2 * 34);
+    val o_q41: u64 = off;
+    off = next_off(off, 2 * 20);
+    val o_f32: u64 = off;
+    off = next_off(off, 3 * 33 * 4);
+    val o_rq4: u64 = off;
+    off = next_off(off, 16 * 18);
+    val o_rq8: u64 = off;
+    off = next_off(off, 16 * 34);
+    val o_rf32: u64 = off;
+    off = next_off(off, 16 * 32 * 4);
+
+    buf_header(?b, 7, 0);
+    buf_tensor_info(?b, "q40", 2, 32, 2, Q4_0, o_q40);
+    buf_tensor_info(?b, "q80", 2, 32, 2, Q8_0, o_q80);
+    buf_tensor_info(?b, "q41", 2, 32, 2, Q4_1, o_q41);
+    buf_tensor_info(?b, "d_f32", 2, 33, 3, F32, o_f32);
+    buf_tensor_info(?b, "r_q40", 2, 32, 16, Q4_0, o_rq4);
+    buf_tensor_info(?b, "r_q80", 2, 32, 16, Q8_0, o_rq8);
+    buf_tensor_info(?b, "r_f32", 2, 32, 16, F32, o_rf32);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    # exact Q4_0 [2, 32]: all 16 codes 0..15 in both nibble planes, +0.25 and -0.25
+    val q4_base: *u8 = ?b.data[ds + o_q40::usize];
+    q_fill_q40_full(q4_base, 0.25, 0);
+    q_fill_q40_full(?q4_base[18], -0.25, 0);
+
+    # exact Q8_0 [2, 32]: -128 (0x80), -127, -1, 0, 1, 127 + range, +0.25 and -0.25
+    val q8_base: *u8 = ?b.data[ds + o_q80::usize];
+    q_fill_q80_full(q8_base, 0.25, 0);
+    q_fill_q80_full(?q8_base[34], -0.25, 1);
+
+    # Q4_1 [2, 32]
+    val q41_base: *u8 = ?b.data[ds + o_q41::usize];
+    q_put_f16(q41_base, 0.25);
+    q_put_f16(?q41_base[2], -1.0);
+    q_put_f16(?q41_base[20], 0.5);
+    q_put_f16(?q41_base[22], 0.25);
+    var j: usize = 0;
+    for (j < 16) {
+        q41_base[4 + j]      = j::u8 | (((15 - j)::u8) << 4);
+        q41_base[20 + 4 + j] = (((j * 3) & 15)::u8) | ((((j * 5 + 1) & 15)::u8) << 4);
+        j                    = j + 1;
+    }
+
+    # dense F32 [3, 33] (non-multiple-of-32 width)
+    var i: usize = 0;
+    for (i < 3 * 33) {
+        val v: f32 = ((i::i32 * 11 % 29) - 14)::f32 * 0.25;
+        q_put_f32(?b.data[ds + o_f32::usize + i * 4], v);
+        i = i + 1;
+    }
+
+    # rotary [16, 32] tensors (head_dim = 8)
+    val rq4_base: *u8   = ?b.data[ds + o_rq4::usize];
+    val rq8_base: *u8   = ?b.data[ds + o_rq8::usize];
+    var r:        usize = 0;
+    for (r < 16) {
+        var sc: f64 = 0.25;
+        if ((r & 1) != 0) { sc = -0.25; }
+        q_fill_q40_full(?rq4_base[r * 18], sc, r);
+        q_fill_q80_full(?rq8_base[r * 34], sc, r);
+        var c: usize = 0;
+        for (c < 32) {
+            val v: f32 = ((r::i32 * 7 + c::i32 * 3) % 31 - 15)::f32 * 0.25;
+            q_put_f32(?b.data[ds + o_rf32::usize + (r * 32 + c) * 4], v);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 4; }
+    fin { dnit(?f); }
+
+    # activations [2, 32] for linear parity checks
+    var dx: [2]usize = [2]usize{2, 32};
+    var xv: [64]f64;
+    i = 0;
+    for (i < 64) {
+        xv[i] = ((i::i32 * 7 % 13) - 6)::f64 * 0.25;
+        i     = i + 1;
+    }
+    val x:    *T.Tensor = T.from(?tape, ?dx[0], 2, ?xv[0], 64, 0);
+    var d2:   [2]usize  = [2]usize{2, 32};
+    val wref: *T.Tensor = T.blank_as(?tape, ?d2[0], 2, 0, B.DType.single{});
+    var diff: f64       = 0.0;
+
+    # exact Q4_0 -> int4: every decoded weight == dequant_q4_0, linear matches dense matmul
+    val ti_q40: *TensorInfo   = tensor_find(?f, "q40");
+    val mq4:    *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int4{});
+    if (mq4 == nil || is_err(pack_tensor(?f, ti_q40, mq4, 0))) { ret 5; }
+    var w4: [2 * 5]u32;
+    var r4: [2 * 32]f32;
+    if (!q_read_words(mq4, ?w4[0])) { ret 6; }
+    dequant_q4_0(q4_base, ?r4[0], 2);
+    r = 0;
+    for (r < 2) {
+        var c: usize = 0;
+        for (c < 32) {
+            if (q_decode_word(?w4[r * 5], 1, c) != r4[r * 32 + c]::f64) { ret 7; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    if (is_err(t_load(?f, ti_q40, wref)) || !q_linear_max_diff(?tape, x, wref, mq4, ?diff) || !(diff <= 0.00001)) { ret 8; }
+
+    # exact Q8_0 -> int8: every decoded weight == dequant_q8_0, linear matches dense matmul
+    val ti_q80: *TensorInfo   = tensor_find(?f, "q80");
+    val mq8:    *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int8{});
+    if (mq8 == nil || is_err(pack_tensor(?f, ti_q80, mq8, 0))) { ret 9; }
+    var w8: [2 * 9]u32;
+    var r8: [2 * 32]f32;
+    if (!q_read_words(mq8, ?w8[0])) { ret 10; }
+    dequant_q8_0(q8_base, ?r8[0], 2);
+    r = 0;
+    for (r < 2) {
+        var c: usize = 0;
+        for (c < 32) {
+            if (q_decode_word(?w8[r * 9], 0, c) != r8[r * 32 + c]::f64) { ret 11; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    if (is_err(t_load(?f, ti_q80, wref)) || !q_linear_max_diff(?tape, x, wref, mq8, ?diff) || !(diff <= 0.00001)) { ret 12; }
+
+    # general path: F32 [3, 33] -> int8 & int4 bit-identical to transfer_tensor + quant.pack
+    val ti_f32: *TensorInfo   = tensor_find(?f, "d_f32");
+    var dd:     [2]usize      = [2]usize{3, 33};
+    val dref:   *T.Tensor     = T.blank_as(?tape, ?dd[0], 2, 0, B.DType.single{});
+    val fp8:    *quant.Matrix = quant.blank(?tape, 3, 33, quant.Format.int8{});
+    val fp4:    *quant.Matrix = quant.blank(?tape, 3, 33, quant.Format.int4{});
+    if (is_err(t_load(?f, ti_f32, dref)) || fp8 == nil || fp4 == nil)                       { ret 13; }
+    if (is_err(pack_tensor(?f, ti_f32, fp8, 0)) || is_err(pack_tensor(?f, ti_f32, fp4, 0))) { ret 14; }
+    val fr8: *quant.Matrix = quant.pack(?tape, dref, quant.Format.int8{});
+    val fr4: *quant.Matrix = quant.pack(?tape, dref, quant.Format.int4{});
+    var wp8: [3 * 2 * 9]u32;
+    var wr8: [3 * 2 * 9]u32;
+    var wp4: [3 * 2 * 5]u32;
+    var wr4: [3 * 2 * 5]u32;
+    if (!q_read_words(fp8, ?wp8[0]) || !q_read_words(fr8, ?wr8[0]) || !q_words_eq(?wp8[0], ?wr8[0], 3 * 2 * 9)) { ret 15; }
+    if (!q_read_words(fp4, ?wp4[0]) || !q_read_words(fr4, ?wr4[0]) || !q_words_eq(?wp4[0], ?wr4[0], 3 * 2 * 5)) { ret 16; }
+
+    # general path: Q4_0 -> int8 and Q4_1 -> int4 bit-identical to transfer_tensor + quant.pack
+    val mq48: *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int8{});
+    if (is_err(t_load(?f, ti_q40, wref)) || mq48 == nil || is_err(pack_tensor(?f, ti_q40, mq48, 0))) { ret 17; }
+    val rq48: *quant.Matrix = quant.pack(?tape, wref, quant.Format.int8{});
+    var w48p: [2 * 9]u32;
+    var w48r: [2 * 9]u32;
+    if (!q_read_words(mq48, ?w48p[0]) || !q_read_words(rq48, ?w48r[0]) || !q_words_eq(?w48p[0], ?w48r[0], 2 * 9)) { ret 18; }
+
+    val ti_q41: *TensorInfo   = tensor_find(?f, "q41");
+    val mq41_4: *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int4{});
+    if (is_err(t_load(?f, ti_q41, wref)) || mq41_4 == nil || is_err(pack_tensor(?f, ti_q41, mq41_4, 0))) { ret 19; }
+    val rq41_4: *quant.Matrix = quant.pack(?tape, wref, quant.Format.int4{});
+    var w41p:   [2 * 5]u32;
+    var w41r:   [2 * 5]u32;
+    if (!q_read_words(mq41_4, ?w41p[0]) || !q_read_words(rq41_4, ?w41r[0]) || !q_words_eq(?w41p[0], ?w41r[0], 2 * 5)) { ret 20; }
+
+    # rotary order (head_dim = 8, [16, 32]): Q4_0 -> int4 and Q8_0 -> int8 exact at unpermuted rows
+    val hd:   usize         = 8;
+    val half: usize         = hd / 2;
+    val rp4:  *quant.Matrix = quant.blank(?tape, 16, 32, quant.Format.int4{});
+    val rp8:  *quant.Matrix = quant.blank(?tape, 16, 32, quant.Format.int8{});
+    if (rp4 == nil || rp8 == nil) { ret 21; }
+    if (is_err(pack_tensor(?f, tensor_find(?f, "r_q40"), rp4, hd)) ||
+        is_err(pack_tensor(?f, tensor_find(?f, "r_q80"), rp8, hd))) { ret 22; }
+    var rpw4: [16 * 5]u32;
+    var rpw8: [16 * 9]u32;
+    var rrd4: [16 * 32]f32;
+    var rrd8: [16 * 32]f32;
+    if (!q_read_words(rp4, ?rpw4[0]) || !q_read_words(rp8, ?rpw8[0])) { ret 23; }
+    dequant_q4_0(rq4_base, ?rrd4[0], 16);
+    dequant_q8_0(rq8_base, ?rrd8[0], 16);
+    r = 0;
+    for (r < 16) {
+        val h:       usize = r / hd;
+        val local:   usize = r % hd;
+        val dst_row: usize = h * hd + local / 2 + (local & 1) * half;
+        var c:       usize = 0;
+        for (c < 32) {
+            if (q_decode_word(?rpw4[dst_row * 5], 1, c) != rrd4[r * 32 + c]::f64) { ret 24; }
+            if (q_decode_word(?rpw8[dst_row * 9], 0, c) != rrd8[r * 32 + c]::f64) { ret 25; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    # rotary order (head_dim = 8, [16, 32]): F32 -> int4 bit-identical to transfer_tensor_rope_unpermute + quant.pack
+    val ti_rf: *TensorInfo   = tensor_find(?f, "r_f32");
+    var dr:    [2]usize      = [2]usize{16, 32};
+    val rref:  *T.Tensor     = T.blank_as(?tape, ?dr[0], 2, 0, B.DType.single{});
+    val rfp4:  *quant.Matrix = quant.blank(?tape, 16, 32, quant.Format.int4{});
+    if (rfp4 == nil || is_err(t_load_rope(?f, ti_rf, rref, hd)) || is_err(pack_tensor(?f, ti_rf, rfp4, hd))) { ret 26; }
+    val rfr4: *quant.Matrix = quant.pack(?tape, rref, quant.Format.int4{});
+    var rr4w: [16 * 5]u32;
+    if (!q_read_words(rfp4, ?rpw4[0]) || !q_read_words(rfr4, ?rr4w[0]) || !q_words_eq(?rpw4[0], ?rr4w[0], 16 * 5)) { ret 27; }
+}
+
+test pack_tensor_rejects_invalid_inputs {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 4096)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var b2: Buf;
+    if (!buf_init(?b2, ?a, 1024)) { ret 3; }
+    fin { buf_dnit(?b2); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 4; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var off:  u64 = 0;
+    val o_ok: u64 = off;
+    off = next_off(off, 16 * 34);
+    val o_1d: u64 = off;
+    off = next_off(off, 32 * 4);
+    val o_ovf: u64 = off;
+    off = next_off(off, 2 * 32 * 4);
+    val o_q2k: u64 = off;
+    off = next_off(off, 84);
+    val o_nq8: u64 = off;
+    off = next_off(off, 34);
+    val o_nq4: u64 = off;
+    off = next_off(off, 18);
+    val o_nq41_s: u64 = off;
+    off = next_off(off, 20);
+    val o_nq41_m: u64 = off;
+    off = next_off(off, 20);
+    val o_nf32: u64 = off;
+    off = next_off(off, 32 * 4);
+
+    buf_header(?b, 9, 0);
+    buf_tensor_info(?b, "ok_q80", 2, 32, 16, Q8_0, o_ok);
+    buf_tensor_info(?b, "t_1d", 1, 32, 0, F32, o_1d);
+    buf_tensor_info(?b, "ovf_f32", 2, 32, 2, F32, o_ovf);
+    buf_tensor_info(?b, "t_q2k", 2, 256, 1, Q2_K, o_q2k);
+    buf_tensor_info(?b, "nan_q80", 2, 32, 1, Q8_0, o_nq8);
+    buf_tensor_info(?b, "inf_q40", 2, 32, 1, Q4_0, o_nq4);
+    buf_tensor_info(?b, "nan_q41_s", 2, 32, 1, Q4_1, o_nq41_s);
+    buf_tensor_info(?b, "inf_q41_m", 2, 32, 1, Q4_1, o_nq41_m);
+    buf_tensor_info(?b, "nan_f32", 2, 32, 1, F32, o_nf32);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    var r: usize = 0;
+    for (r < 16) {
+        q_fill_q80_full(?b.data[ds + o_ok::usize + r * 34], 0.25, r);
+        r = r + 1;
+    }
+    q_put_f32(?b.data[ds + o_ovf::usize], 70000.0);
+    put_le(?b.data[ds + o_nq8::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_nq4::usize], 0x7c00, 2);
+    put_le(?b.data[ds + o_nq41_s::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_nq41_m::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + o_nf32::usize], 0x7fc00000, 4);
+
+    buf_header(?b2, 1, 0);
+    buf_tensor_info(?b2, "foreign", 2, 32, 2, F32, 0);
+    buf_pad(?b2, 32);
+    buf_zeros(?b2, 2 * 32 * 4);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 5; }
+    fin { dnit(?f); }
+    var f2: File;
+    if (is_err(open_bytes(?f2, buf_bytes(?b2)))) { ret 6; }
+    fin { dnit(?f2); }
+
+    val ok_info:  *TensorInfo   = tensor_find(?f, "ok_q80");
+    val fgn_info: *TensorInfo   = tensor_find(?f2, "foreign");
+    val m16:      *quant.Matrix = quant.blank(?tape, 16, 32, quant.Format.int8{});
+    val m1:       *quant.Matrix = quant.blank(?tape, 1, 32, quant.Format.int8{});
+    val mq4k:     *quant.Matrix = quant.blank(?tape, 1, 256, quant.Format.int8{});
+    val mbad_r:   *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int8{});
+    val mbad_c:   *quant.Matrix = quant.blank(?tape, 16, 33, quant.Format.int8{});
+    if (m16 == nil || m1 == nil || mq4k == nil || mbad_r == nil || mbad_c == nil) { ret 7; }
+
+    # bad head_dim [3, 6] (odd / non-divisible)
+    var bad_hd: [2]usize = [2]usize{3, 6};
+    var hi:     usize    = 0;
+    for (hi < 2) {
+        if (!err_eq(pack_tensor(?f, ok_info, m16, bad_hd[hi]), Error.shape{})) { ret 8 + hi::i32; }
+        hi = hi + 1;
+    }
+
+    # 1D tensor, nil matrix, and mismatched-shape matrix
+    val t1d: *TensorInfo = tensor_find(?f, "t_1d");
+    if (!err_eq(pack_tensor(?f, t1d, m1, 0), Error.shape{}))         { ret 10; }
+    if (!err_eq(pack_tensor(?f, ok_info, nil, 0), Error.shape{}))    { ret 11; }
+    if (!err_eq(pack_tensor(?f, ok_info, mbad_r, 0), Error.shape{})) { ret 12; }
+    if (!err_eq(pack_tensor(?f, ok_info, mbad_c, 0), Error.shape{})) { ret 13; }
+
+    # foreign TensorInfo and validate_tensor precedence before x checks
+    if (!err_eq(pack_tensor(?f, fgn_info, m16, 0), Error.foreign{}))  { ret 14; }
+    if (!err_eq(validate_tensor(?f, fgn_info, nil), Error.foreign{})) { ret 15; }
+
+    # validate_tensor_as dst_dtype representability
+    var dovf:    [2]usize    = [2]usize{2, 32};
+    val ovf_inf: *TensorInfo = tensor_find(?f, "ovf_f32");
+    if (!err_eq(validate_tensor_as(?f, ovf_inf, ?dovf[0], 2, B.DType.half{}), Error.nonfinite{}))  { ret 16; }
+    if (is_err(validate_tensor_as(?f, ovf_inf, ?dovf[0], 2, B.DType.single{})))                    { ret 17; }
+    if (!err_eq(validate_tensor_as(?f, fgn_info, ?dovf[0], 2, B.DType.single{}), Error.foreign{})) { ret 18; }
+
+    # unsupported dtype (Q2_K)
+    var dq2k: [2]usize = [2]usize{1, 256};
+    if (!err_eq(pack_tensor(?f, tensor_find(?f, "t_q2k"), mq4k, 0), Error.unsupported_dtype{Q2_K}))                              { ret 19; }
+    if (!err_eq(validate_tensor_as(?f, tensor_find(?f, "t_q2k"), ?dq2k[0], 2, B.DType.single{}), Error.unsupported_dtype{Q2_K})) { ret 20; }
+
+    # NaN/Inf scales in Q8_0, Q4_0, Q4_1 and NaN element in F32
+    var nf_names: [5]*u8 = [5]*u8{"nan_q80", "inf_q40", "nan_q41_s", "inf_q41_m", "nan_f32"};
+    var ni:       usize  = 0;
+    for (ni < 5) {
+        if (!err_eq(pack_tensor(?f, tensor_find(?f, nf_names[ni]), m1, 0), Error.nonfinite{})) {
+            ret 21 + ni::i32;
+        }
+        ni = ni + 1;
+    }
+
+    # mid-pack read failure via open_payload
+    var tc: TestCtx = TestCtx{bytes: buf_bytes(?b), mode: 0};
+    var fp: File;
+    if (is_err(open_payload(?fp, PL.Payload{context: ?tc, size: tc.bytes.length::u64, read: test_read}, FILE_MAX))) { ret 26; }
+    fin { dnit(?fp); }
+    tc.fail_reads = 1;
+    if (!err_eq(pack_tensor(?fp, tensor_find(?fp, "ok_q80"), m16, 0), Error.io{})) { ret 27; }
+}
+
+test packed_format_maps_loadable_dtypes {
+    var fmt: quant.Format = quant.Format.int8{};
+    if (!packed_format(Q4_0, ?fmt) || !sel fmt.int4) { ret 1; }
+
+    var int8_dts: [10]u32 = [10]u32{Q8_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, F32, F16, BF16};
+    var i:        usize   = 0;
+    for (i < 10) {
+        fmt = quant.Format.int4{};
+        if (!packed_format(int8_dts[i], ?fmt) || !sel fmt.int8) { ret 2 + i::i32; }
+        i = i + 1;
+    }
+
+    var bad_dts: [4]u32 = [4]u32{Q2_K, Q3_K, Q8_1, 999};
+    var j:       usize  = 0;
+    for (j < 4) {
+        fmt = quant.Format.int4{};
+        if (packed_format(bad_dts[j], ?fmt) || !sel fmt.int4) { ret 12 + j::i32; }
+        fmt = quant.Format.int8{};
+        if (packed_format(bad_dts[j], ?fmt) || !sel fmt.int8) { ret 16 + j::i32; }
+        j = j + 1;
+    }
+
+    if (packed_format(Q4_0, nil)) { ret 20; }
+}
+
+#[testing]
+fun ref_get_le32(src: *u8) u32 {
+    ret src[0]::u32 | (src[1]::u32 << 8) | (src[2]::u32 << 16) | (src[3]::u32 << 24);
+}
+
+#[testing]
+fun ref_f16(src: *u8) f32 {
+    var bits: u16 = src[0]::u16 | (src[1]::u16 << 8);
+    ret B.load(B.DType.half{}, ?bits, 0)::f32;
+}
+
+#[testing]
+fun ref_scale_min_k4(j: usize, q: *u8, sc: *u8, m: *u8) {
+    if (j < 4) {
+        @sc = q[j] & 63;
+        @m  = q[j + 4] & 63;
+        ret;
+    }
+    @sc = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+    @m  = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+}
+
+#[testing]
+fun ref_dequant_q5_0(src: *u8, out: *f32) {
+    val d:  f32   = ref_f16(src);
+    val qh: u32   = ref_get_le32(?src[2]);
+    val qs: *u8   = ?src[6];
+    var j:  usize = 0;
+    for (j < 16) {
+        val xh0: u32 = ((qh >> j::u32) << 4) & 0x10;
+        val xh1: u32 = (qh >> (j + 12)::u32) & 0x10;
+        val q0:  i32 = ((qs[j] & 0x0f)::u32 | xh0)::i32 - 16;
+        val q1:  i32 = ((qs[j] >> 4)::u32 | xh1)::i32 - 16;
+        out[j]      = q0::f32 * d;
+        out[j + 16] = q1::f32 * d;
+        j           = j + 1;
+    }
+}
+
+#[testing]
+fun ref_dequant_q5_1(src: *u8, out: *f32) {
+    val d:  f32   = ref_f16(src);
+    val m:  f32   = ref_f16(?src[2]);
+    val qh: u32   = ref_get_le32(?src[4]);
+    val qs: *u8   = ?src[8];
+    var j:  usize = 0;
+    for (j < 16) {
+        val xh0: u32 = ((qh >> j::u32) << 4) & 0x10;
+        val xh1: u32 = (qh >> (j + 12)::u32) & 0x10;
+        val q0:  u32 = (qs[j] & 0x0f)::u32 | xh0;
+        val q1:  u32 = (qs[j] >> 4)::u32 | xh1;
+        out[j]      = q0::f32 * d + m;
+        out[j + 16] = q1::f32 * d + m;
+        j           = j + 1;
+    }
+}
+
+#[testing]
+fun ref_dequant_q4_k(src: *u8, out: *f32) {
+    val d:    f32   = ref_f16(src);
+    val dmin: f32   = ref_f16(?src[2]);
+    val sc:   *u8   = ?src[4];
+    val qs:   *u8   = ?src[16];
+    var g:    usize = 0;
+    for (g < 4) {
+        var s1: u8 = 0;
+        var m1: u8 = 0;
+        var s2: u8 = 0;
+        var m2: u8 = 0;
+        ref_scale_min_k4(g * 2, sc, ?s1, ?m1);
+        ref_scale_min_k4(g * 2 + 1, sc, ?s2, ?m2);
+        val d1:  f32   = d * s1::f32;
+        val mm1: f32   = dmin * m1::f32;
+        val d2:  f32   = d * s2::f32;
+        val mm2: f32   = dmin * m2::f32;
+        val j:   usize = g * 64;
+        var l:   usize = 0;
+        for (l < 32) {
+            val qg: u8 = qs[g * 32 + l];
+            out[j + l]      = d1 * (qg & 0x0f)::f32 - mm1;
+            out[j + 32 + l] = d2 * (qg >> 4)::f32 - mm2;
+            l               = l + 1;
+        }
+        g = g + 1;
+    }
+}
+
+#[testing]
+fun ref_dequant_q5_k(src: *u8, out: *f32) {
+    val d:    f32   = ref_f16(src);
+    val dmin: f32   = ref_f16(?src[2]);
+    val sc:   *u8   = ?src[4];
+    val qh:   *u8   = ?src[16];
+    val qs:   *u8   = ?src[48];
+    var g:    usize = 0;
+    for (g < 4) {
+        var s1: u8 = 0;
+        var m1: u8 = 0;
+        var s2: u8 = 0;
+        var m2: u8 = 0;
+        ref_scale_min_k4(g * 2, sc, ?s1, ?m1);
+        ref_scale_min_k4(g * 2 + 1, sc, ?s2, ?m2);
+        val d1:  f32   = d * s1::f32;
+        val mm1: f32   = dmin * m1::f32;
+        val d2:  f32   = d * s2::f32;
+        val mm2: f32   = dmin * m2::f32;
+        val u1:  u8    = (1::u32 << (g * 2)::u32)::u8;
+        val u2:  u8    = (2::u32 << (g * 2)::u32)::u8;
+        val j:   usize = g * 64;
+        var l:   usize = 0;
+        for (l < 32) {
+            val qg: u8  = qs[g * 32 + l];
+            var h1: f32 = 0.0;
+            var h2: f32 = 0.0;
+            if ((qh[l] & u1) != 0) { h1 = 16.0; }
+            if ((qh[l] & u2) != 0) { h2 = 16.0; }
+            out[j + l]      = d1 * ((qg & 0x0f)::f32 + h1) - mm1;
+            out[j + 32 + l] = d2 * ((qg >> 4)::f32 + h2) - mm2;
+            l               = l + 1;
+        }
+        g = g + 1;
+    }
+}
+
+#[testing]
+fun ref_dequant_q6_k(src: *u8, out: *f32) {
+    val ql: *u8   = src;
+    val qh: *u8   = ?src[128];
+    val sc: *u8   = ?src[192];
+    val d:  f32   = ref_f16(?src[208]);
+    var h:  usize = 0;
+    for (h < 2) {
+        val n:   usize = h * 128;
+        val qlh: *u8   = ?ql[h * 64];
+        val qhh: *u8   = ?qh[h * 32];
+        val sch: *u8   = ?sc[h * 8];
+        var l:   usize = 0;
+        for (l < 32) {
+            val ix: usize = l / 16;
+            val q1: i32   = ((qlh[l] & 0x0f) | (((qhh[l] >> 0) & 3) << 4))::i32 - 32;
+            val q2: i32   = ((qlh[l + 32] & 0x0f) | (((qhh[l] >> 2) & 3) << 4))::i32 - 32;
+            val q3: i32   = ((qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4))::i32 - 32;
+            val q4: i32   = ((qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4))::i32 - 32;
+            out[n + l]      = d * (sch[ix + 0]:~i8)::f32 * q1::f32;
+            out[n + l + 32] = d * (sch[ix + 2]:~i8)::f32 * q2::f32;
+            out[n + l + 64] = d * (sch[ix + 4]:~i8)::f32 * q3::f32;
+            out[n + l + 96] = d * (sch[ix + 6]:~i8)::f32 * q4::f32;
+            l               = l + 1;
+        }
+        h = h + 1;
+    }
+}
+
+#[testing]
+fun ref_fill_q5_0_block(dst: *u8, d_bits: u16, qh: u32, salt: usize) {
+    put_le(dst, d_bits::u64, 2);
+    put_le(?dst[2], qh::u64, 4);
+    var j: usize = 0;
+    for (j < 16) {
+        val lo: u8 = ((j * 5 + 3 + salt) & 15)::u8;
+        val hi: u8 = ((j * 7 + 11 + salt * 3) & 15)::u8;
+        dst[6 + j] = lo | (hi << 4);
+        j          = j + 1;
+    }
+}
+
+#[testing]
+fun ref_fill_q5_1_block(dst: *u8, d_bits: u16, m_bits: u16, qh: u32, salt: usize) {
+    put_le(dst, d_bits::u64, 2);
+    put_le(?dst[2], m_bits::u64, 2);
+    put_le(?dst[4], qh::u64, 4);
+    var j: usize = 0;
+    for (j < 16) {
+        val lo: u8 = ((j * 3 + 2 + salt) & 15)::u8;
+        val hi: u8 = ((j * 11 + 5 + salt * 5) & 15)::u8;
+        dst[8 + j] = lo | (hi << 4);
+        j          = j + 1;
+    }
+}
+
+#[testing]
+fun ref_fill_q4_k_block(dst: *u8, d_bits: u16, dmin_bits: u16, salt: usize) {
+    var sc: [12]u8 = [12]u8{0x45, 0x92, 0xc3, 0x5f, 0x87, 0x41, 0xd4, 0x29, 0x3a, 0x72, 0xb6, 0xe1};
+    put_le(dst, d_bits::u64, 2);
+    put_le(?dst[2], dmin_bits::u64, 2);
+    var k: usize = 0;
+    for (k < 12) {
+        dst[4 + k] = (sc[k]::usize + salt * 13)::u8;
+        k          = k + 1;
+    }
+    var l: usize = 0;
+    for (l < 128) {
+        val lo: u8 = ((l * 7 + 3 + salt) & 15)::u8;
+        val hi: u8 = ((l * 13 + 5 + salt * 3) & 15)::u8;
+        dst[16 + l] = lo | (hi << 4);
+        l           = l + 1;
+    }
+}
+
+#[testing]
+fun ref_fill_q5_k_block(dst: *u8, d_bits: u16, dmin_bits: u16, salt: usize) {
+    var sc: [12]u8 = [12]u8{0x89, 0x53, 0xc7, 0x4e, 0x4b, 0x96, 0xd2, 0x65, 0x5c, 0xa3, 0x2e, 0xf4};
+    put_le(dst, d_bits::u64, 2);
+    put_le(?dst[2], dmin_bits::u64, 2);
+    var k: usize = 0;
+    for (k < 12) {
+        dst[4 + k] = (sc[k]::usize + salt * 17)::u8;
+        k          = k + 1;
+    }
+    var l: usize = 0;
+    for (l < 32) {
+        dst[16 + l] = ((l * 37 + 0x5a + salt * 29) & 0xff)::u8;
+        l           = l + 1;
+    }
+    l = 0;
+    for (l < 128) {
+        val lo: u8 = ((l * 5 + 1 + salt) & 15)::u8;
+        val hi: u8 = ((l * 11 + 7 + salt * 5) & 15)::u8;
+        dst[48 + l] = lo | (hi << 4);
+        l           = l + 1;
+    }
+}
+
+#[testing]
+fun ref_fill_q6_k_block(dst: *u8, d_bits: u16, salt: usize, poison_off0: u1) {
+    var sc: [16]i8 = [16]i8{-128, 127, -1, 0, 1, -42, 63, -7, 19, -128, 127, -33, 5, -17, 44, -2};
+    var l:  usize  = 0;
+    for (l < 128) {
+        val lo: u8 = ((l * 9 + 2 + salt) & 15)::u8;
+        val hi: u8 = ((l * 15 + 4 + salt * 3) & 15)::u8;
+        dst[l] = lo | (hi << 4);
+        l      = l + 1;
+    }
+    if (poison_off0) {
+        dst[0] = 0x00;
+        dst[1] = 0x7e;
+    }
+    l = 0;
+    for (l < 64) {
+        dst[128 + l] = ((l * 53 + 0x9b + salt * 19) & 0xff)::u8;
+        l            = l + 1;
+    }
+    var k: usize = 0;
+    for (k < 16) {
+        if (salt == 0) { dst[192 + k] = sc[k]:~u8; }
+        or             { dst[192 + k] = ((sc[k]::i32 + (salt::i32 * 5)) & 0xff)::u8; }
+        k = k + 1;
+    }
+    put_le(?dst[208], d_bits::u64, 2);
+}
+
+#[testing]
+fun ref_check_f32(x: *T.Tensor, exp: *f32, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (T.read(x, i) != exp[i]::f64) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun ref_check_converted(x: *T.Tensor, exp: *f32, n: usize, dt: B.DType) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        var w: u16 = 0;
+        B.store(dt, ?w, 0, exp[i]::f64);
+        if (T.read(x, i) != B.load(dt, ?w, 0)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun ref_check_rope_rows(unperm: *T.Tensor, roped: *T.Tensor, rows: usize, cols: usize, hd: usize) u1 {
+    val half: usize = hd / 2;
+    var r:    usize = 0;
+    for (r < rows) {
+        val h:       usize = r / hd;
+        val local:   usize = r % hd;
+        val dst_row: usize = h * hd + local / 2 + (local & 1) * half;
+        var c:       usize = 0;
+        for (c < cols) {
+            if (T.read(roped, dst_row * cols + c) != T.read(unperm, r * cols + c)) { ret 0; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun ref_check_pack_parity(
+    f: *File,
+    tape: *T.Tape,
+    info: *TensorInfo,
+    rows: usize,
+    cols: usize,
+    hd: usize,
+    fmt: quant.Format,
+    pw: *u32,
+    rw: *u32,
+    nwords: usize,
+) u1 {
+    var dims: [2]usize      = [2]usize{rows, cols};
+    val wref: *T.Tensor     = T.blank_as(tape, ?dims[0], 2, 0, B.DType.single{});
+    val m:    *quant.Matrix = quant.blank(tape, rows, cols, fmt);
+    if (wref == nil || m == nil) { ret 0; }
+    if (hd == 0) {
+        if (is_err(t_load(f, info, wref))) { ret 0; }
+    }
+    or {
+        if (is_err(t_load_rope(f, info, wref, hd))) { ret 0; }
+    }
+    if (is_err(pack_tensor(f, info, m, hd))) { ret 0; }
+    val rm: *quant.Matrix = quant.pack(tape, wref, fmt);
+    if (rm == nil || !q_read_words(m, pw) || !q_read_words(rm, rw)) { ret 0; }
+    ret q_words_eq(pw, rw, nwords);
+}
+
+test kquant_and_q5_literal_blocks {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 4096)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+
+    var off:   u64 = 0;
+    val o_q50: u64 = off;
+    off = next_off(off, 22);
+    val o_q51: u64 = off;
+    off = next_off(off, 24);
+    val o_q4k: u64 = off;
+    off = next_off(off, 144);
+    val o_q5k: u64 = off;
+    off = next_off(off, 176);
+    val o_q6k: u64 = off;
+    off = next_off(off, 210);
+
+    buf_header(?b, 5, 0);
+    buf_tensor_info(?b, "q50", 1, 32, 0, Q5_0, o_q50);
+    buf_tensor_info(?b, "q51", 1, 32, 0, Q5_1, o_q51);
+    buf_tensor_info(?b, "q4k", 1, 256, 0, Q4_K, o_q4k);
+    buf_tensor_info(?b, "q5k", 1, 256, 0, Q5_K, o_q5k);
+    buf_tensor_info(?b, "q6k", 1, 256, 0, Q6_K, o_q6k);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    val p50: *u8 = ?b.data[ds + o_q50::usize];
+    val p51: *u8 = ?b.data[ds + o_q51::usize];
+    val p4k: *u8 = ?b.data[ds + o_q4k::usize];
+    val p5k: *u8 = ?b.data[ds + o_q5k::usize];
+    val p6k: *u8 = ?b.data[ds + o_q6k::usize];
+
+    ref_fill_q5_0_block(p50, 0x3400, 0xb659a3c5, 0);
+    ref_fill_q5_1_block(p51, 0x3400, 0xbe00, 0x9c6b53a7, 0);
+    ref_fill_q4_k_block(p4k, 0x2c00, 0x3000, 0);
+    ref_fill_q5_k_block(p5k, 0x2c00, 0x3000, 0);
+    ref_fill_q6_k_block(p6k, 0x2c00, 0, 1);
+
+    var e50: [32]f32;
+    var e51: [32]f32;
+    var e4k: [256]f32;
+    var e5k: [256]f32;
+    var e6k: [256]f32;
+    ref_dequant_q5_0(p50, ?e50[0]);
+    ref_dequant_q5_1(p51, ?e51[0]);
+    ref_dequant_q4_k(p4k, ?e4k[0]);
+    ref_dequant_q5_k(p5k, ?e5k[0]);
+    ref_dequant_q6_k(p6k, ?e6k[0]);
+
+    # independent Python-verified spot checks on expected arrays
+    if (e50[0] != 0.75 || e50[1] != -2.0 || e50[15] != 3.5 || e50[16] != 2.75 || e50[31] != 1.0)             { ret 4; }
+    if (e51[0] != 3.0 || e51[10] != -1.5 || e51[16] != 3.75 || e51[27] != 6.0 || e51[31] != 5.0)             { ret 5; }
+    if (e4k[0] != 0.0625 || e4k[32] != 5.5 || e4k[128] != 0.5 || e4k[159] != 15.125 || e4k[255] != 6.75)     { ret 6; }
+    if (e5k[0] != -0.8125 || e5k[32] != 24.5625 || e5k[159] != 74.375 || e5k[255] != 31.125)                 { ret 7; }
+    if (e6k[0] != -128.0 || e6k[1] != 144.0 || e6k[144] != -144.0 || e6k[192] != 6.25 || e6k[255] != -0.625) { ret 8; }
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 9; }
+    fin { dnit(?f); }
+
+    var d32:  [1]usize  = [1]usize{32};
+    var d256: [1]usize  = [1]usize{256};
+    val s32:  *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.single{});
+    val s256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.single{});
+    val h32:  *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.half{});
+    val h256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.half{});
+    val b32:  *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.bfloat{});
+    val b256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.bfloat{});
+
+    # Q5_0: single, half, bfloat
+    val i50: *TensorInfo = tensor_find(?f, "q50");
+    if (is_err(t_load(?f, i50, s32)) || !ref_check_f32(s32, ?e50[0], 32))                         { ret 10; }
+    if (is_err(t_load(?f, i50, h32)) || !ref_check_converted(h32, ?e50[0], 32, B.DType.half{}))   { ret 11; }
+    if (is_err(t_load(?f, i50, b32)) || !ref_check_converted(b32, ?e50[0], 32, B.DType.bfloat{})) { ret 12; }
+
+    # Q5_1: single, half, bfloat
+    val i51: *TensorInfo = tensor_find(?f, "q51");
+    if (is_err(t_load(?f, i51, s32)) || !ref_check_f32(s32, ?e51[0], 32))                         { ret 13; }
+    if (is_err(t_load(?f, i51, h32)) || !ref_check_converted(h32, ?e51[0], 32, B.DType.half{}))   { ret 14; }
+    if (is_err(t_load(?f, i51, b32)) || !ref_check_converted(b32, ?e51[0], 32, B.DType.bfloat{})) { ret 15; }
+
+    # Q4_K: single, half, bfloat
+    val i4k: *TensorInfo = tensor_find(?f, "q4k");
+    if (is_err(t_load(?f, i4k, s256)) || !ref_check_f32(s256, ?e4k[0], 256))                         { ret 16; }
+    if (is_err(t_load(?f, i4k, h256)) || !ref_check_converted(h256, ?e4k[0], 256, B.DType.half{}))   { ret 17; }
+    if (is_err(t_load(?f, i4k, b256)) || !ref_check_converted(b256, ?e4k[0], 256, B.DType.bfloat{})) { ret 18; }
+
+    # Q5_K: single, half, bfloat
+    val i5k: *TensorInfo = tensor_find(?f, "q5k");
+    if (is_err(t_load(?f, i5k, s256)) || !ref_check_f32(s256, ?e5k[0], 256))                         { ret 19; }
+    if (is_err(t_load(?f, i5k, h256)) || !ref_check_converted(h256, ?e5k[0], 256, B.DType.half{}))   { ret 20; }
+    if (is_err(t_load(?f, i5k, b256)) || !ref_check_converted(b256, ?e5k[0], 256, B.DType.bfloat{})) { ret 21; }
+
+    # Q6_K (with f16 NaN bit pattern 0x7e00 in ql[0..1], finite d at offset 208): single, half, bfloat
+    val i6k: *TensorInfo = tensor_find(?f, "q6k");
+    if (is_err(t_load(?f, i6k, s256)) || !ref_check_f32(s256, ?e6k[0], 256))                         { ret 22; }
+    if (is_err(t_load(?f, i6k, h256)) || !ref_check_converted(h256, ?e6k[0], 256, B.DType.half{}))   { ret 23; }
+    if (is_err(t_load(?f, i6k, b256)) || !ref_check_converted(b256, ?e6k[0], 256, B.DType.bfloat{})) { ret 24; }
+}
+
+test kquant_and_q5_validation {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 8192)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var bad_shape: Buf;
+    if (!buf_init(?bad_shape, ?a, 1024)) { ret 3; }
+    fin { buf_dnit(?bad_shape); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 4; }
+    fin { T.dnit(?tape); }
+
+    var szs:  [15]u64 = [15]u64{22, 22, 24, 24, 144, 144, 176, 176, 210, 210, 22, 24, 144, 176, 210};
+    var offs: [15]u64;
+    var off:  u64     = 0;
+    var k:    usize   = 0;
+    for (k < 15) {
+        offs[k] = off;
+        off     = next_off(off, szs[k]);
+        k       = k + 1;
+    }
+    var nms: [15]*u8 = [15]*u8{
+        "n50_nan", "n50_inf", "n51_d", "n51_m", "n4k_d", "n4k_dm", "n5k_d", "n5k_dm", "n6k_nan", "n6k_inf",
+        "ov50", "ov51", "ov4k", "ov5k", "ov6k"
+    };
+    var dts: [15]u32 = [15]u32{
+        Q5_0, Q5_0, Q5_1, Q5_1, Q4_K, Q4_K, Q5_K, Q5_K, Q6_K, Q6_K,
+        Q5_0, Q5_1, Q4_K, Q5_K, Q6_K
+    };
+    var nes: [15]u64 = [15]u64{32, 32, 32, 32, 256, 256, 256, 256, 256, 256, 32, 32, 256, 256, 256};
+
+    buf_header(?b, 15, 0);
+    k = 0;
+    for (k < 15) {
+        buf_tensor_info(?b, nms[k], 1, nes[k], 0, dts[k], offs[k]);
+        k = k + 1;
+    }
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    # non-finite scale/min fields at exact offsets
+    put_le(?b.data[ds + offs[0]::usize], 0x7e00, 2);
+    put_le(?b.data[ds + offs[1]::usize], 0xfc00, 2);
+    put_le(?b.data[ds + offs[2]::usize], 0x7e00, 2);
+    put_le(?b.data[ds + offs[3]::usize], 0x3800, 2);
+    put_le(?b.data[ds + offs[3]::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + offs[4]::usize], 0x7e00, 2);
+    put_le(?b.data[ds + offs[5]::usize], 0x3800, 2);
+    put_le(?b.data[ds + offs[5]::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + offs[6]::usize], 0x7e00, 2);
+    put_le(?b.data[ds + offs[7]::usize], 0x3800, 2);
+    put_le(?b.data[ds + offs[7]::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + offs[8]::usize + 208], 0x7e00, 2);
+    put_le(?b.data[ds + offs[9]::usize + 208], 0xfc00, 2);
+
+    # finite scales that overflow f16 (> 65504.0) while remaining finite in f32
+    put_le(?b.data[ds + offs[10]::usize], 0x6c00, 2);  # Q5_0: -16 * 4096 = -65536
+    put_le(?b.data[ds + offs[11]::usize], 0x6c00, 2);  # Q5_1: 31 * 4096 = 126976
+    put_le(?b.data[ds + offs[11]::usize + 4], 0xffffffff, 4);
+    memory.raw_fill(?b.data[ds + offs[11]::usize + 8], 0xff, 16);
+    put_le(?b.data[ds + offs[12]::usize], 0x5c00, 2);  # Q4_K: 256 * 63 * 15 = 241920
+    b.data[ds + offs[12]::usize + 4]  = 63;
+    b.data[ds + offs[12]::usize + 16] = 0x0f;
+    put_le(?b.data[ds + offs[13]::usize], 0x5c00, 2);  # Q5_K: 256 * 63 * 31 = 499968
+    b.data[ds + offs[13]::usize + 4]   = 63;
+    b.data[ds + offs[13]::usize + 16]  = 0x01;
+    b.data[ds + offs[13]::usize + 48]  = 0x0f;
+    b.data[ds + offs[14]::usize + 192] = 127;  # Q6_K: 32 * 127 * -32 = -130048
+    put_le(?b.data[ds + offs[14]::usize + 208], 0x5000, 2);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 5; }
+    fin { dnit(?f); }
+
+    var d32:  [1]usize  = [1]usize{32};
+    var d256: [1]usize  = [1]usize{256};
+    val s32:  *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.single{});
+    val s256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.single{});
+    val h32:  *T.Tensor = T.blank_as(?tape, ?d32[0], 1, 0, B.DType.half{});
+    val h256: *T.Tensor = T.blank_as(?tape, ?d256[0], 1, 0, B.DType.half{});
+
+    k = 0;
+    for (k < 10) {
+        var dst: *T.Tensor = s256;
+        if (nes[k] == 32) { dst = s32; }
+        fill_sent(dst, -55.5);
+        if (!err_eq(t_load(?f, tensor_find(?f, nms[k]), dst), Error.nonfinite{}) || !check_sent(dst, -55.5)) {
+            ret 10 + k::i32;
+        }
+        k = k + 1;
+    }
+
+    k = 10;
+    for (k < 15) {
+        var hd: *T.Tensor = h256;
+        var sd: *T.Tensor = s256;
+        if (nes[k] == 32) {
+            hd = h32;
+            sd = s32;
+        }
+        fill_sent(hd, -55.5);
+        if (!err_eq(t_load(?f, tensor_find(?f, nms[k]), hd), Error.nonfinite{}) || !check_sent(hd, -55.5)) {
+            ret 20 + (k - 10)::i32;
+        }
+        if (is_err(t_load(?f, tensor_find(?f, nms[k]), sd))) {
+            ret 30 + (k - 10)::i32;
+        }
+        k = k + 1;
+    }
+
+    # negative shape check: open_bytes refuses Q4_K with ne[0] = 128
+    buf_header(?bad_shape, 1, 0);
+    buf_tensor_info(?bad_shape, "bad_q4k", 1, 128, 0, Q4_K, 0);
+    buf_pad(?bad_shape, 32);
+    buf_zeros(?bad_shape, 144);
+    var bf: File;
+    if (!err_eq(open_bytes(?bf, buf_bytes(?bad_shape)), Error.shape{})) { ret 40; }
+}
+
+test kquant_and_q5_rope_and_pack {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 16384)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var off:   u64 = 0;
+    val o_q50: u64 = off;
+    off = next_off(off, 4 * 22);
+    val o_q51: u64 = off;
+    off = next_off(off, 4 * 24);
+    val o_q4k: u64 = off;
+    off = next_off(off, 4 * 144);
+    val o_q5k: u64 = off;
+    off = next_off(off, 4 * 176);
+    val o_q6k: u64 = off;
+    off = next_off(off, 4 * 210);
+    val o_1q4k: u64 = off;
+    off = next_off(off, 144);
+    val o_n50: u64 = off;
+    off = next_off(off, 22);
+    val o_n51d: u64 = off;
+    off = next_off(off, 24);
+    val o_n51m: u64 = off;
+    off = next_off(off, 24);
+    val o_n4kd: u64 = off;
+    off = next_off(off, 144);
+    val o_n4km: u64 = off;
+    off = next_off(off, 144);
+    val o_n5kd: u64 = off;
+    off = next_off(off, 176);
+    val o_n5km: u64 = off;
+    off = next_off(off, 176);
+    val o_n6kn: u64 = off;
+    off = next_off(off, 210);
+    val o_n6ki: u64 = off;
+    off = next_off(off, 210);
+
+    buf_header(?b, 15, 0);
+    buf_tensor_info(?b, "r_q50", 2, 32, 4, Q5_0, o_q50);
+    buf_tensor_info(?b, "r_q51", 2, 32, 4, Q5_1, o_q51);
+    buf_tensor_info(?b, "r_q4k", 2, 256, 4, Q4_K, o_q4k);
+    buf_tensor_info(?b, "r_q5k", 2, 256, 4, Q5_K, o_q5k);
+    buf_tensor_info(?b, "r_q6k", 2, 256, 4, Q6_K, o_q6k);
+    buf_tensor_info(?b, "one_q4k", 2, 256, 1, Q4_K, o_1q4k);
+    buf_tensor_info(?b, "nf_q50", 2, 32, 1, Q5_0, o_n50);
+    buf_tensor_info(?b, "nf_q51_d", 2, 32, 1, Q5_1, o_n51d);
+    buf_tensor_info(?b, "nf_q51_m", 2, 32, 1, Q5_1, o_n51m);
+    buf_tensor_info(?b, "nf_q4k_d", 2, 256, 1, Q4_K, o_n4kd);
+    buf_tensor_info(?b, "nf_q4k_m", 2, 256, 1, Q4_K, o_n4km);
+    buf_tensor_info(?b, "nf_q5k_d", 2, 256, 1, Q5_K, o_n5kd);
+    buf_tensor_info(?b, "nf_q5k_m", 2, 256, 1, Q5_K, o_n5km);
+    buf_tensor_info(?b, "nf_q6k_n", 2, 256, 1, Q6_K, o_n6kn);
+    buf_tensor_info(?b, "nf_q6k_i", 2, 256, 1, Q6_K, o_n6ki);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    var r: usize = 0;
+    for (r < 4) {
+        var db: u16 = 0x3400;
+        if ((r & 1) != 0) { db = 0xb400; }
+        ref_fill_q5_0_block(?b.data[ds + o_q50::usize + r * 22], db, (0x9c6b53a7::u32 ^ (r::u32 * 0x13572468::u32)), r);
+        ref_fill_q5_1_block(?b.data[ds + o_q51::usize + r * 24], 0x3400, 0xbe00, (0xb659a3c5::u32 ^ (r::u32 * 0x24681357::u32)), r);
+        ref_fill_q4_k_block(?b.data[ds + o_q4k::usize + r * 144], 0x2c00, 0x3000, r);
+        ref_fill_q5_k_block(?b.data[ds + o_q5k::usize + r * 176], 0x2c00, 0x3000, r);
+        ref_fill_q6_k_block(?b.data[ds + o_q6k::usize + r * 210], 0x2c00, r, (r == 0)::u1);
+        r = r + 1;
+    }
+    ref_fill_q4_k_block(?b.data[ds + o_1q4k::usize], 0x2c00, 0x3000, 0);
+
+    put_le(?b.data[ds + o_n50::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_n51d::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_n51m::usize], 0x3400, 2);
+    put_le(?b.data[ds + o_n51m::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + o_n4kd::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_n4km::usize], 0x3400, 2);
+    put_le(?b.data[ds + o_n4km::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + o_n5kd::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_n5km::usize], 0x3400, 2);
+    put_le(?b.data[ds + o_n5km::usize + 2], 0xfc00, 2);
+    put_le(?b.data[ds + o_n6kn::usize + 208], 0x7e00, 2);
+    put_le(?b.data[ds + o_n6ki::usize + 208], 0xfc00, 2);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 4; }
+    fin { dnit(?f); }
+
+    # RoPE unpermute row order checks (head_dim = 4)
+    var rnames: [5]*u8   = [5]*u8{"r_q50", "r_q51", "r_q4k", "r_q5k", "r_q6k"};
+    var rcols:  [5]usize = [5]usize{32, 32, 256, 256, 256};
+    var i:      usize    = 0;
+    for (i < 5) {
+        val ti:   *TensorInfo = tensor_find(?f, rnames[i]);
+        var dims: [2]usize    = [2]usize{4, rcols[i]};
+        val uref: *T.Tensor   = T.blank_as(?tape, ?dims[0], 2, 0, B.DType.single{});
+        val rref: *T.Tensor   = T.blank_as(?tape, ?dims[0], 2, 0, B.DType.single{});
+        if (is_err(t_load(?f, ti, uref)) || is_err(t_load_rope(?f, ti, rref, 4))) { ret 10 + i::i32; }
+        if (!ref_check_rope_rows(uref, rref, 4, rcols[i], 4))                     { ret 20 + i::i32; }
+        i = i + 1;
+    }
+
+    # pack_tensor parity (int8 and int4, head_dim = 0 and head_dim = 4)
+    var pw: [288]u32;
+    var rw: [288]u32;
+    i = 0;
+    for (i < 5) {
+        val ti:   *TensorInfo = tensor_find(?f, rnames[i]);
+        val cols: usize       = rcols[i];
+        val nw8:  usize       = 4 * (cols / 32) * 9;
+        val nw4:  usize       = 4 * (cols / 32) * 5;
+        if (!ref_check_pack_parity(?f, ?tape, ti, 4, cols, 0, quant.Format.int8{}, ?pw[0], ?rw[0], nw8)) { ret 30 + i::i32; }
+        if (!ref_check_pack_parity(?f, ?tape, ti, 4, cols, 4, quant.Format.int8{}, ?pw[0], ?rw[0], nw8)) { ret 40 + i::i32; }
+        if (!ref_check_pack_parity(?f, ?tape, ti, 4, cols, 0, quant.Format.int4{}, ?pw[0], ?rw[0], nw4)) { ret 50 + i::i32; }
+        if (!ref_check_pack_parity(?f, ?tape, ti, 4, cols, 4, quant.Format.int4{}, ?pw[0], ?rw[0], nw4)) { ret 60 + i::i32; }
+        i = i + 1;
+    }
+
+    # pack_tensor rejects m.inputs = 128 on an opened [1, 256] Q4_K tensor
+    val m_bad_in: *quant.Matrix = quant.blank(?tape, 1, 128, quant.Format.int8{});
+    if (m_bad_in == nil || !err_eq(pack_tensor(?f, tensor_find(?f, "one_q4k"), m_bad_in, 0), Error.shape{})) { ret 70; }
+
+    # pack_tensor rejects non-finite scales at exact offsets for all 5 types
+    val m1_32:  *quant.Matrix = quant.blank(?tape, 1, 32, quant.Format.int8{});
+    val m1_256: *quant.Matrix = quant.blank(?tape, 1, 256, quant.Format.int8{});
+    if (m1_32 == nil || m1_256 == nil) { ret 71; }
+    var nf_nms: [9]*u8 = [9]*u8{
+        "nf_q50", "nf_q51_d", "nf_q51_m", "nf_q4k_d", "nf_q4k_m",
+        "nf_q5k_d", "nf_q5k_m", "nf_q6k_n", "nf_q6k_i"
+    };
+    var nf_cols: [9]usize = [9]usize{32, 32, 32, 256, 256, 256, 256, 256, 256};
+    i = 0;
+    for (i < 9) {
+        var dst: *quant.Matrix = m1_256;
+        if (nf_cols[i] == 32) { dst = m1_32; }
+        if (!err_eq(pack_tensor(?f, tensor_find(?f, nf_nms[i]), dst, 0), Error.nonfinite{})) {
+            ret 80 + i::i32;
+        }
+        i = i + 1;
+    }
+}

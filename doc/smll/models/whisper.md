@@ -4,7 +4,7 @@
 
 Whisper speech recognition models: an encoder of two convolutions and attention blocks over log-mel features, and
 a decoder that attends to its own tokens and to the encoder, under the parameter names Hugging Face publishes, so
-safetensors.load fills them. smll.audio computes the features
+safetensors.load fills them. smll.data.audio computes the features
 
 Source: [`src/models/whisper.mach`](../../../src/models/whisper.mach)
 
@@ -276,7 +276,7 @@ the state of every encoder position for a batch of recordings
 | :--- | :--- |
 | `t` | tape owning the result. on a training tape the result carries gradients to every encoder parameter |
 | `w` | model |
-| `features` | log-mel features shaped [batch, mels, 2 frames], from smll.audio |
+| `features` | log-mel features shaped [batch, mels, 2 frames], from smll.data.audio |
 | **returns** | states shaped [batch, frames, width], or nil on failure |
 
 ### hear
@@ -292,7 +292,7 @@ no pass over the audio
 | :--- | :--- |
 | `t` | tape owning the result, which must not be reset while the result is decoded from |
 | `w` | model |
-| `features` | log-mel features shaped [batch, mels, 2 frames], from smll.audio |
+| `features` | log-mel features shaped [batch, mels, 2 frames], from smll.data.audio |
 | **returns** | what the decoder needs, or nil on failure |
 
 ### decode
