@@ -50,7 +50,8 @@ A tape plays the part of PyTorch's implicit graph. It owns every intermediate va
 | `transformers.WhisperForConditionalGeneration`, `generate` | `whisper.build` with `whisper.hear`, `whisper.decode`, `whisper.likeliest`, `whisper.transcribe` |
 | `transformers.WhisperFeatureExtractor` | `audio.log_mel` with `audio.whisper` |
 | `torchaudio.load`, `torchaudio.functional.resample` | `audio.load`, `audio.resample` |
-| `torch.multinomial` after top-k and top-p | `sample.pick` |
+| `torch.multinomial` after top-k, top-p and min-p | `sample.pick` |
+| `RepetitionPenaltyLogitsProcessor` | `sample.penalize` |
 
 Three things work differently on purpose.
 

@@ -9,6 +9,10 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- `sample.Settings.min_p` drops the indices less likely than a share of the best one, and `sample.penalize` lowers the scores of what was already chosen by a repetition, frequency and presence penalty ([#160](https://github.com/briar-systems/smll/issues/160)).
+
 ### Changed
 
 - **Breaking:** reorganized ecosystem modules into layered directories (`nn/`, `data/`, `format/`, `text/`), changing only module paths and imports ([#132](https://github.com/briar-systems/smll/issues/132)).
