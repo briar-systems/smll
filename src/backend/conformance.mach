@@ -1,0 +1,1378 @@
+# checks that a device computes what smll.backend says, for the authors of backends
+#
+# a case is one command, its operands and how they lie in storage. check runs it in every combination of precisions the
+# device supports and compares the whole storage of its outputs with the scalar reference, so an element written outside
+# a view is found as well. run does so for the shared cases and then checks transfers, order and refusals. a backend adds
+# cases of its own for the sizes at which its kernels change, and needs no other code for them
+#
+# most operands are small whole numbers, so that sums of products are exact in binary32 in any order. a result may
+# differ by the slack of its operation alone, and is then rounded to the precision it is stored in
+
+use B: smll.backend;
+use smll.backend.cpu;
+use smll.backend.cpu.rule;
+use smll.backend.packing;
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+use F: std.math.float;
+#[testing]
+use std.print;
+#[testing]
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+val NAN:          f64 = (0x7ff8000000000000u64):~f64;
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+# output axes and the axis a view steps along
+pub val AXES: usize = B.RANK + 1;
+val     STEP: usize = B.RANK;
+
+# storage after the last element of every view, which no command may write
+val TAIL: usize = 3;
+
+# largest difference of a rounded result relative to one plus its size, in binary64 and in narrower outputs
+val DOUBLE_SLACK: f64 = 0.0000000000001;
+val SINGLE_SLACK: f64 = 0.000002;
+
+# matrix units of some devices round a sum of exact products by a few units in the last place. inputs are whole numbers,
+# so a missing or misread product shifts a result by at least a half and stays far outside
+val PRODUCT_SLACK: f64 = 36.0 / 16777216.0;
+
+# elements the reference reads for a case from which it is checked in uniform precisions alone
+val LARGE: usize = 1000000;
+
+# rows a gather reads from, source rows of a scattered segment and rows of its output for each segment
+val SOURCES: usize = 13;
+val MERGED:  usize = 2;
+val SPREAD:  usize = 3;
+
+# order in which the axes of an operand lie in storage, the nearest elements last
+# ---
+# plain:    as the command counts them, stepping along the inner axis innermost
+# swapped:  the inner axis outside the last two output axes, as in a transposed matrix
+# channels: the second axis innermost, as in an image with channels last
+# reversed: the first axis innermost. rows a command needs whole stay so
+pub tag Order: u8 {
+    plain;
+    swapped;
+    channels;
+    reversed;
+}
+
+# which buffers the operands of a command take
+# ---
+# apart: one for each operand
+# joint: one for both inputs and the output, each in a part of its own
+# over:  the output replaces the first operand, which lies as the output does
+pub tag Sharing: u8 {
+    apart;
+    joint;
+    over;
+}
+
+# how one operand lies in storage and what it holds
+# ---
+# order:  axes from the farthest to the nearest elements
+# repeat: output axes, and after them the inner axis, along which the operand repeats one element
+# at:     elements before the first
+# skip:   elements skipped between neighbours, which rows a command needs whole leave out
+# gap:    elements skipped after each run along an axis
+# value:  element at an index of the storage, nil for small whole numbers
+pub rec Operand {
+    order:  Order;
+    repeat: [AXES]u1;
+    at:     usize;
+    skip:   usize;
+    gap:    usize;
+    value:  fun(usize) f64;
+}
+
+# one command to check, in every mix of precisions unless it is large
+# ---
+# name:    what the case reaches
+# kind:    command family. the runner fills in the advances of a window
+# dims:    output extents, taken from the shape for a convolution or pooling
+# inner:   width of a product, reduction or row
+# a:       first operand
+# b:       second operand, whose values the runner chooses for indices, labels and packed weights
+# y:       output
+# more:    whether a softmax has terms, and a convolution a bias
+# rounds:  whether the values give sums that binary32 rounds, which allows results the slack of a rounded one
+# sharing: which buffers the operands take. operands that share one have one precision
+# alpha:   result scale
+# beta:    previous output scale
+pub rec Case {
+    name:    *u8;
+    kind:    B.Kind;
+    dims:    [B.RANK]usize;
+    inner:   usize;
+    a:       Operand;
+    b:       Operand;
+    y:       Operand;
+    more:    u1;
+    rounds:  u1;
+    sharing: Sharing;
+    alpha:   f64;
+    beta:    f64;
+}
+
+# storage of the operands of a command
+# ---
+# y: output
+# a: first operand
+# b: second operand
+pub rec Precisions {
+    y: B.DType;
+    a: B.DType;
+    b: B.DType;
+}
+
+# an output element that is wrong
+# ---
+# output: zero for y, and one more than its index for an extra output
+# index:  element of the storage
+# want:   reference
+# got:    what the device left
+pub rec Mismatch {
+    output: usize;
+    index:  usize;
+    want:   f64;
+    got:    f64;
+}
+
+# what became of one check
+# ---
+# passed:      the device agrees with the reference
+# unsupported: the device does not claim the command, which is no failure
+# refused:     the device claims the command and does not run it
+# mismatch:    first wrong element
+# broken:      an allocation or transfer failed, or the case is none a command can hold
+pub tag Verdict: u8 {
+    passed;
+    unsupported;
+    refused;
+    mismatch: Mismatch;
+    broken;
+}
+
+# one finished check
+# ---
+# name:       case or sequence
+# case:       the case, nil for a sequence
+# precisions: storage of the operands
+# verdict:    what became of it
+pub rec Outcome {
+    name:       *u8;
+    case:       *Case;
+    precisions: Precisions;
+    verdict:    Verdict;
+}
+
+# a device under test and what was found so far
+# ---
+# device:      open device
+# alloc:       allocator for operands and for what the device keeps of a buffer
+# note:        told of every outcome, nil for the counts alone
+# context:     first argument of note
+# passed:      checks that agree
+# unsupported: checks the device does not claim
+# failed:      every other check
+pub rec Suite {
+    device:      *B.Device;
+    alloc:       *A.Allocator;
+    note:        fun(ptr, *Outcome);
+    context:     ptr;
+    passed:      usize;
+    unsupported: usize;
+    failed:      usize;
+}
+
+val MIXES: [_]Precisions = [_]Precisions{
+    Precisions{y: B.DType.double{}, a: B.DType.double{}, b: B.DType.double{}},
+    Precisions{y: B.DType.single{}, a: B.DType.single{}, b: B.DType.single{}},
+    Precisions{y: B.DType.half{}, a: B.DType.half{}, b: B.DType.half{}},
+    Precisions{y: B.DType.bfloat{}, a: B.DType.bfloat{}, b: B.DType.bfloat{}},
+    Precisions{y: B.DType.single{}, a: B.DType.half{}, b: B.DType.half{}},
+    Precisions{y: B.DType.single{}, a: B.DType.bfloat{}, b: B.DType.bfloat{}},
+    Precisions{y: B.DType.single{}, a: B.DType.half{}, b: B.DType.bfloat{}},
+    Precisions{y: B.DType.half{}, a: B.DType.bfloat{}, b: B.DType.bfloat{}},
+    Precisions{y: B.DType.bfloat{}, a: B.DType.half{}, b: B.DType.half{}},
+    Precisions{y: B.DType.single{}, a: B.DType.bfloat{}, b: B.DType.single{}},
+    Precisions{y: B.DType.half{}, a: B.DType.single{}, b: B.DType.single{}},
+    Precisions{y: B.DType.bfloat{}, a: B.DType.half{}, b: B.DType.single{}},
+    Precisions{y: B.DType.int32{}, a: B.DType.int32{}, b: B.DType.int32{}}
+};
+
+# small whole numbers without a short period
+fun whole(i: usize) f64 {
+    ret ((i * i * 7 + i * 3) % 19)::f64 - 9.0;
+}
+
+# divisors and square roots, all positive
+# ---
+# i:   index in the storage
+# ret: one to seven
+pub fun positive(i: usize) f64 {
+    ret (i * 5 % 7)::f64 + 1.0;
+}
+
+# fractions between minus and plus four, where curves bend
+# ---
+# i:   index in the storage
+# ret: multiple of an eighth
+pub fun fraction(i: usize) f64 {
+    ret (i * 29 % 65)::f64 / 8.0 - 4.0;
+}
+
+# incoming gradients, small so that they do not raise the error of a slope
+fun incoming(i: usize) f64 {
+    ret (i * 5 % 17)::f64 / 8.0 - 1.0;
+}
+
+# numbers among infinities and nan
+# ---
+# i:   index in the storage
+# ret: a fraction, or a special value at about one index in ten
+pub fun special(i: usize) f64 {
+    val k: usize = i * 7 % 43;
+    if (k == 5)  { ret NAN; }
+    if (k == 11) { ret NEG_INFINITY; }
+    if (k == 17) { ret -NEG_INFINITY; }
+    if (k == 23) { ret -0.0; }
+    ret fraction(i);
+}
+
+# numbers among stretches of negative infinity, which hide the elements of a row
+# ---
+# i:   index in the storage
+# ret: a fraction or negative infinity
+pub fun hiding(i: usize) f64 {
+    if (i / 5 % 4 == 1) { ret NEG_INFINITY; }
+    ret fraction(i);
+}
+
+# where an operand lies
+rec Laid {
+    offset:  usize;
+    strides: [AXES]usize;
+    count:   usize;
+}
+
+fun rowwise(kind: *B.Kind) u1 {
+    ret sel kind.norm || sel kind.entropy || sel kind.softmax || sel kind.softmax_grad;
+}
+
+fun packed_words(kind: *B.Kind, inner: usize) usize {
+    if (sel kind.contract) {
+        val blocks: usize = (inner + packing.GROUP::usize - 1) / packing.GROUP::usize;
+        if (sel kind.contract.q4) { ret blocks * packing.Q4_WORDS::usize; }
+        if (sel kind.contract.q8) { ret blocks * packing.Q8_WORDS::usize; }
+    }
+    ret 0;
+}
+
+fun shaped(c: *Case) [B.RANK]usize {
+    if (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        if (sel cv.target.output) { ret B.output_dims(?cv.shape); }
+        if (sel cv.target.image)  { ret B.image_dims(?cv.shape); }
+        ret B.filter_dims(?cv.shape);
+    }
+    if (sel c.kind.pool) {
+        var p: B.Pool = c.kind.pool;
+        if (sel p.target.output) { ret B.output_dims(?p.shape); }
+        ret B.image_dims(?p.shape);
+    }
+    ret c.dims;
+}
+
+fun widened(d: [B.RANK]usize, inner: usize) [AXES]usize {
+    ret [AXES]usize{d[0], d[1], d[2], d[3], inner};
+}
+
+fun output_extents(c: *Case, d: [B.RANK]usize) [AXES]usize {
+    if (rowwise(?c.kind)) {
+        if (sel c.kind.entropy && sel c.kind.entropy.loss) { ret widened(d, 1); }
+        ret widened(d, c.inner);
+    }
+    if (sel c.kind.windows)                               { ret widened(d, c.kind.windows.height * c.kind.windows.width); }
+    if (sel c.kind.indexed && sel c.kind.indexed.scatter) { ret [AXES]usize{1, 1, 1, d[3], SPREAD * d[2]}; }
+    ret widened(d, 1);
+}
+
+fun first_extents(c: *Case, d: [B.RANK]usize) [AXES]usize {
+    if (sel c.kind.contract)                   { ret [AXES]usize{d[0], d[1], d[2], 1, c.inner}; }
+    if (sel c.kind.reduce || rowwise(?c.kind)) { ret widened(d, c.inner); }
+    if (sel c.kind.windows)                    { ret [AXES]usize{d[0], d[1], d[2] + c.kind.windows.height, d[3] + c.kind.windows.width, 1}; }
+    if (sel c.kind.indexed) {
+        if (sel c.kind.indexed.scatter) { ret [AXES]usize{1, 1, 1, d[3], MERGED * d[2]}; }
+        ret [AXES]usize{1, 1, 1, d[3], SOURCES};
+    }
+    if (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        if (sel cv.target.image) { ret widened(B.output_dims(?cv.shape), 1); }
+        ret widened(B.image_dims(?cv.shape), 1);
+    }
+    if (sel c.kind.pool) {
+        var p: B.Pool = c.kind.pool;
+        ret widened(B.image_dims(?p.shape), 1);
+    }
+    ret widened(d, 1);
+}
+
+fun second_extents(c: *Case, d: [B.RANK]usize) [AXES]usize {
+    if (sel c.kind.contract) {
+        val words: usize = packed_words(?c.kind, c.inner);
+        if (words != 0) { ret [AXES]usize{1, 1, 1, d[3], words}; }
+        ret [AXES]usize{d[0], d[1], 1, d[3], c.inner};
+    }
+    if (sel c.kind.affine)  { ret widened(d, 2); }
+    if (sel c.kind.norm)    { ret [AXES]usize{1, 1, 1, 1, c.inner}; }
+    if (sel c.kind.entropy) { ret widened(d, 1); }
+    if (rowwise(?c.kind))   { ret widened(d, c.inner); }
+    if (sel c.kind.indexed) {
+        # the rows of the segments, their starts and the source rows
+        if (sel c.kind.indexed.scatter) { ret [AXES]usize{1, 1, 1, 1, 2 * d[2] + 1 + MERGED * d[2]}; }
+        ret [AXES]usize{d[0], d[1], d[2], 1, 1};
+    }
+    if (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        if (sel cv.target.filter) { ret widened(B.output_dims(?cv.shape), 1); }
+        ret widened(B.filter_dims(?cv.shape), 1);
+    }
+    if (sel c.kind.pool) {
+        var p: B.Pool = c.kind.pool;
+        ret widened(B.output_dims(?p.shape), 1);
+    }
+    ret widened(d, 1);
+}
+
+# axes from the nearest elements to the farthest
+fun nearest(order: Order, rows: u1) [AXES]usize {
+    if (sel order.swapped)  { ret [AXES]usize{3, 2, STEP, 1, 0}; }
+    if (sel order.channels) { ret [AXES]usize{STEP, 1, 3, 2, 0}; }
+    if (sel order.reversed) {
+        if (rows) { ret [AXES]usize{STEP, 0, 1, 2, 3}; }
+        ret [AXES]usize{0, 1, 2, 3, STEP};
+    }
+    ret [AXES]usize{STEP, 3, 2, 1, 0};
+}
+
+fun lay(o: *Operand, extents: [AXES]usize, rows: u1) Laid {
+    var l:    Laid        = Laid{offset: o.at, count: o.at + TAIL};
+    val axes: [AXES]usize = nearest(o.order, rows);
+    var next: usize       = 1 + o.skip;
+    var last: usize       = 0;
+    var i:    usize       = 0;
+    for (i < AXES) {
+        val axis: usize = axes[i];
+        val n:    usize = extents[axis];
+        i = i + 1;
+        if (n == 1 || o.repeat[axis]) { cnt; }
+
+        if (rows && axis == STEP) { next = 1; }
+        l.strides[axis] = next;
+        last            = last + (n - 1) * next;
+        next            = n * next + o.gap;
+    }
+    l.count = l.count + last + 1;
+    ret l;
+}
+
+fun view(l: *Laid, buffer: *B.Buffer, base: usize) B.View {
+    ret B.View{buffer: buffer, offset: base + l.offset, strides: [B.RANK]usize{l.strides[0], l.strides[1], l.strides[2], l.strides[3]},
+        step: l.strides[STEP]};
+}
+
+# slots of the operands of one command
+val Y:     usize = 0;
+val FIRST: usize = 1;
+val OTHER: usize = 2;
+val BIAS:  usize = 3;
+val EXTRA: usize = 4;
+val SLOTS: usize = 6;
+
+# a command with everything it reads and writes, in memory of the host
+# ---
+# laid:    where the operand of every slot lies
+# dtypes:  storage on the device
+# buffers: values, the outputs in the precision of the reference
+rec Scene {
+    command: B.Command;
+    used:    [SLOTS]u1;
+    laid:    [SLOTS]Laid;
+    dtypes:  [SLOTS]B.DType;
+    buffers: [SLOTS]B.Buffer;
+}
+
+fun reads_second(c: *Case) u1 {
+    if (sel c.kind.pointwise)                                                           { ret rule.paired_pointwise(c.kind.pointwise); }
+    if (sel c.kind.unary || sel c.kind.reduce || sel c.kind.windows || sel c.kind.adam) { ret 0; }
+    if (sel c.kind.pool)                                                                { ret sel c.kind.pool.target.image; }
+    if (sel c.kind.softmax)                                                             { ret c.more; }
+    ret 1;
+}
+
+fun indexes(kind: *B.Kind) u1 {
+    ret sel kind.indexed || sel kind.entropy || packed_words(kind, 1) != 0;
+}
+
+fun written(slot: usize) u1 {
+    ret slot == Y || slot >= EXTRA;
+}
+
+# describe a case as a command without buffers
+fun arrange(c: *Case, p: *Precisions) Scene {
+    val d: [B.RANK]usize = shaped(c);
+    var s: Scene         = Scene{command: B.command(c.kind)};
+    s.command.dims  = d;
+    s.command.inner = c.inner;
+    s.command.alpha = c.alpha;
+    s.command.beta  = c.beta;
+    if (rowwise(?c.kind)) { s.command.dims[3] = 1; }
+
+    val rows: u1 = rowwise(?c.kind) || packed_words(?c.kind, 1) != 0;
+    s.used[Y]     = 1;
+    s.used[FIRST] = 1;
+    s.used[OTHER] = reads_second(c);
+    if (sel c.kind.pointwise && sel c.kind.pointwise.fill) { s.used[FIRST] = 0; }
+    s.laid[Y]       = lay(?c.y, output_extents(c, d), rows);
+    s.laid[FIRST]   = lay(?c.a, first_extents(c, d), rows);
+    s.laid[OTHER]   = lay(?c.b, second_extents(c, d), rows || indexes(?c.kind));
+    s.dtypes[Y]     = p.y;
+    s.dtypes[FIRST] = p.a;
+    s.dtypes[OTHER] = p.b;
+    if (indexes(?c.kind)) { s.dtypes[OTHER] = B.DType.int32{}; }
+
+    if (sel c.kind.convolve && c.more) {
+        var terms: Operand = Operand{at: 1, skip: 1};
+        s.used[BIAS]   = 1;
+        s.laid[BIAS]   = lay(?terms, [AXES]usize{1, d[1], 1, 1, 1}, 0);
+        s.dtypes[BIAS] = B.accumulation(p.y);
+    }
+    if (sel c.kind.adam) {
+        s.used[EXTRA]       = 1;
+        s.used[EXTRA + 1]   = 1;
+        s.laid[EXTRA]       = s.laid[Y];
+        s.laid[EXTRA + 1]   = s.laid[Y];
+        s.dtypes[EXTRA]     = p.y;
+        s.dtypes[EXTRA + 1] = p.y;
+    }
+    if (sel c.kind.windows) {
+        val a: *Laid    = ?s.laid[FIRST];
+        val y: *Laid    = ?s.laid[Y];
+        var w: B.Window = c.kind.windows;
+        w.ay           = a.strides[2];
+        w.ax           = a.strides[3];
+        w.yy           = w.width * y.strides[STEP];
+        w.yx           = y.strides[STEP];
+        s.command.kind = B.Kind.windows{w};
+    }
+    if (sel c.kind.indexed && sel c.kind.indexed.scatter) { s.command.inner = 2 * d[2] + 1 + MERGED * d[2]; }
+    ret s;
+}
+
+# an index of a gather, or an entry of the plan of a scatter whose plan starts at first
+fun planned(s: *Scene, i: usize, first: usize) f64 {
+    if (sel s.command.kind.indexed && sel s.command.kind.indexed.gather) { ret (i * 5 % SOURCES)::f64; }
+    if (i < first)                                                       { ret 0.0; }
+
+    val segments: usize = s.command.dims[2];
+    val k:        usize = i - first;
+    if (k < segments)      { ret (SPREAD * (segments - 1 - k))::f64; }
+    if (k <= 2 * segments) { ret (MERGED * (k - segments))::f64; }
+    ret (MERGED * segments - 1 - (k - 2 * segments - 1) % (MERGED * segments))::f64;
+}
+
+# the value of a slot at an index of its storage
+fun chosen(c: *Case, s: *Scene, slot: usize, i: usize) f64 {
+    if (slot == OTHER && sel c.kind.entropy) { ret (i * 5 % c.inner)::f64; }
+    if (slot == OTHER && sel c.kind.indexed) { ret planned(s, i, c.b.at); }
+    if (slot == EXTRA + 1)                   { ret positive(i); }
+    if (slot == Y && sel c.sharing.over)     { ret chosen(c, s, FIRST, i); }
+
+    var value: fun(usize) f64 = whole;
+    if (slot == Y && c.y.value != nil)     { value = c.y.value; }
+    if (slot == FIRST && c.a.value != nil) { value = c.a.value; }
+    if (slot == OTHER && c.b.value != nil) { value = c.b.value; }
+    ret value(i + slot);
+}
+
+# blocks of packed weights with scales of powers of two and every code
+fun pack(c: *Case, s: *Scene) {
+    var stride: usize = packing.Q8_WORDS::usize;
+    if (sel c.kind.contract && sel c.kind.contract.q4) { stride = packing.Q4_WORDS::usize; }
+
+    val words: *u32  = s.buffers[OTHER].mapped;
+    var i:     usize = 0;
+    for (i < s.laid[OTHER].count) {
+        words[i] = i::u32 * 0x9e3779b1;
+        if (i >= c.b.at && (i - c.b.at) % stride == 0) { words[i] = (0.25 * (1 + i % 2)::f32):~u32; }
+        i = i + 1;
+    }
+}
+
+fun host_allocate(alloc: *A.Allocator, b: *B.Buffer) u1 {
+    b.device = ?cpu.HOST;
+    ret cpu.HOST.allocate(cpu.HOST.context, alloc, b);
+}
+
+fun host_release(b: *B.Buffer) {
+    if (b.handle != nil) { cpu.HOST.release(cpu.HOST.context, b); }
+}
+
+# fill the operands. an output of the reference holds binary64, so that it rounds only when compared
+fun furnish(c: *Case, s: *Scene, alloc: *A.Allocator) u1 {
+    var slot: usize = 0;
+    for (slot < SLOTS) {
+        if (s.used[slot]) {
+            val n: usize     = s.laid[slot].count;
+            val b: *B.Buffer = ?s.buffers[slot];
+            b.dtype = s.dtypes[slot];
+            if (written(slot) && B.real(b.dtype)) { b.dtype = B.DType.double{}; }
+            b.bytes = n * B.size(b.dtype);
+            if (!host_allocate(alloc, b)) { ret 0; }
+
+            var i: usize = 0;
+            for (i < n) {
+                B.store(b.dtype, b.mapped, i, represent(s.dtypes[slot], chosen(c, s, slot, i)));
+                i = i + 1;
+            }
+        }
+        slot = slot + 1;
+    }
+    if (packed_words(?c.kind, 1) != 0) { pack(c, s); }
+    ret 1;
+}
+
+fun strip(s: *Scene) {
+    var slot: usize = 0;
+    for (slot < SLOTS) {
+        host_release(?s.buffers[slot]);
+        slot = slot + 1;
+    }
+}
+
+# the buffer of an operand on the device and the first element of its part
+rec Place {
+    buffer: *B.Buffer;
+    base:   usize;
+}
+
+fun place(s: *Scene, buffers: *B.Buffer, sharing: Sharing, slot: usize) Place {
+    if (sel sharing.over && slot == FIRST)  { ret Place{buffer: ?buffers[Y]}; }
+    if (!sel sharing.joint || slot >= BIAS) { ret Place{buffer: ?buffers[slot]}; }
+
+    var base: usize = 0;
+    var i:    usize = 0;
+    for (i < slot) {
+        if (s.used[i]) { base = base + s.laid[i].count; }
+        i = i + 1;
+    }
+    ret Place{buffer: ?buffers[Y], base: base};
+}
+
+# give the command the buffers of every slot
+fun point(s: *Scene, buffers: *B.Buffer, sharing: Sharing) {
+    var views: [SLOTS]B.View;
+    var slot:  usize = 0;
+    for (slot < SLOTS) {
+        if (s.used[slot]) {
+            val at: Place = place(s, buffers, sharing, slot);
+            views[slot] = view(?s.laid[slot], at.buffer, at.base);
+        }
+        slot = slot + 1;
+    }
+    s.command.y       = views[Y];
+    s.command.a       = views[FIRST];
+    s.command.b       = views[OTHER];
+    s.command.bias    = views[BIAS];
+    s.command.more[0] = views[EXTRA];
+    s.command.more[1] = views[EXTRA + 1];
+}
+
+fun represent(dtype: B.DType, value: f64) f64 {
+    var slot: u64 = 0;
+    B.store(dtype, ?slot, 0, value);
+    ret B.load(dtype, ?slot, 0);
+}
+
+# whether an operation gives whole numbers for whole numbers, or picks one of its inputs
+fun settled(op: B.Operation) u1 {
+    ret sel op.fill || sel op.copy || sel op.add || sel op.sub || sel op.mul || sel op.relu || sel op.step || sel op.weight ||
+        sel op.sum || sel op.maximum || sel op.gather || sel op.scatter || sel op.windows || sel op.affine || sel op.q4 || sel op.q8 ||
+        sel op.conv_output || sel op.conv_image || sel op.conv_filter || sel op.pool_max || sel op.product || sel op.unary || sel op.binary;
+}
+
+# largest difference allowed from a reference. size is the greater of the result and of the previous output it was added to
+fun slack(c: *Case, op: B.Operation, dtype: B.DType, size: f64) f64 {
+    if (sel dtype.int32) { ret 0.0; }
+    if (sel op.product) {
+        if (sel dtype.double) { ret 0.0; }
+        ret PRODUCT_SLACK * c.inner::f64 * F.abs_f64(c.alpha);
+    }
+    if (settled(op) && !c.rounds) { ret 0.0; }
+    if (sel dtype.double)         { ret DOUBLE_SLACK * (1.0 + size); }
+    ret SINGLE_SLACK * (1.0 + size);
+}
+
+# compare an output of the device with the reference
+fun compare(c: *Case, s: *Scene, slot: usize, data: ptr) Verdict {
+    val op:    B.Operation = B.operation(?s.command.kind);
+    val dtype: B.DType     = s.dtypes[slot];
+    val b:     *B.Buffer   = ?s.buffers[slot];
+    var i:     usize       = 0;
+    for (i < s.laid[slot].count) {
+        val want: f64 = B.load(b.dtype, b.mapped, i);
+        val got:  f64 = B.load(dtype, data, i);
+        var size: f64 = F.abs_f64(want);
+        if (slot == Y && c.beta != 0.0) {
+            val before: f64 = F.abs_f64(c.beta * represent(dtype, chosen(c, s, slot, i)));
+            if (before > size) { size = before; }
+        }
+        val room: f64 = slack(c, op, dtype, size);
+        val met:  u1  = got >= represent(dtype, want - room) && got <= represent(dtype, want + room);
+        if (!met && !(got != got && want != want) && got != represent(dtype, want)) {
+            var output: usize = 0;
+            if (slot != Y) { output = slot - EXTRA + 1; }
+            ret Verdict.mismatch{Mismatch{output: output, index: i, want: represent(dtype, want), got: got}};
+        }
+        i = i + 1;
+    }
+    ret Verdict.passed{};
+}
+
+fun borrow_one(s: *Suite, b: *B.Buffer, dtype: B.DType, count: usize) u1 {
+    @b = B.Buffer{device: s.device, dtype: dtype, bytes: count * B.size(dtype)};
+    if (s.device.allocate(s.device.context, s.alloc, b)) { ret 1; }
+    b.device = nil;
+    ret 0;
+}
+
+# buffers of the device for every slot that has its own, and one for those that share it
+fun borrow(s: *Suite, scene: *Scene, buffers: *B.Buffer, sharing: Sharing) u1 {
+    var total: usize = 0;
+    var slot:  usize = 0;
+    for (slot < SLOTS) {
+        val shared: u1 = (sel sharing.joint && slot < BIAS) || (sel sharing.over && slot == FIRST);
+        if (scene.used[slot] && shared)                                                                                { total = total + scene.laid[slot].count; }
+        if (scene.used[slot] && !shared && !borrow_one(s, ?buffers[slot], scene.dtypes[slot], scene.laid[slot].count)) { ret 0; }
+        slot = slot + 1;
+    }
+    ret !sel sharing.joint || borrow_one(s, ?buffers[Y], scene.dtypes[Y], total);
+}
+
+fun give_back(s: *Suite, buffers: *B.Buffer) {
+    var slot: usize = 0;
+    for (slot < SLOTS) {
+        if (buffers[slot].device != nil) { s.device.release(s.device.context, ?buffers[slot]); }
+        slot = slot + 1;
+    }
+}
+
+# send an operand to its place on the device, or bring an output back and compare it
+fun exchange(s: *Suite, c: *Case, scene: *Scene, slot: usize, at: Place, upload: u1) Verdict {
+    val dtype: B.DType           = scene.dtypes[slot];
+    val n:     usize             = scene.laid[slot].count;
+    val bytes: usize             = n * B.size(dtype);
+    val made:  res[*u8, A.Error] = A.zallocate[u8](s.alloc, bytes);
+    if (sel made.err) { ret Verdict.broken{}; }
+    fin { A.deallocate[u8](s.alloc, made.ok, bytes); }
+
+    val b: *B.Buffer = ?scene.buffers[slot];
+    if (upload)                                                                  { B.recode(dtype, made.ok, b.dtype, b.mapped, n); }
+    if (!B.transfer(at.buffer, at.base * B.size(dtype), made.ok, bytes, upload)) { ret Verdict.broken{}; }
+    if (upload)                                                                  { ret Verdict.passed{}; }
+    ret compare(c, scene, slot, made.ok);
+}
+
+# whether the device runs a command, which is asked before anything is allocated for it
+fun claimed(s: *Suite, c: *Case, scene: *Scene) u1 {
+    var asked: [SLOTS]B.Buffer;
+    var slot:  usize = 0;
+    for (slot < SLOTS) {
+        asked[slot].dtype = scene.dtypes[slot];
+        slot              = slot + 1;
+    }
+    point(scene, ?asked[0], c.sharing);
+    var q: B.Query = B.query(?scene.command);
+    if (B.supports(s.device, ?q)) { ret 1; }
+
+    # submit expands windows into copies for a device that has no such command
+    if (!sel c.kind.windows) { ret 0; }
+    q.op = B.Operation.copy{};
+    ret B.supports(s.device, ?q);
+}
+
+fun execute(s: *Suite, c: *Case, scene: *Scene) Verdict {
+    var buffers: [SLOTS]B.Buffer;
+    fin {
+        B.sync(s.device);
+        give_back(s, ?buffers[0]);
+    }
+
+    if (!borrow(s, scene, ?buffers[0], c.sharing)) { ret Verdict.broken{}; }
+
+    var slot: usize = 0;
+    for (slot < SLOTS) {
+        if (scene.used[slot]) {
+            val sent: Verdict = exchange(s, c, scene, slot, place(scene, ?buffers[0], c.sharing, slot), 1);
+            if (!sel sent.passed) { ret sent; }
+        }
+        slot = slot + 1;
+    }
+
+    point(scene, ?buffers[0], c.sharing);
+    if (!B.submit(?scene.command)) { ret Verdict.refused{}; }
+    point(scene, ?scene.buffers[0], Sharing.apart{});
+    if (!cpu.scalar(nil, ?scene.command)) { ret Verdict.broken{}; }
+
+    slot = 0;
+    for (slot < SLOTS) {
+        if (scene.used[slot] && written(slot)) {
+            val found: Verdict = exchange(s, c, scene, slot, place(scene, ?buffers[0], c.sharing, slot), 0);
+            if (!sel found.passed) { ret found; }
+        }
+        slot = slot + 1;
+    }
+    ret Verdict.passed{};
+}
+
+# count an outcome and pass it on
+fun settle(s: *Suite, name: *u8, c: *Case, p: Precisions, verdict: Verdict) {
+    if (sel verdict.passed)      { s.passed = s.passed + 1; }
+    or (sel verdict.unsupported) { s.unsupported = s.unsupported + 1; }
+    or                           { s.failed = s.failed + 1; }
+    var o: Outcome = Outcome{name: name, case: c, precisions: p, verdict: verdict};
+    if (s.note != nil) { s.note(s.context, ?o); }
+}
+
+fun window_effort(s: *B.Convolution) usize {
+    ret s.batch * s.groups * s.outputs * s.rows * s.cols * s.inputs * s.taps_y * s.taps_x;
+}
+
+# elements the reference reads for a case
+fun effort(c: *Case) usize {
+    if (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        ret window_effort(?cv.shape);
+    }
+    if (sel c.kind.pool) {
+        # the reference counts the ties of a window again for every tap of a gradient
+        var p: B.Pool = c.kind.pool;
+        if (sel p.target.image) { ret window_effort(?p.shape) * p.shape.taps_y * p.shape.taps_x; }
+        ret window_effort(?p.shape);
+    }
+
+    val n: usize = c.dims[0] * c.dims[1] * c.dims[2] * c.dims[3];
+    if (c.inner > 1) { ret n * c.inner; }
+    ret n;
+}
+
+# whether a combination of precisions says anything new about a case
+fun applies(c: *Case, p: *Precisions) u1 {
+    val op:    B.Operation = B.operation(?c.kind);
+    val mixed: u1          = !B.same(p.y, p.a) || !B.same(p.y, p.b);
+
+    # precisions meet at the edges of a kernel, which cases of modest size reach as well
+    if (mixed && effort(c) > LARGE)                         { ret 0; }
+    if (sel c.sharing.joint && (mixed || indexes(?c.kind))) { ret 0; }
+    if (sel c.sharing.over && !B.same(p.y, p.a))            { ret 0; }
+
+    # whole numbers do not hold a fraction, and two of them have no exact quotient
+    if (sel p.y.int32) { ret settled(op) && c.alpha == F.floor_f64(c.alpha) && c.beta == F.floor_f64(c.beta); }
+    ret 1;
+}
+
+# check one case in every combination of precisions the device supports
+# ---
+# s: device under test
+# c: case
+pub fun check(s: *Suite, c: *Case) {
+    var i: usize = 0;
+    for (i < $length_of(MIXES)) {
+        var p: Precisions = MIXES[i];
+        i = i + 1;
+        if (!applies(c, ?p)) { cnt; }
+
+        var scene:   Scene   = arrange(c, ?p);
+        var verdict: Verdict = Verdict.unsupported{};
+        if (claimed(s, c, ?scene)) {
+            verdict = Verdict.broken{};
+            if (furnish(c, ?scene, s.alloc)) { verdict = execute(s, c, ?scene); }
+            strip(?scene);
+        }
+        settle(s, c.name, c, p, verdict);
+    }
+}
+
+# an elementwise operation and the values it is checked with
+rec Elementwise {
+    name: *u8;
+    kind: B.Kind;
+    a:    fun(usize) f64;
+    b:    fun(usize) f64;
+}
+
+fun cube(x: f64) f64 {
+    ret x * x * x;
+}
+
+fun lower(x: f64, y: f64) f64 {
+    if (x < y) { ret x; }
+    ret y;
+}
+
+val ELEMENTWISE: [_]Elementwise = [_]Elementwise{
+    Elementwise{name: "fill", kind: B.Kind.pointwise{B.Pointwise.fill{}}},
+    Elementwise{name: "copy", kind: B.Kind.pointwise{B.Pointwise.copy{}}},
+    Elementwise{name: "add", kind: B.Kind.pointwise{B.Pointwise.add{}}},
+    Elementwise{name: "sub", kind: B.Kind.pointwise{B.Pointwise.sub{}}},
+    Elementwise{name: "mul", kind: B.Kind.pointwise{B.Pointwise.mul{}}},
+    Elementwise{name: "div", kind: B.Kind.pointwise{B.Pointwise.div{}}, b: positive},
+    Elementwise{name: "relu", kind: B.Kind.pointwise{B.Pointwise.relu{}}},
+    Elementwise{name: "step", kind: B.Kind.pointwise{B.Pointwise.step{}}},
+    Elementwise{name: "weight", kind: B.Kind.pointwise{B.Pointwise.weight{}}},
+    Elementwise{name: "sigmoid", kind: B.Kind.pointwise{B.Pointwise.sigmoid{}}, a: special},
+    Elementwise{name: "tanh", kind: B.Kind.pointwise{B.Pointwise.tanh{}}, a: special},
+    Elementwise{name: "exp", kind: B.Kind.pointwise{B.Pointwise.exp{}}, a: special},
+    Elementwise{name: "log", kind: B.Kind.pointwise{B.Pointwise.log{}}, a: positive},
+    Elementwise{name: "sqrt", kind: B.Kind.pointwise{B.Pointwise.sqrt{}}, a: positive},
+    Elementwise{name: "silu", kind: B.Kind.pointwise{B.Pointwise.silu{}}, a: fraction},
+    Elementwise{name: "gelu", kind: B.Kind.pointwise{B.Pointwise.gelu{}}, a: fraction},
+    Elementwise{name: "erf", kind: B.Kind.pointwise{B.Pointwise.erf{}}, a: fraction},
+    Elementwise{name: "gelu_erf", kind: B.Kind.pointwise{B.Pointwise.gelu_erf{}}, a: fraction},
+    Elementwise{name: "silu_grad", kind: B.Kind.pointwise{B.Pointwise.silu_grad{}}, a: fraction, b: incoming},
+    Elementwise{name: "gelu_grad", kind: B.Kind.pointwise{B.Pointwise.gelu_grad{}}, a: fraction, b: incoming},
+    Elementwise{name: "erf_grad", kind: B.Kind.pointwise{B.Pointwise.erf_grad{}}, a: fraction, b: incoming},
+    Elementwise{name: "gelu_erf_grad", kind: B.Kind.pointwise{B.Pointwise.gelu_erf_grad{}}, a: fraction, b: incoming},
+    Elementwise{name: "affine", kind: B.Kind.affine{}},
+    Elementwise{name: "adaptive", kind: B.Kind.adaptive{B.Adaptive{epsilon: 0.001}}, b: positive},
+    Elementwise{name: "unary", kind: B.Kind.unary{cube}},
+    Elementwise{name: "binary", kind: B.Kind.binary{lower}},
+    Elementwise{name: "adam", kind: B.Kind.adam{B.Adam{scale: 0.75, penalty: 0.02, keep: 0.999, beta1: 0.9, beta2: 0.999, step: 0.01,
+        epsilon: 0.00000001, round: B.DType.single{}}}}
+};
+
+# ways the operands of an elementwise operation lie. the name and the kind come from the operation
+val SPREADS: [_]Case = [_]Case{
+    Case{dims: [B.RANK]usize{1, 1, 1, 5003}, alpha: 1.0},
+    Case{dims: [B.RANK]usize{2, 3, 5, 37}, alpha: 2.0, beta: -1.0},
+    Case{dims: [B.RANK]usize{2, 3, 5, 37}, a: Operand{order: Order.swapped{}, at: 5}, b: Operand{skip: 1, gap: 1}, y: Operand{at: 3, gap: 2}, alpha: 1.0, beta: 1.0},
+    Case{dims: [B.RANK]usize{3, 1, 11, 17}, a: Operand{order: Order.reversed{}}, b: Operand{order: Order.channels{}}, y: Operand{order: Order.reversed{}}, alpha: -1.0},
+    Case{dims: [B.RANK]usize{2, 3, 5, 37}, a: Operand{repeat: [AXES]u1{1, 0, 0, 0, 0}}, b: Operand{at: 1, repeat: [AXES]u1{0, 1, 1, 0, 0}}, alpha: 1.0},
+    Case{dims: [B.RANK]usize{2, 3, 5, 37}, a: Operand{repeat: [AXES]u1{1, 1, 1, 1, 0}}, b: Operand{repeat: [AXES]u1{0, 0, 0, 1, 0}}, alpha: 1.0, beta: 1.0},
+    Case{dims: [B.RANK]usize{1, 2, 9, 41}, sharing: Sharing.joint{}, alpha: 1.0, beta: 1.0},
+    Case{dims: [B.RANK]usize{1, 2, 9, 41}, a: Operand{at: 2, skip: 1, gap: 1}, y: Operand{at: 2, skip: 1, gap: 1}, sharing: Sharing.over{}, alpha: 1.0}
+};
+
+val PRODUCT:  B.Kind = B.Kind.contract{B.Contraction.product{}};
+val NARROW:   B.Kind = B.Kind.contract{B.Contraction.q4{}};
+val WIDE:     B.Kind = B.Kind.contract{B.Contraction.q8{}};
+val SUM:      B.Kind = B.Kind.reduce{B.Reduction.sum{}};
+val MAXIMUM:  B.Kind = B.Kind.reduce{B.Reduction.maximum{}};
+val GATHER:   B.Kind = B.Kind.indexed{B.Indexed.gather{}};
+val SCATTER:  B.Kind = B.Kind.indexed{B.Indexed.scatter{}};
+val RMS:      B.Kind = B.Kind.norm{B.Norm{kind: B.NormKind.rms{}, epsilon: 0.001}};
+val LAYER:    B.Kind = B.Kind.norm{B.Norm{kind: B.NormKind.layer{}, epsilon: 0.001}};
+val LOSS:     B.Kind = B.Kind.entropy{B.Entropy.loss{}};
+val SURPRISE: B.Kind = B.Kind.entropy{B.Entropy.grad{}};
+
+val CASES: [_]Case = [_]Case{
+    Case{name: "product, matrices", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 67, 45}, inner: 33, b: Operand{order: Order.swapped{}}, alpha: 1.0},
+    Case{name: "product, both transposed and accumulated", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 35, 71}, inner: 40, a: Operand{order: Order.swapped{}}, alpha: 0.5, beta: -1.0},
+    Case{name: "product, views", kind: PRODUCT, dims: [B.RANK]usize{2, 3, 19, 21}, inner: 17, a: Operand{at: 3, skip: 1, gap: 1}, b: Operand{order: Order.swapped{}, at: 1, gap: 2},
+        y: Operand{at: 5, skip: 1, gap: 1}, alpha: 0.5, beta: 1.0},
+    Case{name: "product, reversed axes", kind: PRODUCT, dims: [B.RANK]usize{2, 3, 9, 11}, inner: 13, a: Operand{order: Order.reversed{}}, b: Operand{order: Order.reversed{}},
+        y: Operand{order: Order.reversed{}}, alpha: 1.0},
+    Case{name: "product, one matrix for a batch", kind: PRODUCT, dims: [B.RANK]usize{4, 3, 18, 35}, inner: 24,
+        b: Operand{order: Order.swapped{}, repeat: [AXES]u1{1, 1, 0, 0, 0}}, alpha: 1.0},
+    Case{name: "product, one row", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 1, 203}, inner: 136, alpha: 1.0},
+    Case{name: "product, one column", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 203, 1}, inner: 136, alpha: 1.0, beta: 1.0},
+    Case{name: "product, outer", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 37, 41}, inner: 1, alpha: 1.0},
+    Case{name: "product, long contraction", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 3, 5}, inner: 5003, alpha: 1.0},
+    Case{name: "product, many blocks", kind: PRODUCT, dims: [B.RANK]usize{1, 1, 150, 170}, inner: 131, b: Operand{order: Order.swapped{}}, alpha: 1.0, beta: 1.0},
+    Case{name: "product, operands in one buffer", kind: PRODUCT, dims: [B.RANK]usize{1, 2, 32, 48}, inner: 16, sharing: Sharing.joint{}, alpha: 1.0, beta: 1.0},
+    Case{name: "q4, rows", kind: NARROW, dims: [B.RANK]usize{1, 1, 5, 37}, inner: 96, alpha: 1.0},
+    Case{name: "q4, a short last block", kind: NARROW, dims: [B.RANK]usize{1, 1, 3, 9}, inner: 45, a: Operand{at: 3, gap: 2}, b: Operand{at: 7}, y: Operand{skip: 1, gap: 1}, alpha: 0.5, beta: 1.0},
+    Case{name: "q8, rows", kind: WIDE, dims: [B.RANK]usize{1, 1, 5, 37}, inner: 96, alpha: 1.0},
+    Case{name: "q8, a short last block", kind: WIDE, dims: [B.RANK]usize{1, 1, 3, 9}, inner: 45, a: Operand{at: 3, gap: 2}, b: Operand{at: 7}, y: Operand{skip: 1, gap: 1}, alpha: 0.5, beta: 1.0},
+
+    Case{name: "sum, rows", kind: SUM, dims: [B.RANK]usize{2, 3, 5, 7}, inner: 41, alpha: 1.0},
+    Case{name: "sum, columns of views", kind: SUM, dims: [B.RANK]usize{1, 3, 5, 37}, inner: 19, a: Operand{order: Order.swapped{}, at: 1, skip: 1, gap: 1}, y: Operand{skip: 1, gap: 1}, alpha: 0.5, beta: 1.0},
+    Case{name: "sum, one long row", kind: SUM, dims: [B.RANK]usize{1, 1, 1, 1}, inner: 70001, alpha: 1.0},
+    Case{name: "maximum, rows", kind: MAXIMUM, dims: [B.RANK]usize{2, 3, 5, 7}, inner: 41, a: Operand{value: hiding}, alpha: 1.0},
+    Case{name: "maximum, columns with nan", kind: MAXIMUM, dims: [B.RANK]usize{1, 3, 5, 37}, inner: 19, a: Operand{order: Order.swapped{}, skip: 1, gap: 1, value: special}, alpha: 1.0},
+    Case{name: "maximum, one long row", kind: MAXIMUM, dims: [B.RANK]usize{1, 1, 1, 1}, inner: 70001, alpha: 1.0},
+
+    Case{name: "gather, rows", kind: GATHER, dims: [B.RANK]usize{1, 1, 45, 37}, a: Operand{order: Order.swapped{}}, alpha: 1.0},
+    Case{name: "gather, columns of views", kind: GATHER, dims: [B.RANK]usize{2, 3, 5, 7}, a: Operand{at: 2, skip: 1, gap: 1}, b: Operand{at: 1, skip: 1, gap: 1}, y: Operand{skip: 1, gap: 1}, alpha: 2.0, beta: 1.0},
+    Case{name: "scatter, rows", kind: SCATTER, dims: [B.RANK]usize{1, 1, 45, 37}, a: Operand{order: Order.swapped{}}, y: Operand{order: Order.swapped{}}, alpha: 1.0, beta: 1.0},
+    Case{name: "scatter, columns of views", kind: SCATTER, dims: [B.RANK]usize{1, 1, 19, 7}, a: Operand{at: 2, skip: 1, gap: 1}, b: Operand{at: 3}, y: Operand{at: 1, skip: 1, gap: 1}, alpha: 1.0, beta: 1.0},
+    Case{name: "windows, taps of a filter", kind: B.Kind.windows{B.Window{height: 2, width: 3}}, dims: [B.RANK]usize{2, 3, 7, 9}, alpha: 1.0},
+
+    Case{name: "rms, rows", kind: RMS, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, alpha: 1.0},
+    Case{name: "rms, views", kind: RMS, dims: [B.RANK]usize{2, 3, 5, 1}, inner: 7, a: Operand{order: Order.reversed{}, at: 1, skip: 1, gap: 1}, b: Operand{at: 2}, y: Operand{gap: 3}, alpha: 0.5, beta: 0.25},
+    Case{name: "layer, rows", kind: LAYER, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, alpha: 1.0},
+    Case{name: "layer, views", kind: LAYER, dims: [B.RANK]usize{2, 3, 5, 1}, inner: 7, a: Operand{order: Order.reversed{}, at: 1, skip: 1, gap: 1}, b: Operand{at: 2}, y: Operand{gap: 3}, alpha: 0.5, beta: 0.25},
+    Case{name: "entropy, rows", kind: LOSS, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, a: Operand{value: fraction}, alpha: 1.0},
+    Case{name: "entropy, views", kind: LOSS, dims: [B.RANK]usize{2, 3, 5, 1}, inner: 7, a: Operand{order: Order.reversed{}, at: 1, skip: 1, gap: 1, value: fraction}, b: Operand{at: 1, skip: 1, gap: 1},
+        y: Operand{gap: 3}, alpha: 0.5, beta: 0.25},
+    Case{name: "entropy gradient, rows", kind: SURPRISE, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, a: Operand{value: fraction}, alpha: 1.0},
+    Case{name: "entropy gradient, views", kind: SURPRISE, dims: [B.RANK]usize{2, 3, 5, 1}, inner: 7, a: Operand{order: Order.reversed{}, at: 1, skip: 1, gap: 1, value: fraction},
+        b: Operand{at: 1, skip: 1, gap: 1}, y: Operand{gap: 3}, alpha: 0.5, beta: 0.25},
+
+    Case{name: "softmax, rows", kind: B.Kind.softmax{B.Softmax{scale: 1.0, visible: 43}}, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, a: Operand{value: fraction}, alpha: 10.0},
+    Case{name: "softmax, causal rows with terms over views", kind: B.Kind.softmax{B.Softmax{scale: 0.5, visible: 5}}, dims: [B.RANK]usize{2, 3, 70, 1}, inner: 91,
+        a: Operand{order: Order.reversed{}, at: 1, skip: 1, gap: 1, value: fraction}, b: Operand{repeat: [AXES]u1{1, 0, 1, 0, 0}, value: fraction}, y: Operand{skip: 1, gap: 1}, more: 1, alpha: 40.0, beta: 0.25},
+    Case{name: "softmax, terms that hide elements", kind: B.Kind.softmax{B.Softmax{scale: 1.0, visible: 43}}, dims: [B.RANK]usize{2, 2, 5, 1}, inner: 43,
+        a: Operand{value: fraction}, b: Operand{repeat: [AXES]u1{1, 1, 0, 0, 0}, value: hiding}, more: 1, alpha: 20.0},
+    Case{name: "softmax, long causal attention", kind: B.Kind.softmax{B.Softmax{scale: 1.0, visible: 4095}}, dims: [B.RANK]usize{1, 2, 3, 1}, inner: 9001,
+        a: Operand{value: fraction}, alpha: 9000.0},
+    Case{name: "softmax, over the scores", kind: B.Kind.softmax{B.Softmax{scale: 1.0, visible: 60}}, dims: [B.RANK]usize{1, 2, 33, 1}, inner: 129,
+        a: Operand{value: fraction}, sharing: Sharing.over{}, alpha: 100.0},
+    Case{name: "softmax gradient, rows", kind: B.Kind.softmax_grad{}, dims: [B.RANK]usize{1, 2, 37, 1}, inner: 43, a: Operand{value: shares}, b: Operand{value: fraction}, alpha: 40.0},
+    Case{name: "softmax gradient, views", kind: B.Kind.softmax_grad{}, dims: [B.RANK]usize{2, 3, 7, 1}, inner: 91, a: Operand{order: Order.reversed{}, skip: 1, gap: 1, value: shares},
+        b: Operand{at: 3, skip: 1, gap: 1, value: fraction}, y: Operand{gap: 2}, alpha: 40.0, beta: 0.25}
+};
+
+# probabilities, each a multiple of a power of two
+fun shares(i: usize) f64 {
+    ret (i * 11 % 16 + 1)::f64 / 512.0;
+}
+
+# convolutions. those of one channel in each group are checked as poolings too
+val SHAPES: [_]Case = [_]Case{
+    Case{name: "odd extents and an uneven border", alpha: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 3, groups: 1, inputs: 5, outputs: 7,
+        height: 11, width: 13, taps_y: 4, taps_x: 3, rows: 11, cols: 13, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 1}}}},
+    Case{name: "strides and gaps with a common factor over views", a: Operand{order: Order.channels{}, at: 3, skip: 1, gap: 1}, b: Operand{order: Order.reversed{}},
+        y:      Operand{order: Order.channels{}, at: 1, skip: 1, gap: 1}, alpha: 0.5, beta: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2, groups: 1, inputs: 4, outputs: 6,
+        height: 15, width: 17, taps_y: 3, taps_x: 4, rows: 4, cols: 5, stride_y: 4, stride_x: 2, pitch_y: 2, pitch_x: 3, top: 1, left: 3}}}},
+    Case{name: "groups of several channels", alpha: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2, groups: 3, inputs: 4, outputs: 5,
+        height: 9, width: 8, taps_y: 2, taps_x: 3, rows: 5, cols: 6, stride_y: 2, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1}}}},
+    Case{name: "groups of one channel", alpha: 1.0, beta: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2, groups: 37, inputs: 1, outputs: 1,
+        height: 12, width: 19, taps_y: 5, taps_x: 5, rows: 12, cols: 19, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 2, left: 2}}}},
+    Case{name: "groups of one channel, strides over views", a: Operand{skip: 1, gap: 1}, b: Operand{at: 1}, y: Operand{skip: 1, gap: 1}, alpha: 1.0, kind: B.Kind.convolve{B.Convolve{
+        shape: B.Convolution{batch: 2, groups: 5, inputs: 1, outputs: 1, height: 12, width: 19, taps_y: 3, taps_x: 3, rows: 5, cols: 9, stride_y: 2, stride_x: 2,
+            pitch_y: 2, pitch_x: 1, top: 1, left: 1}
+    }}},
+    Case{name: "a sequence", alpha: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2, groups: 1, inputs: 6, outputs: 9, height: 1, width: 501,
+        taps_y: 1, taps_x: 33, rows: 1, cols: 251, stride_y: 1, stride_x: 2, pitch_y: 1, pitch_x: 1, left: 16}}}},
+    Case{name: "one tap", alpha: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 3, groups: 2, inputs: 5, outputs: 4, height: 7, width: 9, taps_y: 1,
+        taps_x: 1, rows: 7, cols: 9, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1}}}},
+    Case{name: "windows beside the image", alpha: 1.0, beta: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 1, groups: 4, inputs: 1, outputs: 1, height: 5,
+        width: 9, taps_y: 2, taps_x: 2, rows: 9, cols: 3, stride_y: 2, stride_x: 1, pitch_y: 1, pitch_x: 2, top: 6, left: 3}}}},
+    Case{name: "pixels no window reaches", alpha: 1.0, beta: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2, groups: 5, inputs: 1, outputs: 1, height: 14,
+        width: 19, taps_y: 2, taps_x: 2, rows: 2, cols: 3, stride_y: 5, stride_x: 4, pitch_y: 1, pitch_x: 1}}}},
+    Case{name: "one filter repeated for every channel", b: Operand{repeat: [AXES]u1{1, 1, 1, 1, 0}}, alpha: 0.25, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 2,
+        groups: 6, inputs: 1, outputs: 1, height: 16, width: 18, taps_y: 2, taps_x: 2, rows: 8, cols: 9, stride_y: 2, stride_x: 2, pitch_y: 1, pitch_x: 1}}}},
+    Case{name: "operands in one buffer", sharing: Sharing.joint{}, alpha: 0.5, beta: 1.0, kind: B.Kind.convolve{B.Convolve{shape: B.Convolution{batch: 3, groups: 1, inputs: 5,
+        outputs: 37, height: 11, width: 9, taps_y: 3, taps_x: 3, rows: 11, cols: 9, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1}}}}
+};
+
+# check one convolution as the command for each of its three operands, and the first two with a bias
+# ---
+# s: device under test
+# c: case whose kind is a convolution of any target
+pub fun convolutions(s: *Suite, c: *Case) {
+    if (!sel c.kind.convolve) { ret; }
+    val shape:   B.Convolution       = c.kind.convolve.shape;
+    val targets: [5]B.ConvolveTarget = [5]B.ConvolveTarget{B.ConvolveTarget.output{}, B.ConvolveTarget.image{}, B.ConvolveTarget.filter{},
+        B.ConvolveTarget.output{}, B.ConvolveTarget.image{}};
+    var each: Case  = @c;
+    var i:    usize = 0;
+    for (i < $length_of(targets)) {
+        each.kind = B.Kind.convolve{B.Convolve{target: targets[i], shape: shape}};
+        each.more = i > 2;
+
+        # a repeated filter has no gradient of its own shape
+        if (!sel targets[i].filter || !c.b.repeat[0]) { check(s, ?each); }
+        i = i + 1;
+    }
+}
+
+# check one pooling and the gradient of its image
+# ---
+# s: device under test
+# c: case whose kind is a pooling of any target
+pub fun poolings(s: *Suite, c: *Case) {
+    if (!sel c.kind.pool) { ret; }
+    val shape: B.Convolution = c.kind.pool.shape;
+    var each:  Case          = @c;
+    each.kind = B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: shape}};
+    check(s, ?each);
+    each.kind = B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: shape}};
+    check(s, ?each);
+}
+
+# check a convolution of one channel in each group as a pooling too
+fun slid(s: *Suite, c: *Case, shape: B.Convolution) {
+    if (shape.inputs != 1 || shape.outputs != 1 || c.b.repeat[0]) { ret; }
+    var p: Case = @c;
+    p.kind = B.Kind.pool{B.Pool{shape: shape}};
+    poolings(s, ?p);
+    p.a.value = special;
+    poolings(s, ?p);
+}
+
+# check the shared cases and sequences
+# ---
+# s:   device under test
+# ret: one when nothing failed. the counts and the outcomes noted say which operations the device does not claim
+pub fun run(s: *Suite) u1 {
+    var i: usize = 0;
+    for (i < $length_of(ELEMENTWISE)) {
+        val e: Elementwise = ELEMENTWISE[i];
+        var k: usize       = 0;
+        for (k < $length_of(SPREADS)) {
+            var c: Case = SPREADS[k];
+            c.name    = e.name;
+            c.kind    = e.kind;
+            c.a.value = e.a;
+            c.b.value = e.b;
+            check(s, ?c);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < $length_of(CASES)) {
+        var c: Case = CASES[i];
+        check(s, ?c);
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < $length_of(SHAPES)) {
+        var c: Case = SHAPES[i];
+        convolutions(s, ?c);
+        if (sel c.kind.convolve) { slid(s, ?c, c.kind.convolve.shape); }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < $length_of(MIXES)) {
+        val p: Precisions = MIXES[i];
+        if (B.same(p.y, p.a) && B.same(p.y, p.b)) {
+            settle(s, "transfers", nil, p, transfers(s, p.y));
+            settle(s, "order of commands", nil, p, ordered(s, p.y));
+        }
+        settle(s, "adam check", nil, p, guarded(s, ?p));
+        i = i + 1;
+    }
+    ret s.failed == 0;
+}
+
+# elements of the buffers of a sequence, and links of a chain longer than devices record at once
+val LENGTH: usize = 5003;
+val LINKS:  usize = 600;
+
+fun claims(s: *Suite, op: B.Operation, y: B.DType, a: B.DType, second: u1) u1 {
+    var q: B.Query = B.Query{op: op, y: opt[B.DType].some{y}, a: opt[B.DType].some{a}};
+    if (second) { q.b = opt[B.DType].some{a}; }
+    ret B.supports(s.device, ?q);
+}
+
+fun dense(b: *B.Buffer) B.View {
+    ret B.View{buffer: b, strides: [B.RANK]usize{0, 0, 0, 1}, step: 1};
+}
+
+# y = alpha * op(a, b) over whole buffers
+fun queue(op: B.Pointwise, y: *B.Buffer, a: *B.Buffer, b: *B.Buffer, alpha: f64) u1 {
+    var c: B.Command = B.command(B.Kind.pointwise{op});
+    c.dims[3] = LENGTH;
+    c.alpha   = alpha;
+    c.y       = dense(y);
+    c.a       = dense(a);
+    if (b != nil) { c.b = dense(b); }
+    ret B.submit(?c);
+}
+
+# the first elements of a buffer against a rule of their index
+fun holds(b: *B.Buffer, scratch: ptr, rule_of: fun(usize) f64, scale: f64, output: usize) Verdict {
+    if (!B.transfer(b, 0, scratch, LENGTH * B.size(b.dtype), 0)) { ret Verdict.broken{}; }
+    var i: usize = 0;
+    for (i < LENGTH) {
+        val want: f64 = represent(b.dtype, scale * rule_of(i));
+        val got:  f64 = B.load(b.dtype, scratch, i);
+        if (got != want) { ret Verdict.mismatch{Mismatch{output: output, index: i, want: want, got: got}}; }
+        i = i + 1;
+    }
+    ret Verdict.passed{};
+}
+
+fun stage(scratch: ptr, dtype: B.DType, value: fun(usize) f64) {
+    var i: usize = 0;
+    for (i < LENGTH) {
+        B.store(dtype, scratch, i, value(i));
+        i = i + 1;
+    }
+}
+
+fun squared(i: usize) f64 {
+    ret whole(i) * whole(i);
+}
+
+fun mended(i: usize) f64 {
+    if (i >= 1001 && i < 1001 + 77) { ret positive(i - 1001); }
+    ret whole(i);
+}
+
+# a part of a buffer is written, and read, without the rest
+fun transfers(s: *Suite, dtype: B.DType) Verdict {
+    if (!claims(s, B.Operation.copy{}, dtype, dtype, 0)) { ret Verdict.unsupported{}; }
+
+    var scratch: [2 * LENGTH]u64;
+    var b:       B.Buffer;
+    if (!borrow_one(s, ?b, dtype, LENGTH)) { ret Verdict.broken{}; }
+    fin { s.device.release(s.device.context, ?b); }
+
+    val wide: usize = B.size(dtype);
+    stage(?scratch[0], dtype, whole);
+    if (!B.transfer(?b, 0, ?scratch[0], LENGTH * wide, 1)) { ret Verdict.broken{}; }
+    stage(?scratch[0], dtype, positive);
+    if (!B.transfer(?b, 1001 * wide, ?scratch[0], 77 * wide, 1)) { ret Verdict.broken{}; }
+
+    val found: Verdict = holds(?b, ?scratch[0], mended, 1.0, 0);
+    if (!sel found.passed)                                  { ret found; }
+    if (!B.transfer(?b, 1007 * wide, ?scratch[0], wide, 0)) { ret Verdict.broken{}; }
+
+    val got: f64 = B.load(dtype, ?scratch[0], 0);
+    if (got != positive(6)) { ret Verdict.mismatch{Mismatch{index: 1007, want: positive(6), got: got}}; }
+    ret Verdict.passed{};
+}
+
+fun resumed(i: usize) f64 {
+    ret positive(i) + 4.0 * whole(i);
+}
+
+# commands and uploads take effect in the order they were given, without a read in between
+fun ordered(s: *Suite, dtype: B.DType) Verdict {
+    if (!claims(s, B.Operation.copy{}, dtype, dtype, 0) || !claims(s, B.Operation.add{}, dtype, dtype, 1) ||
+        !claims(s, B.Operation.mul{}, dtype, dtype, 1)) { ret Verdict.unsupported{}; }
+
+    var scratch: [2 * LENGTH]u64;
+    var b:       [5]B.Buffer;
+    fin {
+        B.sync(s.device);
+        var k: usize = 0;
+        for (k < 5) {
+            if (b[k].device != nil) { s.device.release(s.device.context, ?b[k]); }
+            k = k + 1;
+        }
+    }
+    var i: usize = 0;
+    for (i < 5) {
+        if (!borrow_one(s, ?b[i], dtype, LENGTH)) { ret Verdict.broken{}; }
+        i = i + 1;
+    }
+
+    val x:       *B.Buffer = ?b[0];
+    val changed: *B.Buffer = ?b[1];
+    val product: *B.Buffer = ?b[2];
+    val kept:    *B.Buffer = ?b[3];
+    val both:    *B.Buffer = ?b[4];
+    stage(?scratch[0], dtype, whole);
+    if (!B.transfer(x, 0, ?scratch[0], LENGTH * B.size(dtype), 1)) { ret Verdict.broken{}; }
+
+    # write then read, overwrite what was read, and update in place
+    if (!queue(B.Pointwise.add{}, changed, x, x, 1.0) || !queue(B.Pointwise.mul{}, product, changed, x, 1.0) ||
+        !queue(B.Pointwise.copy{}, changed, x, nil, 3.0) || !queue(B.Pointwise.add{}, changed, changed, x, 1.0) ||
+        !queue(B.Pointwise.copy{}, kept, changed, nil, 1.0)) { ret Verdict.refused{}; }
+
+    # an upload over a buffer that queued commands read
+    stage(?scratch[0], dtype, positive);
+    if (!B.transfer(changed, 0, ?scratch[0], LENGTH * B.size(dtype), 1)) { ret Verdict.broken{}; }
+    if (!queue(B.Pointwise.add{}, both, changed, kept, 1.0))             { ret Verdict.refused{}; }
+
+    # signs that alternate keep a long chain within the exact numbers of every precision
+    i = 0;
+    for (i < LINKS) {
+        if (!queue(B.Pointwise.add{}, kept, kept, x, 1.0) || !queue(B.Pointwise.sub{}, kept, x, kept, 1.0)) { ret Verdict.refused{}; }
+        i = i + 1;
+    }
+
+    val first: Verdict = holds(product, ?scratch[0], squared, 2.0, 0);
+    if (!sel first.passed) { ret first; }
+    val second: Verdict = holds(changed, ?scratch[0], positive, 1.0, 1);
+    if (!sel second.passed) { ret second; }
+    val third: Verdict = holds(both, ?scratch[0], resumed, 1.0, 2);
+    if (!sel third.passed) { ret third; }
+    ret holds(kept, ?scratch[0], whole, 4.0, 3);
+}
+
+# a value for the last element of an optimizer check
+# ---
+# weight: previous weight
+# moment: previous first moment
+# slope:  gradient
+# round:  precision the weight must fit
+# raised: whether the check raises its flag
+rec Guard {
+    weight: f64;
+    moment: f64;
+    slope:  f64;
+    round:  B.DType;
+    raised: u1;
+}
+
+val GUARDS: [_]Guard = [_]Guard{
+    Guard{weight: 1.0, round: B.DType.single{}},
+    Guard{weight: 65504.0, round: B.DType.half{}},
+    Guard{weight: -65520.0, round: B.DType.half{}, raised: 1},
+    Guard{weight: ((0x7f7f7fffu32):~f32)::f64, round: B.DType.bfloat{}},
+    Guard{weight: ((0x7f7f8000u32):~f32)::f64, round: B.DType.bfloat{}, raised: 1},
+    Guard{weight: 1.0, moment: -NEG_INFINITY, round: B.DType.single{}, raised: 1},
+    Guard{weight: 1.0, slope: -NEG_INFINITY, round: B.DType.single{}, raised: 1},
+    Guard{weight: 1.0, slope: NAN, round: B.DType.single{}, raised: 1}
+};
+
+# an optimizer that only checks finds what is not finite, or overflows once stored, and writes nothing but its flag
+fun guarded(s: *Suite, p: *Precisions) Verdict {
+    var asked: B.Query = B.Query{op: B.Operation.adam{}, y: opt[B.DType].some{p.y}, a: opt[B.DType].some{p.a}};
+    asked.more[0] = opt[B.DType].some{p.y};
+    asked.more[1] = opt[B.DType].some{p.y};
+    asked.more[2] = opt[B.DType].some{B.DType.int32{}};
+    if (!B.supports(s.device, ?asked)) { ret Verdict.unsupported{}; }
+
+    # weights, first moments, second moments, gradients and the flag
+    var scratch: [2 * LENGTH]u64;
+    var b:       [5]B.Buffer;
+    val dtypes:  [5]B.DType = [5]B.DType{p.y, p.y, p.y, p.a, B.DType.int32{}};
+    fin {
+        B.sync(s.device);
+        var k: usize = 0;
+        for (k < 5) {
+            if (b[k].device != nil) { s.device.release(s.device.context, ?b[k]); }
+            k = k + 1;
+        }
+    }
+    var i: usize = 0;
+    for (i < 5) {
+        if (!borrow_one(s, ?b[i], dtypes[i], LENGTH)) { ret Verdict.broken{}; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < $length_of(GUARDS)) {
+        val g:    Guard  = GUARDS[i];
+        val last: [5]f64 = [5]f64{g.weight, g.moment, 0.0, g.slope, 0.0};
+        var k:    usize  = 0;
+        for (k < 5) {
+            var j: usize = 0;
+            for (j < LENGTH) {
+                B.store(dtypes[k], ?scratch[0], j, 0.0);
+                j = j + 1;
+            }
+            B.store(dtypes[k], ?scratch[0], LENGTH - 1, last[k]);
+            if (!B.transfer(?b[k], 0, ?scratch[0], LENGTH * B.size(dtypes[k]), 1)) { ret Verdict.broken{}; }
+            k = k + 1;
+        }
+
+        var c: B.Command = B.command(B.Kind.adam{B.Adam{scale: 1.0, keep: 1.0, step: 1.0, beta1: 1.0, beta2: 1.0, epsilon: 1.0, round: g.round}});
+        c.dims[3] = LENGTH;
+        c.y       = dense(?b[0]);
+        c.more[0] = dense(?b[1]);
+        c.more[1] = dense(?b[2]);
+        c.a       = dense(?b[3]);
+        c.more[2] = B.View{buffer: ?b[4]};
+        if (!B.submit(?c)) { ret Verdict.refused{}; }
+
+        # the rest passes and leaves the flag as it is
+        c.dims[3] = LENGTH - 1;
+        if (!B.submit(?c)) { ret Verdict.refused{}; }
+
+        k = 0;
+        for (k < 5) {
+            if (!B.transfer(?b[k], 0, ?scratch[0], LENGTH * B.size(dtypes[k]), 0)) { ret Verdict.broken{}; }
+            var at:   usize = LENGTH - 1;
+            var want: f64   = represent(dtypes[k], last[k]);
+            if (k == 4) {
+                at   = 0;
+                want = g.raised::u8::f64;
+            }
+            val got: f64 = B.load(dtypes[k], ?scratch[0], at);
+            if (got != want && (got == got || want == want)) { ret Verdict.mismatch{Mismatch{output: k, index: at, want: want, got: got}}; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    ret Verdict.passed{};
+}
+
+#[testing]
+fun conforms(d: *B.Device) i32 {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var s: Suite = Suite{device: d, alloc: ?alloc, note: print_failure};
+    if (!run(?s) || s.passed == 0) { ret 2; }
+    ret 0;
+}
+
+#[testing]
+fun print_failure(context: ptr, o: *Outcome) {
+    if (sel o.verdict.passed || sel o.verdict.unsupported) { ret; }
+    if (sel o.verdict.mismatch) {
+        val m: Mismatch = o.verdict.mismatch;
+        print.eprintlnf("{} into {} bytes: output {} element {} expected {} found {}", o.name, B.size(o.precisions.y), m.output, m.index, m.want, m.got);
+        ret;
+    }
+    print.eprintlnf("{} into {} bytes: did not run", o.name, B.size(o.precisions.y));
+}
+
+test run__passes_on_the_host {
+    ret conforms(?cpu.HOST);
+}
+
+test run__passes_on_several_threads {
+    var config: cpu.Config = cpu.Config{threads: 4};
+    val driver: B.Driver   = cpu.configured(?config);
+    var d:      B.Device;
+    if (!driver.open(driver.context, 0, ?d)) { ret 3; }
+    fin { B.close(?d); }
+    ret conforms(?d);
+}
+
+#[testing]
+fun forgets(context: ptr, c: *B.Command) u1 {
+    var changed: B.Command = @c;
+    changed.beta = 0.0;
+    ret cpu.scalar(nil, ?changed);
+}
+
+#[testing]
+fun strays(context: ptr, c: *B.Command) u1 {
+    var changed: B.Command = @c;
+    changed.dims[3] = c.dims[3] + 1;
+    ret cpu.scalar(nil, ?changed);
+}
+
+#[testing]
+fun declines(context: ptr, c: *B.Command) u1 {
+    ret 0;
+}
+
+test check__finds_faulty_devices {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val faults: [3]fun(ptr, *B.Command) u1 = [3]fun(ptr, *B.Command) u1{forgets, strays, declines};
+    var c:      Case                       = Case{name: "copy", kind: B.Kind.pointwise{B.Pointwise.copy{}}, dims: [B.RANK]usize{1, 1, 1, 7}, alpha: 1.0, beta: 1.0};
+    var i:      usize                      = 0;
+    for (i < 3) {
+        var d: B.Device = cpu.HOST;
+        d.dispatch = faults[i];
+        var s: Suite = Suite{device: ?d, alloc: ?alloc};
+        check(?s, ?c);
+        if (s.passed != 0 || s.failed != $length_of(MIXES)) { ret (2 + i)::i32; }
+        i = i + 1;
+    }
+}
