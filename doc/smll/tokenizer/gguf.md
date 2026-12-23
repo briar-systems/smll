@@ -8,31 +8,11 @@ Source: [`src/tokenizer/gguf.mach`](../../../src/tokenizer/gguf.mach)
 
 Uses types from [`smll.gguf`](../gguf.md), [`smll.tokenizer`](../tokenizer.md).
 
-| Type | | |
-| :--- | :--- | :--- |
-| [`Specials`](#specials) | `rec` | special token ids and framing flags from a GGUF file |
-
 | Functions | |
 | :--- | :--- |
 | [`load`](#load) | load a byte-level BPE tokenizer from an open GGUF v3 file |
 
 ---
-
-## Types
-
-### Specials
-
-```mach
-pub rec Specials {
-    bos:     opt[usize];
-    eos:     opt[usize];
-    unk:     opt[usize];
-    add_bos: u1;
-    add_eos: u1;
-}
-```
-
-special token ids and framing flags from a GGUF file. ids the file omits are none
 
 ## Functions
 
@@ -54,4 +34,10 @@ malformed byte tokens. writes out_specials only on success; omitted ids remain n
 | `f` | open GGUF file holding tokenizer.ggml.* metadata |
 | `out_specials` | optional destination receiving BOS, EOS, UNK and add_bos/add_eos flags |
 | **returns** | ok on success, or the gguf.Error explaining the refusal with nothing held |
+
+## Forwards
+
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Specials` | `rec` | [`smll.tokenizer.meta.Specials`](meta.md#specials) | special token ids and framing flags from a GGUF file |
 

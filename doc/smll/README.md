@@ -11,6 +11,7 @@ Version 0.4.0.
 | [`backend/`](backend/README.md) | typed device interface |
 | [`lib/`](lib/README.md) |  |
 | [`models/`](models/README.md) |  |
+| [`sentencepiece/`](sentencepiece/README.md) | SentencePiece tokenizer (Llama score-based and merge-rank variants) |
 | [`tokenizer/`](tokenizer/README.md) | byte-level BPE tokenizer compatible with GPT-2, Llama 3 and SmolLM2 |
 
 | Module | |
@@ -31,7 +32,7 @@ Version 0.4.0.
 | [`quant`](quant.md) | symmetric weight-only quantization for inference on a separate or shared device |
 | [`safetensors`](safetensors.md) | model parameters in the safetensors format, keyed by parameter name |
 | [`sample`](sample.md) | choosing the next token from host-side scores |
-| [`sentencepiece`](sentencepiece.md) | SentencePiece tokenizer loaded from GGUF v3 (Llama score-based and merge-rank variants) |
+| [`sentencepiece`](sentencepiece.md) | SentencePiece tokenizer (Llama score-based and merge-rank variants) |
 | [`tensor`](tensor.md) | tensor storage, zero-copy views, host access and operation recording |
 | [`tokenizer`](tokenizer.md) | byte-level BPE tokenizer compatible with GPT-2, Llama 3 and SmolLM2 |
 | [`transform`](transform.md) | per-example transforms composed into pipelines |
