@@ -1,4 +1,5 @@
-# choosing the next token from host-side scores. one settings record covers greedy, tempered, top-k and nucleus sampling
+# choosing the next token from host-side scores. one settings record covers greedy, tempered, top-k, nucleus and min-p
+# sampling, and penalize lowers the scores of what was already chosen
 
 use S: math.scalar;
 use std.rand;
@@ -48,17 +49,31 @@ val NEG_INFINITY: f64   = (0xfff0000000000000u64):~f64;
 #[testing]
 val NAN_SCORE: f64 = (0x7ff8000000000000u64):~f64;
 
-# how one index is chosen. the fields apply in order: temperature, then top_k, then top_p over what top_k kept
+# how one index is chosen. the fields apply in order: temperature, then top_k, then top_p over what top_k kept, then
+# min_p over what is left
 #
 # every field reaches greedy choice at its own limit, so the zero record is greedy
 # ---
 # temperature: finite divisor of the scores before they become probabilities. zero or less picks the highest score
 # top_k:       number of highest scores kept, zero for all. equal scores at the edge keep the lower indices
 # top_p:       probability mass of the nucleus, the fewest most likely indices that reach it. one or more keeps all
+# min_p:       least probability an index may have, as a share of the highest one. zero keeps all, one only the highest
 pub rec Settings {
     temperature: f64;
     top_k:       usize;
     top_p:       f64;
+    min_p:       f64;
+}
+
+# how much less likely an index becomes once it was chosen. the zero record changes nothing
+# ---
+# repetition: divides the positive scores and multiplies the negative ones of every index seen, zero or one for none
+# frequency:  taken off the score of an index for each time it was seen
+# presence:   taken off the score of every index seen, however often
+pub rec Penalties {
+    repetition: f64;
+    frequency:  f64;
+    presence:   f64;
 }
 
 # the scores with what turns one of them into an unnormalized probability
@@ -79,7 +94,7 @@ pub fun greedy() Settings {
     ret Settings{};
 }
 
-# settings that sample the whole distribution at a temperature, for the caller to narrow with top_k or top_p
+# settings that sample the whole distribution at a temperature, for the caller to narrow with top_k, top_p or min_p
 # ---
 # temperature: positive finite divisor of the scores, one for the distribution as scored
 # ret:         settings that keep every index
@@ -199,6 +214,72 @@ fun nucleus(w: *Weights, ids: *usize, kept: usize, top_p: f64) usize {
     ret size;
 }
 
+# move the indices less likely than min_p of the highest to the front of ids[first..kept], and step over them
+fun trim(w: *Weights, ids: *usize, first: usize, kept: usize, min_p: f64) usize {
+    var start: usize = first;
+    var i:     usize = first;
+    for (i < kept) {
+        val id: usize = ids[i];
+        if (weight(w, id) < min_p) {
+            ids[i]     = ids[start];
+            ids[start] = id;
+            start      = start + 1;
+        }
+        i = i + 1;
+    }
+    ret start;
+}
+
+fun finite(value: f64) u1 {
+    ret value - value == 0.0;
+}
+
+# lower the scores of indices that were already chosen, before pick. the repetition penalty comes first, then the
+# other two. takes O(seen) and allocates nothing
+#
+# scores of NaN or infinity stay as they are
+# ---
+# how:     penalties, finite and with no negative repetition. negative frequency and presence favour what was seen
+# scores:  pointer to count writable scores, higher for more likely
+# count:   positive number of scores
+# ids:     pointer to seen readable indices, one for each time an index was chosen
+# seen:    number of ids, zero to change nothing
+# scratch: pointer to count writable indices, partly overwritten
+# ret:     one on success, zero with the scores unchanged for a penalty out of range or an id at or past count
+pub fun penalize(how: Penalties, scores: *f64, count: usize, ids: *usize, seen: usize, scratch: *usize) u1 {
+    if (!finite(how.repetition) || how.repetition < 0.0 || !finite(how.frequency) || !finite(how.presence)) { ret 0; }
+
+    # only the entries of ids are cleared, so the cost does not depend on count
+    var i: usize = 0;
+    for (i < seen) {
+        if (ids[i] >= count) { ret 0; }
+        scratch[ids[i]] = 0;
+        i               = i + 1;
+    }
+    i = 0;
+    for (i < seen) {
+        scratch[ids[i]] = scratch[ids[i]] + 1;
+        i               = i + 1;
+    }
+
+    i = 0;
+    for (i < seen) {
+        val id:    usize = ids[i];
+        val times: usize = scratch[id];
+        if (times != 0 && finite(scores[id])) {
+            var score: f64 = scores[id];
+            if (how.repetition != 0.0) {
+                if (score > 0.0) { score = score / how.repetition; }
+                or               { score = score * how.repetition; }
+            }
+            scores[id] = score - how.frequency * times::f64 - how.presence;
+        }
+        scratch[id] = 0;
+        i           = i + 1;
+    }
+    ret 1;
+}
+
 fun uniform(rng: *rand.Rng) f64 {
     ret (rand.next(rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
 }
@@ -207,7 +288,7 @@ fun uniform(rng: *rand.Rng) f64 {
 #
 # finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
 # O(count log top_k) and one comparison for each score that does not make the cut. a nucleus of n indices out of
-# the k kept takes O(k + n log k), and the draw O(k). greedy settings stop after the first step and draw nothing,
+# the k kept takes O(k + n log k), and min_p and the draw O(k). greedy settings stop after the first step and draw nothing,
 # every valid random draw advances rng by one value
 # ---
 # how:     settings
@@ -228,6 +309,7 @@ pub fun pick(how: Settings, scores: *f64, count: usize, rng: *rand.Rng, scratch:
     var w:     Weights = Weights{scores: scores, peak: scores[top], temperature: how.temperature};
     var first: usize   = 0;
     if (how.top_p < WHOLE) { first = nucleus(?w, scratch, kept, how.top_p); }
+    if (how.min_p > 0.0)   { first = trim(?w, scratch, first, kept, how.min_p); }
 
     # rounding can leave the point past every weight, and the highest score takes that remainder
     var point: f64   = uniform(rng) * mass(?w, scratch, first, kept);
@@ -536,4 +618,91 @@ test nonfinite_scores {
     scores[3] = NAN_SCORE;
     shares(how, ?scores[0], 5, ?out[0]);
     if (out[2] != 1.0) { ret 3; }
+}
+
+test min_p_cuts_below_the_best {
+    # the probabilities are 0.125, 0.5, 0.125 and 0.25, so their shares of the highest are 0.25, 1, 0.25 and 0.5
+    var scores: [4]f64;
+    var found:  [4]f64;
+    var how:    Settings = tempered(1.0);
+    skewed(?scores);
+
+    how.min_p = 0.2;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (!close(found[0], 0.125) || !close(found[1], 0.5) || !close(found[2], 0.125) || !close(found[3], 0.25)) { ret 1; }
+
+    how.min_p = 0.4;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || !close(found[1], 2.0 / 3.0) || !close(found[3], 1.0 / 3.0)) { ret 2; }
+
+    how.min_p = 1.0;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[1] != 1.0) { ret 3; }
+
+    # it is measured after the temperature, which flattens the shares to their square roots
+    how       = tempered(2.0);
+    how.min_p = 0.4;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[0] == 0.0 || found[2] == 0.0) { ret 4; }
+
+    # and over what a nucleus left: 0.8 keeps indices 1, 3 and 0, and 0.4 drops the last of them
+    how       = tempered(1.0);
+    how.top_p = 0.8;
+    how.min_p = 0.4;
+    shares(how, ?scores[0], 4, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || !close(found[1], 2.0 / 3.0)) { ret 5; }
+
+    # NaN and negative infinity are dropped, and positive infinity leaves nothing else
+    var odd: [4]f64 = [4]f64{NAN_SCORE, 0.0, NEG_INFINITY, 0.0};
+    how       = tempered(1.0);
+    how.min_p = 0.5;
+    shares(how, ?odd[0], 4, ?found[0]);
+    if (found[0] != 0.0 || found[2] != 0.0 || !close(found[1], 0.5)) { ret 6; }
+    odd[3] = -NEG_INFINITY;
+    shares(how, ?odd[0], 4, ?found[0]);
+    if (found[3] != 1.0) { ret 7; }
+}
+
+test penalties_lower_what_was_seen {
+    var scratch: [6]usize = [6]usize{9, 9, 9, 9, 9, 9};
+    var ids:     [4]usize = [4]usize{1, 2, 1, 1};
+    var scores:  [6]f64   = [6]f64{1.0, 4.0, -2.0, 3.0, 0.0, 5.0};
+
+    # the zero record, and a list of nothing, change nothing
+    if (!penalize(Penalties{}, ?scores[0], 6, ?ids[0], 4, ?scratch[0]))                { ret 1; }
+    if (!penalize(Penalties{presence: 1.0}, ?scores[0], 6, nil, 0, ?scratch[0]))       { ret 2; }
+    if (scores[0] != 1.0 || scores[1] != 4.0 || scores[2] != -2.0 || scores[3] != 3.0) { ret 3; }
+
+    # once for each index however often it was seen, and away from likely on both sides of zero
+    if (!penalize(Penalties{repetition: 2.0}, ?scores[0], 6, ?ids[0], 4, ?scratch[0])) { ret 4; }
+    if (scores[1] != 2.0 || scores[2] != -4.0 || scores[0] != 1.0 || scores[5] != 5.0) { ret 5; }
+
+    # index 1 was seen three times and index 2 once
+    if (!penalize(Penalties{frequency: 0.5}, ?scores[0], 6, ?ids[0], 4, ?scratch[0])) { ret 6; }
+    if (scores[1] != 0.5 || scores[2] != -4.5)                                        { ret 7; }
+    if (!penalize(Penalties{presence: 1.0}, ?scores[0], 6, ?ids[0], 4, ?scratch[0]))  { ret 8; }
+    if (scores[1] != -0.5 || scores[2] != -5.5 || scores[3] != 3.0)                   { ret 9; }
+
+    # repetition comes before the other two
+    scores[1] = 4.0;
+    val all: Penalties = Penalties{repetition: 2.0, frequency: 0.25, presence: 0.5};
+    if (!penalize(all, ?scores[0], 6, ?ids[0], 1, ?scratch[0]) || scores[1] != 1.25) { ret 10; }
+}
+
+test penalties_refuse_and_keep {
+    var scratch: [4]usize;
+    var scores:  [4]f64    = [4]f64{NAN_SCORE, NEG_INFINITY, -NEG_INFINITY, 2.0};
+    var ids:     [4]usize  = [4]usize{0, 1, 2, 3};
+    val how:     Penalties = Penalties{repetition: 2.0, frequency: 1.0, presence: 1.0};
+
+    ids[3] = 4;
+    if (penalize(how, ?scores[0], 4, ?ids[0], 4, ?scratch[0]) || scores[3] != 2.0) { ret 1; }
+    ids[3] = 3;
+    if (penalize(Penalties{repetition: -1.0}, ?scores[0], 4, ?ids[0], 4, ?scratch[0]))        { ret 2; }
+    if (penalize(Penalties{frequency: NAN_SCORE}, ?scores[0], 4, ?ids[0], 4, ?scratch[0]))    { ret 3; }
+    if (penalize(Penalties{presence: -NEG_INFINITY}, ?scores[0], 4, ?ids[0], 4, ?scratch[0])) { ret 4; }
+    if (scores[3] != 2.0)                                                                     { ret 5; }
+
+    if (!penalize(how, ?scores[0], 4, ?ids[0], 4, ?scratch[0]) || scores[3] != -1.0)       { ret 6; }
+    if (scores[0] == scores[0] || scores[1] != NEG_INFINITY || scores[2] != -NEG_INFINITY) { ret 7; }
 }
