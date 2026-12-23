@@ -30,7 +30,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.q
 | [`bytes`](#bytes) | device storage of a model's weights, dense and packed, without gradients or sessions |
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
 | [`every`](#every) | every projection of a block |
-| [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
+| [`adapt`](#adapt) | |
 | [`logits`](#logits) | scores of the next token after every position of whole sequences, for training and evaluation |
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
@@ -378,22 +378,6 @@ every projection of a block
 ```mach
 pub fun adapt(m: *smll.nn.Model, l: *Llama, targets: Targets, rank: usize, alpha: f64) u1
 ```
-
-train low-rank adapters on a model in place of its weights. each chosen projection of every block gets an
-nn.Lora, registered on m under the names PEFT gives a LoRA adapter of a Hugging Face Llama checkpoint:
-base_model.model.model.layers.\<n>.self_attn.q_proj.lora_A.weight and so on. a fresh adapter changes nothing
-
-m is usually a model of its own: freeze the base with nn.freeze_all, give m's parameters to the optimizer, and
-safetensors.save(m) writes the adapters alone, as PEFT's adapter_model.safetensors holds them
-
-| Parameter | |
-| :--- | :--- |
-| `m` | initialized model on the device of the base, owning the adapters |
-| `l` | model to adapt |
-| `targets` | projections to adapt, at least one and none adapted already |
-| `rank` | positive rank of every correction |
-| `alpha` | positive strength, each correction is scaled by alpha / rank |
-| **returns** | one on success, zero with the error on m's memory tape |
 
 ### logits
 
