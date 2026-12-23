@@ -1382,8 +1382,24 @@ fun entropy_pull(n: *Node) {
     descend_rows(t, x, n.right, T.gradient(n.output), tile);
 }
 
+# whether a tape's device computes sparse cross-entropy rows and their gradients
+fun fused_entropy(t: *Tape, scores: B.DType) u1 {
+    val d:   *B.Device    = t.device;
+    val y:   opt[B.DType] = opt[B.DType].some{t.dtype};
+    val a:   opt[B.DType] = opt[B.DType].some{scores};
+    val ids: opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    var fwd: B.Query      = B.Query{op: B.Operation.entropy{}, y: y, a: a, b: ids};
+    var bwd: B.Query      = B.Query{op: B.Operation.entropy_grad{}, y: y, a: a, b: ids};
+    ret B.supports(d, ?fwd) && B.supports(d, ?bwd);
+}
+
 fun sparse_loss(t: *Tape, logits: *Tensor, labels: *usize, count: usize) *Tensor {
-    if (logits == nil) { ret nil; }
+    if (logits == nil || !sel t.failure.ok) { ret nil; }
+    var x_dt: B.DType = logits.store.buffer.dtype;
+    if (!T.dense(logits)) { x_dt = t.dtype; }
+    if (!fused_entropy(t, x_dt)) {
+        ret nll(t, log_softmax(t, logits), T.indices(t, labels, count));
+    }
     var x: *Tensor = logits;
     if (!T.dense(x)) { x = O.copy(t, x); }
     val ids:    *Tensor = T.indices(t, labels, count);
@@ -1518,22 +1534,81 @@ fun normalize_pull(n: *Node) {
     standard_pull(t, n.left, n.left, n.right, g, rule.epsilon, over);
 }
 
-fun normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
-    if (gain == nil || !sel t.failure.ok) { ret nil; }
+# normalize the last axis with primitive operations in at least binary32, releasing intermediate values
+fun compose_normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
+    val dtype:    B.DType = t.dtype;
+    val wide:     B.DType = B.accumulation(dtype);
+    val training: u1      = t.training;
+    val mark:     T.Mark  = T.mark(t);
+    t.dtype    = wide;
+    t.training = 0;
+    fin {
+        t.dtype    = dtype;
+        t.training = training;
+    }
+
     var x: *Tensor = input;
-    if (!T.dense(x)) { x = O.copy(t, input); }
-    if (x == nil)    { ret nil; }
+    if (B.size(x.store.buffer.dtype) < B.size(wide)) { x = O.cast(t, x, wide); }
+    val axis:     usize   = input.rank - 1;
+    var centered: *Tensor = x;
+    if (bias != nil) { centered = O.sub(t, x, O.mean_axis(t, x, axis)); }
+    val square: *Tensor = O.mean_axis(t, O.mul(t, centered, centered), axis);
+    val level:  *Tensor = O.sqrt(t, O.add(t, square, O.constant(t, epsilon)));
+    var g:      *Tensor = gain;
+    if (B.size(g.store.buffer.dtype) < B.size(wide)) { g = O.cast(t, g, wide); }
+    var out: *Tensor = O.mul(t, O.div(t, centered, level), g);
+    if (bias != nil) {
+        var b: *Tensor = bias;
+        if (B.size(b.store.buffer.dtype) < B.size(wide)) { b = O.cast(t, b, wide); }
+        out = O.add(t, out, b);
+    }
+    if (B.size(dtype) < B.size(wide)) { out = O.cast(t, out, dtype); }
+    if (out == nil)                   { ret nil; }
+    val tracked: u1 = T.tracked(input) || T.tracked(gain) || T.tracked(bias);
+    out.store.tracked = training && tracked && B.real(dtype);
+    if (!T.rewind(t, mark, ?out, 1)) { ret nil; }
+    ret out;
+}
+
+# normalize the last axis with a fused backend command
+fun fused_normalized(t: *Tape, x: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64, norm_kind: B.NormKind) *Tensor {
     val tracked: u1      = T.tracked(x) || T.tracked(gain) || T.tracked(bias);
     val y:       *Tensor = T.blank(t, x.dims, x.rank, tracked);
-    if (y == nil) { ret nil; }
+    if (y == nil)                                                                                        { ret nil; }
+    if (bias != nil && !K.pointwise(B.Pointwise.copy{}, y, bias, nil, 1.0, 0.0))                         { ret T.fail(t, T.Error.backend{}); }
+    if (rows(t, B.Kind.norm{B.Norm{kind: norm_kind, epsilon: epsilon}}, x, gain, y, bias != nil) == nil) { ret nil; }
+    ret y;
+}
 
-    var norm_kind: B.NormKind = B.NormKind.rms{};
+fun normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
+    if (input == nil || gain == nil || !sel t.failure.ok) { ret nil; }
+    if (input.rank == 0)                                  { ret T.fail(t, T.Error.shape{}); }
+    var x_dt: B.DType = input.store.buffer.dtype;
+    if (!T.dense(input)) { x_dt = t.dtype; }
+    var norm_kind: B.NormKind  = B.NormKind.rms{};
+    var norm_op:   B.Operation = B.Operation.rms{};
     if (bias != nil) {
         norm_kind = B.NormKind.layer{};
-        if (!K.pointwise(B.Pointwise.copy{}, y, bias, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+        norm_op   = B.Operation.layer{};
     }
-    if (rows(t, B.Kind.norm{B.Norm{kind: norm_kind, epsilon: epsilon}}, x, gain, y, bias != nil) == nil) { ret nil; }
-    if (!T.tracked(y))                                                                                   { ret y; }
+    var q: B.Query = B.Query{
+        op: norm_op,
+        y:  opt[B.DType].some{t.dtype},
+        a:  opt[B.DType].some{x_dt},
+        b:  opt[B.DType].some{gain.store.buffer.dtype},
+    };
+
+    var x: *Tensor = input;
+    var y: *Tensor = nil;
+    if (!B.supports(t.device, ?q)) {
+        y = compose_normalized(t, input, gain, bias, epsilon);
+    }
+    or {
+        if (!T.dense(x)) { x = O.copy(t, input); }
+        if (x == nil)    { ret nil; }
+        y = fused_normalized(t, x, gain, bias, epsilon, norm_kind);
+    }
+    if (y == nil || !T.tracked(y)) { ret y; }
 
     val rule: *Normalization = T.reserve[Normalization](t, 1);
     if (rule == nil) { ret nil; }
@@ -5182,7 +5257,9 @@ fun give_up(d: *B.Device, g: *Given, gives: u1, strict: u1, twice: u1, out: *f64
 # the host without the commands that fuse several operations, so the rules composed in their place run
 #[testing]
 fun without_fusion(context: ptr, q: *B.Query) u1 {
-    ret !B.pooling(q.op) && !B.convolution(q.op) && !sel q.op.affine && without_softmax(context, q);
+    ret !B.pooling(q.op) && !B.convolution(q.op) && !sel q.op.affine &&
+        !sel q.op.entropy && !sel q.op.entropy_grad && !sel q.op.rms && !sel q.op.layer &&
+        without_softmax(context, q);
 }
 
 # every rule gives the same gradients after all it does not read was given up, and no rule keeps more than it reads
@@ -5441,5 +5518,772 @@ test softmax_mixed_dtype_falls_back {
     for (i < gx.count) {
         if (F.abs_f64(T.get(gx, i) - T.get(rgx, i)) > 0.0001) { ret 13; }
         i = i + 1;
+    }
+}
+
+#[testing]
+rec FallbackSpy {
+    orig_context:            ptr;
+    orig_supports:           fun(ptr, *B.Query) u1;
+    orig_dispatch:           fun(ptr, *B.Command) u1;
+    refuse_entropy:          u1;
+    refuse_entropy_grad:     u1;
+    refuse_rms:              u1;
+    refuse_layer:            u1;
+    same_dtype_only:         u1;
+    entropy_dispatches:      usize;
+    entropy_grad_dispatches: usize;
+    rms_dispatches:          usize;
+    layer_dispatches:        usize;
+    norm_saw_bias:           u1;
+    norm_queries:            usize;
+}
+
+#[testing]
+fun fallback_spy_supports(context: ptr, q: *B.Query) u1 {
+    if (context == nil || q == nil) { ret 0; }
+    val spy:             *FallbackSpy = context;
+    val is_rms:          u1           = sel q.op.rms;
+    val is_layer:        u1           = sel q.op.layer;
+    val is_entropy:      u1           = sel q.op.entropy;
+    val is_entropy_grad: u1           = sel q.op.entropy_grad;
+
+    if (is_rms || is_layer) {
+        spy.norm_queries = spy.norm_queries + 1;
+        if (sel q.bias.some) { spy.norm_saw_bias = 1; }
+    }
+    if (is_entropy && spy.refuse_entropy)           { ret 0; }
+    if (is_entropy_grad && spy.refuse_entropy_grad) { ret 0; }
+    if (is_rms && spy.refuse_rms)                   { ret 0; }
+    if (is_layer && spy.refuse_layer)               { ret 0; }
+
+    if (spy.same_dtype_only && (is_entropy || is_entropy_grad || is_rms || is_layer)) {
+        if (sel q.y.some) {
+            val y: B.DType = q.y.some;
+            if (sel q.a.some && !B.same(q.a.some, y)) { ret 0; }
+            if (is_rms || is_layer) {
+                if (sel q.b.some && !B.same(q.b.some, y)) { ret 0; }
+            }
+        }
+    }
+    ret spy.orig_supports(spy.orig_context, q);
+}
+
+#[testing]
+fun fallback_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    if (context == nil || c == nil) { ret 0; }
+    val spy: *FallbackSpy = context;
+    if (sel c.kind.entropy) {
+        val kind: B.Entropy = c.kind.entropy;
+        if (sel kind.loss) { spy.entropy_dispatches = spy.entropy_dispatches + 1; }
+        or (sel kind.grad) { spy.entropy_grad_dispatches = spy.entropy_grad_dispatches + 1; }
+    }
+    or (sel c.kind.norm) {
+        val norm: B.Norm = c.kind.norm;
+        if (sel norm.kind.rms)   { spy.rms_dispatches = spy.rms_dispatches + 1; }
+        or (sel norm.kind.layer) { spy.layer_dispatches = spy.layer_dispatches + 1; }
+    }
+    ret spy.orig_dispatch(spy.orig_context, c);
+}
+
+#[testing]
+fun fallback_spy_device(spy: *FallbackSpy) B.Device {
+    spy.orig_context  = cpu.HOST.context;
+    spy.orig_supports = cpu.HOST.supports;
+    spy.orig_dispatch = cpu.HOST.dispatch;
+    var dev: B.Device = cpu.HOST;
+    dev.context  = spy;
+    dev.supports = fallback_spy_supports;
+    dev.dispatch = fallback_spy_dispatch;
+    ret dev;
+}
+
+#[testing]
+fun half_tensor(t: *Tape, dims: *usize, rank: usize, vals: *f64, count: usize, tracked: u1) *Tensor {
+    val x:   *Tensor = T.blank_as(t, dims, rank, tracked, B.DType.half{});
+    val raw: *u16    = T.reserve[u16](t, count);
+    if (x == nil || raw == nil) { ret nil; }
+    B.recode(B.DType.half{}, raw, B.DType.double{}, vals, count);
+    if (!B.transfer(x.store.buffer, 0, raw, count * B.size(B.DType.half{}), 1)) { ret nil; }
+    ret x;
+}
+
+#[testing]
+fun tensor_matches(got: *Tensor, want: *Tensor, tol: f64) u1 {
+    if (got == nil || want == nil || got.count != want.count) { ret 0; }
+    var i: usize = 0;
+    for (i < got.count) {
+        val a: f64 = T.get(got, i);
+        val b: f64 = T.get(want, i);
+        if (a - a != 0.0 || b - b != 0.0 || F.abs_f64(a - b) > tol) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun norm_model_init(m: *Model, d: *B.Device, dtype: B.DType, width: usize, w_vals: *f64, b_vals: *f64, rms_out: **RmsNorm, layer_out: **LayerNorm) u1 {
+    if (!init(m, 1) || !place(m, d, dtype)) { ret 0; }
+    val rn: *RmsNorm   = rmsnorm(m, "rms", width, RMS_EPSILON);
+    val ln: *LayerNorm = layernorm(m, "layer", width, RMS_EPSILON);
+    if (rn == nil || ln == nil) { ret 0; }
+    var i: usize = 0;
+    for (i < width) {
+        T.write(rn.weight.value, i, w_vals[i]);
+        T.write(ln.weight.value, i, w_vals[i]);
+        T.write(ln.bias.value, i, b_vals[i]);
+        i = i + 1;
+    }
+    @rms_out   = rn;
+    @layer_out = ln;
+    ret 1;
+}
+
+#[testing]
+fun entropy_stripped_parity(refuse_entropy: u1, refuse_entropy_grad: u1, vals: *f64, dir_vals: *f64, labels: *usize) i32 {
+    var dims: [2]usize    = [2]usize{3, 5};
+    var spy:  FallbackSpy = FallbackSpy{refuse_entropy: refuse_entropy, refuse_entropy_grad: refuse_entropy_grad};
+    var dev:  B.Device    = fallback_spy_device(?spy);
+
+    # 1st-order forward + backward
+    var t:     Tape;
+    var ref_t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 1; }
+    fin { T.dnit(?t); }
+    if (!T.init(?ref_t, 1)) { ret 2; }
+    fin { T.dnit(?ref_t); }
+
+    val x:     *Tensor = T.from(?t, ?dims[0], 2, vals, 15, 1);
+    val rx:    *Tensor = T.from(?ref_t, ?dims[0], 2, vals, 15, 1);
+    val loss:  *Tensor = cross_entropy(?t, x, labels, 3);
+    val rloss: *Tensor = cross_entropy(?ref_t, rx, labels, 3);
+    if (loss == nil || rloss == nil)                                       { ret 3; }
+    if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 4; }
+    if (!tensor_matches(loss, rloss, CHECK_TOLERANCE))                     { ret 5; }
+    if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 6; }
+    if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 7; }
+    if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 8; }
+
+    # 2nd-order Hessian-vector product
+    var t2:     Tape;
+    var ref_t2: Tape;
+    if (!T.init(?t2, 1) || !T.place(?t2, ?dev)) { ret 9; }
+    fin { T.dnit(?t2); }
+    if (!T.init(?ref_t2, 1)) { ret 10; }
+    fin { T.dnit(?ref_t2); }
+    t2.graph     = 1;
+    ref_t2.graph = 1;
+
+    val x2:     *Tensor = T.from(?t2, ?dims[0], 2, vals, 15, 1);
+    val v2:     *Tensor = T.from(?t2, ?dims[0], 2, dir_vals, 15, 0);
+    val rx2:    *Tensor = T.from(?ref_t2, ?dims[0], 2, vals, 15, 1);
+    val rv2:    *Tensor = T.from(?ref_t2, ?dims[0], 2, dir_vals, 15, 0);
+    val loss2:  *Tensor = cross_entropy(?t2, x2, labels, 3);
+    val rloss2: *Tensor = cross_entropy(?ref_t2, rx2, labels, 3);
+    val hv:     *Tensor = autograd.hessian_vector(?t2, loss2, x2, v2);
+    val rhv:    *Tensor = autograd.hessian_vector(?ref_t2, rloss2, rx2, rv2);
+    if (hv == nil || rhv == nil)                                         { ret 11; }
+    if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0) { ret 12; }
+    if (!tensor_matches(hv, rhv, CHECK_TOLERANCE))                       { ret 13; }
+    ret 0;
+}
+
+test entropy_fallback_matches_fused {
+    var vals: [15]f64 = [15]f64{
+        0.5, -1.2, 2.3, 0.1, -0.7,
+        -0.4, 1.8, -0.9, 0.6, 1.1,
+        1.4, -0.3, 0.2, -1.5, 0.9
+    };
+    var dir_vals: [15]f64 = [15]f64{
+        0.2, -0.5, 0.3, 0.7, -0.4,
+        -0.6, 0.1, 0.8, -0.2, 0.5,
+        0.4, -0.3, 0.6, -0.1, 0.9
+    };
+    var labels: [3]usize = [3]usize{2, 0, 4};
+
+    # (A) full-capability fast path dispatches fused entropy loss and grad
+    {
+        var spy: FallbackSpy;
+        var dev: B.Device = fallback_spy_device(?spy);
+        var t:   Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 1; }
+        fin { T.dnit(?t); }
+        var dims: [2]usize = [2]usize{3, 5};
+        val x:    *Tensor  = T.from(?t, ?dims[0], 2, ?vals[0], 15, 1);
+        val loss: *Tensor  = cross_entropy(?t, x, ?labels[0], 3);
+        if (loss == nil || !autograd.backward(?t, loss))                   { ret 2; }
+        if (spy.entropy_dispatches < 1 || spy.entropy_grad_dispatches < 1) { ret 3; }
+    }
+
+    # (B) stripped both and partial support (loss ok, grad refused)
+    if (entropy_stripped_parity(1, 1, ?vals[0], ?dir_vals[0], ?labels[0]) != 0) { ret 4; }
+    if (entropy_stripped_parity(0, 1, ?vals[0], ?dir_vals[0], ?labels[0]) != 0) { ret 5; }
+
+    # (C1) non-dense transposed view [5, 3] -> [3, 5]
+    {
+        var spy:   FallbackSpy = FallbackSpy{refuse_entropy: 1, refuse_entropy_grad: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 6; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 7; }
+        fin { T.dnit(?ref_t); }
+        var tdims: [2]usize = [2]usize{5, 3};
+        val x:     *Tensor  = T.from(?t, ?tdims[0], 2, ?vals[0], 15, 1);
+        val rx:    *Tensor  = T.from(?ref_t, ?tdims[0], 2, ?vals[0], 15, 1);
+        val loss:  *Tensor  = cross_entropy(?t, T.transpose(?t, x, 0, 1), ?labels[0], 3);
+        val rloss: *Tensor  = cross_entropy(?ref_t, T.transpose(?ref_t, rx, 0, 1), ?labels[0], 3);
+        if (loss == nil || rloss == nil)                                       { ret 8; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 9; }
+        if (!tensor_matches(loss, rloss, CHECK_TOLERANCE))                     { ret 10; }
+        if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 11; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 12; }
+        if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 13; }
+    }
+
+    # (C2) cross_entropy_ignore with ignored middle row
+    {
+        var spy:   FallbackSpy = FallbackSpy{refuse_entropy: 1, refuse_entropy_grad: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 14; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 15; }
+        fin { T.dnit(?ref_t); }
+        var dims:    [2]usize = [2]usize{3, 5};
+        var ig_labs: [3]usize = [3]usize{0, 9, 2};
+        val x:       *Tensor  = T.from(?t, ?dims[0], 2, ?vals[0], 15, 1);
+        val rx:      *Tensor  = T.from(?ref_t, ?dims[0], 2, ?vals[0], 15, 1);
+        val loss:    *Tensor  = cross_entropy_ignore(?t, x, ?ig_labs[0], 3, 9);
+        val rloss:   *Tensor  = cross_entropy_ignore(?ref_t, rx, ?ig_labs[0], 3, 9);
+        if (loss == nil || rloss == nil)                                       { ret 16; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 17; }
+        if (!tensor_matches(loss, rloss, CHECK_TOLERANCE))                     { ret 18; }
+        if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 19; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 42; }
+        val gx:  *Tensor = T.gradient(x);
+        val rgx: *Tensor = T.gradient(rx);
+        if (gx == nil || rgx == nil) { ret 20; }
+        var i: usize = 0;
+        for (i < 15) {
+            if (i >= 5 && i < 10) {
+                if (T.get(gx, i) != 0.0) { ret 21; }
+            }
+            or {
+                if (F.abs_f64(T.get(gx, i) - T.get(rgx, i)) > CHECK_TOLERANCE) { ret 22; }
+            }
+            i = i + 1;
+        }
+    }
+
+    # (C3) extreme logits remain finite and match host reference
+    {
+        var spy:   FallbackSpy = FallbackSpy{refuse_entropy: 1, refuse_entropy_grad: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 23; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 24; }
+        fin { T.dnit(?ref_t); }
+        var edims: [2]usize = [2]usize{2, 3};
+        var evals: [6]f64   = [6]f64{EXTREME_LOGIT, -EXTREME_LOGIT, 0.0, EXTREME_LOGIT, EXTREME_LOGIT, 0.0};
+        var elabs: [2]usize = [2]usize{0, 1};
+        val x:     *Tensor  = T.from(?t, ?edims[0], 2, ?evals[0], 6, 1);
+        val rx:    *Tensor  = T.from(?ref_t, ?edims[0], 2, ?evals[0], 6, 1);
+        val loss:  *Tensor  = cross_entropy(?t, x, ?elabs[0], 2);
+        val rloss: *Tensor  = cross_entropy(?ref_t, rx, ?elabs[0], 2);
+        if (loss == nil || rloss == nil)                                       { ret 25; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 26; }
+        if (!tensor_matches(loss, rloss, LOSS_TOLERANCE))                      { ret 27; }
+        if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 28; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)   { ret 29; }
+        if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 30; }
+    }
+
+    # (C4) mixed-dtype (single tape, half logits) falls back when backend requires matching dtypes
+    {
+        var spy:   FallbackSpy = FallbackSpy{same_dtype_only: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 31; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 32; }
+        fin { T.dnit(?ref_t); }
+        t.dtype     = B.DType.single{};
+        ref_t.dtype = B.DType.single{};
+        var dims:  [2]usize = [2]usize{3, 5};
+        val x:     *Tensor  = half_tensor(?t, ?dims[0], 2, ?vals[0], 15, 1);
+        val rx:    *Tensor  = half_tensor(?ref_t, ?dims[0], 2, ?vals[0], 15, 1);
+        val loss:  *Tensor  = cross_entropy(?t, x, ?labels[0], 3);
+        val rloss: *Tensor  = cross_entropy(?ref_t, rx, ?labels[0], 3);
+        if (loss == nil || rloss == nil || !sel loss.store.buffer.dtype.single) { ret 33; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)    { ret 34; }
+        if (!tensor_matches(loss, rloss, 0.0001))                               { ret 35; }
+        if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss))  { ret 36; }
+        if (spy.entropy_dispatches != 0 || spy.entropy_grad_dispatches != 0)    { ret 37; }
+        if (!tensor_matches(T.gradient(x), T.gradient(rx), 0.0001))             { ret 38; }
+    }
+
+    # (C5) fail-closed error arms on stripped device
+    {
+        var spy: FallbackSpy = FallbackSpy{refuse_entropy: 1, refuse_entropy_grad: 1};
+        var dev: B.Device    = fallback_spy_device(?spy);
+        var t:   Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 39; }
+        fin { T.dnit(?t); }
+        var dims:     [2]usize = [2]usize{3, 5};
+        var bad_labs: [3]usize = [3]usize{2, 0, 5};
+        var all_ig:   [3]usize = [3]usize{9, 9, 9};
+        val x:        *Tensor  = T.from(?t, ?dims[0], 2, ?vals[0], 15, 1);
+        if (cross_entropy(?t, x, ?bad_labs[0], 3) != nil || !sel t.failure.bounds) { ret 40; }
+        T.reset(?t);
+        val x2: *Tensor = T.from(?t, ?dims[0], 2, ?vals[0], 15, 1);
+        if (cross_entropy_ignore(?t, x2, ?all_ig[0], 3, 9) != nil || !sel t.failure.domain) { ret 41; }
+    }
+}
+
+#[testing]
+fun norm_stripped_parity(is_layer: u1, x_vals: *f64, w_vals: *f64, b_vals: *f64, loss_w: *f64, dir_vals: *f64) i32 {
+    var dims: [3]usize = [3]usize{2, 3, 5};
+    var spy:  FallbackSpy;
+    if (is_layer) { spy.refuse_layer = 1; }
+    or            { spy.refuse_rms = 1; }
+    var dev: B.Device = fallback_spy_device(?spy);
+
+    # 1st-order forward + backward (x, weight, bias)
+    var m:     Model;
+    var ref_m: Model;
+    var rn:    *RmsNorm;
+    var ln:    *LayerNorm;
+    var r_rn:  *RmsNorm;
+    var r_ln:  *LayerNorm;
+    if (!norm_model_init(?m, ?dev, B.DType.double{}, 5, w_vals, b_vals, ?rn, ?ln)) { ret 1; }
+    fin { dnit(?m); }
+    if (!norm_model_init(?ref_m, ?cpu.HOST, B.DType.double{}, 5, w_vals, b_vals, ?r_rn, ?r_ln)) { ret 2; }
+    fin { dnit(?ref_m); }
+
+    var t:     Tape;
+    var ref_t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 3; }
+    fin { T.dnit(?t); }
+    if (!T.init(?ref_t, 1)) { ret 4; }
+    fin { T.dnit(?ref_t); }
+
+    val x:   *Tensor = T.from(?t, ?dims[0], 3, x_vals, 30, 1);
+    val lw:  *Tensor = T.from(?t, ?dims[0], 3, loss_w, 30, 0);
+    val rx:  *Tensor = T.from(?ref_t, ?dims[0], 3, x_vals, 30, 1);
+    val rl:  *Tensor = T.from(?ref_t, ?dims[0], 3, loss_w, 30, 0);
+    var y:   *Tensor = nil;
+    var ry:  *Tensor = nil;
+    var gw:  *Tensor = nil;
+    var rgw: *Tensor = nil;
+    var gb:  *Tensor = nil;
+    var rgb: *Tensor = nil;
+    if (is_layer) {
+        gw  = T.bind(?t, ln.weight.value);
+        rgw = T.bind(?ref_t, r_ln.weight.value);
+        gb  = T.bind(?t, ln.bias.value);
+        rgb = T.bind(?ref_t, r_ln.bias.value);
+        y   = standardize(?t, ln, x);
+        ry  = standardize(?ref_t, r_ln, rx);
+    }
+    or {
+        gw  = T.bind(?t, rn.weight.value);
+        rgw = T.bind(?ref_t, r_rn.weight.value);
+        y   = rescale(?t, rn, x);
+        ry  = rescale(?ref_t, r_rn, rx);
+    }
+    if (y == nil || ry == nil)                   { ret 5; }
+    if (!is_layer && spy.rms_dispatches != 0)    { ret 6; }
+    if (is_layer && spy.layer_dispatches != 0)   { ret 7; }
+    if (!tensor_matches(y, ry, CHECK_TOLERANCE)) { ret 8; }
+
+    val loss:  *Tensor = O.sum(?t, O.mul(?t, y, lw));
+    val rloss: *Tensor = O.sum(?ref_t, O.mul(?ref_t, ry, rl));
+    if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 9; }
+    if (!is_layer && spy.rms_dispatches != 0)                              { ret 20; }
+    if (is_layer && spy.layer_dispatches != 0)                             { ret 21; }
+    if (spy.norm_queries < 1 || spy.norm_saw_bias)                         { ret 22; }
+    if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 10; }
+    if (is_layer) {
+        if (!tensor_matches(T.gradient(gw), T.gradient(rgw), CHECK_TOLERANCE)) { ret 11; }
+        if (!tensor_matches(T.gradient(gb), T.gradient(rgb), CHECK_TOLERANCE)) { ret 12; }
+    }
+    or {
+        if (!tensor_matches(T.gradient(gw), T.gradient(rgw), CHECK_TOLERANCE)) { ret 13; }
+    }
+
+    # 2nd-order Hessian-vector product
+    var t2:     Tape;
+    var ref_t2: Tape;
+    if (!T.init(?t2, 1) || !T.place(?t2, ?dev)) { ret 14; }
+    fin { T.dnit(?t2); }
+    if (!T.init(?ref_t2, 1)) { ret 15; }
+    fin { T.dnit(?ref_t2); }
+    t2.graph     = 1;
+    ref_t2.graph = 1;
+
+    val x2:  *Tensor = T.from(?t2, ?dims[0], 3, x_vals, 30, 1);
+    val lw2: *Tensor = T.from(?t2, ?dims[0], 3, loss_w, 30, 0);
+    val v2:  *Tensor = T.from(?t2, ?dims[0], 3, dir_vals, 30, 0);
+    val rx2: *Tensor = T.from(?ref_t2, ?dims[0], 3, x_vals, 30, 1);
+    val rl2: *Tensor = T.from(?ref_t2, ?dims[0], 3, loss_w, 30, 0);
+    val rv2: *Tensor = T.from(?ref_t2, ?dims[0], 3, dir_vals, 30, 0);
+    var y2:  *Tensor = nil;
+    var ry2: *Tensor = nil;
+    if (is_layer) {
+        y2  = standardize(?t2, ln, x2);
+        ry2 = standardize(?ref_t2, r_ln, rx2);
+    }
+    or {
+        y2  = rescale(?t2, rn, x2);
+        ry2 = rescale(?ref_t2, r_rn, rx2);
+    }
+    val hv:  *Tensor = autograd.hessian_vector(?t2, O.sum(?t2, O.mul(?t2, y2, lw2)), x2, v2);
+    val rhv: *Tensor = autograd.hessian_vector(?ref_t2, O.sum(?ref_t2, O.mul(?ref_t2, ry2, rl2)), rx2, rv2);
+    if (hv == nil || rhv == nil)                   { ret 16; }
+    if (!is_layer && spy.rms_dispatches != 0)      { ret 17; }
+    if (is_layer && spy.layer_dispatches != 0)     { ret 18; }
+    if (!tensor_matches(hv, rhv, CHECK_TOLERANCE)) { ret 19; }
+    ret 0;
+}
+
+#[testing]
+fun norm_mixed_dtype_parity(is_layer: u1, gain_half: u1, x_vals: *f64, w_vals: *f64, b_vals: *f64, loss_w: *f64) i32 {
+    var dims:  [2]usize    = [2]usize{2, 5};
+    var width: usize       = 5;
+    var spy:   FallbackSpy = FallbackSpy{same_dtype_only: 1};
+    var dev:   B.Device    = fallback_spy_device(?spy);
+
+    var t:     Tape;
+    var ref_t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 1; }
+    fin { T.dnit(?t); }
+    if (!T.init(?ref_t, 1)) { ret 2; }
+    fin { T.dnit(?ref_t); }
+    t.dtype     = B.DType.single{};
+    ref_t.dtype = B.DType.single{};
+
+    var x:  *Tensor = nil;
+    var rx: *Tensor = nil;
+    var g:  *Tensor = nil;
+    var rg: *Tensor = nil;
+    if (gain_half) {
+        x  = T.from(?t, ?dims[0], 2, x_vals, 10, 1);
+        rx = T.from(?ref_t, ?dims[0], 2, x_vals, 10, 1);
+        g  = half_tensor(?t, ?width, 1, w_vals, 5, 1);
+        rg = half_tensor(?ref_t, ?width, 1, w_vals, 5, 1);
+    }
+    or {
+        x  = half_tensor(?t, ?dims[0], 2, x_vals, 10, 1);
+        rx = half_tensor(?ref_t, ?dims[0], 2, x_vals, 10, 1);
+        g  = T.from(?t, ?width, 1, w_vals, 5, 1);
+        rg = T.from(?ref_t, ?width, 1, w_vals, 5, 1);
+    }
+    var b:  *Tensor = nil;
+    var rb: *Tensor = nil;
+    if (is_layer) {
+        b  = T.from(?t, ?width, 1, b_vals, 5, 1);
+        rb = T.from(?ref_t, ?width, 1, b_vals, 5, 1);
+    }
+    val lw: *Tensor = T.from(?t, ?dims[0], 2, loss_w, 10, 0);
+    val rl: *Tensor = T.from(?ref_t, ?dims[0], 2, loss_w, 10, 0);
+
+    val y:  *Tensor = normalized(?t, x, g, b, RMS_EPSILON);
+    val ry: *Tensor = normalized(?ref_t, rx, rg, rb, RMS_EPSILON);
+    if (y == nil || ry == nil || !sel y.store.buffer.dtype.single) { ret 3; }
+    if (!is_layer && spy.rms_dispatches != 0)                      { ret 4; }
+    if (is_layer && spy.layer_dispatches != 0)                     { ret 5; }
+    if (!tensor_matches(y, ry, 0.0001))                            { ret 6; }
+
+    val loss:  *Tensor = O.sum(?t, O.mul(?t, y, lw));
+    val rloss: *Tensor = O.sum(?ref_t, O.mul(?ref_t, ry, rl));
+    if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss))  { ret 7; }
+    if (!is_layer && spy.rms_dispatches != 0)                               { ret 8; }
+    if (is_layer && spy.layer_dispatches != 0)                              { ret 9; }
+    if (spy.norm_queries < 1 || spy.norm_saw_bias)                          { ret 13; }
+    if (!tensor_matches(T.gradient(x), T.gradient(rx), 0.0001))             { ret 10; }
+    if (!tensor_matches(T.gradient(g), T.gradient(rg), 0.0001))             { ret 11; }
+    if (is_layer && !tensor_matches(T.gradient(b), T.gradient(rb), 0.0001)) { ret 12; }
+    ret 0;
+}
+
+test norm_fallback_matches_fused {
+    var x_vals: [30]f64;
+    var loss_w: [30]f64;
+    var dir_v:  [30]f64;
+    var k:      usize = 0;
+    for (k < 30) {
+        x_vals[k] = 0.3 * (k::f64 - 14.5) + S.sin_f64(0.7 * k::f64);
+        loss_w[k] = 0.5 + S.cos_f64(0.9 * k::f64);
+        dir_v[k]  = S.sin_f64(0.4 * k::f64 + 0.3);
+        k         = k + 1;
+    }
+    var w_vals: [5]f64 = [5]f64{1.4, -0.7, 2.1, 0.5, -1.2};
+    var b_vals: [5]f64 = [5]f64{0.3, -0.8, 1.1, 0.2, -0.5};
+
+    # (A) independent rms/layer capability gating and bias:none query contract
+    var gate: u8 = 0;
+    for (gate < 2) {
+        var spy: FallbackSpy;
+        if (gate == 0) { spy.refuse_rms = 1; }
+        or             { spy.refuse_layer = 1; }
+        var dev: B.Device = fallback_spy_device(?spy);
+        var m:   Model;
+        var rn:  *RmsNorm;
+        var ln:  *LayerNorm;
+        if (!norm_model_init(?m, ?dev, B.DType.double{}, 5, ?w_vals[0], ?b_vals[0], ?rn, ?ln)) { ret 1 + gate::i32; }
+        fin { dnit(?m); }
+        var t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 3 + gate::i32; }
+        fin { T.dnit(?t); }
+        var dims: [3]usize = [3]usize{2, 3, 5};
+        val x:    *Tensor  = T.from(?t, ?dims[0], 3, ?x_vals[0], 30, 1);
+        val y_r:  *Tensor  = rescale(?t, rn, x);
+        val y_l:  *Tensor  = standardize(?t, ln, x);
+        if (y_r == nil || y_l == nil)                                           { ret 5 + gate::i32; }
+        if (spy.norm_queries < 2 || spy.norm_saw_bias)                          { ret 7 + gate::i32; }
+        if (gate == 0 && (spy.rms_dispatches != 0 || spy.layer_dispatches < 1)) { ret 9; }
+        if (gate == 1 && (spy.layer_dispatches != 0 || spy.rms_dispatches < 1)) { ret 10; }
+        gate = gate + 1;
+    }
+
+    # (B) forward, 1st-order gradients (x, weight, bias), and 2nd-order HVP parity
+    if (norm_stripped_parity(0, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0], ?dir_v[0]) != 0) { ret 11; }
+    if (norm_stripped_parity(1, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0], ?dir_v[0]) != 0) { ret 12; }
+
+    # (C1) non-dense transpose [3, 2, 5] -> [2, 3, 5] for both rms and layer
+    var mode: u8 = 0;
+    for (mode < 2) {
+        var spy: FallbackSpy;
+        if (mode == 0) { spy.refuse_rms = 1; }
+        or             { spy.refuse_layer = 1; }
+        var dev:   B.Device = fallback_spy_device(?spy);
+        var m:     Model;
+        var ref_m: Model;
+        var rn:    *RmsNorm;
+        var ln:    *LayerNorm;
+        var r_rn:  *RmsNorm;
+        var r_ln:  *LayerNorm;
+        if (!norm_model_init(?m, ?dev, B.DType.double{}, 5, ?w_vals[0], ?b_vals[0], ?rn, ?ln)) { ret 13; }
+        fin { dnit(?m); }
+        if (!norm_model_init(?ref_m, ?cpu.HOST, B.DType.double{}, 5, ?w_vals[0], ?b_vals[0], ?r_rn, ?r_ln)) { ret 14; }
+        fin { dnit(?ref_m); }
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 15; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 16; }
+        fin { T.dnit(?ref_t); }
+        var tdims: [3]usize = [3]usize{3, 2, 5};
+        var odims: [3]usize = [3]usize{2, 3, 5};
+        val x:     *Tensor  = T.from(?t, ?tdims[0], 3, ?x_vals[0], 30, 1);
+        val lw:    *Tensor  = T.from(?t, ?odims[0], 3, ?loss_w[0], 30, 0);
+        val rx:    *Tensor  = T.from(?ref_t, ?tdims[0], 3, ?x_vals[0], 30, 1);
+        val rl:    *Tensor  = T.from(?ref_t, ?odims[0], 3, ?loss_w[0], 30, 0);
+        var y:     *Tensor  = nil;
+        var ry:    *Tensor  = nil;
+        if (mode == 0) {
+            y  = rescale(?t, rn, T.transpose(?t, x, 0, 1));
+            ry = rescale(?ref_t, r_rn, T.transpose(?ref_t, rx, 0, 1));
+        }
+        or {
+            y  = standardize(?t, ln, T.transpose(?t, x, 0, 1));
+            ry = standardize(?ref_t, r_ln, T.transpose(?ref_t, rx, 0, 1));
+        }
+        if (y == nil || ry == nil)                                             { ret 17 + mode::i32; }
+        if (y.rank != 3 || y.dims[0] != 2 || y.dims[1] != 3 || y.dims[2] != 5) { ret 70 + mode::i32; }
+        if (mode == 0 && spy.rms_dispatches != 0)                              { ret 19; }
+        if (mode == 1 && spy.layer_dispatches != 0)                            { ret 20; }
+        if (!tensor_matches(y, ry, CHECK_TOLERANCE))                           { ret 21 + mode::i32; }
+        if (!autograd.backward(?t, O.sum(?t, O.mul(?t, y, lw))))               { ret 23 + mode::i32; }
+        if (!autograd.backward(?ref_t, O.sum(?ref_t, O.mul(?ref_t, ry, rl))))  { ret 25 + mode::i32; }
+        if (mode == 0 && spy.rms_dispatches != 0)                              { ret 72; }
+        if (mode == 1 && spy.layer_dispatches != 0)                            { ret 73; }
+        if (spy.norm_queries < 1 || spy.norm_saw_bias)                         { ret 74 + mode::i32; }
+        if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 27 + mode::i32; }
+        mode = mode + 1;
+    }
+
+    # (C2) rank-1 zero and constant rows
+    {
+        var width: usize       = 4;
+        var zeros: [4]f64      = [4]f64{0.0, 0.0, 0.0, 0.0};
+        var fives: [4]f64      = [4]f64{5.0, 5.0, 5.0, 5.0};
+        var gain4: [4]f64      = [4]f64{2.0, -0.5, 1.5, 3.0};
+        var bias4: [4]f64      = [4]f64{0.25, -1.0, 0.75, 2.0};
+        var spy:   FallbackSpy = FallbackSpy{refuse_rms: 1, refuse_layer: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        if (!T.init(?t, 0) || !T.place(?t, ?dev)) { ret 29; }
+        fin { T.dnit(?t); }
+        val z:    *Tensor = T.from(?t, ?width, 1, ?zeros[0], 4, 0);
+        val c:    *Tensor = T.from(?t, ?width, 1, ?fives[0], 4, 0);
+        val g:    *Tensor = T.from(?t, ?width, 1, ?gain4[0], 4, 0);
+        val b:    *Tensor = T.from(?t, ?width, 1, ?bias4[0], 4, 0);
+        val yr:   *Tensor = normalized(?t, z, g, nil, RMS_EPSILON);
+        val yl_z: *Tensor = normalized(?t, z, g, b, RMS_EPSILON);
+        val yl_c: *Tensor = normalized(?t, c, g, b, RMS_EPSILON);
+        if (yr == nil || yl_z == nil || yl_c == nil)              { ret 30; }
+        if (spy.rms_dispatches != 0 || spy.layer_dispatches != 0) { ret 31; }
+        if (spy.norm_queries < 3 || spy.norm_saw_bias)            { ret 76; }
+        var i: usize = 0;
+        for (i < 4) {
+            if (F.abs_f64(T.get(yr, i)) > CHECK_TOLERANCE)              { ret 32; }
+            if (F.abs_f64(T.get(yl_z, i) - bias4[i]) > CHECK_TOLERANCE) { ret 33; }
+            if (F.abs_f64(T.get(yl_c, i) - bias4[i]) > CHECK_TOLERANCE) { ret 34; }
+            i = i + 1;
+        }
+    }
+
+    # (C3) bias-only tracked tensor still tracks output and computes bias gradient
+    {
+        var dims:  [2]usize    = [2]usize{2, 3};
+        var width: usize       = 3;
+        var xv:    [6]f64      = [6]f64{1.0, -2.0, 0.5, 3.0, 0.0, -1.5};
+        var gv:    [3]f64      = [3]f64{1.2, -0.5, 0.8};
+        var bv:    [3]f64      = [3]f64{0.1, -0.3, 0.6};
+        var lwv:   [6]f64      = [6]f64{0.7, -1.1, 0.4, 1.3, 0.2, -0.9};
+        var spy:   FallbackSpy = FallbackSpy{refuse_layer: 1};
+        var dev:   B.Device    = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 35; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 36; }
+        fin { T.dnit(?ref_t); }
+        val x:  *Tensor = T.from(?t, ?dims[0], 2, ?xv[0], 6, 0);
+        val g:  *Tensor = T.from(?t, ?width, 1, ?gv[0], 3, 0);
+        val b:  *Tensor = T.from(?t, ?width, 1, ?bv[0], 3, 1);
+        val lw: *Tensor = T.from(?t, ?dims[0], 2, ?lwv[0], 6, 0);
+        val rx: *Tensor = T.from(?ref_t, ?dims[0], 2, ?xv[0], 6, 0);
+        val rg: *Tensor = T.from(?ref_t, ?width, 1, ?gv[0], 3, 0);
+        val rb: *Tensor = T.from(?ref_t, ?width, 1, ?bv[0], 3, 1);
+        val rl: *Tensor = T.from(?ref_t, ?dims[0], 2, ?lwv[0], 6, 0);
+        val y:  *Tensor = normalized(?t, x, g, b, RMS_EPSILON);
+        val ry: *Tensor = normalized(?ref_t, rx, rg, rb, RMS_EPSILON);
+        if (y == nil || ry == nil || !T.tracked(y))                                 { ret 37; }
+        if (spy.layer_dispatches != 0)                                              { ret 38; }
+        if (!tensor_matches(y, ry, CHECK_TOLERANCE))                                { ret 78; }
+        if (!autograd.backward(?t, O.sum(?t, O.mul(?t, y, lw))))                    { ret 39; }
+        if (!autograd.backward(?ref_t, O.sum(?ref_t, O.mul(?ref_t, ry, rl))))       { ret 40; }
+        if (spy.layer_dispatches != 0 || spy.norm_queries < 1 || spy.norm_saw_bias) { ret 79; }
+        if (!tensor_matches(T.gradient(b), T.gradient(rb), CHECK_TOLERANCE))        { ret 41; }
+    }
+
+    # (C4) large inputs on 16-bit half tape for both rms and layer
+    mode = 0;
+    for (mode < 2) {
+        var width:  usize  = 4;
+        var values: [4]f64 = [4]f64{400.0, 200.0, -100.0, 400.0};
+        var ones:   [4]f64 = [4]f64{1.0, 1.0, 1.0, 1.0};
+        var each:   [4]f64 = [4]f64{1.0, 2.0, 3.0, 4.0};
+        var spy:    FallbackSpy;
+        if (mode == 0) { spy.refuse_rms = 1; }
+        or             { spy.refuse_layer = 1; }
+        var dev:   B.Device = fallback_spy_device(?spy);
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 42; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 43; }
+        fin { T.dnit(?ref_t); }
+        t.dtype     = B.DType.half{};
+        ref_t.dtype = B.DType.double{};
+        val x:  *Tensor = T.from(?t, ?width, 1, ?values[0], 4, 1);
+        val g:  *Tensor = T.from(?t, ?width, 1, ?ones[0], 4, 1);
+        val rx: *Tensor = T.from(?ref_t, ?width, 1, ?values[0], 4, 1);
+        val rg: *Tensor = T.from(?ref_t, ?width, 1, ?ones[0], 4, 1);
+        var b:  *Tensor = nil;
+        var rb: *Tensor = nil;
+        if (mode == 1) {
+            b  = T.zeros(?t, ?width, 1, 1);
+            rb = T.zeros(?ref_t, ?width, 1, 1);
+        }
+        val y:  *Tensor = normalized(?t, x, g, b, RMS_EPSILON);
+        val ry: *Tensor = normalized(?ref_t, rx, rg, rb, RMS_EPSILON);
+        if (y == nil || ry == nil || !sel y.store.buffer.dtype.half) { ret 44 + mode::i32; }
+        if (mode == 0 && spy.rms_dispatches != 0)                    { ret 46; }
+        if (mode == 1 && spy.layer_dispatches != 0)                  { ret 47; }
+        var i: usize = 0;
+        for (i < 4) {
+            val want_y: f64 = T.get(ry, i);
+            if (F.abs_f64(T.get(y, i) - want_y) > 0.002 * F.abs_f64(want_y) + 0.00001) { ret 54 + mode::i32; }
+            i = i + 1;
+        }
+        val lw: *Tensor = T.from(?t, ?width, 1, ?each[0], 4, 0);
+        val rl: *Tensor = T.from(?ref_t, ?width, 1, ?each[0], 4, 0);
+        if (!autograd.backward(?t, O.sum(?t, O.mul(?t, y, lw))))              { ret 48 + mode::i32; }
+        if (!autograd.backward(?ref_t, O.sum(?ref_t, O.mul(?ref_t, ry, rl)))) { ret 50 + mode::i32; }
+        if (mode == 0 && spy.rms_dispatches != 0)                             { ret 80; }
+        if (mode == 1 && spy.layer_dispatches != 0)                           { ret 81; }
+        if (spy.norm_queries < 1 || spy.norm_saw_bias)                        { ret 82 + mode::i32; }
+        val gx:  *Tensor = T.gradient(x);
+        val rgx: *Tensor = T.gradient(rx);
+        val gg:  *Tensor = T.gradient(g);
+        val rgg: *Tensor = T.gradient(rg);
+        if (gx == nil || rgx == nil || gg == nil || rgg == nil) { ret 52 + mode::i32; }
+        i = 0;
+        for (i < 4) {
+            val want_g:  f64 = T.get(rgx, i);
+            val want_gw: f64 = T.get(rgg, i);
+            if (F.abs_f64(T.get(gx, i) - want_g) > 0.002 * F.abs_f64(want_g) + 0.00001)   { ret 56 + mode::i32; }
+            if (F.abs_f64(T.get(gg, i) - want_gw) > 0.002 * F.abs_f64(want_gw) + 0.00001) { ret 84 + mode::i32; }
+            i = i + 1;
+        }
+        if (mode == 1) {
+            val gb:  *Tensor = T.gradient(b);
+            val rgb: *Tensor = T.gradient(rb);
+            if (gb == nil || rgb == nil) { ret 86; }
+            i = 0;
+            for (i < 4) {
+                val want_gb: f64 = T.get(rgb, i);
+                if (F.abs_f64(T.get(gb, i) - want_gb) > 0.002 * F.abs_f64(want_gb) + 0.00001) { ret 87; }
+                i = i + 1;
+            }
+        }
+        mode = mode + 1;
+    }
+
+    # (C5) mixed-dtype (input=half,gain=single and input=single,gain=half) for rms and layer
+    if (norm_mixed_dtype_parity(0, 0, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0]) != 0) { ret 58; }
+    if (norm_mixed_dtype_parity(0, 1, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0]) != 0) { ret 59; }
+    if (norm_mixed_dtype_parity(1, 0, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0]) != 0) { ret 60; }
+    if (norm_mixed_dtype_parity(1, 1, ?x_vals[0], ?w_vals[0], ?b_vals[0], ?loss_w[0]) != 0) { ret 61; }
+
+    # (C6) combined minimal-backend chain: standardize -> rescale -> softmax -> cross_entropy
+    {
+        var plain: B.Device = cpu.HOST;
+        plain.supports = without_fusion;
+        var m:     Model;
+        var ref_m: Model;
+        var rn:    *RmsNorm;
+        var ln:    *LayerNorm;
+        var r_rn:  *RmsNorm;
+        var r_ln:  *LayerNorm;
+        if (!norm_model_init(?m, ?plain, B.DType.double{}, 4, ?w_vals[0], ?b_vals[0], ?rn, ?ln)) { ret 62; }
+        fin { dnit(?m); }
+        if (!norm_model_init(?ref_m, ?cpu.HOST, B.DType.double{}, 4, ?w_vals[0], ?b_vals[0], ?r_rn, ?r_ln)) { ret 63; }
+        fin { dnit(?ref_m); }
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1) || !T.place(?t, ?plain)) { ret 64; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 65; }
+        fin { T.dnit(?ref_t); }
+        var dims:   [2]usize = [2]usize{2, 4};
+        var labels: [2]usize = [2]usize{3, 1};
+        val x:      *Tensor  = T.from(?t, ?dims[0], 2, ?x_vals[0], 8, 1);
+        val rx:     *Tensor  = T.from(?ref_t, ?dims[0], 2, ?x_vals[0], 8, 1);
+        val loss:   *Tensor  = cross_entropy(?t, softmax(?t, rescale(?t, rn, standardize(?t, ln, x))), ?labels[0], 2);
+        val rloss:  *Tensor  = cross_entropy(?ref_t, softmax(?ref_t, rescale(?ref_t, r_rn, standardize(?ref_t, r_ln, rx))), ?labels[0], 2);
+        if (loss == nil || rloss == nil)                                       { ret 66; }
+        if (!tensor_matches(loss, rloss, CHECK_TOLERANCE))                     { ret 67; }
+        if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 68; }
+        if (!tensor_matches(T.gradient(x), T.gradient(rx), CHECK_TOLERANCE))   { ret 69; }
     }
 }
