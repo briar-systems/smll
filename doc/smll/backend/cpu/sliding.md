@@ -32,7 +32,7 @@ Uses types from [`smll.backend`](../../backend.md).
 ### covers
 
 ```mach
-pub fun covers(c: *smll.backend.Command) u1
+pub fun covers(c: *smll.backend.Command, maximum: u1, back: u1, k: *smll.backend.Convolution) u1
 ```
 
 whether a command belongs here: pooling, and convolutions of single channels whose filter repeats one tap and that add
@@ -40,26 +40,29 @@ no bias
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
+| `c` | validated pooling or convolution command |
+| `maximum` | one for pooling, zero for convolution |
+| `back` | one for image gradient (pool_max_grad or conv_image), zero for forward output |
+| `k` | window geometry from c.kind.pool.shape or c.kind.convolve.shape |
 | **returns** | one when evaluate accepts the command |
 
 ### work
 
 ```mach
-pub fun work(c: *smll.backend.Command) usize
+pub fun work(k: *smll.backend.Convolution) usize
 ```
 
 element operations a command performs, the measure for splitting it
 
 | Parameter | |
 | :--- | :--- |
-| `c` | command covers accepts |
+| `k` | window geometry of a command covers accepts |
 | **returns** | elements read and written |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command, index: usize, parts: usize, scratch: ptr)
+pub fun evaluate(c: *smll.backend.Command, maximum: u1, back: u1, k: *smll.backend.Convolution, index: usize, parts: usize, scratch: ptr)
 ```
 
 evaluate one part of the outputs of a command
@@ -69,6 +72,9 @@ parts hold whole rows, or stretches of them where a command has fewer rows than 
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `maximum` | one for pooling, zero for convolution |
+| `back` | one for image gradient (pool_max_grad or conv_image), zero for forward output |
+| `k` | window geometry from c.kind.pool.shape or c.kind.convolve.shape |
 | `index` | zero-based part |
 | `parts` | parts of the command |
 | `scratch` | gemm.SCRATCH bytes private to the caller, aligned to a cache line |
@@ -76,7 +82,7 @@ parts hold whole rows, or stretches of them where a command has fewer rows than 
 ### reference
 
 ```mach
-pub fun reference(c: *smll.backend.Command, first: usize, last: usize)
+pub fun reference(c: *smll.backend.Command, back: u1, k: *smll.backend.Convolution, first: usize, last: usize)
 ```
 
 evaluate output elements of a pooling command as Convolution defines them, in binary64 with one rounding
@@ -84,6 +90,8 @@ evaluate output elements of a pooling command as Convolution defines them, in bi
 | Parameter | |
 | :--- | :--- |
 | `c` | validated pooling command over any precisions |
+| `back` | one for pool_max_grad, zero for pool_max |
+| `k` | window geometry from c.kind.pool.shape |
 | `first` | first element, counted along the last axis first |
 | `last` | one past the last element |
 

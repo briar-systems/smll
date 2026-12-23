@@ -10,51 +10,38 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`elementwise`](#elementwise) | whether an operation writes one output per coordinate from one element of each operand there |
-| [`paired`](#paired) | whether an elementwise operation reads its second operand |
-| [`value`](#value) | the value of an elementwise operation before it is scaled and stored |
+| [`paired_pointwise`](#paired_pointwise) | whether a pointwise operation reads its second operand |
+| [`value_pointwise`](#value_pointwise) | the value of a pointwise operation before it is scaled and stored |
 
 ---
 
 ## Functions
 
-### elementwise
+### paired_pointwise
 
 ```mach
-pub fun elementwise(op: smll.backend.Operation) u1
+pub fun paired_pointwise(op: smll.backend.Pointwise) u1
 ```
 
-whether an operation writes one output per coordinate from one element of each operand there
+whether a pointwise operation reads its second operand
 
 | Parameter | |
 | :--- | :--- |
-| `op` | requested operation |
-| **returns** | zero for products, convolutions, pooling, reductions, indexed operations, affine and adam |
+| `op` | pointwise operation |
+| **returns** | one for arithmetic and activation gradients |
 
-### paired
+### value_pointwise
 
 ```mach
-pub fun paired(op: smll.backend.Operation) u1
+pub fun value_pointwise(op: smll.backend.Pointwise, narrow: u1, x: f64, y: f64) f64
 ```
 
-whether an elementwise operation reads its second operand
+the value of a pointwise operation before it is scaled and stored
 
 | Parameter | |
 | :--- | :--- |
-| `op` | elementwise operation |
-| **returns** | one for arithmetic, activation gradients and caller-provided zips |
-
-### value
-
-```mach
-pub fun value(c: *smll.backend.Command, x: f64, y: f64) f64
-```
-
-the value of an elementwise operation before it is scaled and stored
-
-| Parameter | |
-| :--- | :--- |
-| `c` | command naming the operation and any caller-provided rule |
+| `op` | pointwise operation |
+| `narrow` | one when the output buffer is narrower than binary64 (selects the 5-term erf approximation) |
 | `x` | first operand, unused by fill |
 | `y` | second operand, used by paired operations only |
 | **returns** | the result in binary64 |

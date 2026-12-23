@@ -29,13 +29,13 @@ whether a command is evaluated here
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
-| **returns** | one for adam commands in single or double precision |
+| `c` | validated adam command |
+| **returns** | one for single or double precision |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun evaluate(c: *smll.backend.Command, p: *smll.backend.Adam)
 ```
 
 evaluate every element of a validated adam command
@@ -43,4 +43,5 @@ evaluate every element of a validated adam command
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `p` | Adam parameters from c.kind.adam |
 

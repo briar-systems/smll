@@ -16,7 +16,20 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
 | [`Convolution`](#convolution) | `rec` | how filters meet images in the three convolution commands, which share this one relation |
 | [`Softmax`](#softmax) | `rec` | how a softmax reads a row of scores: element k has probability exp(scale * a[k] + b[k]) over the sum of these |
-| [`Adam`](#adam) | `rec` | fused Adam/AdamW step parameters, valid until dispatch returns |
+| [`Adam`](#adam) | `rec` | fused Adam/AdamW step parameters |
+| [`Pointwise`](#pointwise) | `tag` | elementwise operations that carry no extra payload beyond Command's views, alpha and beta |
+| [`Adaptive`](#adaptive) | `rec` | parameters of an adaptive update, a / (sqrt(b) + epsilon) |
+| [`Contraction`](#contraction) | `tag` | inner-product contractions along Command.inner |
+| [`Reduction`](#reduction) | `tag` | reductions along Command.inner |
+| [`Indexed`](#indexed) | `tag` | indexed row operations |
+| [`NormKind`](#normkind) | `tag` | kind of row normalization |
+| [`Norm`](#norm) | `rec` | parameters of a row normalization command |
+| [`Entropy`](#entropy) | `tag` | sparse cross-entropy row operations |
+| [`ConvolveTarget`](#convolvetarget) | `tag` | which operand a convolution command writes |
+| [`Convolve`](#convolve) | `rec` | parameters of a convolution command |
+| [`PoolTarget`](#pooltarget) | `tag` | which operand a pooling command writes |
+| [`Pool`](#pool) | `rec` | parameters of a pooling command |
+| [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
 | [`Device`](#device) | `rec` | one open device |
@@ -24,9 +37,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`rowwise`](#rowwise) | whether an operation consumes complete dense rows of width inner |
 | [`activation_gradient`](#activation_gradient) | identify activation kernels that read an incoming gradient as their second operand |
-| [`packed`](#packed) | identify products whose second operand holds packed weights |
 | [`convolution`](#convolution-1) | identify the commands that relate an image, a filter bank and an output |
 | [`pooling`](#pooling) | identify the commands that take the greatest pixel of windows, and its gradient |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
@@ -41,7 +52,8 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`load`](#load) | decode one element of host-visible storage |
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
-| [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
+| [`operation`](#operation-1) | flat Operation tag corresponding to a command's structured kind |
+| [`command`](#command-1) | a command for one structured kind with unit scale that overwrites its output |
 | [`same`](#same) | whether two element types are one |
 | [`query`](#query-1) | exact operand-precision query describing one command |
 | [`supports`](#supports) | whether a device runs one exact command described by a query |
@@ -391,7 +403,7 @@ pub rec Adam {
 }
 ```
 
-fused Adam/AdamW step parameters, valid until dispatch returns
+fused Adam/AdamW step parameters
 
 adam ignores alpha, beta, b and bias. y, m (more[0]) and v (more[1]) share single or double precision and use
 normal strides over dims; a is a real tensor no wider than y
@@ -407,27 +419,298 @@ normal strides over dims; a is a real tensor no wider than y
 | `epsilon` | `f64` | bias-corrected stabilizer added to the root of the second moment |
 | `round` | `DType` | real precision checked for overflow in check mode |
 
+### Pointwise
+
+```mach
+pub tag Pointwise: u8 {
+    fill;
+    copy;
+    add;
+    sub;
+    mul;
+    div;
+    weight;
+    relu;
+    step;
+    sigmoid;
+    tanh;
+    exp;
+    log;
+    sqrt;
+    silu;
+    gelu;
+    erf;
+    gelu_erf;
+    silu_grad;
+    gelu_grad;
+    erf_grad;
+    gelu_erf_grad;
+}
+```
+
+elementwise operations that carry no extra payload beyond Command's views, alpha and beta
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `fill` |  | every output element is alpha, no inputs are read |
+| `copy` |  | a, converting between precisions |
+| `add` |  | a + b |
+| `sub` |  | a - b |
+| `mul` |  | a * b |
+| `div` |  | a / b |
+| `weight` |  | zero when b is zero, otherwise a * b. suppresses non-finite masked values |
+| `relu` |  | max(a, 0) |
+| `step` |  | one where a is positive, otherwise zero |
+| `sigmoid` |  | logistic function of a |
+| `tanh` |  | hyperbolic tangent of a |
+| `exp` |  | natural exponential of a |
+| `log` |  | natural logarithm of a |
+| `sqrt` |  | square root of a |
+| `silu` |  | sigmoid linear unit |
+| `gelu` |  | Gaussian error linear unit with the tanh approximation |
+| `erf` |  | Gaussian error function |
+| `gelu_erf` |  | Gaussian error linear unit with the error function |
+| `silu_grad` |  | incoming gradient times the slope of silu at the first operand |
+| `gelu_grad` |  | incoming gradient times the slope of gelu at the first operand |
+| `erf_grad` |  | incoming gradient times the slope of erf at the first operand |
+| `gelu_erf_grad` |  | incoming gradient times the slope of gelu_erf at the first operand |
+
+### Adaptive
+
+```mach
+pub rec Adaptive {
+    epsilon: f64;
+}
+```
+
+parameters of an adaptive update, a / (sqrt(b) + epsilon)
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `epsilon` | `f64` | stabilizer added outside the square root |
+
+### Contraction
+
+```mach
+pub tag Contraction: u8 {
+    product;
+    q4;
+    q8;
+}
+```
+
+inner-product contractions along Command.inner
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `product` |  | sum over k of a[k] * b[k] |
+| `q4` |  | product with packed four-bit weight rows in b |
+| `q8` |  | product with packed eight-bit weight rows in b |
+
+### Reduction
+
+```mach
+pub tag Reduction: u8 {
+    sum;
+    maximum;
+}
+```
+
+reductions along Command.inner
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `sum` |  | sum over k of a[k] |
+| `maximum` |  | maximum over k of a[k] |
+
+### Indexed
+
+```mach
+pub tag Indexed: u8 {
+    gather;
+    scatter;
+}
+```
+
+indexed row operations
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `gather` |  | a at row b, where b holds int32 row numbers and a.step is the row stride |
+| `scatter` |  | segmented row sums described by an int32 plan in b, see Command |
+
+### NormKind
+
+```mach
+pub tag NormKind: u8 {
+    rms;
+    layer;
+}
+```
+
+kind of row normalization
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `rms` |  | root mean square normalization with gain |
+| `layer` |  | centered layer normalization with gain |
+
+### Norm
+
+```mach
+pub rec Norm {
+    kind:    NormKind;
+    epsilon: f64;
+}
+```
+
+parameters of a row normalization command
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kind` | `NormKind` | rms or layer normalization |
+| `epsilon` | `f64` | stabilizer added inside the square root |
+
+### Entropy
+
+```mach
+pub tag Entropy: u8 {
+    loss;
+    grad;
+}
+```
+
+sparse cross-entropy row operations
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `loss` |  | negative log likelihood from logits |
+| `grad` |  | softmax minus the target indicator |
+
+### ConvolveTarget
+
+```mach
+pub tag ConvolveTarget: u8 {
+    output;
+    image;
+    filter;
+}
+```
+
+which operand a convolution command writes
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `output` |  | output channels from an image in a and filters in b |
+| `image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
+| `filter` |  | gradient of the filters from an image in a and an output in b |
+
+### Convolve
+
+```mach
+pub rec Convolve {
+    target: ConvolveTarget;
+    shape:  Convolution;
+}
+```
+
+parameters of a convolution command
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `target` | `ConvolveTarget` | operand written by the command |
+| `shape` | `Convolution` | relation of the image, filter bank and output |
+
+### PoolTarget
+
+```mach
+pub tag PoolTarget: u8 {
+    output;
+    image;
+}
+```
+
+which operand a pooling command writes
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `output` |  | greatest pixel of every window over an image in a |
+| `image` |  | gradient of the image in a from a gradient b of its greatest pixels |
+
+### Pool
+
+```mach
+pub rec Pool {
+    target: PoolTarget;
+    shape:  Convolution;
+}
+```
+
+parameters of a pooling command
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `target` | `PoolTarget` | operand written by the command |
+| `shape` | `Convolution` | windows over the image |
+
+### Kind
+
+```mach
+pub tag Kind: u8 {
+    pointwise: Pointwise;
+    affine;
+    adaptive: Adaptive;
+    unary:    fun(f64) f64;
+    binary:   fun(f64, f64) f64;
+    contract: Contraction;
+    reduce:   Reduction;
+    indexed:  Indexed;
+    norm:     Norm;
+    entropy:  Entropy;
+    softmax:  Softmax;
+    softmax_grad;
+    windows:  Window;
+    convolve: Convolve;
+    pool:     Pool;
+    adam:     Adam;
+}
+```
+
+structured command family holding every operation-specific payload by value
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `pointwise` | `Pointwise` | elementwise operations without extra payload (zero-initializes to fill) |
+| `affine` |  | a * b + b', where b' is b.step elements after b |
+| `adaptive` | `Adaptive` | a / (sqrt(b) + epsilon) |
+| `unary` | `fun(f64) f64` | caller-provided scalar map of a, host backends only |
+| `binary` | `fun(f64, f64) f64` | caller-provided scalar zip of a and b, host backends only |
+| `contract` | `Contraction` | dense or packed inner-product contractions |
+| `reduce` | `Reduction` | sum or maximum along inner |
+| `indexed` | `Indexed` | gather or segmented scatter |
+| `norm` | `Norm` | rms or layer normalization over dense rows of width inner |
+| `entropy` | `Entropy` | sparse cross-entropy loss or gradient over dense rows of width inner |
+| `softmax` | `Softmax` | probabilities of a row of scores |
+| `softmax_grad` |  | gradient of scores with probabilities a from gradient b |
+| `windows` | `Window` | ordered copies for each filter tap |
+| `convolve` | `Convolve` | convolution output, image gradient or filter gradient |
+| `pool` | `Pool` | max pooling output or image gradient |
+| `adam` | `Adam` | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+
 ### Command
 
 ```mach
 pub rec Command {
-    op:      Operation;
-    a:       View;
-    b:       View;
-    y:       View;
-    bias:    View;
-    more:    [MORE]View;
-    dims:    [RANK]usize;
-    inner:   usize;
-    epsilon: f64;
-    alpha:   f64;
-    beta:    f64;
-    unary:   fun(f64) f64;
-    binary:  fun(f64, f64) f64;
-    window:  *Window;
-    shape:   *Convolution;
-    softmax: *Softmax;
-    adam:    *Adam;
+    kind:  Kind;
+    a:     View;
+    b:     View;
+    y:     View;
+    bias:  View;
+    more:  [MORE]View;
+    dims:  [RANK]usize;
+    inner: usize;
+    alpha: f64;
+    beta:  f64;
 }
 ```
 
@@ -458,25 +741,20 @@ the strides of every view of a convolution or pooling command walk that operand'
 Convolution lists them, those of the bias the axes of y, and dims are the extents of the operand it writes. y shares
 no element with a, b or the bias
 
+every operation-specific payload lives inside kind by value; adam ignores alpha, beta, b and bias
+
 | Field | Type | |
 | :--- | :--- | :--- |
-| `op` | `Operation` | requested operation |
+| `kind` | `Kind` | command family and its by-value payload |
 | `a` | `View` | first input |
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
 | `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched; unused slots carry no buffer |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row, at least one for product, sum, maximum, packed and rowwise operations |
-| `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
+| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax and softmax_grad; for indexed.scatter, inner holds the segment-plan length |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
-| `unary` | `fun(f64) f64` | scalar rule for unary operations |
-| `binary` | `fun(f64, f64) f64` | scalar rule for binary operations |
-| `window` | `*Window` | tap offsets for a window copy over [channels, batch, rows, columns] |
-| `shape` | `*Convolution` | relation of the operands of a convolution or pooling, valid until dispatch returns |
-| `softmax` | `*Softmax` | what a softmax does to its scores, valid until dispatch returns |
-| `adam` | `*Adam` | fused Adam/AdamW step parameters (alpha and beta ignored), valid until dispatch returns |
 
 ### Memory
 
@@ -528,7 +806,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
 | `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
-| `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers |
+| `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers; may not retain any pointer into the command (including pointers into its family payload) after returning |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |
 | `close` | `fun(ptr)` | release the device context after all tapes have detached |
 | `pending` | `u1` | whether synchronization is required before host access |
@@ -555,19 +833,6 @@ application-supplied factory, independent of the device lifetime
 
 ## Functions
 
-### rowwise
-
-```mach
-pub fun rowwise(op: Operation) u1
-```
-
-whether an operation consumes complete dense rows of width inner
-
-| Parameter | |
-| :--- | :--- |
-| `op` | requested operation |
-| **returns** | one for normalization, softmax and sparse cross-entropy kernels |
-
 ### activation_gradient
 
 ```mach
@@ -580,19 +845,6 @@ identify activation kernels that read an incoming gradient as their second opera
 | :--- | :--- |
 | `op` | requested operation |
 | **returns** | one for a fused activation backward pass |
-
-### packed
-
-```mach
-pub fun packed(op: Operation) u1
-```
-
-identify products whose second operand holds packed weights
-
-| Parameter | |
-| :--- | :--- |
-| `op` | requested operation |
-| **returns** | one for q4 and q8 |
 
 ### convolution
 
@@ -782,17 +1034,30 @@ convert aligned elements from one representation to another, rounding as store d
 | `data` | first source element, not overlapping the destination |
 | `n` | element count |
 
-### command
+### operation
 
 ```mach
-pub fun command(op: Operation) Command
+pub fun operation(kind: *Kind) Operation
 ```
 
-a command for one operation with unit scale that overwrites its output
+flat Operation tag corresponding to a command's structured kind
 
 | Parameter | |
 | :--- | :--- |
-| `op` | requested operation |
+| `kind` | command family and its payload |
+| **returns** | Operation corresponding to kind |
+
+### command
+
+```mach
+pub fun command(kind: Kind) Command
+```
+
+a command for one structured kind with unit scale that overwrites its output
+
+| Parameter | |
+| :--- | :--- |
+| `kind` | command family and its by-value payload |
 | **returns** | command whose views and extents the caller fills in |
 
 ### same
@@ -911,7 +1176,7 @@ release an idle device, refusing to invalidate live tapes
 ### tap
 
 ```mach
-pub fun tap(c: *Command, r: usize, k: usize) Command
+pub fun tap(c: *Command, w: *Window, r: usize, k: usize) Command
 ```
 
 expand a window command into the copy for one tap
@@ -919,6 +1184,7 @@ expand a window command into the copy for one tap
 | Parameter | |
 | :--- | :--- |
 | `c` | window command |
+| `w` | tap offsets of the window command |
 | `r` | tap row |
 | `k` | tap column |
 | **returns** | copy with the tap offsets applied |
@@ -934,7 +1200,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, invalid operand precisions, an empty inner axis, unexpected extra outputs, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, nil host callbacks, invalid operand precisions, an empty inner axis, unexpected extra outputs, foreign buffers or dispatch failure |
 
 ### transfer
 

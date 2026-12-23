@@ -31,15 +31,26 @@ rec Space[T] {
     other: [SPAN]T;
 }
 
+# mode of a softmax or sparse cross-entropy command
+# ---
+# scores:       scaled/biased softmax probabilities over visible prefix
+# gradient:     softmax gradient from probabilities and incoming gradient
+# entropy:      sparse cross-entropy loss scalar per row
+# entropy_grad: sparse cross-entropy gradient per row
+pub tag Mode: u8 {
+    scores;
+    gradient;
+    entropy;
+    entropy_grad;
+}
+
 # whether a command is evaluated here, which takes operands no wider than the precision it is computed in and rows that
 # fill a vector, since the scalar reference is faster over shorter ones
 # ---
-# c:   validated command
-# ret: one when evaluate accepts the command
-pub fun covers(c: *B.Command) u1 {
-    val op:      B.Operation = c.op;
-    val labeled: u1          = sel op.entropy || sel op.entropy_grad;
-    if (!labeled && !sel op.softmax && !sel op.softmax_grad)   { ret 0; }
+# c:       validated softmax, softmax_grad or entropy command
+# labeled: one for entropy loss or gradient, zero for softmax or softmax_grad
+# ret:     one when evaluate accepts the command
+pub fun covers(c: *B.Command, labeled: u1) u1 {
     if (c.inner < LEAST)                                       { ret 0; }
     if (!stage.fits(c, ?c.a))                                  { ret 0; }
     if (!labeled && c.b.buffer != nil && !stage.fits(c, ?c.b)) { ret 0; }
@@ -48,14 +59,14 @@ pub fun covers(c: *B.Command) u1 {
 
 # n scores of a row from element from, scaled and with their terms added, then negative infinity up to a whole vector
 #[inline("always")]
-fun scores[T, V, L](c: *B.Command, r: *stage.Row, from: usize, n: usize, s: *Space[T]) {
+fun scores[T, V, L](c: *B.Command, is_scores: u1, scale_val: f64, r: *stage.Row, from: usize, n: usize, s: *Space[T]) {
     val z: *T = ?s.z[0];
     stage.gather[T](?c.a, r.a + from, 1, n, z);
     stage.pad[T, V](z, n, NEG_INFINITY::T);
-    if (!sel c.op.softmax || (c.b.buffer == nil && c.softmax.scale == 1.0)) { ret; }
+    if (!is_scores || (c.b.buffer == nil && scale_val == 1.0)) { ret; }
 
     val terms: *T = ?s.other[0];
-    val scale: V  = vector.each[T, V](c.softmax.scale::T);
+    val scale: V  = vector.each[T, V](scale_val::T);
     if (c.b.buffer != nil) {
         stage.gather[T](?c.b, r.b + from * c.b.step, c.b.step, n, terms);
         stage.pad[T, V](terms, n, 0.0);
@@ -115,31 +126,33 @@ fun least(a: usize, b: usize) usize {
 # probabilities of the first visible elements of a row, less one at its label, and zeros after them. for entropy the
 # negative log probability of the label
 #[inline("always")]
-fun distribute[T, V, U, L](c: *B.Command, r: *stage.Row, visible: usize, label: usize, s: *Space[T]) {
-    val z:    *T    = ?s.z[0];
-    val once: u1    = visible <= SPAN;
-    var peak: T     = NEG_INFINITY::T;
-    var from: usize = 0;
+fun distribute[T, V, U, L](c: *B.Command, mode: Mode, scale: f64, r: *stage.Row, visible: usize, label: usize, s: *Space[T]) {
+    val is_scores:  u1    = sel mode.scores;
+    val is_entropy: u1    = sel mode.entropy;
+    val z:          *T    = ?s.z[0];
+    val once:       u1    = visible <= SPAN;
+    var peak:       T     = NEG_INFINITY::T;
+    var from:       usize = 0;
     for (from < visible) {
         val n: usize = least(visible - from, SPAN);
-        scores[T, V, L](c, r, from, n, s);
+        scores[T, V, L](c, is_scores, scale, r, from, n, s);
         peak = highest[T, V, U, L](z, n, peak);
         from = from + n;
     }
 
     # a longer row leaves its exponentials in the output when nothing there is needed or would round them
-    val hold: u1  = !sel c.op.entropy && stage.native[T](c.y.buffer.dtype) && c.beta == 0.0;
+    val hold: u1  = !is_entropy && stage.native[T](c.y.buffer.dtype) && c.beta == 0.0;
     var mass: f64 = 0.0;
     from = 0;
     for (from < visible) {
         val n: usize = least(visible - from, SPAN);
-        if (!once) { scores[T, V, L](c, r, from, n, s); }
+        if (!once) { scores[T, V, L](c, is_scores, scale, r, from, n, s); }
         mass = mass + powers[T, V, U, L](z, n, peak);
         if (!once && hold) { stage.spread[T](?c.y, r.y + from, 1, n, z); }
         from = from + n;
     }
 
-    if (sel c.op.entropy) {
+    if (is_entropy) {
         val score: f64 = B.load(c.a.buffer.dtype, c.a.buffer.mapped, r.a + label);
         z[0] = (c.alpha * (S.ln_f64(mass) - (score - peak::f64)))::T;
         stage.settle[T, V, L](c, r.y, 1, z, ?s.other[0]);
@@ -155,7 +168,7 @@ fun distribute[T, V, U, L](c: *B.Command, r: *stage.Row, visible: usize, label: 
         if (seen != 0 && !once) {
             if (hold) { stage.gather[T](?c.y, r.y + from, 1, seen, z); }
             or {
-                scores[T, V, L](c, r, from, seen, s);
+                scores[T, V, L](c, is_scores, scale, r, from, seen, s);
                 powers[T, V, U, L](z, seen, peak);
             }
         }
@@ -224,8 +237,8 @@ fun gradient[T, V, L](c: *B.Command, r: *stage.Row, s: *Space[T]) {
 }
 
 #[inline("always")]
-fun rows[T, V, U, L](c: *B.Command) {
-    val labeled: u1 = sel c.op.entropy || sel c.op.entropy_grad;
+fun rows[T, V, U, L](c: *B.Command, mode: Mode, scale: f64, first_visible: usize) {
+    val labeled: u1 = sel mode.entropy || sel mode.entropy_grad;
     var s:       Space[T];
 
     var i0: usize = 0;
@@ -236,7 +249,7 @@ fun rows[T, V, U, L](c: *B.Command) {
             for (i2 < c.dims[2]) {
                 var r: stage.Row = stage.place(c, i0, i1, i2);
 
-                if (sel c.op.softmax_grad) { gradient[T, V, L](c, ?r, ?s); }
+                if (sel mode.gradient) { gradient[T, V, L](c, ?r, ?s); }
                 or {
                     var visible: usize = c.inner;
                     var label:   usize = NONE;
@@ -244,8 +257,8 @@ fun rows[T, V, U, L](c: *B.Command) {
                         val labels: *i32 = c.b.buffer.mapped;
                         label = labels[r.b]::usize;
                     }
-                    or { visible = least(c.softmax.visible + i2, c.inner); }
-                    distribute[T, V, U, L](c, ?r, visible, label, ?s);
+                    or { visible = least(first_visible + i2, c.inner); }
+                    distribute[T, V, U, L](c, mode, scale, ?r, visible, label, ?s);
                 }
                 i2 = i2 + 1;
             }
@@ -257,28 +270,31 @@ fun rows[T, V, U, L](c: *B.Command) {
 
 $if ($mach.build.arch == $mach.arch.x86_64) {
     #[extension("avx2")]
-    fun wide_single(c: *B.Command) {
-        rows[f32, f32x8, u32x8, [8]f32](c);
+    fun wide_single(c: *B.Command, mode: Mode, scale: f64, visible: usize) {
+        rows[f32, f32x8, u32x8, [8]f32](c, mode, scale, visible);
     }
 
     #[extension("avx2")]
-    fun wide_double(c: *B.Command) {
-        rows[f64, f64x4, u64x4, [4]f64](c);
+    fun wide_double(c: *B.Command, mode: Mode, scale: f64, visible: usize) {
+        rows[f64, f64x4, u64x4, [4]f64](c, mode, scale, visible);
     }
 }
 
 # evaluate every output of a command
 # ---
-# c: command covers accepts
-pub fun evaluate(c: *B.Command) {
+# c:       command covers accepts
+# mode:    scores, gradient, entropy or entropy_grad
+# scale:   score multiplier for Mode.scores, ignored otherwise
+# visible: visible prefix of row 0 for Mode.scores, ignored otherwise
+pub fun evaluate(c: *B.Command, mode: Mode, scale: f64, visible: usize) {
     val double: u1 = sel c.y.buffer.dtype.double;
     $if ($mach.build.arch == $mach.arch.x86_64) {
         if (vector.wide()) {
-            if (double) { wide_double(c); }
-            or          { wide_single(c); }
+            if (double) { wide_double(c, mode, scale, visible); }
+            or          { wide_single(c, mode, scale, visible); }
             ret;
         }
     }
-    if (double) { rows[f64, f64x4, u64x4, [4]f64](c); }
-    or          { rows[f32, f32x8, u32x8, [8]f32](c); }
+    if (double) { rows[f64, f64x4, u64x4, [4]f64](c, mode, scale, visible); }
+    or          { rows[f32, f32x8, u32x8, [8]f32](c, mode, scale, visible); }
 }
