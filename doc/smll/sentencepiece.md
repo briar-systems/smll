@@ -2,15 +2,12 @@
 
 # smll.sentencepiece
 
-SentencePiece tokenizer loaded from GGUF v3 (Llama score-based and merge-rank variants)
+SentencePiece tokenizer (Llama score-based and merge-rank variants)
 
 Source: [`src/sentencepiece.mach`](../../src/sentencepiece.mach)
 
-Uses types from [`smll.gguf`](gguf.md).
-
 | Type | | |
 | :--- | :--- | :--- |
-| [`Specials`](#specials) | `rec` | special token ids and framing flags from a GGUF file |
 | [`SentencePiece`](#sentencepiece) | `rec` | a loaded SentencePiece vocabulary and the scratch state of one encode call |
 
 | Functions | |
@@ -19,27 +16,16 @@ Uses types from [`smll.gguf`](gguf.md).
 | [`count`](#count) | number of tokens in the vocabulary |
 | [`find`](#find) | look a token up by its exact bytes |
 | [`special`](#special) | make encode emit a token whole wherever text spells it, promoting TOK_NORMAL to TOK_USER_DEFINED |
-| [`load_gguf`](#load_gguf) | load a SentencePiece tokenizer from an open GGUF v3 file |
+| [`from_tokens`](#from_tokens) | build a SentencePiece vocabulary from pre-loaded token bytes, spans and kinds |
+| [`set_scores`](#set_scores) | install per-token scores and switch bigram priority to score order |
+| [`add_merge`](#add_merge) | register one space-separated merge rule, keeping the first rank for repeated pairs, and select rank order |
+| [`set_unk`](#set_unk) | set the optional unknown fallback token id |
 | [`encode`](#encode) | append the token ids of text |
 | [`decode`](#decode) | append the bytes that token ids spell, mapping U+2581 to space and stripping a leading space when add_space_prefix is set |
 
 ---
 
 ## Types
-
-### Specials
-
-```mach
-pub rec Specials {
-    bos:     opt[usize];
-    eos:     opt[usize];
-    unk:     opt[usize];
-    add_bos: u1;
-    add_eos: u1;
-}
-```
-
-special token ids and framing flags from a GGUF file. ids the file omits are none
 
 ### SentencePiece
 
@@ -147,24 +133,81 @@ make encode emit a token whole wherever text spells it, promoting TOK_NORMAL to 
 | `length` | number of token bytes |
 | **returns** | one on success, zero when the vocabulary lacks the token, the token is empty or allocation fails |
 
-### load_gguf
+### from_tokens
 
 ```mach
-pub fun load_gguf(sp: *SentencePiece, f: *smll.gguf.File, out_specials: *Specials) err[smll.gguf.Error]
+pub fun from_tokens(
+    sp: *SentencePiece,
+    pool: *u8,
+    pool_len: usize,
+    offsets: *usize,
+    lengths: *usize,
+    kinds: *u8,
+    n: usize,
+    add_space_prefix: u1,
+    oom: *u1,
+) u1
 ```
 
-load a SentencePiece tokenizer from an open GGUF v3 file
-
-accepts tokenizer.ggml.model "llama" with pre-tokenizer absent or "default". when
-tokenizer.ggml.scores is absent or all equal, falls back to tokenizer.ggml.merges rank order.
-writes out_specials only on success; omitted ids remain none
+build a SentencePiece vocabulary from pre-loaded token bytes, spans and kinds
 
 | Parameter | |
 | :--- | :--- |
 | `sp` | destination, reset on entry and released with dnit on success |
-| `f` | open GGUF file holding tokenizer.ggml.* metadata |
-| `out_specials` | optional destination receiving BOS, EOS, UNK and add_bos/add_eos flags |
-| **returns** | ok on success, or the gguf.Error explaining the refusal with nothing held |
+| `pool` | backing buffer containing every token's bytes (may be nil when pool_len is zero) |
+| `pool_len` | byte length of pool |
+| `offsets` | per-token start offset inside pool |
+| `lengths` | per-token byte length inside pool |
+| `kinds` | per-token GGUF token_type value |
+| `n` | number of tokens |
+| `add_space_prefix` | whether encode prepends and decode strips a leading space |
+| `oom` | optional flag set to one on allocation failure and zero otherwise |
+| **returns** | one on success, zero with nothing held on failure |
+
+### set_scores
+
+```mach
+pub fun set_scores(sp: *SentencePiece, scores: *f32, n: usize) u1
+```
+
+install per-token scores and switch bigram priority to score order
+
+| Parameter | |
+| :--- | :--- |
+| `sp` | initialized tokenizer built with from_tokens |
+| `scores` | array of n token scores |
+| `n` | number of scores (must equal sp.count) |
+| **returns** | one on success, zero on invalid arguments or allocation failure |
+
+### add_merge
+
+```mach
+pub fun add_merge(sp: *SentencePiece, text: *u8, length: usize, rank: usize, oom: *u1) u1
+```
+
+register one space-separated merge rule, keeping the first rank for repeated pairs, and select rank order
+
+| Parameter | |
+| :--- | :--- |
+| `sp` | initialized tokenizer built with from_tokens |
+| `text` | raw merge string "\<left> \<right>" |
+| `length` | byte length of text |
+| `rank` | merge rank (lower merges first) |
+| `oom` | optional flag set to one on allocation failure and zero otherwise |
+| **returns** | one on success, zero when the rule is malformed, references non-normal tokens or allocation fails |
+
+### set_unk
+
+```mach
+pub fun set_unk(sp: *SentencePiece, unk: opt[usize])
+```
+
+set the optional unknown fallback token id
+
+| Parameter | |
+| :--- | :--- |
+| `sp` | initialized tokenizer |
+| `unk` | unknown token id, or none to omit unknown fallback |
 
 ### encode
 
