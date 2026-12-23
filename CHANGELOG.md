@@ -15,6 +15,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ### Changed
 
+- **Breaking:** SMLL needs Mach 8.24.0, which fixes wrong code in optimized builds, and moves to mach-std 11, mach-math 0.3 and mach-json 0.5. A project that depends on them moves with it. `payload.read_exact_at`, `payload.file_payload`, `gguf.File` and `idx.Source` take or hold an open file as `std.io.stream.File`, where std had `std.filesystem.File`.
 - **Breaking:** `sentencepiece.load_gguf` is now `load` in `smll.sentencepiece.gguf`, and `sentencepiece.Specials` is `smll.tokenizer.meta.Specials`, the one record that both tokenizer loaders fill ([#46](https://github.com/briar-systems/smll/issues/46)).
 
 ## [0.4.0] - 2026-12-22

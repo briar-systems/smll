@@ -207,7 +207,7 @@ validated metadata describing one tensor in the data section
 ```mach
 pub rec File {
     source:         SourceKind;
-    fd:             std.filesystem.File;
+    fd:             std.io.stream.File;
     bytes:          Bytes;
     custom:         smll.payload.Payload;
     file_size:      u64;

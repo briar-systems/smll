@@ -75,7 +75,7 @@ validated description of one IDX file
 
 ```mach
 pub rec Source {
-    file:   std.filesystem.File;
+    file:   std.io.stream.File;
     header: Header;
     stride: usize;
 }
@@ -85,7 +85,7 @@ one open IDX file
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `file` | `std.filesystem.File` | owned read handle |
+| `file` | `std.io.stream.File` | owned read handle |
 | `header` | `Header` | validated layout |
 | `stride` | `usize` | bytes per example |
 

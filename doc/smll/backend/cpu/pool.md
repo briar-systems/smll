@@ -4,9 +4,10 @@
 
 persistent worker threads that share one job at a time with the thread that submits it
 
-a job is published as one word holding its generation and its unclaimed parts, and any thread takes a part by
-decrementing that word. the submitter returns once every part has finished, so a worker that is asleep,
-late or descheduled delays nothing: the threads that are running take its share
+a job is published as the count of its unclaimed parts, and any thread takes a part by decrementing that count. a claim
+that succeeds holds a part of the job published last, however old the count it was tried with. the submitter returns
+once every part has finished, so a worker that is asleep, late or descheduled delays nothing: the threads that are
+running take its share
 
 Source: [`src/backend/cpu/pool.mach`](../../../../src/backend/cpu/pool.mach)
 
@@ -44,7 +45,7 @@ parts of one job, claimed in any order by any thread, so each part must write di
 | :--- | :--- | :--- |
 | `context` | `ptr` | borrowed state for run |
 | `run` | `fun(ptr, usize, usize)` | evaluates one part by zero-based index on the thread of the given index, zero for the submitter |
-| `parts` | `usize` | number of parts, below PART_MASK |
+| `parts` | `usize` | number of parts, below STOPPED |
 
 ### Pool
 
@@ -55,8 +56,8 @@ pub rec Pool {
     seats:    *Seat;
     capacity: usize;
     workers:  usize;
-    ticket:   i64;
-    pending:  i64;
+    ticket:   u32;
+    pending:  u32;
     asleep:   i64;
     waiting:  i64;
     job:      Job;
@@ -72,8 +73,8 @@ workers and the state they share. keep its address stable from start to stop
 | `seats` | `*Seat` | one start record per worker |
 | `capacity` | `usize` | length of threads and seats |
 | `workers` | `usize` | spawned threads, excluding the submitting thread |
-| `ticket` | `i64` | generation and unclaimed parts of the current job, or STOPPED. idle workers sleep on it |
-| `pending` | `i64` | parts of the current job yet to finish. the submitter sleeps on it |
+| `ticket` | `u32` | unclaimed parts of the current job, or STOPPED. idle workers sleep on it |
+| `pending` | `u32` | parts of the current job yet to finish. the submitter sleeps on it |
 | `asleep` | `i64` | workers sleeping on ticket |
 | `waiting` | `i64` | nonzero while the submitter sleeps on pending |
 | `job` | `Job` | current job, read only by a thread holding one of its parts |
