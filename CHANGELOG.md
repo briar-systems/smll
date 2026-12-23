@@ -9,6 +9,37 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+### Added
+
+- `payload.verify_payload_representable` tells a payload that cannot be read from one that holds a value the destination cannot, as a `payload.Check`. A GGUF file that fails to read now reports `Error.io` instead of `Error.nonfinite` ([#142](https://github.com/briar-systems/smll/issues/142)).
+- `ops.gradient_type` is public and says in which precision the gradient of a tensor is kept ([#126](https://github.com/briar-systems/smll/issues/126)).
+
+### Changed
+
+- `ops.erf`, `ops.gelu_erf` and their gradients are computed to `double` precision on a `double` tape on the CPU, where they were right to about seven digits. The narrower precisions and GPUs keep the fast approximation ([#70](https://github.com/briar-systems/smll/issues/70)).
+- Layer normalization, group normalization and the pooling of `bert.pool` add up in `single` when the tape computes in `half` or `bfloat`, so that squares no longer overflow ([#138](https://github.com/briar-systems/smll/issues/138)), ([#140](https://github.com/briar-systems/smll/issues/140)).
+- A model built with deferred weights no longer fills the weights of its normalization and LSTM layers, or the position codes of Whisper, before they are loaded ([#138](https://github.com/briar-systems/smll/issues/138)), ([#140](https://github.com/briar-systems/smll/issues/140)).
+- An opened CPU device reserves scratch only for the threads that started ([#129](https://github.com/briar-systems/smll/issues/129)).
+- `sentencepiece.set_scores` refuses scores that are not finite, `tokenizer.save` refuses a vocabulary that holds the same token twice, and `wordpiece.load` refuses anything but a regular file of at most 256 MiB ([#144](https://github.com/briar-systems/smll/issues/144)).
+- `backend.submit` refuses a command that contracts or reduces over an empty axis, and `autograd.backward_scaled` a scale that the precision of the loss's gradient cannot hold ([#129](https://github.com/briar-systems/smll/issues/129)), ([#126](https://github.com/briar-systems/smll/issues/126)).
+
+### Fixed
+
+- Tapes on different threads may use the default CPU device at the same time. They shared one packing buffer, which could give wrong products, and counted memory without synchronization ([#127](https://github.com/briar-systems/smll/issues/127)).
+- `tensor.assign` of a tensor onto a view of itself, such as its transpose, no longer reads elements it has already written ([#126](https://github.com/briar-systems/smll/issues/126)).
+- A failed synchronization no longer loses the spare storage of a tape, `tensor.rewind` keeps the order of storage and refuses to go back past an open lease, and destroying a zeroed tape does nothing ([#126](https://github.com/briar-systems/smll/issues/126)).
+- `ops.softplus` no longer overflows in `half`, and `ops.clamp` gives no `NaN` for infinite inputs or bounds ([#126](https://github.com/briar-systems/smll/issues/126)).
+- `autograd.checkpoint` keeps parameter gradients in the precision they have without it, and `autograd.hessian_vector` treats a tracked direction as constant ([#126](https://github.com/briar-systems/smll/issues/126)).
+- A step with zero gradients and a tiny clipping norm no longer divides zero by zero, and a learning rate that is negative or not finite fails the step ([#126](https://github.com/briar-systems/smll/issues/126)).
+- `tokenizer.from_tokens` no longer corrupts tokens whose bytes overlap or come out of order ([#144](https://github.com/briar-systems/smll/issues/144)).
+- `llama.adapt` leaves the model as it was when it fails part of the way ([#140](https://github.com/briar-systems/smll/issues/140)).
+- `whisper.transcribe` refuses a prefix as long as the model's positions, and `whisper.likeliest` no longer picks a score that is `NaN` over a finite one ([#140](https://github.com/briar-systems/smll/issues/140)).
+- Reading 24-bit WAV samples no longer reads a byte past the last one, and attention over a tensor of the highest rank no longer writes past an array ([#138](https://github.com/briar-systems/smll/issues/138)).
+- Files over 2 GiB can be read on macOS ([#142](https://github.com/briar-systems/smll/issues/142)).
+- Arguments that are nil, empty or too large are refused instead of read in `tensor`, `kernel`, `nn`, `data`, `transform`, `audio`, `quant`, `payload`, the models and the tokenizers ([#126](https://github.com/briar-systems/smll/issues/126)), ([#138](https://github.com/briar-systems/smll/issues/138)), ([#140](https://github.com/briar-systems/smll/issues/140)), ([#142](https://github.com/briar-systems/smll/issues/142)), ([#144](https://github.com/briar-systems/smll/issues/144)).
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
