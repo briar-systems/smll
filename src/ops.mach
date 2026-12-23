@@ -10,6 +10,7 @@ use T: smll.tensor;
 use smll.tensor.Node;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
+use std.types.option.opt;
 use std.types.size.usize;
 
 # elementwise rule for host callbacks with its derivatives
@@ -397,8 +398,14 @@ pub fun write_affine(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, bet
     if (scale == nil || shift == nil) { ret 0; }
 
     # other devices multiply and then add, to the same result but for one more rounding
-    var done: u1 = 0;
-    if (!t.device.supports(t.device.context, B.Operation.affine{}, y.store.buffer.dtype)) {
+    var done: u1      = 0;
+    var q:    B.Query = B.Query{
+        op: B.Operation.affine{},
+        y:  opt[B.DType].some{y.store.buffer.dtype},
+        a:  opt[B.DType].some{x.store.buffer.dtype},
+        b:  opt[B.DType].some{B.accumulation(t.dtype)},
+    };
+    if (!B.supports(t.device, ?q)) {
         done = K.pointwise(B.Operation.mul{}, y, x, scale, 1.0, beta, nil, nil) &&
             K.pointwise(B.Operation.copy{}, y, shift, nil, 1.0, 1.0, nil, nil);
     }
@@ -1035,7 +1042,7 @@ fun fits(x: *Tensor, c: *Tensor) u1 {
     if (t.graph || !T.tracked(x) || s.root.tape != t)       { ret 0; }
     if (s.grad != nil && (s.exclusive || s.pass == t.pass)) { ret 0; }
     if (!T.dense(x) || !T.dense(c) || c.count != x.count)   { ret 0; }
-    ret T.same(c.store.buffer.dtype, gradient_type(t, x));
+    ret B.same(c.store.buffer.dtype, gradient_type(t, x));
 }
 
 # make a contribution the gradient of x if the storage fits and goes with the running rule
@@ -1216,7 +1223,13 @@ fun callback(y: *Tensor, a: *Tensor, b: *Tensor, unary: fun(f64) f64, binary: fu
     if (binary != nil) { op = B.Operation.binary{}; }
 
     val d: *B.Device = y.store.buffer.device;
-    if (d.supports(d.context, op, y.store.buffer.dtype)) { ret K.pointwise(op, y, a, b, 1.0, 0.0, unary, binary); }
+    var q: B.Query   = B.Query{
+        op: op,
+        y:  opt[B.DType].some{y.store.buffer.dtype},
+        a:  opt[B.DType].some{a.store.buffer.dtype},
+    };
+    if (b != nil)          { q.b = opt[B.DType].some{b.store.buffer.dtype}; }
+    if (B.supports(d, ?q)) { ret K.pointwise(op, y, a, b, 1.0, 0.0, unary, binary); }
 
     var host: Tape;
     if (!T.init(?host, 0)) { ret 0; }
@@ -1895,4 +1908,86 @@ pub fun split(t: *Tape, x: *Tensor, axis: usize, sizes: *usize, count: usize, ou
         i     = i + 1;
     }
     ret 1;
+}
+
+#[testing]
+rec AffineSpy {
+    orig_context:      ptr;
+    orig_supports:     fun(ptr, *B.Query) u1;
+    orig_dispatch:     fun(ptr, *B.Command) u1;
+    saw_affine_query:  u1;
+    saw_affine_single: u1;
+    saw_affine_narrow: u1;
+    affine_dispatches: usize;
+}
+
+#[testing]
+fun affine_spy_supports(context: ptr, q: *B.Query) u1 {
+    val spy: *AffineSpy = context;
+    if (sel q.op.affine) {
+        spy.saw_affine_query = 1;
+        if (sel q.b.some && sel q.b.some.single) {
+            spy.saw_affine_single = 1;
+            ret 0;
+        }
+        if (sel q.b.some && (sel q.b.some.half || sel q.b.some.bfloat)) {
+            spy.saw_affine_narrow = 1;
+            ret 1;
+        }
+    }
+    ret spy.orig_supports(spy.orig_context, q);
+}
+
+#[testing]
+fun affine_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *AffineSpy = context;
+    if (sel c.op.affine) { spy.affine_dispatches = spy.affine_dispatches + 1; }
+    ret spy.orig_dispatch(spy.orig_context, c);
+}
+
+test write_affine_queries_accumulation_dtype_on_narrow_tape {
+    var dtypes: [2]B.DType = [2]B.DType{B.DType.half{}, B.DType.bfloat{}};
+    var dims:   [1]usize   = [1]usize{4};
+    var xv:     [4]f64     = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var sv:     [4]f64     = [4]f64{2.0, 0.5, -1.0, 3.0};
+    var bv:     [4]f64     = [4]f64{0.5, -1.0, 4.0, -2.0};
+    var want:   [4]f64     = [4]f64{2.5, 0.0, 1.0, 10.0};
+
+    var i: usize = 0;
+    for (i < 2) {
+        var t: Tape;
+        if (!T.init(?t, 0)) { ret 1 + (i * 20)::i32; }
+        fin { T.dnit(?t); }
+
+        var spy: AffineSpy = AffineSpy{
+            orig_context:  t.device.context,
+            orig_supports: t.device.supports,
+            orig_dispatch: t.device.dispatch,
+        };
+        var dev: B.Device = @t.device;
+        dev.context  = ?spy;
+        dev.supports = affine_spy_supports;
+        dev.dispatch = affine_spy_dispatch;
+        if (!T.place(?t, ?dev)) { ret 2 + (i * 20)::i32; }
+        t.dtype = dtypes[i];
+
+        val x:     *Tensor = T.from(?t, ?dims[0], 1, ?xv[0], 4, 0);
+        val scale: *Tensor = T.from(?t, ?dims[0], 1, ?sv[0], 4, 0);
+        val shift: *Tensor = T.from(?t, ?dims[0], 1, ?bv[0], 4, 0);
+        val y:     *Tensor = T.blank(?t, ?dims[0], 1, 0);
+        if (x == nil || scale == nil || shift == nil || y == nil) { ret 3 + (i * 20)::i32; }
+
+        if (!write_affine(y, x, scale, shift, 0.0)) { ret 4 + (i * 20)::i32; }
+        if (!spy.saw_affine_query)                  { ret 5 + (i * 20)::i32; }
+        if (!spy.saw_affine_single)                 { ret 6 + (i * 20)::i32; }
+        if (spy.saw_affine_narrow)                  { ret 7 + (i * 20)::i32; }
+        if (spy.affine_dispatches != 0)             { ret 8 + (i * 20)::i32; }
+
+        var j: usize = 0;
+        for (j < 4) {
+            if (T.get(y, j) != want[j]) { ret 10 + (i * 20)::i32 + j::i32; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
 }

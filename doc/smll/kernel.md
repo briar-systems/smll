@@ -209,7 +209,7 @@ a convolution command that adds a term to every channel it writes, y = alpha * (
 | `shape` | relation of the three operands |
 | `alpha` | scale of the result with its bias |
 | `beta` | previous output scale, zero to overwrite |
-| **returns** | one on submission, zero as convolve or for a bias backend.biases denies the operation |
+| **returns** | one on submission, zero as convolve or for a bias backend.supports denies for the command |
 
 ### pool_max
 
