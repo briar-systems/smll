@@ -283,7 +283,7 @@ mach run demo/vulkan --profile release -- bench
 - Dropout masks are drawn on the host and uploaded.
 - Whisper's decoder runs over every token so far for each new one, without keeping the keys and values of the earlier ones, and decodes greedily without timestamps.
 - Sound is read from WAV files only.
-- `ops.erf` and `ops.gelu_erf` use an erf approximation with absolute error up to 1.5e-7 before rounding, even for double precision. Their gradients use the analytic derivatives.
+- `ops.erf` and `ops.gelu_erf` compute to binary64 precision on `double` tensors (rational Chebyshev approximation); `single` and 16-bit tensors use the 5-term approximation with absolute error up to 1.5e-7 before rounding. Their gradients use the analytic derivatives.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Mixed precision uses explicit tape and model placement. There is no automatic per-operation precision selection or dynamic loss scaling.
 - The Vulkan backend stores no `double`, and one device runs one command stream at a time.
