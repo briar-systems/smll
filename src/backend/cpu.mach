@@ -147,26 +147,36 @@ fun put(c: *B.Command, p: usize, value: f64) {
     B.store(c.y.buffer.dtype, c.y.buffer.mapped, p, out);
 }
 
-fun pointwise(c: *B.Command, a: usize, b: usize) f64 {
-    if (sel c.op.fill) { ret rule.value(c, 0.0, 0.0); }
+fun pointwise(c: *B.Command, op: B.Pointwise, a: usize, b: usize) f64 {
+    if (sel op.fill) { ret rule.value_pointwise(op, 0, 0.0, 0.0); }
 
-    val x: f64 = read(?c.a, a);
-    if (!rule.paired(c.op)) { ret rule.value(c, x, 0.0); }
-    ret rule.value(c, x, read(?c.b, b));
+    val x:          f64 = read(?c.a, a);
+    val narrow_out: u1  = c.y.buffer != nil && !sel c.y.buffer.dtype.double;
+    if (!rule.paired_pointwise(op)) { ret rule.value_pointwise(op, narrow_out, x, 0.0); }
+    ret rule.value_pointwise(op, narrow_out, x, read(?c.b, b));
 }
 
-fun inner(c: *B.Command, a: usize, b: usize) f64 {
-    val op: B.Operation = c.op;
-    if (sel op.gather) { ret read(?c.a, a + index(?c.b, b) * c.a.step); }
+fun contract_value(c: *B.Command, op: B.Contraction, a: usize, b: usize) f64 {
+    if (sel op.q4) { ret packed.dot(c, 1, a, b); }
+    if (sel op.q8) { ret packed.dot(c, 0, a, b); }
 
+    var value: f64   = 0.0;
+    var k:     usize = 0;
+    for (k < c.inner) {
+        value = value + read(?c.a, a + k * c.a.step) * read(?c.b, b + k * c.b.step);
+        k     = k + 1;
+    }
+    ret value;
+}
+
+fun reduce_value(c: *B.Command, op: B.Reduction, a: usize) f64 {
     var value: f64 = 0.0;
     if (sel op.maximum) { value = NEG_INFINITY; }
 
     var k: usize = 0;
     for (k < c.inner) {
         val x: f64 = read(?c.a, a + k * c.a.step);
-        if (sel op.product)      { value = value + x * read(?c.b, b + k * c.b.step); }
-        or (sel op.sum)          { value = value + x; }
+        if (sel op.sum)          { value = value + x; }
         or (x > value || x != x) { value = x; }
         k = k + 1;
     }
@@ -174,11 +184,15 @@ fun inner(c: *B.Command, a: usize, b: usize) f64 {
 }
 
 fun element(c: *B.Command, a: usize, b: usize) f64 {
-    val op: B.Operation = c.op;
-    if (B.packed(op))                                                    { ret packed.dot(c, a, b); }
-    if (sel op.product || sel op.sum || sel op.maximum || sel op.gather) { ret inner(c, a, b); }
-    if (sel op.affine)                                                   { ret read(?c.a, a) * read(?c.b, b) + read(?c.b, b + c.b.step); }
-    ret pointwise(c, a, b);
+    if (sel c.kind.pointwise) { ret pointwise(c, c.kind.pointwise, a, b); }
+    or (sel c.kind.affine)    { ret read(?c.a, a) * read(?c.b, b) + read(?c.b, b + c.b.step); }
+    or (sel c.kind.adaptive)  { ret read(?c.a, a) / (F.sqrt_f64(read(?c.b, b)) + c.kind.adaptive.epsilon); }
+    or (sel c.kind.unary)     { ret c.kind.unary(read(?c.a, a)); }
+    or (sel c.kind.binary)    { ret c.kind.binary(read(?c.a, a), read(?c.b, b)); }
+    or (sel c.kind.contract)  { ret contract_value(c, c.kind.contract, a, b); }
+    or (sel c.kind.reduce)    { ret reduce_value(c, c.kind.reduce, a); }
+    or (sel c.kind.indexed)   { ret read(?c.a, a + index(?c.b, b) * c.a.step); }
+    ret 0.0;
 }
 
 # rows of the segment plan, then starts, then source rows. segments first to last write distinct rows
@@ -210,9 +224,8 @@ fun scatter(c: *B.Command, first_segment: usize, last_segment: usize) {
 }
 
 fun ready(c: *B.Command) u1 {
-    if (sel c.op.unary && c.unary == nil)   { ret 0; }
-    if (sel c.op.binary && c.binary == nil) { ret 0; }
-    if (sel c.op.adam && c.adam == nil)     { ret 0; }
+    if (sel c.kind.unary && c.kind.unary == nil)   { ret 0; }
+    if (sel c.kind.binary && c.kind.binary == nil) { ret 0; }
     ret 1;
 }
 
@@ -224,17 +237,26 @@ fun ready(c: *B.Command) u1 {
 pub fun scalar(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if (B.convolution(c.op)) { conv.evaluate(c, 0, B.count(c)); }
-    or (B.pooling(c.op))     { sliding.reference(c, 0, B.count(c)); }
-    or (sel c.op.windows)    { windows(c, 0); }
-    or                       { evaluate(c); }
+    if (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        conv.evaluate(c, ?cv, 0, B.count(c));
+    }
+    or (sel c.kind.pool) {
+        var pl: B.Pool = c.kind.pool;
+        sliding.reference(c, sel pl.target.image, ?pl.shape, 0, B.count(c));
+    }
+    or (sel c.kind.windows) {
+        var w: B.Window = c.kind.windows;
+        windows(c, ?w, 0);
+    }
+    or { evaluate(c); }
     ret 1;
 }
 
-fun normalize(c: *B.Command, a: usize, b: usize, y: usize) {
+fun normalize(c: *B.Command, n: *B.Norm, a: usize, b: usize, y: usize) {
     var center: f64   = 0.0;
     var i:      usize = 0;
-    if (sel c.op.layer) {
+    if (sel n.kind.layer) {
         for (i < c.inner) {
             center = center + read(?c.a, a + i);
             i      = i + 1;
@@ -250,7 +272,7 @@ fun normalize(c: *B.Command, a: usize, b: usize, y: usize) {
         i      = i + 1;
     }
 
-    val scale: f64 = 1.0 / F.sqrt_f64(square / c.inner::f64 + c.epsilon);
+    val scale: f64 = 1.0 / F.sqrt_f64(square / c.inner::f64 + n.epsilon);
     i = 0;
     for (i < c.inner) {
         val z: f64 = (read(?c.a, a + i) - center) * scale;
@@ -261,22 +283,21 @@ fun normalize(c: *B.Command, a: usize, b: usize, y: usize) {
 
 # score of element i of a row as its exponential takes it, plain when neither a scale nor terms change it
 #[inline("always")]
-fun score(c: *B.Command, a: usize, b: usize, i: usize, plain: u1) f64 {
+fun score(c: *B.Command, scale: f64, a: usize, b: usize, i: usize, plain: u1) f64 {
     var z: f64 = read(?c.a, a + i);
     if (plain) { ret z; }
 
-    z = z * c.softmax.scale;
+    z = z * scale;
     if (c.b.buffer != nil) { z = z + read(?c.b, b + i * c.b.step); }
     ret z;
 }
 
 # probabilities of the first visible elements of a row, less one at a label, or the negative log probability of the label
-fun distribute(c: *B.Command, a: usize, b: usize, y: usize, visible: usize) {
-    val plain: u1    = !sel c.op.softmax;
-    var peak:  f64   = NEG_INFINITY;
-    var i:     usize = 0;
+fun distribute(c: *B.Command, plain: u1, entropy: u1, scale: f64, a: usize, b: usize, y: usize, visible: usize) {
+    var peak: f64   = NEG_INFINITY;
+    var i:    usize = 0;
     for (i < visible) {
-        val z: f64 = score(c, a, b, i, plain);
+        val z: f64 = score(c, scale, a, b, i, plain);
         if (z > peak) { peak = z; }
         i = i + 1;
     }
@@ -284,20 +305,20 @@ fun distribute(c: *B.Command, a: usize, b: usize, y: usize, visible: usize) {
     var sum: f64 = 0.0;
     i = 0;
     for (i < visible) {
-        sum = sum + S.exp_f64(score(c, a, b, i, plain) - peak);
+        sum = sum + S.exp_f64(score(c, scale, a, b, i, plain) - peak);
         i   = i + 1;
     }
 
     var label: usize = c.inner;
     if (plain) { label = index(?c.b, b); }
-    if (sel c.op.entropy) {
+    if (entropy) {
         put(c, y, S.ln_f64(sum) - (read(?c.a, a + label) - peak));
         ret;
     }
 
     i = 0;
     for (i < visible) {
-        var p: f64 = S.exp_f64(score(c, a, b, i, plain) - peak) / sum;
+        var p: f64 = S.exp_f64(score(c, scale, a, b, i, plain) - peak) / sum;
         if (i == label) { p = p - 1.0; }
         put(c, y + i, p);
         i = i + 1;
@@ -323,14 +344,6 @@ fun softmax_grad(c: *B.Command, a: usize, b: usize, y: usize) {
     }
 }
 
-# one row of a row operation, the one at index row of its matrix
-fun across(c: *B.Command, row: usize, a: usize, b: usize, y: usize) {
-    if (sel c.op.rms || sel c.op.layer) { normalize(c, a, b, y); }
-    or (sel c.op.softmax_grad)          { softmax_grad(c, a, b, y); }
-    or (sel c.op.softmax)               { distribute(c, a, b, y, least(c.softmax.visible + row, c.inner)); }
-    or                                  { distribute(c, a, b, y, c.inner); }
-}
-
 fun finite_as(value: f64, dtype: B.DType) u1 {
     if (!(F.abs_f64(value) < POS_INFINITY)) { ret 0; }
     if (sel dtype.double)                   { ret 1; }
@@ -340,8 +353,7 @@ fun finite_as(value: f64, dtype: B.DType) u1 {
     ret F.abs_f64(B.load(dtype, ?slot, 0)) < POS_INFINITY;
 }
 
-fun adam_scalar(c: *B.Command) {
-    val p:        *B.Adam = c.adam;
+fun adam_scalar(c: *B.Command, p: *B.Adam) {
     val checking: u1      = c.more[2].buffer != nil;
     val one_m_b1: f64     = 1.0 - p.beta1;
     val one_m_b2: f64     = 1.0 - p.beta2;
@@ -391,16 +403,20 @@ fun adam_scalar(c: *B.Command) {
 }
 
 fun evaluate(c: *B.Command) {
-    if (sel c.op.scatter) {
-        scatter(c, 0, c.dims[2]);
-        ret;
+    if (sel c.kind.indexed) {
+        if (sel c.kind.indexed.scatter) {
+            scatter(c, 0, c.dims[2]);
+            ret;
+        }
     }
-    if (sel c.op.adam) {
-        adam_scalar(c);
+    if (sel c.kind.adam) {
+        var p: B.Adam = c.kind.adam;
+        adam_scalar(c, ?p);
         ret;
     }
 
-    var i0: usize = 0;
+    val rowwise: u1    = sel c.kind.norm || sel c.kind.entropy || sel c.kind.softmax || sel c.kind.softmax_grad;
+    var i0:      usize = 0;
     for (i0 < c.dims[0]) {
         var i1: usize = 0;
         for (i1 < c.dims[1]) {
@@ -410,7 +426,20 @@ fun evaluate(c: *B.Command) {
                 val b: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
                 val y: usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
 
-                if (B.rowwise(c.op)) { across(c, i2, a, b, y); }
+                if (rowwise) {
+                    if (sel c.kind.norm) {
+                        var n: B.Norm = c.kind.norm;
+                        normalize(c, ?n, a, b, y);
+                    }
+                    or (sel c.kind.softmax_grad) { softmax_grad(c, a, b, y); }
+                    or (sel c.kind.softmax) {
+                        val sm: B.Softmax = c.kind.softmax;
+                        distribute(c, 0, 0, sm.scale, a, b, y, least(sm.visible + i2, c.inner));
+                    }
+                    or (sel c.kind.entropy) {
+                        distribute(c, 1, sel c.kind.entropy.loss, 1.0, a, b, y, c.inner);
+                    }
+                }
                 or {
                     var i3: usize = 0;
                     for (i3 < c.dims[3]) {
@@ -446,11 +475,19 @@ fun in_single(c: *B.Command) u1 {
 # a product over binary64 storage, or over any narrower, whose last two axes are a matrix product, batched over the first two
 #
 # a long sum with an output to itself is left to dot, which adds up in binary64
-fun packable(c: *B.Command) u1 {
-    if (!sel c.op.product || (c.dims[2] * c.dims[3] == 1 && c.inner > LONE)) { ret 0; }
+fun packable_product(c: *B.Command) u1 {
+    if (c.dims[2] * c.dims[3] == 1 && c.inner > LONE) { ret 0; }
     val double: u1 = sel c.a.buffer.dtype.double && sel c.b.buffer.dtype.double && sel c.y.buffer.dtype.double;
     if (!double && !in_single(c)) { ret 0; }
     ret (c.a.strides[3] == 0 && c.b.strides[2] == 0) || (c.a.strides[2] == 0 && c.b.strides[3] == 0);
+}
+
+fun packable(c: *B.Command) u1 {
+    if (sel c.kind.contract) {
+        val op: B.Contraction = c.kind.contract;
+        ret sel op.product && packable_product(c);
+    }
+    ret 0;
 }
 
 fun element_at(v: *B.View, index: usize) ptr {
@@ -518,8 +555,8 @@ fun product(c: *B.Command, scratch: ptr) {
 }
 
 # a fill of positive zero over rows contiguous in memory, which clears bytes
-fun zeroable(c: *B.Command) u1 {
-    ret sel c.op.fill && c.alpha:~u64 == 0 && c.beta == 0.0 && c.y.strides[3] == 1;
+fun zeroable(c: *B.Command, op: B.Pointwise) u1 {
+    ret sel op.fill && c.alpha:~u64 == 0 && c.beta == 0.0 && c.y.strides[3] == 1;
 }
 
 fun zero(c: *B.Command) {
@@ -542,14 +579,15 @@ fun zero(c: *B.Command) {
     }
 }
 
-fun windows(c: *B.Command, fast: u1) {
-    var r: usize = 0;
-    for (r < c.window.height) {
+fun windows(c: *B.Command, w: *B.Window, fast: u1) {
+    val copy_op: B.Pointwise = B.Pointwise.copy{};
+    var r:       usize       = 0;
+    for (r < w.height) {
         var k: usize = 0;
-        for (k < c.window.width) {
-            var single: B.Command = B.tap(c, r, k);
-            if (fast && lanes.covers(?single)) { lanes.evaluate(?single); }
-            or                                 { evaluate(?single); }
+        for (k < w.width) {
+            var single: B.Command = B.tap(c, w, r, k);
+            if (fast && lanes.covers_pointwise(?single, copy_op)) { lanes.evaluate_pointwise(?single, copy_op); }
+            or                                                    { evaluate(?single); }
             k = k + 1;
         }
         r = r + 1;
@@ -557,29 +595,96 @@ fun windows(c: *B.Command, fast: u1) {
 }
 
 fun serial(c: *B.Command, scratch: ptr) {
-    if (sel c.op.windows) {
-        windows(c, 1);
-        ret;
+    if (sel c.kind.windows) {
+        var w: B.Window = c.kind.windows;
+        windows(c, ?w, 1);
     }
-    if (packable(c))          { product(c, scratch); }
-    or (packed.covers(c))     { packed.evaluate(c); }
-    or (zeroable(c))          { zero(c); }
-    or (activation.covers(c)) { activation.evaluate(c); }
-    or (lanes.covers(c))      { lanes.evaluate(c); }
-    or (affine.covers(c))     { affine.evaluate(c); }
-    or (dot.covers(c))        { dot.evaluate(c); }
-    or (adam.covers(c))       { adam.evaluate(c); }
-    or (softmax.covers(c))    { softmax.evaluate(c); }
-    or (norm.covers(c))       { norm.evaluate(c); }
-    or                        { evaluate(c); }
+    or (sel c.kind.pointwise) {
+        val op: B.Pointwise = c.kind.pointwise;
+        if (zeroable(c, op))               { zero(c); }
+        or (activation.covers(c, op))      { activation.evaluate(c, op); }
+        or (lanes.covers_pointwise(c, op)) { lanes.evaluate_pointwise(c, op); }
+        or                                 { evaluate(c); }
+    }
+    or (sel c.kind.affine) {
+        if (affine.covers(c)) { affine.evaluate(c); }
+        or                    { evaluate(c); }
+    }
+    or (sel c.kind.adaptive) {
+        val ad: B.Adaptive = c.kind.adaptive;
+        if (lanes.covers_adaptive(c)) { lanes.evaluate_adaptive(c, ad.epsilon); }
+        or                            { evaluate(c); }
+    }
+    or (sel c.kind.unary) {
+        val f: fun(f64) f64 = c.kind.unary;
+        if (lanes.covers_unary(c)) { lanes.evaluate_unary(c, f); }
+        or                         { evaluate(c); }
+    }
+    or (sel c.kind.binary) {
+        val f: fun(f64, f64) f64 = c.kind.binary;
+        if (lanes.covers_binary(c)) { lanes.evaluate_binary(c, f); }
+        or                          { evaluate(c); }
+    }
+    or (sel c.kind.contract) {
+        val op: B.Contraction = c.kind.contract;
+        if (sel op.product) {
+            if (packable_product(c)) { product(c, scratch); }
+            or (dot.covers(c, 1))    { dot.evaluate(c, 1); }
+            or                       { evaluate(c); }
+        }
+        or (packed.covers(c, op)) { packed.evaluate(c, sel op.q4); }
+        or                        { evaluate(c); }
+    }
+    or (sel c.kind.reduce) {
+        val op: B.Reduction = c.kind.reduce;
+        if (lanes.covers_reduce(c))         { lanes.evaluate_reduce(c, op); }
+        or (sel op.sum && dot.covers(c, 0)) { dot.evaluate(c, 0); }
+        or                                  { evaluate(c); }
+    }
+    or (sel c.kind.norm) {
+        var n: B.Norm = c.kind.norm;
+        if (norm.covers(c)) { norm.evaluate(c, ?n); }
+        or                  { evaluate(c); }
+    }
+    or (sel c.kind.entropy) {
+        val op: B.Entropy = c.kind.entropy;
+        if (softmax.covers(c, 1)) {
+            var mode: softmax.Mode = softmax.Mode.entropy{};
+            if (sel op.grad) { mode = softmax.Mode.entropy_grad{}; }
+            softmax.evaluate(c, mode, 1.0, c.inner);
+        }
+        or { evaluate(c); }
+    }
+    or (sel c.kind.softmax) {
+        val sm: B.Softmax = c.kind.softmax;
+        if (softmax.covers(c, 0)) { softmax.evaluate(c, softmax.Mode.scores{}, sm.scale, sm.visible); }
+        or                        { evaluate(c); }
+    }
+    or (sel c.kind.softmax_grad) {
+        if (softmax.covers(c, 0)) { softmax.evaluate(c, softmax.Mode.gradient{}, 1.0, c.inner); }
+        or                        { evaluate(c); }
+    }
+    or (sel c.kind.adam) {
+        var p: B.Adam = c.kind.adam;
+        if (adam.covers(c)) { adam.evaluate(c, ?p); }
+        or                  { evaluate(c); }
+    }
+    or (sel c.kind.indexed) { evaluate(c); }
 }
 
 # element operations a command performs, the measure for splitting it
 fun work(c: *B.Command) usize {
-    val op: B.Operation = c.op;
-    if (sel op.windows)                                                                  { ret B.count(c) * c.window.height * c.window.width; }
-    if (sel op.scatter)                                                                  { ret c.inner * c.dims[3]; }
-    if (B.packed(op) || B.rowwise(op) || sel op.product || sel op.sum || sel op.maximum) { ret B.count(c) * c.inner; }
+    if (sel c.kind.windows) {
+        val w: B.Window = c.kind.windows;
+        ret B.count(c) * w.height * w.width;
+    }
+    if (sel c.kind.indexed) {
+        if (sel c.kind.indexed.scatter) { ret c.inner * c.dims[3]; }
+    }
+    if (sel c.kind.contract || sel c.kind.reduce || sel c.kind.norm || sel c.kind.entropy ||
+        sel c.kind.softmax || sel c.kind.softmax_grad) {
+        ret B.count(c) * c.inner;
+    }
     ret B.count(c);
 }
 
@@ -589,15 +694,20 @@ fun blocks(c: *B.Command, axis: usize) usize {
 
 # the outermost axis with a coordinate for every part, else the longest
 fun axis(c: *B.Command, parts: usize) usize {
-    if (sel c.op.scatter) { ret 2; }
+    if (sel c.kind.indexed) {
+        if (sel c.kind.indexed.scatter) { ret 2; }
+    }
 
     # weights cost more to read than activations, so each part takes weight rows of its own
-    if (packed.covers(c)) { ret 3; }
+    if (sel c.kind.contract) {
+        val op: B.Contraction = c.kind.contract;
+        if (packed.covers(c, op)) { ret 3; }
+    }
 
     var best:  usize = 0;
     var k:     usize = 0;
     var limit: usize = B.RANK;
-    if (sel c.op.windows) { limit = 2; }
+    if (sel c.kind.windows) { limit = 2; }
     for (k < limit) {
         if (c.dims[k] >= parts)       { ret k; }
         if (c.dims[k] > c.dims[best]) { best = k; }
@@ -621,9 +731,11 @@ fun part(context: ptr, index: usize, thread: usize) {
     val k:    usize      = s.axis;
     val low:  usize      = boundary(s, index);
     val high: usize      = boundary(s, index + 1);
-    if (sel c.op.scatter) {
-        scatter(c, low, high);
-        ret;
+    if (sel c.kind.indexed) {
+        if (sel c.kind.indexed.scatter) {
+            scatter(c, low, high);
+            ret;
+        }
     }
 
     var sub: B.Command = @c;
@@ -638,11 +750,15 @@ fun part(context: ptr, index: usize, thread: usize) {
     }
 
     # rows further down a matrix see more of their scores
-    var rule: B.Softmax;
-    if (sel c.op.softmax && k == 2) {
-        rule         = @c.softmax;
-        rule.visible = least(rule.visible, c.inner) + low;
-        sub.softmax  = ?rule;
+    if (k == 2) {
+        var rule:    B.Softmax;
+        var updated: u1 = 0;
+        if (sel sub.kind.softmax) {
+            rule         = sub.kind.softmax;
+            rule.visible = least(rule.visible, c.inner) + low;
+            updated      = 1;
+        }
+        if (updated) { sub.kind = B.Kind.softmax{rule}; }
     }
     serial(?sub, scratch_of(s.scratch, thread));
 }
@@ -768,21 +884,31 @@ fun multiplied(x: *Context, c: *B.Command, parts: usize) {
     pool.execute(?x.workers, ?job);
 }
 
+rec SlideSplit {
+    c:       *B.Command;
+    maximum: u1;
+    back:    u1;
+    shape:   *B.Convolution;
+    scratch: *u8;
+    parts:   usize;
+}
+
 fun slid(context: ptr, index: usize, thread: usize) {
-    val s: *Split = context;
-    sliding.evaluate(s.c, index, s.parts, scratch_of(s.scratch, thread));
+    val s: *SlideSplit = context;
+    sliding.evaluate(s.c, s.maximum, s.back, s.shape, index, s.parts, scratch_of(s.scratch, thread));
 }
 
 # reduce windows over an image on the calling thread, or a large one on every worker
-fun slide(x: *Context, c: *B.Command) {
+fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution) {
     if (x == nil) {
-        sliding.evaluate(c, 0, 1, ?HOST_SCRATCH[0]);
+        sliding.evaluate(c, maximum, back, k, 0, 1, ?HOST_SCRATCH[0]);
         ret;
     }
 
-    var s: Split = Split{c: c, scratch: x.scratch, parts: least(sliding.work(c) / GRAIN, pool.size(?x.workers))};
+    var s: SlideSplit = SlideSplit{c: c, maximum: maximum, back: back, shape: k, scratch: x.scratch,
+        parts: least(sliding.work(k) / GRAIN, pool.size(?x.workers))};
     if (s.parts < 2) {
-        sliding.evaluate(c, 0, 1, x.scratch);
+        sliding.evaluate(c, maximum, back, k, 0, 1, x.scratch);
         ret;
     }
     var job: pool.Job = pool.Job{context: ?s, run: slid, parts: s.parts};
@@ -829,10 +955,20 @@ fun resources(x: *Context) conv.Resources {
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
-    if ((B.convolution(c.op) || B.pooling(c.op)) && sliding.covers(c)) { slide(context, c); }
-    or (B.convolution(c.op)) {
-        var r: conv.Resources = resources(context);
-        conv.run(c, ?r);
+    if (sel c.kind.convolve) {
+        var cv:   B.Convolve = c.kind.convolve;
+        val back: u1         = sel cv.target.image;
+        if (!sel cv.target.filter && sliding.covers(c, 0, back, ?cv.shape)) {
+            slide(context, c, 0, back, ?cv.shape);
+        }
+        or {
+            var r: conv.Resources = resources(context);
+            conv.run(c, ?cv, ?r);
+        }
+    }
+    or (sel c.kind.pool) {
+        var pl: B.Pool = c.kind.pool;
+        slide(context, c, 1, sel pl.target.image, ?pl.shape);
     }
     or (context == nil) { serial(c, ?HOST_SCRATCH[0]); }
     or                  { split(context, c); }
@@ -1126,7 +1262,7 @@ test split_products_match {
     }
 
     # the right operand broadcasts over batches
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.dims  = [B.RANK]usize{1, batches, m, n};
     c.inner = k;
     c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, m * k, k, 0}, step: 1};
@@ -1202,16 +1338,16 @@ test packed_products_match {
 
     var f: usize = 0;
     for (f < 2) {
-        var op:     B.Operation = B.Operation.q8{};
-        var stride: usize       = 9;
+        var op:     B.Contraction = B.Contraction.q8{};
+        var stride: usize         = 9;
         if (f == 1) {
-            op     = B.Operation.q4{};
+            op     = B.Contraction.q4{};
             stride = 5;
         }
         var w: B.Buffer = coded(?alloc, n * 5, stride);
         fin { release(nil, ?w); }
 
-        var c: B.Command = B.command(op);
+        var c: B.Command = B.command(B.Kind.contract{op});
         c.dims  = [B.RANK]usize{1, 1, m, n};
         c.inner = k;
         c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, k, 0}};
@@ -1229,7 +1365,7 @@ test packed_products_match {
             release(nil, ?slow);
         }
         c.y.buffer = ?fast;
-        if (!packed.covers(?c) || !run(nil, ?c)) { ret 4; }
+        if (!packed.covers(?c, op) || !run(nil, ?c)) { ret 4; }
         c.y.buffer = ?slow;
         if (!scalar(nil, ?c)) { ret 5; }
         var i: usize = 0;
@@ -1293,7 +1429,7 @@ test deep_products_match {
     }
 
     # both operands contiguous along the contraction, as a weight gradient reads them
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.dims  = [B.RANK]usize{1, 1, m, n};
     c.inner = k;
     c.a     = B.View{buffer: ?left, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
@@ -1366,7 +1502,7 @@ rec Matrices {
 
 #[testing]
 fun matrix_product(s: *Matrices) B.Command {
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.inner = s.k;
     c.dims  = [B.RANK]usize{1, 1, s.m, s.n};
 
@@ -1510,7 +1646,7 @@ test slim_products_match {
     }
 
     # one row through a matrix whose rows are contiguous
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.dims  = [B.RANK]usize{1, 1, 1, n};
     c.inner = k;
     c.a     = B.View{buffer: ?vector, step: 1};
@@ -1592,7 +1728,7 @@ test long_dot_products_stay_whole {
         release(nil, ?right);
     }
 
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.dims  = [B.RANK]usize{1, 1, 1, 1};
     c.inner = k;
     c.a     = B.View{buffer: ?left, step: 1};
@@ -1619,7 +1755,7 @@ test refused_threads_still_compute {
     var x:    B.Buffer = filled(?alloc, B.DType.single{}, rows * cols, 9);
     fin { release(nil, ?x); }
 
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.dims  = [B.RANK]usize{1, 1, rows, rows};
     c.inner = cols;
     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 0}, step: 1};
@@ -1654,13 +1790,23 @@ test refused_threads_still_compute {
         release(nil, ?third);
         release(nil, ?fourth);
     }
-    c      = B.command(B.Operation.sigmoid{});
+    c      = B.command(B.Kind.pointwise{B.Pointwise.sigmoid{}});
     c.dims = [B.RANK]usize{1, 1, rows, cols};
     c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 1}};
     c.y    = B.View{buffer: ?third, strides: [B.RANK]usize{0, 0, cols, 1}};
     if (!run(nil, ?c)) { ret 7; }
     c.y.buffer = ?fourth;
     if (!run(none.context, ?c) || !memory.raw_equal(third.mapped, fourth.mapped, third.bytes)) { ret 8; }
+}
+
+#[testing]
+fun lanes_covered(c: *B.Command) u1 {
+    if (sel c.kind.pointwise) { ret lanes.covers_pointwise(c, c.kind.pointwise); }
+    or (sel c.kind.adaptive)  { ret lanes.covers_adaptive(c); }
+    or (sel c.kind.unary)     { ret lanes.covers_unary(c); }
+    or (sel c.kind.binary)    { ret lanes.covers_binary(c); }
+    or (sel c.kind.reduce)    { ret lanes.covers_reduce(c); }
+    ret 0;
 }
 
 # the lane kernels against the scalar reference, bit for bit
@@ -1674,7 +1820,7 @@ fun exact(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
     }
 
     c.y.buffer = ?lanes_out;
-    if (!lanes.covers(c) || !run(nil, c)) { ret 0; }
+    if (!lanes_covered(c) || !run(nil, c)) { ret 0; }
     c.y.buffer = ?reference;
     if (!scalar(nil, c)) { ret 0; }
     ret memory.raw_equal(lanes_out.mapped, reference.mapped, lanes_out.bytes);
@@ -1689,10 +1835,19 @@ test lanes_match_reference {
     if (sel made.err) { ret 1; }
 
     # odd extents leave tails after every lane width
-    val rows: usize          = 7;
-    val cols: usize          = 37;
-    var ops:  [9]B.Operation = [9]B.Operation{B.Operation.fill{}, B.Operation.copy{}, B.Operation.relu{}, B.Operation.step{},
-        B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.maximum{}};
+    val rows: usize     = 7;
+    val cols: usize     = 37;
+    var ops:  [9]B.Kind = [9]B.Kind{
+        B.Kind.pointwise{B.Pointwise.fill{}},
+        B.Kind.pointwise{B.Pointwise.copy{}},
+        B.Kind.pointwise{B.Pointwise.relu{}},
+        B.Kind.pointwise{B.Pointwise.step{}},
+        B.Kind.pointwise{B.Pointwise.add{}},
+        B.Kind.pointwise{B.Pointwise.sub{}},
+        B.Kind.pointwise{B.Pointwise.mul{}},
+        B.Kind.pointwise{B.Pointwise.div{}},
+        B.Kind.reduce{B.Reduction.maximum{}},
+    };
     var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
 
     var d: usize = 0;
@@ -1721,21 +1876,21 @@ test lanes_match_reference {
                     c.alpha = -1.5;
                     c.beta  = 0.7;
                 }
-                if (sel ops[i].maximum) {
+                if (sel ops[i].reduce) {
                     # maxima down columns, then along rows
                     c.dims  = [B.RANK]usize{1, 1, 1, cols};
                     c.inner = rows;
                     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
                     c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
                     if (!exact(?c, ?alloc, dtype, cols)) { ret 2; }
-                    c.op = B.Operation.sum{};
+                    c.kind = B.Kind.reduce{B.Reduction.sum{}};
                     if (!exact(?c, ?alloc, dtype, cols)) { ret 3; }
 
                     c.dims  = [B.RANK]usize{1, 1, 1, rows};
                     c.inner = cols;
                     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
                     if (!exact(?c, ?alloc, dtype, rows)) { ret 4; }
-                    c.op = B.Operation.maximum{};
+                    c.kind = B.Kind.reduce{B.Reduction.maximum{}};
                     if (!exact(?c, ?alloc, dtype, rows)) { ret 5; }
                 }
                 or {
@@ -1768,7 +1923,7 @@ fun crossed(x: f64, y: f64) f64 {
 #[testing]
 val FAR:        usize = 0x10000000000;
 #[testing]
-val ROW_OPS:    usize = 13;
+val ROW_OPS:    usize = 14;
 #[testing]
 val ROW_BLENDS: usize = 6;
 
@@ -1824,12 +1979,25 @@ test typed_rows_match_reference {
     if (sel made.err) { ret 1; }
 
     # odd extents leave tails after every lane width
-    val rows: usize                = 5;
-    val cols: usize                = 37;
-    val n:    usize                = 2 * rows * cols;
-    var ops:  [ROW_OPS]B.Operation = [ROW_OPS]B.Operation{B.Operation.fill{}, B.Operation.copy{}, B.Operation.relu{},
-        B.Operation.step{}, B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.weight{}, B.Operation.sqrt{},
-        B.Operation.log{}, B.Operation.unary{}, B.Operation.binary{}};
+    val rows: usize           = 5;
+    val cols: usize           = 37;
+    val n:    usize           = 2 * rows * cols;
+    var ops:  [ROW_OPS]B.Kind = [ROW_OPS]B.Kind{
+        B.Kind.pointwise{B.Pointwise.fill{}},
+        B.Kind.pointwise{B.Pointwise.copy{}},
+        B.Kind.pointwise{B.Pointwise.relu{}},
+        B.Kind.pointwise{B.Pointwise.step{}},
+        B.Kind.pointwise{B.Pointwise.add{}},
+        B.Kind.pointwise{B.Pointwise.sub{}},
+        B.Kind.pointwise{B.Pointwise.mul{}},
+        B.Kind.pointwise{B.Pointwise.div{}},
+        B.Kind.pointwise{B.Pointwise.weight{}},
+        B.Kind.pointwise{B.Pointwise.sqrt{}},
+        B.Kind.pointwise{B.Pointwise.log{}},
+        B.Kind.adaptive{B.Adaptive{epsilon: 1.0e-5}},
+        B.Kind.unary{squared_up},
+        B.Kind.binary{crossed},
+    };
 
     var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
 
@@ -1855,17 +2023,19 @@ test typed_rows_match_reference {
                 var layout: usize = 0;
                 for (layout < ROW_LAYOUTS) {
                     var c: B.Command = B.command(ops[i]);
-                    c.a      = B.View{buffer: ?x};
-                    c.b      = B.View{buffer: ?w};
-                    c.alpha  = ROW_ALPHAS[blend];
-                    c.beta   = ROW_BETAS[blend];
-                    c.unary  = squared_up;
-                    c.binary = crossed;
+                    c.a     = B.View{buffer: ?x};
+                    c.b     = B.View{buffer: ?w};
+                    c.alpha = ROW_ALPHAS[blend];
+                    c.beta  = ROW_BETAS[blend];
                     laid(?c, layout, rows, cols);
 
                     # an operand the operation does not read is absent, whatever its view says
-                    if (!rule.paired(ops[i]))         { c.b = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
-                    if (sel ops[i].fill)              { c.a = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
+                    if (sel ops[i].pointwise) {
+                        val pw: B.Pointwise = ops[i].pointwise;
+                        if (!rule.paired_pointwise(pw)) { c.b = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
+                        if (sel pw.fill)                { c.a = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
+                    }
+                    or (sel ops[i].unary)             { c.b = B.View{strides: [B.RANK]usize{FAR, FAR, FAR, FAR}}; }
                     if (!exact(?c, ?alloc, dtype, n)) { ret (10 + 10 * d + layout)::i32; }
                     layout = layout + 1;
                 }
@@ -1886,7 +2056,7 @@ test strided_reductions_match_reference {
     val rows:   usize               = 7;
     val cols:   usize               = 37;
     val n:      usize               = rows * cols;
-    var ops:    [2]B.Operation      = [2]B.Operation{B.Operation.sum{}, B.Operation.maximum{}};
+    var ops:    [2]B.Reduction      = [2]B.Reduction{B.Reduction.sum{}, B.Reduction.maximum{}};
     var alphas: [4]f64              = [4]f64{1.0, 0.3, 1.0, -1.5};
     var betas:  [4]f64              = [4]f64{0.0, 0.0, 1.0, 0.7};
     var dtypes: [REAL_TYPES]B.DType = [REAL_TYPES]B.DType{B.DType.single{}, B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
@@ -1903,7 +2073,7 @@ test strided_reductions_match_reference {
         for (i < 2) {
             var blend: usize = 0;
             for (blend < 4) {
-                var c: B.Command = B.command(ops[i]);
+                var c: B.Command = B.command(B.Kind.reduce{ops[i]});
                 c.alpha = alphas[blend];
                 c.beta  = betas[blend];
 
@@ -1972,7 +2142,7 @@ fun exact_or_nan(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize) u1 {
         release(nil, ?slow);
     }
     c.y.buffer = ?fast;
-    if (!lanes.covers(c) || !run(nil, c)) { ret 0; }
+    if (!lanes_covered(c) || !run(nil, c)) { ret 0; }
     c.y.buffer = ?slow;
     if (!scalar(nil, c)) { ret 0; }
 
@@ -2022,7 +2192,7 @@ test converting_copies_match_reference {
 
         var k: usize = 0;
         for (k < 6) {
-            var c: B.Command = B.command(B.Operation.copy{});
+            var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.copy{}});
             c.dims = dims[k % 3];
             c.a    = B.View{buffer: ?narrowed, strides: forward[k % 3]};
             c.y    = B.View{strides: turned[k % 3]};
@@ -2058,8 +2228,8 @@ test narrow_rows_match_over_every_value {
     if (sel made.err) { ret 1; }
 
     val n:   usize          = SIDE * SIDE;
-    val ops: [9]B.Operation = [9]B.Operation{B.Operation.copy{}, B.Operation.relu{}, B.Operation.step{}, B.Operation.sqrt{},
-        B.Operation.add{}, B.Operation.sub{}, B.Operation.mul{}, B.Operation.div{}, B.Operation.weight{}};
+    val ops: [9]B.Pointwise = [9]B.Pointwise{B.Pointwise.copy{}, B.Pointwise.relu{}, B.Pointwise.step{}, B.Pointwise.sqrt{},
+        B.Pointwise.add{}, B.Pointwise.sub{}, B.Pointwise.mul{}, B.Pointwise.div{}, B.Pointwise.weight{}};
     val alphas: [4]f64     = [4]f64{1.0, 0.5, 1.0, -0.3};
     val betas:  [4]f64     = [4]f64{0.0, 0.0, 1.0, 0.7};
     val dtypes: [2]B.DType = [2]B.DType{B.DType.half{}, B.DType.bfloat{}};
@@ -2081,13 +2251,13 @@ test narrow_rows_match_over_every_value {
             i        = i + 1;
         }
 
-        var c: B.Command = B.command(B.Operation.copy{});
+        var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.copy{}});
         c.dims = [B.RANK]usize{1, 1, SIDE, SIDE};
         c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, SIDE, 1}};
         c.y    = B.View{strides: [B.RANK]usize{0, 0, SIDE, 1}};
         i      = 0;
         for (i < UNARY * 4) {
-            c.op    = ops[i / 4];
+            c.kind  = B.Kind.pointwise{ops[i / 4]};
             c.alpha = alphas[i % 4];
             c.beta  = betas[i % 4];
             if (!exact_or_nan(?c, ?alloc, dtype, n)) { ret (10 + 100 * d + i)::i32; }
@@ -2095,7 +2265,7 @@ test narrow_rows_match_over_every_value {
         }
 
         # what a fill stores may lie halfway between two values only before binary32 rounds it
-        c.op    = B.Operation.fill{};
+        c.kind  = B.Kind.pointwise{B.Pointwise.fill{}};
         c.alpha = 1.0 + 0.00048828125;
         c.beta  = 0.0;
         if (!exact(?c, ?alloc, dtype, n)) { ret 2; }
@@ -2114,7 +2284,7 @@ test narrow_rows_match_over_every_value {
             c.b = B.View{buffer: ?w, strides: [B.RANK]usize{0, 0, SIDE, 1}};
             i   = 0;
             for (i < 2 * PAIRED) {
-                c.op    = ops[UNARY + i / 2];
+                c.kind  = B.Kind.pointwise{ops[UNARY + i / 2]};
                 c.alpha = alphas[3 * (i % 2)];
                 c.beta  = betas[3 * (i % 2)];
                 if (!exact_or_nan(?c, ?alloc, dtype, n)) { ret (40 + 100 * d + i)::i32; }
@@ -2158,8 +2328,8 @@ fun scaled_near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize, tolera
 # one layout of dot products of n elements for fifteen outputs: rows side by side, rows apart, outputs side by side and
 # views that skip elements
 #[testing]
-fun dotted(op: B.Operation, layout: usize, n: usize) B.Command {
-    var c: B.Command = B.command(op);
+fun dotted(kind: B.Kind, layout: usize, n: usize) B.Command {
+    var c: B.Command = B.command(kind);
     c.dims      = [B.RANK]usize{1, 1, 3, 5};
     c.inner     = n;
     c.a.strides = [B.RANK]usize{0, 0, 5 * n, n};
@@ -2201,7 +2371,7 @@ test lone_products_stay_exact {
         i         = i + 1;
     }
 
-    var c: B.Command = B.command(B.Operation.product{});
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c.a     = B.View{buffer: ?x, step: 1};
     c.b     = c.a;
     c.y     = B.View{buffer: ?y};
@@ -2246,9 +2416,9 @@ test dot_products_match_reference {
 
         var i: usize = 0;
         for (i < 40) {
-            var op: B.Operation = B.Operation.product{};
-            if (i >= 20) { op = B.Operation.sum{}; }
-            var c: B.Command = dotted(op, i / 5 % 4, lengths[i % 5]);
+            var kind: B.Kind = B.Kind.contract{B.Contraction.product{}};
+            if (i >= 20) { kind = B.Kind.reduce{B.Reduction.sum{}}; }
+            var c: B.Command = dotted(kind, i / 5 % 4, lengths[i % 5]);
             c.a.buffer = ?left;
             c.y.buffer = ?out;
             if (i < 20) { c.b.buffer = ?right; }
@@ -2256,7 +2426,7 @@ test dot_products_match_reference {
             # sums of one precision are the reference's own
             if (i < 20 || k >= 4) {
                 c.alpha = 1.0 / lengths[i % 5]::f64;
-                if (!dot.covers(?c) || !resembles(?c, ?alloc, outputs[k], 15, 0, tolerances[k])) { ret (100 * k + 10 + i)::i32; }
+                if (!dot.covers(?c, i < 20) || !resembles(?c, ?alloc, outputs[k], 15, 0, tolerances[k])) { ret (100 * k + 10 + i)::i32; }
                 c.beta = 0.5;
                 if (!resembles(?c, ?alloc, outputs[k], 15, 0, tolerances[k]))   { ret (100 * k + 50 + i)::i32; }
                 if (i % 5 == 4 && !agrees(?c, ?device, ?alloc, outputs[k], 15)) { ret (1000 + 100 * k + i)::i32; }
@@ -2274,7 +2444,7 @@ val CHANNELS: usize = 5;
 # views that skip elements
 #[testing]
 fun scaled_rows(layout: usize, n: usize) B.Command {
-    var c: B.Command = B.command(B.Operation.affine{});
+    var c: B.Command = B.command(B.Kind.affine{});
     c.dims      = [B.RANK]usize{1, 3, CHANNELS, n};
     c.a.strides = [B.RANK]usize{0, CHANNELS * n, n, 1};
     c.y.strides = c.a.strides;
@@ -2345,7 +2515,7 @@ test affine_matches_reference {
 
         i = 0;
         for (i < 2) {
-            c              = B.command(B.Operation.affine{});
+            c              = B.command(B.Kind.affine{});
             c.dims[3]      = most;
             c.a.buffer     = ?x;
             c.b.buffer     = ?pair;
@@ -2373,12 +2543,21 @@ fun row_tolerance(y: B.DType) f64 {
     ret 0.000004;
 }
 
+#[testing]
+fun row_kernel_covered(c: *B.Command) u1 {
+    if (sel c.kind.pointwise)    { ret activation.covers(c, c.kind.pointwise); }
+    or (sel c.kind.norm)         { ret norm.covers(c); }
+    or (sel c.kind.entropy)      { ret softmax.covers(c, 1); }
+    or (sel c.kind.softmax)      { ret softmax.covers(c, 0); }
+    or (sel c.kind.softmax_grad) { ret softmax.covers(c, 0); }
+    ret 0;
+}
+
 # compare the lanes with the scalar reference, whose nans and infinities they must share, and in rows the zeros
 # ---
-# covers:    whether the kernel under test accepts a command
 # tolerance: largest difference relative to one plus the size of the reference
 #[testing]
-fun rows_near(c: *B.Command, covers: fun(*B.Command) u1, a: *A.Allocator, dtype: B.DType, n: usize, tolerance: f64) u1 {
+fun rows_near(c: *B.Command, a: *A.Allocator, dtype: B.DType, n: usize, tolerance: f64) u1 {
     var fast: B.Buffer = filled(a, dtype, n, 1);
     var slow: B.Buffer = filled(a, dtype, n, 1);
     fin {
@@ -2386,18 +2565,19 @@ fun rows_near(c: *B.Command, covers: fun(*B.Command) u1, a: *A.Allocator, dtype:
         release(nil, ?slow);
     }
     c.y.buffer = ?fast;
-    if (!covers(c) || !run(nil, c)) { ret 0; }
+    if (!row_kernel_covered(c) || !run(nil, c)) { ret 0; }
     c.y.buffer = ?slow;
     if (!scalar(nil, c)) { ret 0; }
 
-    var i: usize = 0;
+    val is_row: u1    = sel c.kind.norm || sel c.kind.entropy || sel c.kind.softmax || sel c.kind.softmax_grad;
+    var i:      usize = 0;
     for (i < n) {
         val x: f64 = B.load(dtype, fast.mapped, i);
         val y: f64 = B.load(dtype, slow.mapped, i);
         i = i + 1;
-        if (x == y || (x != x && y != y))                             { cnt; }
-        if (!(F.abs_f64(x - y) <= tolerance * (1.0 + F.abs_f64(y))))  { ret 0; }
-        if (B.rowwise(c.op) && y == 0.0 && !(F.abs_f64(x) < 1.0e-37)) { ret 0; }
+        if (x == y || (x != x && y != y))                            { cnt; }
+        if (!(F.abs_f64(x - y) <= tolerance * (1.0 + F.abs_f64(y)))) { ret 0; }
+        if (is_row && y == 0.0 && !(F.abs_f64(x) < 1.0e-37))         { ret 0; }
     }
     ret 1;
 }
@@ -2412,16 +2592,21 @@ test softmax_matches_reference {
     if (!opened(?device)) { ret 2; }
     fin { B.close(?device); }
 
-    val single:   B.DType        = B.DType.single{};
-    val half:     B.DType        = B.DType.half{};
-    val bfloat:   B.DType        = B.DType.bfloat{};
-    val double:   B.DType        = B.DType.double{};
-    val operands: [6]B.DType     = [6]B.DType{single, half, bfloat, half, double, bfloat};
-    val terms:    [6]B.DType     = [6]B.DType{single, single, bfloat, half, double, half};
-    val outputs:  [6]B.DType     = [6]B.DType{single, half, bfloat, single, double, single};
-    val widths:   [5]usize       = [5]usize{8, 13, 64, 1029, 5600};
-    val ops:      [4]B.Operation = [4]B.Operation{B.Operation.softmax{}, B.Operation.softmax_grad{}, B.Operation.entropy{}, B.Operation.entropy_grad{}};
-    val rows:     usize          = 12;
+    val single:   B.DType    = B.DType.single{};
+    val half:     B.DType    = B.DType.half{};
+    val bfloat:   B.DType    = B.DType.bfloat{};
+    val double:   B.DType    = B.DType.double{};
+    val operands: [6]B.DType = [6]B.DType{single, half, bfloat, half, double, bfloat};
+    val terms:    [6]B.DType = [6]B.DType{single, single, bfloat, half, double, half};
+    val outputs:  [6]B.DType = [6]B.DType{single, half, bfloat, single, double, single};
+    val widths:   [5]usize   = [5]usize{8, 13, 64, 1029, 5600};
+    val ops:      [4]B.Kind  = [4]B.Kind{
+        B.Kind.softmax{B.Softmax{scale: 1.0}},
+        B.Kind.softmax_grad{},
+        B.Kind.entropy{B.Entropy.loss{}},
+        B.Kind.entropy{B.Entropy.grad{}},
+    };
+    val rows: usize = 12;
 
     var d: usize = 0;
     for (d < 6) {
@@ -2462,43 +2647,43 @@ test softmax_matches_reference {
                     cnt;
                 }
 
-                val op:     B.Operation = ops[k / 6];
-                val option: usize       = k % 6;
-                var rule:   B.Softmax   = B.Softmax{scale: 1.0, visible: n};
-                var c:      B.Command   = B.command(op);
+                val kind:   B.Kind    = ops[k / 6];
+                val option: usize     = k % 6;
+                var rule:   B.Softmax = B.Softmax{scale: 1.0, visible: n};
+                var c:      B.Command = B.command(kind);
                 c.dims = [B.RANK]usize{2, 3, rows, 1};
                 if (matrices == 1) { c.dims = [B.RANK]usize{1, 1, rows, 1}; }
-                c.inner   = n;
-                c.softmax = ?rule;
-                c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{3 * rows * n, rows * n, n, 0}, step: 1};
-                c.y       = B.View{strides: c.a.strides};
+                c.inner = n;
+                c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{3 * rows * n, rows * n, n, 0}, step: 1};
+                c.y     = B.View{strides: c.a.strides};
                 if (option >= 3) {
                     c.alpha = -0.7;
                     c.beta  = 0.5;
                 }
 
                 var stored: usize = count;
-                if (sel op.softmax) {
+                if (sel kind.softmax) {
                     if (option % 3 != 0) { rule = B.Softmax{scale: 0.37, visible: 1 + n / 3}; }
+                    c.kind = B.Kind.softmax{rule};
 
                     # terms for every matrix, then ones that the first axis shares, each with one element to a row or all
                     if (option % 3 == 1) { c.b = B.View{buffer: ?b, strides: [B.RANK]usize{3, 1, 0, 0}, step: 7 * (n - 1) / n}; }
                     if (option % 3 == 2) { c.b = B.View{buffer: ?b, strides: [B.RANK]usize{0, rows * n, n, 0}, step: 1}; }
                 }
-                or (sel op.softmax_grad) {
+                or (sel kind.softmax_grad) {
                     c.a.buffer = ?p;
                     c.b        = B.View{buffer: ?b, strides: c.a.strides, step: 1};
                 }
-                or {
+                or (sel kind.entropy) {
                     c.b = B.View{buffer: ?labels, strides: [B.RANK]usize{3 * rows, rows, 1, 0}};
-                    if (sel op.entropy) {
+                    if (sel kind.entropy.loss) {
                         c.y.strides = c.b.strides;
                         stored      = matrices * rows;
                     }
                 }
 
-                if (!rows_near(?c, softmax.covers, ?alloc, outputs[d], stored, row_tolerance(outputs[d]))) { ret (10 + 24 * w + k)::i32; }
-                if (n > SPLIT_WIDTH && !agrees(?c, ?device, ?alloc, outputs[d], stored))                   { ret 200; }
+                if (!rows_near(?c, ?alloc, outputs[d], stored, row_tolerance(outputs[d]))) { ret (10 + 24 * w + k)::i32; }
+                if (n > SPLIT_WIDTH && !agrees(?c, ?device, ?alloc, outputs[d], stored))   { ret 200; }
                 k = k + 1;
             }
             w = w + 1;
@@ -2534,16 +2719,16 @@ test softmax_of_extreme_scores {
             i = i + 1;
         }
         var rule: B.Softmax = B.Softmax{scale: 1.0, visible: 9};
-        var c:    B.Command = B.command(B.Operation.softmax{});
-        c.dims    = [B.RANK]usize{1, 1, 6, 1};
-        c.inner   = 9;
-        c.softmax = ?rule;
-        c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 9, 0}, step: 1};
-        c.y       = B.View{strides: c.a.strides};
-        if (!rows_near(?c, softmax.covers, ?alloc, dtypes[d], 54, row_tolerance(dtypes[d]))) { ret (2 + d)::i32; }
+        var c:    B.Command = B.command(B.Kind.softmax{rule});
+        c.dims  = [B.RANK]usize{1, 1, 6, 1};
+        c.inner = 9;
+        c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 9, 0}, step: 1};
+        c.y     = B.View{strides: c.a.strides};
+        if (!rows_near(?c, ?alloc, dtypes[d], 54, row_tolerance(dtypes[d]))) { ret (2 + d)::i32; }
 
         # a limit hides what lies past it, even where it is not a number
         rule.visible = 1;
+        c.kind       = B.Kind.softmax{rule};
         c.dims[2]    = 1;
         c.a.offset   = 36;
         var y: B.Buffer = filled(?alloc, dtypes[d], 9, 1);
@@ -2564,10 +2749,10 @@ test softmax_of_extreme_scores {
 val CURVES: usize = 11;
 
 #[testing]
-fun curve(i: usize) B.Operation {
-    val ops: [CURVES]B.Operation = [CURVES]B.Operation{B.Operation.exp{}, B.Operation.sigmoid{}, B.Operation.tanh{}, B.Operation.silu{},
-        B.Operation.gelu{}, B.Operation.erf{}, B.Operation.gelu_erf{}, B.Operation.silu_grad{}, B.Operation.gelu_grad{},
-        B.Operation.erf_grad{}, B.Operation.gelu_erf_grad{}};
+fun curve(i: usize) B.Pointwise {
+    val ops: [CURVES]B.Pointwise = [CURVES]B.Pointwise{B.Pointwise.exp{}, B.Pointwise.sigmoid{}, B.Pointwise.tanh{}, B.Pointwise.silu{},
+        B.Pointwise.gelu{}, B.Pointwise.erf{}, B.Pointwise.gelu_erf{}, B.Pointwise.silu_grad{}, B.Pointwise.gelu_grad{},
+        B.Pointwise.erf_grad{}, B.Pointwise.gelu_erf_grad{}};
     ret ops[i];
 }
 
@@ -2612,16 +2797,17 @@ test curves_match_reference {
 
         var i: usize = 0;
         for (i < CURVES) {
-            var c: B.Command = B.command(curve(i));
+            val op: B.Pointwise = curve(i);
+            var c:  B.Command   = B.command(B.Kind.pointwise{op});
             c.a.buffer = ?x;
-            if (B.activation_gradient(c.op)) { c.b.buffer = ?g; }
+            if (rule.paired_pointwise(op)) { c.b.buffer = ?g; }
 
             var k: usize = 0;
             for (k < 3 * ROW_LAYOUTS) {
                 c.alpha = alphas[k % 3];
                 c.beta  = betas[k % 3];
                 laid(?c, k / 3, rows, cols);
-                if (!rows_near(?c, activation.covers, ?alloc, outputs[d], 2 * rows * cols, curve_tolerance(outputs[d]))) { ret (10 + 20 * d + i)::i32; }
+                if (!rows_near(?c, ?alloc, outputs[d], 2 * rows * cols, curve_tolerance(outputs[d]))) { ret (10 + 20 * d + i)::i32; }
                 k = k + 1;
             }
 
@@ -2664,17 +2850,18 @@ test curves_of_extreme_values {
 
         i = 0;
         for (i < CURVES) {
-            var c: B.Command = B.command(curve(i));
+            val op: B.Pointwise = curve(i);
+            var c:  B.Command   = B.command(B.Kind.pointwise{op});
             c.dims[3]      = 40;
             c.a            = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}};
             c.b            = c.a;
             c.y.strides[3] = 1;
-            if (!rows_near(?c, activation.covers, ?alloc, dtypes[d], 40, curve_tolerance(dtypes[d]))) { ret (10 + 20 * d + i)::i32; }
+            if (!rows_near(?c, ?alloc, dtypes[d], 40, curve_tolerance(dtypes[d]))) { ret (10 + 20 * d + i)::i32; }
             i = i + 1;
         }
 
         # an exponential stays accurate down to the subnormal numbers
-        var c: B.Command = B.command(B.Operation.exp{});
+        var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.exp{}});
         c.dims[3] = 40;
         c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}};
         c.y       = B.View{buffer: ?y, strides: c.a.strides};
@@ -2723,21 +2910,21 @@ test normalized_rows_match_reference {
 
         var k: usize = 0;
         for (k < 4 * 4) {
-            val n: usize     = widths[k / 4];
-            var c: B.Command = B.command(B.Operation.rms{});
-            if (k % 2 == 1) { c.op = B.Operation.layer{}; }
-            c.dims    = [B.RANK]usize{2, 1, rows / 2, 1};
-            c.inner   = n;
-            c.epsilon = 0.00001;
-            c.a       = B.View{buffer: ?x, strides: [B.RANK]usize{rows / 2 * n, 0, n, 0}, step: 1};
-            c.b       = B.View{buffer: ?g, step: 1};
-            c.y       = B.View{strides: c.a.strides};
+            val n:  usize  = widths[k / 4];
+            var nk: B.Norm = B.Norm{kind: B.NormKind.rms{}, epsilon: 0.00001};
+            if (k % 2 == 1) { nk.kind = B.NormKind.layer{}; }
+            var c: B.Command = B.command(B.Kind.norm{nk});
+            c.dims  = [B.RANK]usize{2, 1, rows / 2, 1};
+            c.inner = n;
+            c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{rows / 2 * n, 0, n, 0}, step: 1};
+            c.b     = B.View{buffer: ?g, step: 1};
+            c.y     = B.View{strides: c.a.strides};
             if (k % 4 >= 2) {
                 c.b.strides = c.a.strides;
                 c.alpha     = -0.7;
                 c.beta      = 0.5;
             }
-            if (!rows_near(?c, norm.covers, ?alloc, outputs[d], rows * n, row_tolerance(outputs[d]))) { ret (10 + 20 * d + k)::i32; }
+            if (!rows_near(?c, ?alloc, outputs[d], rows * n, row_tolerance(outputs[d]))) { ret (10 + 20 * d + k)::i32; }
             c.dims = [B.RANK]usize{1, 1, rows, 1};
             if (n > SPLIT_WIDTH && !agrees(?c, ?device, ?alloc, outputs[d], rows * n)) { ret 200; }
             k = k + 1;
@@ -2779,15 +2966,16 @@ test normalized_rows_of_extreme_values {
 
     i = 0;
     for (i < 4) {
-        var c: B.Command = B.command(B.Operation.rms{});
-        if (i % 2 == 1) { c.op = B.Operation.layer{}; }
-        if (i >= 2)     { c.epsilon = 0.00001; }
+        var nk: B.Norm = B.Norm{kind: B.NormKind.rms{}};
+        if (i % 2 == 1) { nk.kind = B.NormKind.layer{}; }
+        if (i >= 2)     { nk.epsilon = 0.00001; }
+        var c: B.Command = B.command(B.Kind.norm{nk});
         c.dims  = [B.RANK]usize{1, 1, rows, 1};
         c.inner = n;
         c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, n, 0}, step: 1};
         c.b     = B.View{buffer: ?g, step: 1};
         c.y     = B.View{strides: c.a.strides};
-        if (!rows_near(?c, norm.covers, ?alloc, single, rows * n, row_tolerance(single))) { ret (2 + i)::i32; }
+        if (!rows_near(?c, ?alloc, single, rows * n, row_tolerance(single))) { ret (2 + i)::i32; }
         i = i + 1;
     }
 }
@@ -2811,7 +2999,7 @@ test split_pointwise_and_reductions_match {
     }
 
     # a row broadcast over every row
-    var c: B.Command = B.command(B.Operation.add{});
+    var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.add{}});
     c.dims = [B.RANK]usize{1, 1, rows, cols};
     c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, cols, 1}};
     c.b    = B.View{buffer: ?bias, strides: [B.RANK]usize{0, 0, 0, 1}};
@@ -2819,21 +3007,21 @@ test split_pointwise_and_reductions_match {
     if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows * cols)) { ret 3; }
 
     # a transcendental over one long axis, blended into half precision
-    c.op   = B.Operation.tanh{};
+    c.kind = B.Kind.pointwise{B.Pointwise.tanh{}};
     c.dims = [B.RANK]usize{1, 1, 1, rows * cols};
     c.a    = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.beta = 0.25;
     if (!agrees(?c, ?device, ?alloc, B.DType.half{}, rows * cols)) { ret 4; }
 
     # sums along rows and maxima down columns
-    c       = B.command(B.Operation.sum{});
+    c       = B.command(B.Kind.reduce{B.Reduction.sum{}});
     c.dims  = [B.RANK]usize{1, 1, 1, rows};
     c.inner = cols;
     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, cols}, step: 1};
     c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}};
     if (!agrees(?c, ?device, ?alloc, B.DType.double{}, rows)) { ret 5; }
 
-    c.op    = B.Operation.maximum{};
+    c.kind  = B.Kind.reduce{B.Reduction.maximum{}};
     c.dims  = [B.RANK]usize{1, 1, 1, cols};
     c.inner = rows;
     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
@@ -2876,7 +3064,7 @@ test split_scatter_matches {
         m = m + 1;
     }
 
-    var c: B.Command = B.command(B.Operation.scatter{});
+    var c: B.Command = B.command(B.Kind.indexed{B.Indexed.scatter{}});
     c.dims  = [B.RANK]usize{1, 1, segments, width};
     c.inner = length;
     c.beta  = 1.0;
@@ -2907,23 +3095,22 @@ fun strides_of(dims: [B.RANK]usize, reversed: u1) [B.RANK]usize {
 
 # one convolution command over whole numbers, with a bias whose terms lie two elements apart when asked
 #[testing]
-fun convolves(k: *Relation, d: *B.Device, a: *A.Allocator, op: B.Operation, operands: B.DType, dtype: B.DType, biased: u1) u1 {
+fun convolves(k: *Relation, d: *B.Device, a: *A.Allocator, target: B.ConvolveTarget, operands: B.DType, dtype: B.DType, biased: u1) u1 {
     var s:      B.Convolution = k.shape;
     val image:  [B.RANK]usize = B.image_dims(?s);
     val filter: [B.RANK]usize = B.filter_dims(?s);
     val output: [B.RANK]usize = B.output_dims(?s);
     var first:  [B.RANK]usize = image;
     var second: [B.RANK]usize = filter;
-    var c:      B.Command     = B.command(op);
+    var c:      B.Command     = B.command(B.Kind.convolve{B.Convolve{target: target, shape: s}});
     c.dims  = output;
-    c.shape = ?s;
     c.alpha = 0.5;
     if (k.apart) { c.beta = 2.0; }
-    if (sel op.conv_image) {
+    if (sel target.image) {
         first  = output;
         c.dims = image;
     }
-    if (sel op.conv_filter) {
+    if (sel target.filter) {
         second = output;
         c.dims = filter;
     }
@@ -2998,24 +3185,26 @@ test convolutions_match {
         Relation{large: 1, shape: B.Convolution{batch: 3, groups: 64, inputs: 1, outputs: 1, height: 57, width: 59, taps_y: 3, taps_x: 3, rows: 57,
             cols: 59, stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1, top: 1, left: 1}}
     };
-    val ops: [5]B.Operation = [5]B.Operation{B.Operation.conv_output{}, B.Operation.conv_image{}, B.Operation.conv_filter{},
-        B.Operation.conv_output{}, B.Operation.conv_image{}};
+    val targets: [5]B.ConvolveTarget = [5]B.ConvolveTarget{
+        B.ConvolveTarget.output{}, B.ConvolveTarget.image{}, B.ConvolveTarget.filter{},
+        B.ConvolveTarget.output{}, B.ConvolveTarget.image{},
+    };
 
     var i: usize = 0;
     for (i < RELATIONS * 5) {
-        val k:      *Relation   = ?table[i / 5];
-        val op:     B.Operation = ops[i % 5];
-        val biased: u1          = i % 5 > 2;
-        val code:   i32         = (80 + i)::i32;
-        if (k.large && conv.shares(?k.shape, SPLIT_THREADS) < 2)                            { ret 3; }
-        if (!convolves(k, ?device, ?alloc, op, B.DType.single{}, B.DType.single{}, biased)) { ret code; }
-        if (!convolves(k, ?device, ?alloc, op, B.DType.double{}, B.DType.double{}, biased)) { ret code; }
+        val k:      *Relation        = ?table[i / 5];
+        val target: B.ConvolveTarget = targets[i % 5];
+        val biased: u1               = i % 5 > 2;
+        val code:   i32              = (80 + i)::i32;
+        if (k.large && conv.shares(?k.shape, SPLIT_THREADS) < 2)                                { ret 3; }
+        if (!convolves(k, ?device, ?alloc, target, B.DType.single{}, B.DType.single{}, biased)) { ret code; }
+        if (!convolves(k, ?device, ?alloc, target, B.DType.double{}, B.DType.double{}, biased)) { ret code; }
 
         # narrower operands widen as they are packed, and 16-bit outputs round once
-        if (!convolves(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{}, biased)) { ret code; }
+        if (!convolves(k, ?device, ?alloc, target, B.DType.bfloat{}, B.DType.bfloat{}, biased)) { ret code; }
         if (!k.large) {
-            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{}, biased)) { ret code; }
-            if (!convolves(k, ?device, ?alloc, op, B.DType.half{}, B.DType.half{}, biased))   { ret code; }
+            if (!convolves(k, ?device, ?alloc, target, B.DType.half{}, B.DType.single{}, biased)) { ret code; }
+            if (!convolves(k, ?device, ?alloc, target, B.DType.half{}, B.DType.half{}, biased))   { ret code; }
         }
         i = i + 1;
     }
@@ -3047,7 +3236,16 @@ fun slides_alike(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n
         release(nil, ?y[2]);
     }
     c.y.buffer = ?y[0];
-    if (!sliding.covers(c) || !run(nil, c)) { ret 0; }
+    var covered: u1 = 0;
+    if (sel c.kind.pool) {
+        var pl: B.Pool = c.kind.pool;
+        covered = sliding.covers(c, 1, sel pl.target.image, ?pl.shape);
+    }
+    or (sel c.kind.convolve) {
+        var cv: B.Convolve = c.kind.convolve;
+        covered = sliding.covers(c, 0, sel cv.target.image, ?cv.shape);
+    }
+    if (!covered || !run(nil, c)) { ret 0; }
     c.y.buffer = ?y[1];
     if (!run(d.context, c)) { ret 0; }
     c.y.buffer = ?y[2];
@@ -3067,20 +3265,30 @@ fun slides_alike(c: *B.Command, d: *B.Device, a: *A.Allocator, dtype: B.DType, n
 
 # a pooling command, or an average over the same windows forward or back
 #[testing]
-fun pools(k: *Windows, d: *B.Device, a: *A.Allocator, op: B.Operation, operands: B.DType, dtype: B.DType) u1 {
+fun pools(k: *Windows, d: *B.Device, a: *A.Allocator, is_pool: u1, back: u1, operands: B.DType, dtype: B.DType) u1 {
     var s:      B.Convolution = k.shape;
     val image:  [B.RANK]usize = B.image_dims(?s);
     val output: [B.RANK]usize = B.output_dims(?s);
     var first:  [B.RANK]usize = image;
-    var c:      B.Command     = B.command(op);
-    c.dims  = output;
-    c.shape = ?s;
+    var kind:   B.Kind;
+    if (is_pool) {
+        var target: B.PoolTarget = B.PoolTarget.output{};
+        if (back) { target = B.PoolTarget.image{}; }
+        kind = B.Kind.pool{B.Pool{target: target, shape: s}};
+    }
+    or {
+        var target: B.ConvolveTarget = B.ConvolveTarget.output{};
+        if (back) { target = B.ConvolveTarget.image{}; }
+        kind = B.Kind.convolve{B.Convolve{target: target, shape: s}};
+    }
+    var c: B.Command = B.command(kind);
+    c.dims = output;
     if (k.apart) {
         c.alpha = 0.5;
         c.beta  = 2.0;
     }
-    if (sel op.conv_image)                         { first = output; }
-    if (sel op.conv_image || sel op.pool_max_grad) { c.dims = image; }
+    if (!is_pool && back) { first = output; }
+    if (back)             { c.dims = image; }
 
     var x: B.Buffer = whole(a, operands, first[0] * first[1] * first[2] * first[3], 2);
     var g: B.Buffer = whole(a, operands, output[0] * output[1] * output[2] * output[3], 3);
@@ -3089,7 +3297,7 @@ fun pools(k: *Windows, d: *B.Device, a: *A.Allocator, op: B.Operation, operands:
         release(nil, ?g);
     }
     var i: usize = 0;
-    for (k.odd && B.pooling(op) && i < x.bytes / B.size(operands)) {
+    for (k.odd && is_pool && i < x.bytes / B.size(operands)) {
         if (i % 41 == 5)     { B.store(operands, x.mapped, i, NAN); }
         or (i / 29 % 3 == 1) { B.store(operands, x.mapped, i, NEG_INFINITY); }
         i = i + 1;
@@ -3097,8 +3305,8 @@ fun pools(k: *Windows, d: *B.Device, a: *A.Allocator, op: B.Operation, operands:
 
     c.a = B.View{buffer: ?x, strides: strides_of(first, k.apart)};
     c.y = B.View{strides: strides_of(c.dims, k.apart)};
-    if (sel op.pool_max_grad) { c.b = B.View{buffer: ?g, strides: strides_of(output, k.apart)}; }
-    if (B.convolution(op))    { c.b = B.View{buffer: ?g}; }
+    if (is_pool && back) { c.b = B.View{buffer: ?g, strides: strides_of(output, k.apart)}; }
+    if (!is_pool)        { c.b = B.View{buffer: ?g}; }
     ret slides_alike(?c, d, a, dtype, B.count(?c));
 }
 
@@ -3139,23 +3347,21 @@ test pooling_matches_reference {
         Windows{large: 1, shape: B.Convolution{batch: 1, groups: 1, height: 1, width: 150001, taps_y: 1, taps_x: 4, rows: 1, cols: 75000, stride_y: 1,
             stride_x: 2, pitch_y: 1, pitch_x: 1, left: 1}}
     };
-    val ops: [_]B.Operation = [_]B.Operation{B.Operation.pool_max{}, B.Operation.pool_max_grad{}, B.Operation.conv_output{}, B.Operation.conv_image{}};
-
     var i: usize = 0;
-    for (i < $length_of(table) * $length_of(ops)) {
-        val k:    *Windows    = ?table[i / $length_of(ops)];
-        val op:   B.Operation = ops[i % $length_of(ops)];
-        val code: i32         = (10 + i)::i32;
+    for (i < $length_of(table) * 4) {
+        val k:       *Windows = ?table[i / 4];
+        val is_pool: u1       = (i % 4) < 2;
+        val back:    u1       = (i % 2) == 1;
+        val code:    i32      = (10 + i)::i32;
         k.shape.inputs  = 1;
         k.shape.outputs = 1;
-        var c: B.Command = B.Command{shape: ?k.shape};
-        if (k.large && sliding.work(?c) / GRAIN < 2)                            { ret 3; }
-        if (!pools(k, ?device, ?alloc, op, B.DType.single{}, B.DType.single{})) { ret code; }
-        if (!pools(k, ?device, ?alloc, op, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 50; }
+        if (k.large && sliding.work(?k.shape) / GRAIN < 2)                                 { ret 3; }
+        if (!pools(k, ?device, ?alloc, is_pool, back, B.DType.single{}, B.DType.single{})) { ret code; }
+        if (!pools(k, ?device, ?alloc, is_pool, back, B.DType.bfloat{}, B.DType.bfloat{})) { ret code + 50; }
         if (!k.large) {
-            if (!pools(k, ?device, ?alloc, op, B.DType.double{}, B.DType.double{})) { ret code + 100; }
-            if (!pools(k, ?device, ?alloc, op, B.DType.half{}, B.DType.half{}))     { ret code + 150; }
-            if (!pools(k, ?device, ?alloc, op, B.DType.half{}, B.DType.single{}))   { ret code + 200; }
+            if (!pools(k, ?device, ?alloc, is_pool, back, B.DType.double{}, B.DType.double{})) { ret code + 100; }
+            if (!pools(k, ?device, ?alloc, is_pool, back, B.DType.half{}, B.DType.half{}))     { ret code + 150; }
+            if (!pools(k, ?device, ?alloc, is_pool, back, B.DType.half{}, B.DType.single{}))   { ret code + 200; }
         }
         i = i + 1;
     }
@@ -3163,9 +3369,9 @@ test pooling_matches_reference {
     # operands wider than the output, and windows no line of a thread holds, go to the reference
     var wide: Windows = Windows{shape: B.Convolution{batch: 1, groups: 1, inputs: 1, outputs: 1, height: 1, width: 5, taps_y: 1, taps_x: 2, rows: 1, cols: 4,
         stride_y: 1, stride_x: 1, pitch_y: 1, pitch_x: 1000000, left: 1000000}};
-    if (!pools(?table[0], ?device, ?alloc, ops[1], B.DType.double{}, B.DType.single{})) { ret 4; }
-    if (!pools(?wide, ?device, ?alloc, ops[0], B.DType.single{}, B.DType.single{}))     { ret 5; }
-    if (!pools(?wide, ?device, ?alloc, ops[1], B.DType.single{}, B.DType.single{}))     { ret 6; }
+    if (!pools(?table[0], ?device, ?alloc, 1, 1, B.DType.double{}, B.DType.single{})) { ret 4; }
+    if (!pools(?wide, ?device, ?alloc, 1, 0, B.DType.single{}, B.DType.single{}))     { ret 5; }
+    if (!pools(?wide, ?device, ?alloc, 1, 1, B.DType.single{}, B.DType.single{}))     { ret 6; }
 }
 
 #[testing]
@@ -3181,13 +3387,12 @@ rec AdamCheckCase {
 
 #[testing]
 fun adam_cmd(y: *B.Buffer, m: *B.Buffer, v: *B.Buffer, g: *B.Buffer, p: *B.Adam, n: usize) B.Command {
-    var c: B.Command = B.command(B.Operation.adam{});
+    var c: B.Command = B.command(B.Kind.adam{@p});
     c.dims    = [B.RANK]usize{1, 1, 1, n};
     c.y       = B.View{buffer: y, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.a       = B.View{buffer: g, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.more[0] = B.View{buffer: m, strides: [B.RANK]usize{0, 0, 0, 1}};
     c.more[1] = B.View{buffer: v, strides: [B.RANK]usize{0, 0, 0, 1}};
-    c.adam    = p;
     ret c;
 }
 
@@ -3248,7 +3453,7 @@ test multi_output_submit_and_adam_check {
     if (B.supports(?HOST, ?q5))  { ret 5; }
 
     var buf: B.Buffer  = B.Buffer{device: ?HOST, dtype: B.DType.single{}, bytes: 4};
-    var cp:  B.Command = B.command(B.Operation.copy{});
+    var cp:  B.Command = B.command(B.Kind.pointwise{B.Pointwise.copy{}});
     cp.dims    = [B.RANK]usize{1, 1, 1, 1};
     cp.a       = B.View{buffer: ?buf};
     cp.y       = B.View{buffer: ?buf};
@@ -3394,7 +3599,7 @@ test host_concurrent_products_keep_disjoint_scratch {
         release(nil, ?r1);
     }
 
-    var c0: B.Command = B.command(B.Operation.product{});
+    var c0: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c0.dims  = [B.RANK]usize{1, 1, m, n};
     c0.inner = k;
     c0.a     = B.View{buffer: ?a0, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
@@ -3404,7 +3609,7 @@ test host_concurrent_products_keep_disjoint_scratch {
     ref0.y.buffer = ?r0;
     if (!run(nil, ?ref0)) { ret 2; }
 
-    var c1: B.Command = B.command(B.Operation.product{});
+    var c1: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     c1.dims  = [B.RANK]usize{1, 1, m, n};
     c1.inner = k;
     c1.a     = B.View{buffer: ?a1, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
@@ -3440,10 +3645,6 @@ test adam_scalar_matches_fast_and_checks {
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 1; }
-
-    var missing: B.Command = B.command(B.Operation.adam{});
-    missing.dims = [B.RANK]usize{1, 1, 1, 1};
-    if (scalar(nil, ?missing)) { ret 2; }
 
     # single update with half gradients and non-unit strides
     val rows:  usize    = 2;
@@ -3481,13 +3682,12 @@ test adam_scalar_matches_fast_and_checks {
     }
 
     var p:  B.Adam    = B.Adam{scale: 0.75, penalty: 0.02, keep: 0.99, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
-    var cf: B.Command = B.command(B.Operation.adam{});
+    var cf: B.Command = B.command(B.Kind.adam{p});
     cf.dims    = [B.RANK]usize{1, 1, rows, cols};
     cf.y       = B.View{buffer: ?yf, strides: [B.RANK]usize{0, 0, cols * sy, sy}};
     cf.more[0] = B.View{buffer: ?mf, strides: [B.RANK]usize{0, 0, cols * sm, sm}};
     cf.more[1] = B.View{buffer: ?vf, strides: [B.RANK]usize{0, 0, cols * sv, sv}};
     cf.a       = B.View{buffer: ?gf, strides: [B.RANK]usize{0, 0, cols * sg, sg}};
-    cf.adam    = ?p;
     var cs: B.Command = cf;
     cs.y.buffer       = ?ys;
     cs.more[0].buffer = ?ms;
@@ -3632,7 +3832,7 @@ test launch_guards_nil_config_and_sizes_scratch {
     }
     if (allocate(nil, ?alloc, ?huge)) { ret 6; }
 
-    var prod: B.Command = B.command(B.Operation.product{});
+    var prod: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
     prod.dims  = [B.RANK]usize{1, 1, 4, 4};
     prod.inner = 4;
     prod.a     = B.View{buffer: ?a, strides: [B.RANK]usize{0, 0, 4, 0}, step: 1};
@@ -3656,12 +3856,11 @@ test launch_guards_nil_config_and_sizes_scratch {
         pitch_y:  1,
         pitch_x:  1,
     };
-    var cc: B.Command = B.command(B.Operation.conv_output{});
-    cc.shape = ?shape;
-    cc.dims  = B.output_dims(?shape);
-    cc.a     = B.View{buffer: ?a, strides: [B.RANK]usize{16, 16, 4, 1}};
-    cc.b     = B.View{buffer: ?f, strides: [B.RANK]usize{4, 4, 2, 1}};
-    cc.y     = B.View{buffer: ?co, strides: [B.RANK]usize{9, 9, 3, 1}};
+    var cc: B.Command = B.command(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: shape}});
+    cc.dims = B.output_dims(?shape);
+    cc.a    = B.View{buffer: ?a, strides: [B.RANK]usize{16, 16, 4, 1}};
+    cc.b    = B.View{buffer: ?f, strides: [B.RANK]usize{4, 4, 2, 1}};
+    cc.y    = B.View{buffer: ?co, strides: [B.RANK]usize{9, 9, 3, 1}};
     if (!run(one.context, ?cc)) { ret 8; }
 
     var many_cfg: Config = Config{threads: 4};
@@ -3702,46 +3901,44 @@ test sliding_rejects_wider_uniform_filter {
         pitch_x:  1,
     };
 
-    var out: B.Command = B.command(B.Operation.conv_output{});
-    out.shape = ?shape;
-    out.dims  = B.output_dims(?shape);
-    out.a     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
-    out.b     = B.View{buffer: ?d_buf};
-    out.y     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
-    if (sliding.covers(?out)) { ret 2; }
+    var out: B.Command = B.command(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: shape}});
+    out.dims = B.output_dims(?shape);
+    out.a    = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
+    out.b    = B.View{buffer: ?d_buf};
+    out.y    = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
+    if (sliding.covers(?out, 0, 0, ?shape)) { ret 2; }
     out.b.buffer = ?s_buf;
-    if (!sliding.covers(?out)) { ret 3; }
+    if (!sliding.covers(?out, 0, 0, ?shape)) { ret 3; }
 
-    var img: B.Command = B.command(B.Operation.conv_image{});
-    img.shape = ?shape;
-    img.dims  = B.image_dims(?shape);
-    img.a     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
-    img.b     = B.View{buffer: ?d_buf};
-    img.y     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
-    if (sliding.covers(?img)) { ret 4; }
+    var img: B.Command = B.command(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.image{}, shape: shape}});
+    img.dims = B.image_dims(?shape);
+    img.a    = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
+    img.b    = B.View{buffer: ?d_buf};
+    img.y    = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
+    if (sliding.covers(?img, 0, 1, ?shape)) { ret 4; }
     img.b.buffer = ?s_buf;
-    if (!sliding.covers(?img)) { ret 5; }
+    if (!sliding.covers(?img, 0, 1, ?shape)) { ret 5; }
 }
 
 test submit_rejects_empty_inner {
-    var buf: B.Buffer        = B.Buffer{device: ?HOST, dtype: B.DType.single{}, bytes: 4};
-    val ops: [11]B.Operation = [11]B.Operation{
-        B.Operation.product{},
-        B.Operation.sum{},
-        B.Operation.maximum{},
-        B.Operation.q4{},
-        B.Operation.q8{},
-        B.Operation.rms{},
-        B.Operation.layer{},
-        B.Operation.softmax{},
-        B.Operation.softmax_grad{},
-        B.Operation.entropy{},
-        B.Operation.entropy_grad{},
+    var buf:   B.Buffer   = B.Buffer{device: ?HOST, dtype: B.DType.single{}, bytes: 4};
+    val kinds: [11]B.Kind = [11]B.Kind{
+        B.Kind.contract{B.Contraction.product{}},
+        B.Kind.reduce{B.Reduction.sum{}},
+        B.Kind.reduce{B.Reduction.maximum{}},
+        B.Kind.contract{B.Contraction.q4{}},
+        B.Kind.contract{B.Contraction.q8{}},
+        B.Kind.norm{B.Norm{kind: B.NormKind.rms{}}},
+        B.Kind.norm{B.Norm{kind: B.NormKind.layer{}}},
+        B.Kind.softmax{B.Softmax{}},
+        B.Kind.softmax_grad{},
+        B.Kind.entropy{B.Entropy.loss{}},
+        B.Kind.entropy{B.Entropy.grad{}},
     };
 
     var i: usize = 0;
     for (i < 11) {
-        var c: B.Command = B.command(ops[i]);
+        var c: B.Command = B.command(kinds[i]);
         c.a    = B.View{buffer: ?buf};
         c.b    = B.View{buffer: ?buf};
         c.y    = B.View{buffer: ?buf};
@@ -3797,7 +3994,7 @@ fun sentinel_intact(b: *B.Buffer, n: usize, value: f64) u1 {
 
 #[testing]
 fun canonical_op_cmd(
-    op: B.Operation,
+    kind: B.Kind,
     ys: *B.Buffer,
     a_s: *B.Buffer,
     b_s: *B.Buffer,
@@ -3805,93 +4002,66 @@ fun canonical_op_cmd(
     v_s: *B.Buffer,
     idx: *B.Buffer,
     w_q4: *B.Buffer,
-    w_q8: *B.Buffer,
-    shape: *B.Convolution,
-    win: *B.Window,
-    sm: *B.Softmax,
-    ad: *B.Adam) B.Command {
-    var c: B.Command = B.command(op);
-    c.dims    = [B.RANK]usize{1, 1, 1, 1};
-    c.y       = B.View{buffer: ys, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
-    c.epsilon = 1.0e-5;
-    c.alpha   = 1.0;
-    c.beta    = 0.0;
+    w_q8: *B.Buffer) B.Command {
+    var c: B.Command = B.command(kind);
+    c.dims  = [B.RANK]usize{1, 1, 1, 1};
+    c.y     = B.View{buffer: ys, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
+    c.alpha = 1.0;
+    c.beta  = 0.0;
 
-    if (sel op.fill) { ret c; }
+    if (sel kind.pointwise) {
+        val op: B.Pointwise = kind.pointwise;
+        if (sel op.fill) { ret c; }
+        c.a = B.View{buffer: a_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
+        if (rule.paired_pointwise(op)) { c.b = B.View{buffer: b_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1}; }
+        ret c;
+    }
 
     c.a = B.View{buffer: a_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
 
-    if (sel op.unary) {
-        c.unary = unit_unary;
-        ret c;
-    }
-    if (sel op.sum || sel op.maximum) {
+    if (sel kind.unary) { ret c; }
+    if (sel kind.reduce) {
         c.inner = 2;
         ret c;
     }
-    if (sel op.windows) {
-        c.window = win;
+    if (sel kind.windows) { ret c; }
+    if (sel kind.pool) {
+        if (sel kind.pool.target.image) { c.b = B.View{buffer: b_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1}; }
         ret c;
     }
-    if (sel op.pool_max) {
-        c.shape = shape;
-        ret c;
-    }
-    if (sel op.adam) {
+    if (sel kind.adam) {
         c.more[0] = B.View{buffer: m_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
         c.more[1] = B.View{buffer: v_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
-        c.adam    = ad;
-        ret c;
-    }
-    if (sel op.copy || sel op.relu || sel op.step || sel op.sigmoid || sel op.tanh || sel op.exp || sel op.log ||
-        sel op.sqrt || sel op.silu || sel op.gelu || sel op.erf || sel op.gelu_erf) {
         ret c;
     }
 
     c.b = B.View{buffer: b_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
 
-    if (sel op.binary) {
-        c.binary = unit_binary;
-        ret c;
-    }
-    if (sel op.product) {
+    if (sel kind.binary || sel kind.affine || sel kind.adaptive || sel kind.convolve) { ret c; }
+    if (sel kind.norm || sel kind.softmax || sel kind.softmax_grad) {
         c.inner = 2;
         ret c;
     }
-    if (sel op.rms || sel op.layer || sel op.softmax_grad) {
-        c.inner = 2;
-        ret c;
-    }
-    if (sel op.softmax) {
-        c.inner   = 2;
-        c.softmax = sm;
-        ret c;
-    }
-    if (sel op.entropy || sel op.entropy_grad) {
+    if (sel kind.entropy) {
         c.b.buffer = idx;
         c.inner    = 2;
         ret c;
     }
-    if (sel op.gather) {
+    if (sel kind.indexed) {
         c.b.buffer = idx;
         ret c;
     }
-    if (sel op.scatter) {
-        c.b.buffer = idx;
-        ret c;
-    }
-    if (sel op.q4) {
-        c.b     = B.View{buffer: w_q4, strides: [B.RANK]usize{0, 0, 0, 5}};
-        c.inner = 32;
-        ret c;
-    }
-    if (sel op.q8) {
-        c.b     = B.View{buffer: w_q8, strides: [B.RANK]usize{0, 0, 0, 9}};
-        c.inner = 32;
-        ret c;
-    }
-    if (B.convolution(op) || sel op.pool_max_grad) {
-        c.shape = shape;
+    if (sel kind.contract) {
+        val op: B.Contraction = kind.contract;
+        if (sel op.q4) {
+            c.b     = B.View{buffer: w_q4, strides: [B.RANK]usize{0, 0, 0, 5}};
+            c.inner = 32;
+        }
+        or (sel op.q8) {
+            c.b     = B.View{buffer: w_q8, strides: [B.RANK]usize{0, 0, 0, 9}};
+            c.inner = 32;
+        }
+        or { c.inner = 2; }
         ret c;
     }
     ret c;
@@ -3946,7 +4116,7 @@ test cpu_supports_matches_submit_across_operations {
     plan[2] = 1;
     plan[3] = 0;
 
-    var shape: B.Convolution = B.Convolution{
+    val shape: B.Convolution = B.Convolution{
         batch:    1,
         groups:   1,
         inputs:   1,
@@ -3962,65 +4132,66 @@ test cpu_supports_matches_submit_across_operations {
         pitch_y:  1,
         pitch_x:  1,
     };
-    var win: B.Window  = B.Window{height: 1, width: 1, ay: 1, ax: 1, yy: 1, yx: 1};
-    var sm:  B.Softmax = B.Softmax{scale: 1.0, visible: 1};
-    var ad:  B.Adam    = B.Adam{scale: 1.0, penalty: 0.0, keep: 1.0, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
+    val win: B.Window  = B.Window{height: 1, width: 1, ay: 1, ax: 1, yy: 1, yx: 1};
+    val sm:  B.Softmax = B.Softmax{scale: 1.0, visible: 1};
+    val ad:  B.Adam    = B.Adam{scale: 1.0, penalty: 0.0, keep: 1.0, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
 
-    val ops: [46]B.Operation = [46]B.Operation{
-        B.Operation.fill{},
-        B.Operation.copy{},
-        B.Operation.add{},
-        B.Operation.sub{},
-        B.Operation.mul{},
-        B.Operation.div{},
-        B.Operation.relu{},
-        B.Operation.step{},
-        B.Operation.sigmoid{},
-        B.Operation.tanh{},
-        B.Operation.exp{},
-        B.Operation.log{},
-        B.Operation.sqrt{},
-        B.Operation.product{},
-        B.Operation.sum{},
-        B.Operation.maximum{},
-        B.Operation.gather{},
-        B.Operation.scatter{},
-        B.Operation.unary{},
-        B.Operation.binary{},
-        B.Operation.weight{},
-        B.Operation.silu{},
-        B.Operation.gelu{},
-        B.Operation.erf{},
-        B.Operation.gelu_erf{},
-        B.Operation.silu_grad{},
-        B.Operation.gelu_grad{},
-        B.Operation.erf_grad{},
-        B.Operation.gelu_erf_grad{},
-        B.Operation.rms{},
-        B.Operation.layer{},
-        B.Operation.entropy{},
-        B.Operation.entropy_grad{},
-        B.Operation.windows{},
-        B.Operation.adaptive{},
-        B.Operation.q4{},
-        B.Operation.q8{},
-        B.Operation.conv_output{},
-        B.Operation.conv_image{},
-        B.Operation.conv_filter{},
-        B.Operation.affine{},
-        B.Operation.softmax{},
-        B.Operation.softmax_grad{},
-        B.Operation.pool_max{},
-        B.Operation.pool_max_grad{},
-        B.Operation.adam{},
+    val kinds: [46]B.Kind = [46]B.Kind{
+        B.Kind.pointwise{B.Pointwise.fill{}},
+        B.Kind.pointwise{B.Pointwise.copy{}},
+        B.Kind.pointwise{B.Pointwise.add{}},
+        B.Kind.pointwise{B.Pointwise.sub{}},
+        B.Kind.pointwise{B.Pointwise.mul{}},
+        B.Kind.pointwise{B.Pointwise.div{}},
+        B.Kind.pointwise{B.Pointwise.relu{}},
+        B.Kind.pointwise{B.Pointwise.step{}},
+        B.Kind.pointwise{B.Pointwise.sigmoid{}},
+        B.Kind.pointwise{B.Pointwise.tanh{}},
+        B.Kind.pointwise{B.Pointwise.exp{}},
+        B.Kind.pointwise{B.Pointwise.log{}},
+        B.Kind.pointwise{B.Pointwise.sqrt{}},
+        B.Kind.contract{B.Contraction.product{}},
+        B.Kind.reduce{B.Reduction.sum{}},
+        B.Kind.reduce{B.Reduction.maximum{}},
+        B.Kind.indexed{B.Indexed.gather{}},
+        B.Kind.indexed{B.Indexed.scatter{}},
+        B.Kind.unary{unit_unary},
+        B.Kind.binary{unit_binary},
+        B.Kind.pointwise{B.Pointwise.weight{}},
+        B.Kind.pointwise{B.Pointwise.silu{}},
+        B.Kind.pointwise{B.Pointwise.gelu{}},
+        B.Kind.pointwise{B.Pointwise.erf{}},
+        B.Kind.pointwise{B.Pointwise.gelu_erf{}},
+        B.Kind.pointwise{B.Pointwise.silu_grad{}},
+        B.Kind.pointwise{B.Pointwise.gelu_grad{}},
+        B.Kind.pointwise{B.Pointwise.erf_grad{}},
+        B.Kind.pointwise{B.Pointwise.gelu_erf_grad{}},
+        B.Kind.norm{B.Norm{kind: B.NormKind.rms{}, epsilon: 1.0e-5}},
+        B.Kind.norm{B.Norm{kind: B.NormKind.layer{}, epsilon: 1.0e-5}},
+        B.Kind.entropy{B.Entropy.loss{}},
+        B.Kind.entropy{B.Entropy.grad{}},
+        B.Kind.windows{win},
+        B.Kind.adaptive{B.Adaptive{epsilon: 1.0e-5}},
+        B.Kind.contract{B.Contraction.q4{}},
+        B.Kind.contract{B.Contraction.q8{}},
+        B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: shape}},
+        B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.image{}, shape: shape}},
+        B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.filter{}, shape: shape}},
+        B.Kind.affine{},
+        B.Kind.softmax{sm},
+        B.Kind.softmax_grad{},
+        B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: shape}},
+        B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: shape}},
+        B.Kind.adam{ad},
     };
 
     val sentinel: f64   = 42.0;
     var i:        usize = 0;
     for (i < 46) {
-        val op: B.Operation = ops[i];
-        var c:  B.Command   = canonical_op_cmd(op, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8, ?shape, ?win, ?sm, ?ad);
-        var q:  B.Query     = B.query(?c);
+        val kind: B.Kind      = kinds[i];
+        var c:    B.Command   = canonical_op_cmd(kind, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8);
+        var q:    B.Query     = B.query(?c);
+        val op:   B.Operation = q.op;
         if (!B.supports(?HOST, ?q) || !B.submit(?c)) { ret 10 + i::i32; }
 
         # build representative invalid command and verify sentinel in y stays untouched
@@ -4061,33 +4232,35 @@ test cpu_supports_matches_submit_across_operations {
     }
 
     # adam rejects non-int32 flag in more[2] without mutating y
-    var bad_flag: B.Command = canonical_op_cmd(B.Operation.adam{}, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8, ?shape, ?win, ?sm, ?ad);
+    var bad_flag: B.Command = canonical_op_cmd(B.Kind.adam{ad}, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8);
     bad_flag.more[2] = B.View{buffer: ?b_s};
     fill_sentinel(?ys, n, sentinel);
     var bfq: B.Query = B.query(?bad_flag);
     if (B.supports(?HOST, ?bfq) || B.submit(?bad_flag) || !sentinel_intact(?ys, n, sentinel)) { ret 130; }
 
     # conv_output and conv_image accept bias on HOST
-    var cb_out: B.Command = canonical_op_cmd(B.Operation.conv_output{}, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8, ?shape, ?win, ?sm, ?ad);
+    var cb_out: B.Command = canonical_op_cmd(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: shape}},
+        ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8);
     cb_out.bias = B.View{buffer: ?bias_s, strides: [B.RANK]usize{0, 0, 0, 0}};
     var q_out: B.Query = B.query(?cb_out);
     if (!B.supports(?HOST, ?q_out) || !B.submit(?cb_out)) { ret 131; }
 
-    var cb_img: B.Command = canonical_op_cmd(B.Operation.conv_image{}, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8, ?shape, ?win, ?sm, ?ad);
+    var cb_img: B.Command = canonical_op_cmd(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.image{}, shape: shape}},
+        ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8);
     cb_img.bias = B.View{buffer: ?bias_s, strides: [B.RANK]usize{0, 0, 0, 0}};
     var q_img: B.Query = B.query(?cb_img);
     if (!B.supports(?HOST, ?q_img) || !B.submit(?cb_img)) { ret 132; }
 
     # mixed real precisions (half a + bfloat b -> single y; copy has b.buffer = nil) claim 1 and submit 1
-    var mixed_ops: [4]B.Operation = [4]B.Operation{
-        B.Operation.product{},
-        B.Operation.add{},
-        B.Operation.copy{},
-        B.Operation.conv_output{},
+    val mixed_kinds: [4]B.Kind = [4]B.Kind{
+        B.Kind.contract{B.Contraction.product{}},
+        B.Kind.pointwise{B.Pointwise.add{}},
+        B.Kind.pointwise{B.Pointwise.copy{}},
+        B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: shape}},
     };
     i = 0;
     for (i < 4) {
-        var mc: B.Command = canonical_op_cmd(mixed_ops[i], ?ys, ?a_h, ?b_bf, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8, ?shape, ?win, ?sm, ?ad);
+        var mc: B.Command = canonical_op_cmd(mixed_kinds[i], ?ys, ?a_h, ?b_bf, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q8);
         var mq: B.Query   = B.query(?mc);
         if (!B.supports(?HOST, ?mq) || !B.submit(?mc)) { ret 140 + i::i32; }
         i = i + 1;

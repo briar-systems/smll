@@ -32,13 +32,13 @@ fill a vector
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
+| `c` | validated norm command |
 | **returns** | one when evaluate accepts the command |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun evaluate(c: *smll.backend.Command, n: *smll.backend.Norm)
 ```
 
 evaluate every output of a command
@@ -46,4 +46,5 @@ evaluate every output of a command
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `n` | normalization parameters from c.kind.norm |
 

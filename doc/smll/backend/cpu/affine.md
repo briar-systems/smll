@@ -32,7 +32,7 @@ whether a command is evaluated here, which takes operands no wider than the prec
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
+| `c` | validated affine command |
 | **returns** | one when evaluate accepts the command |
 
 ### evaluate

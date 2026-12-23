@@ -27,20 +27,21 @@ Uses types from [`smll.backend`](../../backend.md).
 ### covers
 
 ```mach
-pub fun covers(c: *smll.backend.Command) u1
+pub fun covers(c: *smll.backend.Command, op: smll.backend.Pointwise) u1
 ```
 
 whether a command is evaluated here, which takes operands no wider than the precision it is computed in
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
+| `c` | validated pointwise command |
+| `op` | pointwise operation from c.kind.pointwise |
 | **returns** | one when evaluate accepts the command |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun evaluate(c: *smll.backend.Command, op: smll.backend.Pointwise)
 ```
 
 evaluate every output of a command
@@ -48,4 +49,5 @@ evaluate every output of a command
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `op` | pointwise operation from c.kind.pointwise |
 

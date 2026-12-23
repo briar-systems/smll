@@ -25,20 +25,21 @@ Uses types from [`smll.backend`](../../backend.md).
 ### covers
 
 ```mach
-pub fun covers(c: *smll.backend.Command) u1
+pub fun covers(c: *smll.backend.Command, paired: u1) u1
 ```
 
 whether a command is evaluated here, which takes operands no wider than the precision it is computed in
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command that is no matrix product |
+| `c` | validated product or sum command |
+| `paired` | one for product, zero for sum |
 | **returns** | one when evaluate accepts the command |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun evaluate(c: *smll.backend.Command, paired: u1)
 ```
 
 evaluate every output of a command
@@ -46,4 +47,5 @@ evaluate every output of a command
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `paired` | one for product, zero for sum |
 

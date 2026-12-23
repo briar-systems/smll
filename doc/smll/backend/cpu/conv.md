@@ -62,7 +62,7 @@ threads and working memory convolutions borrow from a device
 ### run
 
 ```mach
-pub fun run(c: *smll.backend.Command, r: *Resources)
+pub fun run(c: *smll.backend.Command, cv: *smll.backend.Convolve, r: *Resources)
 ```
 
 run a convolution command, splitting a large one over the threads of a device. narrower outputs of binary64 operands
@@ -71,12 +71,13 @@ are evaluated by the reference
 | Parameter | |
 | :--- | :--- |
 | `c` | validated convolution command |
+| `cv` | convolution target and shape from c.kind.convolve |
 | `r` | threads and working memory, used by nothing else until this returns |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command, first: usize, last: usize)
+pub fun evaluate(c: *smll.backend.Command, cv: *smll.backend.Convolve, first: usize, last: usize)
 ```
 
 evaluate output elements of a convolution as Convolution defines them, summing in binary64 and rounding once
@@ -84,6 +85,7 @@ evaluate output elements of a convolution as Convolution defines them, summing i
 | Parameter | |
 | :--- | :--- |
 | `c` | validated convolution command over any real precisions |
+| `cv` | convolution target and shape from c.kind.convolve |
 | `first` | first element, counted along the last axis first |
 | `last` | one past the last element |
 

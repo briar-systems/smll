@@ -26,20 +26,21 @@ Uses types from [`smll.backend`](../../backend.md).
 ### covers
 
 ```mach
-pub fun covers(c: *smll.backend.Command) u1
+pub fun covers(c: *smll.backend.Command, op: smll.backend.Contraction) u1
 ```
 
 whether evaluate computes a command
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
+| `c` | validated contraction command |
+| `op` | contraction kind from c.kind.contract |
 | **returns** | one for a packed product of binary32 activations into a binary32 output, rows along the third axis |
 
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun evaluate(c: *smll.backend.Command, four: u1)
 ```
 
 compute a covered command in vector lanes
@@ -47,11 +48,12 @@ compute a covered command in vector lanes
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
+| `four` | one for q4, zero for q8 |
 
 ### dot
 
 ```mach
-pub fun dot(c: *smll.backend.Command, a: usize, b: usize) f64
+pub fun dot(c: *smll.backend.Command, four: u1, a: usize, b: usize) f64
 ```
 
 one output of any precision, decoding a weight at a time and summing in binary64
@@ -59,6 +61,7 @@ one output of any precision, decoding a weight at a time and summing in binary64
 | Parameter | |
 | :--- | :--- |
 | `c` | validated q4 or q8 command |
+| `four` | one for q4, zero for q8 |
 | `a` | first activation |
 | `b` | first scale word |
 | **returns** | unblended output |

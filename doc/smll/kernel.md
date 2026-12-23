@@ -12,6 +12,8 @@ Uses types from [`smll.backend`](backend.md).
 | :--- | :--- |
 | [`fill`](#fill) | write alpha into every element of a view |
 | [`pointwise`](#pointwise) | y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y |
+| [`unary`](#unary) | y = alpha * f(a) + beta * y with right-aligned broadcasting of a to y, host backends only |
+| [`binary`](#binary) | y = alpha * f(a, b) + beta * y with right-aligned broadcasting of a and b to y, host backends only |
 | [`affine`](#affine) | y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of scale and shift to y |
 | [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
@@ -47,8 +49,7 @@ write alpha into every element of a view
 ### pointwise
 
 ```mach
-pub fun pointwise(op: smll.backend.Operation, y: *Tensor, a: *Tensor, b: *Tensor, alpha: f64, beta: f64,
-    unary: fun(f64) f64, binary: fun(f64, f64) f64) u1
+pub fun pointwise(op: smll.backend.Pointwise, y: *Tensor, a: *Tensor, b: *Tensor, alpha: f64, beta: f64) u1
 ```
 
 y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y
@@ -61,9 +62,42 @@ y = alpha * op(a, b) + beta * y with right-aligned broadcasting of a and b to y
 | `b` | second operand, nil for unary operations |
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
-| `unary` | scalar map for unary host callbacks, otherwise nil |
-| `binary` | scalar zip for binary host callbacks, otherwise nil |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### unary
+
+```mach
+pub fun unary(y: *Tensor, a: *Tensor, f: fun(f64) f64, alpha: f64, beta: f64) u1
+```
+
+y = alpha * f(a) + beta * y with right-aligned broadcasting of a to y, host backends only
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view |
+| `a` | input operand |
+| `f` | scalar map, must be non-nil |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on nil callback, incompatible shapes or unsupported work |
+
+### binary
+
+```mach
+pub fun binary(y: *Tensor, a: *Tensor, b: *Tensor, f: fun(f64, f64) f64, alpha: f64, beta: f64) u1
+```
+
+y = alpha * f(a, b) + beta * y with right-aligned broadcasting of a and b to y, host backends only
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view |
+| `a` | first operand |
+| `b` | second operand, must be non-nil |
+| `f` | scalar zip, must be non-nil |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on nil callback, nil b, incompatible shapes or unsupported work |
 
 ### affine
 
@@ -138,7 +172,7 @@ blend an adaptive optimizer direction into a weight or velocity
 ### reduce
 
 ```mach
-pub fun reduce(op: smll.backend.Operation, y: *Tensor, x: *Tensor, alpha: f64, beta: f64) u1
+pub fun reduce(op: smll.backend.Reduction, y: *Tensor, x: *Tensor, alpha: f64, beta: f64) u1
 ```
 
 reduce the axes where x is longer than y. y is right-aligned to x with extent one on reduced axes
@@ -172,7 +206,7 @@ batched matrix product y = alpha * a b + beta * y over broadcast leading axes
 ### convolve
 
 ```mach
-pub fun convolve(op: smll.backend.Operation, y: *Tensor, a: *Tensor, b: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+pub fun convolve(target: smll.backend.ConvolveTarget, y: *Tensor, a: *Tensor, b: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
 ```
 
 one of the three convolution commands, y = alpha * op(a, b) + beta * y
@@ -182,10 +216,10 @@ filters read beyond the image are zeros, so nothing about the border is checked 
 
 | Parameter | |
 | :--- | :--- |
-| `op` | conv_output, conv_image or conv_filter |
+| `target` | output, image or filter |
 | `y` | destination view, an output, image or filter bank in turn, apart in storage from both operands |
-| `a` | image, or the output for conv_image |
-| `b` | filter bank, or the output for conv_filter |
+| `a` | image, or the output for image |
+| `b` | filter bank, or the output for filter |
 | `shape` | relation of the three operands |
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
@@ -194,14 +228,14 @@ filters read beyond the image are zeros, so nothing about the border is checked 
 ### biased_convolve
 
 ```mach
-pub fun biased_convolve(op: smll.backend.Operation, y: *Tensor, a: *Tensor, b: *Tensor, bias: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
+pub fun biased_convolve(target: smll.backend.ConvolveTarget, y: *Tensor, a: *Tensor, b: *Tensor, bias: *Tensor, shape: *smll.backend.Convolution, alpha: f64, beta: f64) u1
 ```
 
 a convolution command that adds a term to every channel it writes, y = alpha * (op(a, b) + bias) + beta * y
 
 | Parameter | |
 | :--- | :--- |
-| `op` | conv_output or conv_image, or any of the three without a bias |
+| `target` | output or image, or any of the three without a bias |
 | `y` | destination view as convolve takes it |
 | `a` | first operand as convolve takes it |
 | `b` | second operand as convolve takes it |
@@ -304,6 +338,6 @@ submit a fused Adam/AdamW update or check over dense equal-count tensors
 | `v` | second moment tensor matching y in count and precision |
 | `g` | real gradient tensor matching y in count and no wider than y |
 | `flag` | optional dense scalar int32 flag selecting check mode |
-| `params` | step parameters, valid until dispatch returns |
+| `params` | step parameters, copied by value into the command |
 | **returns** | one on submission, zero on incompatible arguments or unsupported work |
 

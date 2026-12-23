@@ -23,36 +23,150 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
-| [`covers`](#covers) | whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output share one real precision, copies of 16-bit elements into binary32, and plain copies of binary32 into 16 bits |
-| [`evaluate`](#evaluate) | evaluate a command this module covers |
+| [`covers_pointwise`](#covers_pointwise) | whether a pointwise command is evaluated here: operands and output sharing one real precision, copies of 16-bit elements into binary32, and plain copies of binary32 into 16 bits |
+| [`covers_adaptive`](#covers_adaptive) | whether an adaptive command is evaluated here |
+| [`covers_unary`](#covers_unary) | whether a unary callback command is evaluated here |
+| [`covers_binary`](#covers_binary) | whether a binary callback command is evaluated here |
+| [`covers_reduce`](#covers_reduce) | whether a reduction command is evaluated here |
+| [`evaluate_pointwise`](#evaluate_pointwise) | evaluate a pointwise command this module covers |
+| [`evaluate_adaptive`](#evaluate_adaptive) | evaluate an adaptive command this module covers |
+| [`evaluate_unary`](#evaluate_unary) | evaluate a unary callback command this module covers |
+| [`evaluate_binary`](#evaluate_binary) | evaluate a binary callback command this module covers |
+| [`evaluate_reduce`](#evaluate_reduce) | evaluate a reduction command this module covers |
 
 ---
 
 ## Functions
 
-### covers
+### covers_pointwise
 
 ```mach
-pub fun covers(c: *smll.backend.Command) u1
+pub fun covers_pointwise(c: *smll.backend.Command, op: smll.backend.Pointwise) u1
 ```
 
-whether a command is evaluated here: any elementwise operation, sum or maximum whose operands and output
-share one real precision, copies of 16-bit elements into binary32, and plain copies of binary32 into 16 bits
+whether a pointwise command is evaluated here: operands and output sharing one real precision, copies of 16-bit elements
+into binary32, and plain copies of binary32 into 16 bits
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command |
-| **returns** | one when evaluate accepts the command |
+| `c` | validated pointwise command |
+| `op` | pointwise operation from c.kind.pointwise |
+| **returns** | one when evaluate_pointwise accepts the command |
 
-### evaluate
+### covers_adaptive
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command)
+pub fun covers_adaptive(c: *smll.backend.Command) u1
 ```
 
-evaluate a command this module covers
+whether an adaptive command is evaluated here
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated command for which covers holds |
+| `c` | validated adaptive command |
+| **returns** | one when all operands and output share one real precision |
+
+### covers_unary
+
+```mach
+pub fun covers_unary(c: *smll.backend.Command) u1
+```
+
+whether a unary callback command is evaluated here
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated unary command |
+| **returns** | one when input and output share one real precision |
+
+### covers_binary
+
+```mach
+pub fun covers_binary(c: *smll.backend.Command) u1
+```
+
+whether a binary callback command is evaluated here
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated binary command |
+| **returns** | one when both inputs and output share one real precision |
+
+### covers_reduce
+
+```mach
+pub fun covers_reduce(c: *smll.backend.Command) u1
+```
+
+whether a reduction command is evaluated here
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated reduce command |
+| **returns** | one when input and output share one real precision |
+
+### evaluate_pointwise
+
+```mach
+pub fun evaluate_pointwise(c: *smll.backend.Command, op: smll.backend.Pointwise)
+```
+
+evaluate a pointwise command this module covers
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated pointwise command for which covers_pointwise holds |
+| `op` | pointwise operation from c.kind.pointwise |
+
+### evaluate_adaptive
+
+```mach
+pub fun evaluate_adaptive(c: *smll.backend.Command, epsilon: f64)
+```
+
+evaluate an adaptive command this module covers
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated adaptive command for which covers_adaptive holds |
+| `epsilon` | stabilizer added outside the square root from c.kind.adaptive.epsilon |
+
+### evaluate_unary
+
+```mach
+pub fun evaluate_unary(c: *smll.backend.Command, f: fun(f64) f64)
+```
+
+evaluate a unary callback command this module covers
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated unary command for which covers_unary holds |
+| `f` | host callback from c.kind.unary |
+
+### evaluate_binary
+
+```mach
+pub fun evaluate_binary(c: *smll.backend.Command, f: fun(f64, f64) f64)
+```
+
+evaluate a binary callback command this module covers
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated binary command for which covers_binary holds |
+| `f` | host callback from c.kind.binary |
+
+### evaluate_reduce
+
+```mach
+pub fun evaluate_reduce(c: *smll.backend.Command, op: smll.backend.Reduction)
+```
+
+evaluate a reduction command this module covers
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated reduce command for which covers_reduce holds |
+| `op` | reduction kind from c.kind.reduce |
 
