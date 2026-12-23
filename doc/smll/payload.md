@@ -63,7 +63,7 @@ bytes of an archive at an offset
 ### read_exact_at
 
 ```mach
-pub fun read_exact_at(f: *std.filesystem.File, buf: *u8, len: usize, offset: u64) u1
+pub fun read_exact_at(f: *std.io.stream.File, buf: *u8, len: usize, offset: u64) u1
 ```
 
 read exactly len bytes at offset, looping over short reads and failing on EOF or overflow
@@ -115,7 +115,7 @@ read bytes from an open file into a caller-supplied buffer
 
 | Parameter | |
 | :--- | :--- |
-| `context` | pointer to an open fs.File |
+| `context` | pointer to an open stream.File |
 | `buf` | destination buffer of at least len bytes |
 | `offset` | starting file offset in bytes |
 | `len` | number of bytes requested |
@@ -124,14 +124,14 @@ read bytes from an open file into a caller-supplied buffer
 ### file_payload
 
 ```mach
-pub fun file_payload(f: *std.filesystem.File, file_size: u64) Payload
+pub fun file_payload(f: *std.io.stream.File, file_size: u64) Payload
 ```
 
 wrap an open file and its verified byte size as a streaming Payload
 
 | Parameter | |
 | :--- | :--- |
-| `f` | pointer to an open fs.File valid for the lifetime of the Payload |
+| `f` | pointer to an open stream.File valid for the lifetime of the Payload |
 | `file_size` | total file size in bytes |
 | **returns** | Payload backed by file_read |
 
