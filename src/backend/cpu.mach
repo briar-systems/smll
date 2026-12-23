@@ -32,6 +32,7 @@ use std.types.result.res;
 use std.types.size.usize;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+val POS_INFINITY: f64 = (0x7ff0000000000000u64):~f64;
 
 # least work, in element operations, worth one part of a split command
 val GRAIN: usize = 32768;
@@ -69,11 +70,11 @@ var HOST_SCRATCH: [gemm.SCRATCH]u8;
 # state of a device opened through a driver
 # ---
 # workers: threads sharing large commands
-# threads: threads asked for, each with its share of scratch, of which the pool may have started fewer
+# threads: threads that started, counting the caller, each with its share of scratch
 # alloc:   allocator holding this record and scratch
-# scratch: gemm.SCRATCH bytes of packing space per thread, by thread index, then SUMS bytes
-# sums:    the SUMS bytes, for what threads computing one command share
-# room:    bytes of sums one round of a command may fill
+# scratch: gemm.SCRATCH bytes of packing space per thread, by thread index, then room bytes
+# sums:    the room bytes, for what threads computing one command share, nil when room is zero
+# room:    bytes of sums one round of a command may fill, zero for one thread
 rec Context {
     workers: pool.Pool;
     threads: usize;
@@ -209,6 +210,7 @@ fun scatter(c: *B.Command, first_segment: usize, last_segment: usize) {
 fun ready(c: *B.Command) u1 {
     if (sel c.op.unary && c.unary == nil)   { ret 0; }
     if (sel c.op.binary && c.binary == nil) { ret 0; }
+    if (sel c.op.adam && c.adam == nil)     { ret 0; }
     ret 1;
 }
 
@@ -327,9 +329,72 @@ fun across(c: *B.Command, row: usize, a: usize, b: usize, y: usize) {
     or                                  { distribute(c, a, b, y, c.inner); }
 }
 
+fun finite_as(value: f64, dtype: B.DType) u1 {
+    if (!(F.abs_f64(value) < POS_INFINITY)) { ret 0; }
+    if (sel dtype.double)                   { ret 1; }
+
+    var slot: u64 = 0;
+    B.store(dtype, ?slot, 0, value);
+    ret F.abs_f64(B.load(dtype, ?slot, 0)) < POS_INFINITY;
+}
+
+fun adam_scalar(c: *B.Command) {
+    val p:        *B.Adam = c.adam;
+    val checking: u1      = c.more[2].buffer != nil;
+    val one_m_b1: f64     = 1.0 - p.beta1;
+    val one_m_b2: f64     = 1.0 - p.beta2;
+    val y_dt:     B.DType = c.y.buffer.dtype;
+    val m_dt:     B.DType = c.more[0].buffer.dtype;
+    val v_dt:     B.DType = c.more[1].buffer.dtype;
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                var i3: usize = 0;
+                for (i3 < c.dims[3]) {
+                    val yo:  usize = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2] + i3 * c.y.strides[3];
+                    val mo:  usize = c.more[0].offset + i0 * c.more[0].strides[0] + i1 * c.more[0].strides[1] + i2 * c.more[0].strides[2] + i3 * c.more[0].strides[3];
+                    val vo:  usize = c.more[1].offset + i0 * c.more[1].strides[0] + i1 * c.more[1].strides[1] + i2 * c.more[1].strides[2] + i3 * c.more[1].strides[3];
+                    val go:  usize = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2] + i3 * c.a.strides[3];
+                    val x0:  f64   = read(?c.y, yo);
+                    val m0:  f64   = read(?c.more[0], mo);
+                    val v0:  f64   = read(?c.more[1], vo);
+                    val g0:  f64   = read(?c.a, go);
+                    val eff: f64   = p.scale * g0 + p.penalty * x0;
+                    val m1:  f64   = one_m_b1 * eff + p.beta1 * m0;
+                    val v1:  f64   = one_m_b2 * (eff * eff) + p.beta2 * v0;
+                    val w1:  f64   = p.keep * x0 - p.step * m1 / (F.sqrt_f64(v1) + p.epsilon);
+                    if (checking) {
+                        if (!finite_as(m1, m_dt) || !finite_as(v1, v_dt) || !finite_as(w1, y_dt) || !finite_as(w1, p.round)) {
+                            B.store(c.more[2].buffer.dtype, c.more[2].buffer.mapped, c.more[2].offset, 1.0);
+                            ret;
+                        }
+                    }
+                    or {
+                        B.store(y_dt, c.y.buffer.mapped, yo, w1);
+                        B.store(m_dt, c.more[0].buffer.mapped, mo, m1);
+                        B.store(v_dt, c.more[1].buffer.mapped, vo, v1);
+                    }
+                    i3 = i3 + 1;
+                }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
 fun evaluate(c: *B.Command) {
     if (sel c.op.scatter) {
         scatter(c, 0, c.dims[2]);
+        ret;
+    }
+    if (sel c.op.adam) {
+        adam_scalar(c);
         ret;
     }
 
@@ -783,11 +848,12 @@ fun biases(context: ptr, op: B.Operation, dtype: B.DType) u1 {
 }
 
 fun words(b: *B.Buffer) usize {
-    ret (b.bytes + $size_of(u64) - 1) / $size_of(u64);
+    ret b.bytes / $size_of(u64) + (b.bytes % $size_of(u64) != 0)::usize;
 }
 
 # the handle remembers the allocator, which outlives the buffer
 fun allocate(context: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    if (b.bytes > ~(0::usize) - ($size_of(u64) - 1)) { ret 0; }
     val r: res[*u64, A.Error] = A.zallocate[u64](a, words(b));
     if (sel r.err) { ret 0; }
     b.mapped = r.ok;
@@ -811,13 +877,13 @@ fun close(context: ptr) {
     pool.stop(?x.workers);
 
     var a: A.Allocator = x.alloc;
-    A.deallocate[u8](?a, x.scratch, space(x.threads));
+    A.deallocate[u8](?a, x.scratch, space(x.threads, x.room));
     A.deallocate[Context](?a, x, 1);
 }
 
 # bytes of packing space and sums a device of some threads holds
-fun space(threads: usize) usize {
-    ret threads * gemm.SCRATCH + SUMS;
+fun space(threads: usize, room: usize) usize {
+    ret threads * gemm.SCRATCH + room;
 }
 
 fun enumerate(context: ptr) usize {
@@ -831,8 +897,12 @@ fun open(context: ptr, index: usize, d: *B.Device) u1 {
 
 # open a device whose workers start through spawn, running on the calling thread alone if none can
 fun launch(config: *Config, d: *B.Device, spawn: pool.Spawn) u1 {
-    var threads: usize = config.threads;
-    if (threads == 0) { threads = os.cpu_count()::usize; }
+    if (d == nil) { ret 0; }
+
+    var threads: usize = 0;
+    if (config != nil) { threads = config.threads; }
+    if (threads == 0)  { threads = os.cpu_count()::usize; }
+    if (threads == 0)  { threads = 1; }
 
     var a:    A.Allocator;
     val made: err[A.Error] = page.make(?a);
@@ -843,22 +913,31 @@ fun launch(config: *Config, d: *B.Device, spawn: pool.Spawn) u1 {
     val x: *Context = r.ok;
     x.alloc = a;
 
+    if (!pool.start_with(?x.workers, ?a, threads - 1, spawn)) {
+        A.deallocate[Context](?a, x, 1);
+        ret 0;
+    }
+
+    val active: usize = pool.size(?x.workers);
+    var room:   usize = 0;
+    if (active > 1) { room = SUMS; }
+    if (active > (~(0::usize) - room) / gemm.SCRATCH) {
+        pool.stop(?x.workers);
+        A.deallocate[Context](?a, x, 1);
+        ret 0;
+    }
+
     # pages are aligned beyond a cache line, and SCRATCH keeps every thread's share aligned
-    val scratch: res[*u8, A.Error] = A.allocate[u8](?a, space(threads));
+    val scratch: res[*u8, A.Error] = A.allocate[u8](?a, space(active, room));
     if (sel scratch.err) {
+        pool.stop(?x.workers);
         A.deallocate[Context](?a, x, 1);
         ret 0;
     }
     x.scratch = scratch.ok;
-    x.threads = threads;
-    x.sums    = scratch_of(x.scratch, threads);
-    x.room    = SUMS;
-
-    if (!pool.start_with(?x.workers, ?a, threads - 1, spawn)) {
-        A.deallocate[u8](?a, x.scratch, space(threads));
-        A.deallocate[Context](?a, x, 1);
-        ret 0;
-    }
+    x.threads = active;
+    x.room    = room;
+    if (room != 0) { x.sums = scratch_of(x.scratch, active); }
 
     @d        = HOST;
     d.memory  = B.Memory{};
@@ -876,7 +955,7 @@ pub fun driver() B.Driver {
 
 # CPU adapter factory with explicit options. where the target refuses threads the device runs on the calling thread
 # ---
-# config: options read during open
+# config: options read during open, nil for defaults
 # ret:    a driver exposing the host at index zero
 pub fun configured(config: *Config) B.Driver {
     ret B.Driver{context: config, enumerate: enumerate, open: open};
@@ -3331,4 +3410,331 @@ test host_concurrent_products_keep_disjoint_scratch {
     if (!j0.ok || !j1.ok)                                  { ret 4; }
     if (!memory.raw_equal(y0.mapped, r0.mapped, y0.bytes)) { ret 5; }
     if (!memory.raw_equal(y1.mapped, r1.mapped, y1.bytes)) { ret 6; }
+}
+
+#[testing]
+fun close_to(a: f64, b: f64, tol: f64) u1 {
+    ret F.abs_f64(a - b) <= tol * (1.0 + F.abs_f64(b));
+}
+
+#[testing]
+fun refuse_spawn(f: fun(*u8), arg: *u8, t: *thread.Thread) thread.Operation {
+    ret thread.Operation.err{thread.ThreadError.unsupported{}};
+}
+
+test adam_scalar_matches_fast_and_checks {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var missing: B.Command = B.command(B.Operation.adam{});
+    missing.dims = [B.RANK]usize{1, 1, 1, 1};
+    if (scalar(nil, ?missing)) { ret 2; }
+
+    # single update with half gradients and non-unit strides
+    val rows:  usize    = 2;
+    val cols:  usize    = 5;
+    val sy:    usize    = 2;
+    val sm:    usize    = 3;
+    val sv:    usize    = 2;
+    val sg:    usize    = 2;
+    val y_len: usize    = rows * cols * sy;
+    val m_len: usize    = rows * cols * sm;
+    val v_len: usize    = rows * cols * sv;
+    val g_len: usize    = rows * cols * sg;
+    var yf:    B.Buffer = filled(?alloc, B.DType.single{}, y_len, 3);
+    var mf:    B.Buffer = filled(?alloc, B.DType.single{}, m_len, 5);
+    var vf:    B.Buffer = filled(?alloc, B.DType.single{}, v_len, 7);
+    var gf:    B.Buffer = filled(?alloc, B.DType.half{}, g_len, 11);
+    var ys:    B.Buffer = filled(?alloc, B.DType.single{}, y_len, 3);
+    var ms:    B.Buffer = filled(?alloc, B.DType.single{}, m_len, 5);
+    var vs:    B.Buffer = filled(?alloc, B.DType.single{}, v_len, 7);
+    fin {
+        release(nil, ?yf);
+        release(nil, ?mf);
+        release(nil, ?vf);
+        release(nil, ?gf);
+        release(nil, ?ys);
+        release(nil, ?ms);
+        release(nil, ?vs);
+    }
+    var i: usize = 0;
+    for (i < v_len) {
+        val raw: f64 = ((i * VALUE_PRIME + 7) % VALUE_RANGE)::f64 / VALUE_SCALE + 0.01;
+        B.store(B.DType.single{}, vf.mapped, i, raw);
+        B.store(B.DType.single{}, vs.mapped, i, raw);
+        i = i + 1;
+    }
+
+    var p:  B.Adam    = B.Adam{scale: 0.75, penalty: 0.02, keep: 0.99, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
+    var cf: B.Command = B.command(B.Operation.adam{});
+    cf.dims    = [B.RANK]usize{1, 1, rows, cols};
+    cf.y       = B.View{buffer: ?yf, strides: [B.RANK]usize{0, 0, cols * sy, sy}};
+    cf.more[0] = B.View{buffer: ?mf, strides: [B.RANK]usize{0, 0, cols * sm, sm}};
+    cf.more[1] = B.View{buffer: ?vf, strides: [B.RANK]usize{0, 0, cols * sv, sv}};
+    cf.a       = B.View{buffer: ?gf, strides: [B.RANK]usize{0, 0, cols * sg, sg}};
+    cf.adam    = ?p;
+    var cs: B.Command = cf;
+    cs.y.buffer       = ?ys;
+    cs.more[0].buffer = ?ms;
+    cs.more[1].buffer = ?vs;
+    if (!run(nil, ?cf) || !scalar(nil, ?cs)) { ret 3; }
+
+    var r: usize = 0;
+    for (r < rows) {
+        var c: usize = 0;
+        for (c < cols) {
+            val yi: usize = r * cols * sy + c * sy;
+            val mi: usize = r * cols * sm + c * sm;
+            val vi: usize = r * cols * sv + c * sv;
+            if (!close_to(B.load(B.DType.single{}, yf.mapped, yi), B.load(B.DType.single{}, ys.mapped, yi), 1.0e-5)) { ret 4; }
+            if (!close_to(B.load(B.DType.single{}, mf.mapped, mi), B.load(B.DType.single{}, ms.mapped, mi), 1.0e-5)) { ret 5; }
+            if (!close_to(B.load(B.DType.single{}, vf.mapped, vi), B.load(B.DType.single{}, vs.mapped, vi), 1.0e-5)) { ret 6; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    # double update
+    val n:  usize    = 9;
+    var yd: B.Buffer = filled(?alloc, B.DType.double{}, n, 13);
+    var md: B.Buffer = filled(?alloc, B.DType.double{}, n, 17);
+    var vd: B.Buffer = filled(?alloc, B.DType.double{}, n, 19);
+    var gd: B.Buffer = filled(?alloc, B.DType.double{}, n, 23);
+    var yr: B.Buffer = filled(?alloc, B.DType.double{}, n, 13);
+    var mr: B.Buffer = filled(?alloc, B.DType.double{}, n, 17);
+    var vr: B.Buffer = filled(?alloc, B.DType.double{}, n, 19);
+    fin {
+        release(nil, ?yd);
+        release(nil, ?md);
+        release(nil, ?vd);
+        release(nil, ?gd);
+        release(nil, ?yr);
+        release(nil, ?mr);
+        release(nil, ?vr);
+    }
+    i = 0;
+    for (i < n) {
+        val raw: f64 = ((i * VALUE_PRIME + 19) % VALUE_RANGE)::f64 / VALUE_SCALE + 0.01;
+        B.store(B.DType.double{}, vd.mapped, i, raw);
+        B.store(B.DType.double{}, vr.mapped, i, raw);
+        i = i + 1;
+    }
+    var pd:  B.Adam    = B.Adam{scale: 0.5, penalty: 0.01, keep: 0.995, beta1: 0.9, beta2: 0.999, step: 0.005, epsilon: 1.0e-8, round: B.DType.double{}};
+    var cdf: B.Command = adam_cmd(?yd, ?md, ?vd, ?gd, ?pd, n);
+    var cds: B.Command = adam_cmd(?yr, ?mr, ?vr, ?gd, ?pd, n);
+    if (!run(nil, ?cdf) || !scalar(nil, ?cds)) { ret 7; }
+    i = 0;
+    for (i < n) {
+        if (!close_to(B.load(B.DType.double{}, yd.mapped, i), B.load(B.DType.double{}, yr.mapped, i), 1.0e-12)) { ret 8; }
+        if (!close_to(B.load(B.DType.double{}, md.mapped, i), B.load(B.DType.double{}, mr.mapped, i), 1.0e-12)) { ret 9; }
+        if (!close_to(B.load(B.DType.double{}, vd.mapped, i), B.load(B.DType.double{}, vr.mapped, i), 1.0e-12)) { ret 10; }
+        i = i + 1;
+    }
+
+    # scalar check mode preserves operands and sets or keeps sticky flag
+    val f64_s_over: f64              = (0x47effffff0000000u64):~f64;
+    val inf:        f64              = POS_INFINITY;
+    val s:          B.DType          = B.DType.single{};
+    val d:          B.DType          = B.DType.double{};
+    var cases:      [5]AdamCheckCase = [5]AdamCheckCase{
+        AdamCheckCase{y_dt: s, round: B.DType.half{}, y0: 65520.0, want: 1},
+        AdamCheckCase{y_dt: d, round: s, y0: f64_s_over, want: 1},
+        AdamCheckCase{y_dt: s, round: s, y0: NAN, want: 1},
+        AdamCheckCase{y_dt: s, round: s, y0: 1.0, m0: inf, b1: 1.0, want: 1},
+        AdamCheckCase{y_dt: s, round: B.DType.half{}, y0: 1.0, init: 1, want: 1},
+    };
+    i = 0;
+    for (i < 5) {
+        val k:  *AdamCheckCase = ?cases[i];
+        var y:  B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var m:  B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var v:  B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var g:  B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var y0: B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var m0: B.Buffer       = B.Buffer{device: ?HOST, dtype: k.y_dt, bytes: B.size(k.y_dt)};
+        var fl: B.Buffer       = B.Buffer{device: ?HOST, dtype: B.DType.int32{}, bytes: $size_of(i32)};
+        if (!allocate(nil, ?alloc, ?y) || !allocate(nil, ?alloc, ?m) || !allocate(nil, ?alloc, ?v) || !allocate(nil, ?alloc, ?g)) { ret 11; }
+        if (!allocate(nil, ?alloc, ?y0) || !allocate(nil, ?alloc, ?m0) || !allocate(nil, ?alloc, ?fl))                            { ret 12; }
+        B.store(k.y_dt, y.mapped, 0, k.y0);
+        B.store(k.y_dt, m.mapped, 0, k.m0);
+        memory.raw_copy(y0.mapped, y.mapped, y.bytes);
+        memory.raw_copy(m0.mapped, m.mapped, m.bytes);
+        val flags: *i32 = fl.mapped;
+        flags[0] = k.init;
+
+        var cp:  B.Adam    = B.Adam{keep: 1.0, beta1: k.b1, epsilon: 1.0, round: k.round};
+        var chk: B.Command = adam_cmd(?y, ?m, ?v, ?g, ?cp, 1);
+        chk.more[2] = B.View{buffer: ?fl};
+        val ok:   u1  = scalar(nil, ?chk);
+        val same: u1  = memory.raw_equal(y.mapped, y0.mapped, y.bytes) && memory.raw_equal(m.mapped, m0.mapped, m.bytes);
+        val flag: i32 = flags[0];
+        release(nil, ?y);
+        release(nil, ?m);
+        release(nil, ?v);
+        release(nil, ?g);
+        release(nil, ?y0);
+        release(nil, ?m0);
+        release(nil, ?fl);
+        if (!ok || !same || flag != k.want) { ret 20 + i::i32; }
+        i = i + 1;
+    }
+}
+
+test launch_guards_nil_config_and_sizes_scratch {
+    val drv: B.Driver = configured(nil);
+    var dev: B.Device;
+    if (!drv.open(drv.context, 0, ?dev)) { ret 1; }
+    if (!B.close(?dev))                  { ret 2; }
+
+    var one_cfg: Config = Config{threads: 1};
+    var one:     B.Device;
+    if (!launch(?one_cfg, ?one, thread.spawn_with)) { ret 3; }
+    val ox: *Context = one.context;
+    if (ox.threads != 1 || ox.room != 0 || ox.sums != nil) {
+        B.close(?one);
+        ret 4;
+    }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) {
+        B.close(?one);
+        ret 5;
+    }
+    var a:    B.Buffer = filled(?alloc, B.DType.single{}, 16, 1);
+    var b:    B.Buffer = filled(?alloc, B.DType.single{}, 16, 2);
+    var y:    B.Buffer = filled(?alloc, B.DType.single{}, 16, 0);
+    var f:    B.Buffer = filled(?alloc, B.DType.single{}, 4, 3);
+    var co:   B.Buffer = filled(?alloc, B.DType.single{}, 9, 0);
+    var huge: B.Buffer = B.Buffer{bytes: ~(0::usize)};
+    fin {
+        release(nil, ?a);
+        release(nil, ?b);
+        release(nil, ?y);
+        release(nil, ?f);
+        release(nil, ?co);
+        B.close(?one);
+    }
+    if (allocate(nil, ?alloc, ?huge)) { ret 6; }
+
+    var prod: B.Command = B.command(B.Operation.product{});
+    prod.dims  = [B.RANK]usize{1, 1, 4, 4};
+    prod.inner = 4;
+    prod.a     = B.View{buffer: ?a, strides: [B.RANK]usize{0, 0, 4, 0}, step: 1};
+    prod.b     = B.View{buffer: ?b, strides: [B.RANK]usize{0, 0, 0, 1}, step: 4};
+    prod.y     = B.View{buffer: ?y, strides: [B.RANK]usize{0, 0, 4, 1}};
+    if (!run(one.context, ?prod)) { ret 7; }
+
+    var shape: B.Convolution = B.Convolution{
+        batch:    1,
+        groups:   1,
+        inputs:   1,
+        outputs:  1,
+        height:   4,
+        width:    4,
+        taps_y:   2,
+        taps_x:   2,
+        rows:     3,
+        cols:     3,
+        stride_y: 1,
+        stride_x: 1,
+        pitch_y:  1,
+        pitch_x:  1,
+    };
+    var cc: B.Command = B.command(B.Operation.conv_output{});
+    cc.shape = ?shape;
+    cc.dims  = B.output_dims(?shape);
+    cc.a     = B.View{buffer: ?a, strides: [B.RANK]usize{16, 16, 4, 1}};
+    cc.b     = B.View{buffer: ?f, strides: [B.RANK]usize{4, 4, 2, 1}};
+    cc.y     = B.View{buffer: ?co, strides: [B.RANK]usize{9, 9, 3, 1}};
+    if (!run(one.context, ?cc)) { ret 8; }
+
+    var many_cfg: Config = Config{threads: 4};
+    var none:     B.Device;
+    if (!launch(?many_cfg, ?none, refuse_spawn)) { ret 9; }
+    val nx: *Context = none.context;
+    val ok: u1       = nx.threads == 1 && nx.room == 0 && nx.sums == nil;
+    B.close(?none);
+    if (!ok) { ret 10; }
+}
+
+test sliding_rejects_wider_uniform_filter {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var s_buf: B.Buffer = filled(?alloc, B.DType.single{}, 16, 1);
+    var d_buf: B.Buffer = filled(?alloc, B.DType.double{}, 1, 2);
+    fin {
+        release(nil, ?s_buf);
+        release(nil, ?d_buf);
+    }
+
+    var shape: B.Convolution = B.Convolution{
+        batch:    1,
+        groups:   1,
+        inputs:   1,
+        outputs:  1,
+        height:   4,
+        width:    4,
+        taps_y:   2,
+        taps_x:   2,
+        rows:     3,
+        cols:     3,
+        stride_y: 1,
+        stride_x: 1,
+        pitch_y:  1,
+        pitch_x:  1,
+    };
+
+    var out: B.Command = B.command(B.Operation.conv_output{});
+    out.shape = ?shape;
+    out.dims  = B.output_dims(?shape);
+    out.a     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
+    out.b     = B.View{buffer: ?d_buf};
+    out.y     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
+    if (sliding.covers(?out)) { ret 2; }
+    out.b.buffer = ?s_buf;
+    if (!sliding.covers(?out)) { ret 3; }
+
+    var img: B.Command = B.command(B.Operation.conv_image{});
+    img.shape = ?shape;
+    img.dims  = B.image_dims(?shape);
+    img.a     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{9, 9, 3, 1}};
+    img.b     = B.View{buffer: ?d_buf};
+    img.y     = B.View{buffer: ?s_buf, strides: [B.RANK]usize{16, 16, 4, 1}};
+    if (sliding.covers(?img)) { ret 4; }
+    img.b.buffer = ?s_buf;
+    if (!sliding.covers(?img)) { ret 5; }
+}
+
+test submit_rejects_empty_inner {
+    var buf: B.Buffer        = B.Buffer{device: ?HOST, dtype: B.DType.single{}, bytes: 4};
+    val ops: [11]B.Operation = [11]B.Operation{
+        B.Operation.product{},
+        B.Operation.sum{},
+        B.Operation.maximum{},
+        B.Operation.q4{},
+        B.Operation.q8{},
+        B.Operation.rms{},
+        B.Operation.layer{},
+        B.Operation.softmax{},
+        B.Operation.softmax_grad{},
+        B.Operation.entropy{},
+        B.Operation.entropy_grad{},
+    };
+
+    var i: usize = 0;
+    for (i < 11) {
+        var c: B.Command = B.command(ops[i]);
+        c.a    = B.View{buffer: ?buf};
+        c.b    = B.View{buffer: ?buf};
+        c.y    = B.View{buffer: ?buf};
+        c.dims = [B.RANK]usize{1, 1, 1, 1};
+        if (B.submit(?c)) { ret 1 + i::i32; }
+        c.dims = [B.RANK]usize{1, 1, 1, 0};
+        if (B.submit(?c)) { ret 20 + i::i32; }
+        i = i + 1;
+    }
 }

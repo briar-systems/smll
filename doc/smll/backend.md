@@ -439,7 +439,7 @@ no element with a, b or the bias
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
 | `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched; unused slots carry no buffer |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row |
+| `inner` | `usize` | contraction, reduction, segment-plan length or width of a dense row, at least one for product, sum, maximum, packed and rowwise operations |
 | `epsilon` | `f64` | stabilizer inside the root for normalization or outside for adaptive updates |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
@@ -881,7 +881,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, a bias the device does not add, unexpected extra outputs, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, an empty inner axis, a bias the device does not add, unexpected extra outputs, foreign buffers or dispatch failure |
 
 ### transfer
 
