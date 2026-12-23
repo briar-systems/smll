@@ -6,6 +6,7 @@ use json.lib.json;
 use S:   math.scalar;
 use cfg: smll.models.config;
 use smll.nn;
+use smll.nn.cache;
 use smll.nn.sample;
 use smll.ops;
 use T: smll.tensor;
@@ -482,19 +483,21 @@ fun local(t: *T.Tape, x: *T.Tensor) *T.Tensor {
     ret T.bind(t, x);
 }
 
-# the decoder's state after every token of whole sequences, before the output projection
-fun states(t: *T.Tape, w: *Whisper, h: *Heard, tokens: *T.Tensor) *T.Tensor {
+# the decoder's state after every token given, before the output projection. without a cache the tokens are whole
+# sequences. with one they are a single sequence from position first on, all of it at first zero or else one token,
+# and the keys and values of the tokens before first are read from the cache
+fun states(t: *T.Tape, w: *Whisper, h: *Heard, tokens: *T.Tensor, held: *cache.Cache, first: usize) *T.Tensor {
     if (w == nil || h == nil)                                                     { ret T.fail(t, T.Error.configuration{}); }
     if (!T.valid(t, tokens))                                                      { ret nil; }
     if (tokens.rank != 1 || tokens.dims[0] == 0 || tokens.dims[0] % h.batch != 0) { ret T.fail(t, T.Error.shape{}); }
 
     val c:      *Config = ?w.config;
     val length: usize   = tokens.dims[0] / h.batch;
-    if (length > c.positions) { ret T.fail(t, T.Error.bounds{}); }
+    if (length > c.positions || first > c.positions - length) { ret T.fail(t, T.Error.bounds{}); }
 
     var dims: [3]usize  = [3]usize{h.batch, length, c.width};
     var x:    *T.Tensor = T.reshape(t, nn.lookup(t, w.tokens, tokens), ?dims[0], 3);
-    x = ops.add(t, x, T.slice(t, T.bind(t, w.steps.table.value), 0, 0, length));
+    x = ops.add(t, x, T.slice(t, T.bind(t, w.steps.table.value), 0, first, length));
     if (x == nil) { ret nil; }
 
     val start: T.Mark = T.mark(t);
@@ -503,9 +506,15 @@ fun states(t: *T.Tape, w: *Whisper, h: *Heard, tokens: *T.Tensor) *T.Tensor {
         val k: *Speaker = ?w.speakers[i];
 
         # each token sees the tokens up to itself
-        val own: *T.Tensor = nn.standardize(t, k.before, x);
-        val q:   *T.Tensor = nn.forward(t, k.attention.query, own);
-        val s:   *T.Tensor = nn.headed_attention(t, q, nn.forward(t, k.attention.key, own), nn.forward(t, k.attention.value, own), c.speaking, 1);
+        val own:  *T.Tensor = nn.standardize(t, k.before, x);
+        val q:    *T.Tensor = nn.forward(t, k.attention.query, own);
+        var key:  *T.Tensor = nn.forward(t, k.attention.key, own);
+        var read: *T.Tensor = nn.forward(t, k.attention.value, own);
+        if (held != nil) {
+            key  = cache.extend(t, held.keys[i], key, first);
+            read = cache.extend(t, held.values[i], read, first);
+        }
+        val s: *T.Tensor = nn.headed_attention(t, q, key, read, c.speaking, length > 1);
         x = ops.add(t, x, nn.forward(t, k.attention.output, s));
 
         # and every position of the audio
@@ -529,15 +538,16 @@ fun states(t: *T.Tape, w: *Whisper, h: *Heard, tokens: *T.Tensor) *T.Tensor {
 # tokens: int32 vector of h.batch equal-length sequences back to back, from T.indices
 # ret:    scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure
 pub fun decode(t: *T.Tape, w: *Whisper, h: *Heard, tokens: *T.Tensor) *T.Tensor {
-    val x: *T.Tensor = states(t, w, h, tokens);
+    val x: *T.Tensor = states(t, w, h, tokens, nil, 0);
     if (x == nil) { ret nil; }
     ret ops.matmul(t, x, T.transpose(t, T.bind(t, w.tokens.table.value), 0, 1));
 }
 
-# scores of the token that follows a sequence, on the host, in memory of the work tape that lasts until it is reset
-fun following(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usize) *f64 {
+# scores of the token that follows a sequence, on the host, in memory of the work tape that lasts until it is reset.
+# with a cache only the count tokens from position first on are given, as states takes them
+fun following(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usize, held: *cache.Cache, first: usize) *f64 {
     T.reset(work);
-    val x: *T.Tensor = states(work, w, h, T.indices(work, ids, count));
+    val x: *T.Tensor = states(work, w, h, T.indices(work, ids, count), held, first);
     if (x == nil) { ret nil; }
 
     # only the last position speaks next
@@ -574,7 +584,7 @@ pub fun likeliest(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usi
         ret choices;
     }
 
-    val host: *f64 = following(work, w, h, ids, count);
+    val host: *f64 = following(work, w, h, ids, count, nil, 0);
     if (host == nil) { ret choices; }
 
     var best: usize = 0;
@@ -593,9 +603,9 @@ pub fun likeliest(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usi
 }
 
 # decode one recording greedily: start from the rules' prefix and pick the likeliest allowed token until the stop
-# token or a limit
+# token or a limit. the keys and values of the tokens so far are kept, so each token costs one position
 # ---
-# work:  inference tape other than the one h lives on, reset before every token
+# work:  inference tape other than the one h lives on, reset before every token and at the end
 # w:     model
 # h:     what the decoder needs of one recording, from hear
 # r:     the prefix, the forbidden tokens and the stop token
@@ -625,10 +635,33 @@ pub fun transcribe(work: *T.Tape, w: *Whisper, h: *Heard, r: *Rules, limit: usiz
         ret 0;
     }
 
+    # the rows outlive the resets of the work tape, which borrows them until its last one
+    var capacity: usize = c.positions;
+    if (limit < capacity - ids.len) { capacity = ids.len + limit; }
+    var stored: T.Tape;
+    if (!T.init(?stored, 0)) {
+        T.fail(work, T.Error.allocation{});
+        ret 0;
+    }
+    fin {
+        val failure: T.Error = work.failure;
+        T.reset(work);
+        work.failure = failure;
+        T.dnit(?stored);
+    }
+    stored.dtype = work.dtype;
+    var held: cache.Cache;
+    if (!T.place(?stored, work.device) || !cache.reserve(?stored, ?held, c.spoken, capacity, c.width)) {
+        T.fail(work, stored.failure);
+        ret 0;
+    }
+
     var picked: usize = 0;
+    var seen:   usize = 0;
     for (picked < limit && ids.len < c.positions) {
-        val host: *f64 = following(work, w, h, ids.data, ids.len);
+        val host: *f64 = following(work, w, h, ?ids.data[seen], ids.len - seen, ?held, seen);
         if (host == nil) { brk; }
+        seen = ids.len;
 
         var i: usize = 0;
         for (i < r.never.len) {
@@ -885,4 +918,53 @@ test whisper_deferred_and_decode_guards {
     r.prefix.len = 1;
     T.fail(?work, T.Error.bounds{});
     if (!transcribe(?work, w, h, ?r, 0, ?out) || !sel work.failure.ok || out.len != 0) { ret 13; }
+}
+
+test cached_steps_follow_the_whole_decoder {
+    var m: nn.Model;
+    if (!nn.init(?m, 5)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val c: Config   = tiny();
+    val w: *Whisper = build(?m, c);
+    if (w == nil) { ret 2; }
+
+    var sound:  T.Tape;
+    var stored: T.Tape;
+    var work:   T.Tape;
+    if (!T.init(?sound, 0)) { ret 3; }
+    fin { T.dnit(?sound); }
+    if (!T.init(?stored, 0)) { ret 4; }
+    fin { T.dnit(?stored); }
+    if (!T.init(?work, 0)) { ret 5; }
+    fin { T.dnit(?work); }
+
+    val h:    *Heard = hear(?sound, w, spoken(?sound, c, 1));
+    var held: cache.Cache;
+    if (h == nil || !cache.reserve(?stored, ?held, c.spoken, c.positions, c.width)) { ret 6; }
+
+    # a prefix of three tokens in one pass, then one token at a time to the last position
+    var ids:   [8]usize = [8]usize{3, 17, 4, 30, 0, 9, 22, 11};
+    var whole: [31]f64;
+    var count: usize    = 3;
+    var seen:  usize    = 0;
+    for (count <= c.positions) {
+        val plain: *f64 = following(?work, w, h, ?ids[0], count, nil, 0);
+        if (plain == nil) { ret 7; }
+        var i: usize = 0;
+        for (i < c.vocabulary) {
+            whole[i] = plain[i];
+            i        = i + 1;
+        }
+
+        val cached: *f64 = following(?work, w, h, ?ids[seen], count - seen, ?held, seen);
+        if (cached == nil) { ret 8; }
+        i = 0;
+        for (i < c.vocabulary) {
+            if (F.abs_f64(cached[i] - whole[i]) > CHECK_TOLERANCE) { ret 9; }
+            i = i + 1;
+        }
+        seen  = count;
+        count = count + 1;
+    }
+    if (following(?work, w, h, ?ids[0], 1, ?held, seen) != nil || !sel work.failure.bounds) { ret 10; }
 }

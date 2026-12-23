@@ -12,9 +12,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Added
 
 - `sample.Settings.min_p` drops the indices less likely than a share of the best one, and `sample.penalize` lowers the scores of what was already chosen by a repetition, frequency and presence penalty ([#160](https://github.com/briar-systems/smll/issues/160)).
+- `nn.cache` keeps the keys and values of an attention by position, for any decoder that writes one token at a time ([#125](https://github.com/briar-systems/smll/issues/125)).
 
 ### Changed
 
+- `whisper.transcribe` keeps the keys and values of the tokens it has written, so each token costs one position instead of all of them. With Whisper tiny, 60 seconds of speech take 0.84 s instead of 1.65 on an RTX 2080 SUPER and 2.0 s instead of 3.7 on a Ryzen 7 5800X3D ([#125](https://github.com/briar-systems/smll/issues/125)).
+- **Breaking:** `llama.Session.keys` and `values` are now `held.keys` and `held.values`, in the shared `nn.cache.Cache` ([#125](https://github.com/briar-systems/smll/issues/125)).
 - **Breaking:** reorganized ecosystem modules into layered directories (`nn/`, `data/`, `format/`, `text/`), changing only module paths and imports ([#132](https://github.com/briar-systems/smll/issues/132)).
 
   | Old module | New module |

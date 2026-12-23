@@ -18,7 +18,7 @@ The first argument is `host` or `vulkan`, and every other one is a recording. Wi
 running on the first Vulkan device
 demo/whisper/out/data/jfk.wav <|en|>
  And so my fellow Americans ask not what your country can do for you ask what you can do for your country.
---- 11 seconds of sound in 339ms
+--- 11 seconds of sound in 219ms
 ```
 
 | Flag | Meaning |
@@ -54,9 +54,9 @@ The largest differences are 0.00000006 in a feature and 0.000013 in an encoder s
 
 | | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
-| 60 seconds of speech, 206 tokens | 6.2 s | 2.3 s | 2.2 s | 0.88 s |
+| 60 seconds of speech, 206 tokens | 2.0 s | 2.3 s | 0.84 s | 0.88 s |
 
-Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. The decoder here runs over every token so far for each new one, where PyTorch keeps the keys and values of the earlier ones.
+Measured on a Ryzen 7 5800X3D and an RTX 2080 SUPER. The first run on a GPU takes about three seconds longer, while the driver compiles the shaders.
 
 `python demo/whisper/reference.py` regenerates `reference.json` from `out/data`. It needs `torch`, `transformers` and `scipy` and uses no network.
 

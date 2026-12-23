@@ -281,7 +281,7 @@ mach run demo/vulkan --profile release -- bench
 - CPU products and convolutions sum in binary32 unless the output is `double`, and the scalar reference sums in binary64. A `half` or `bfloat` result is therefore usually the reference's, or its neighbour when the two sums fall on different sides of a halfway point. Where large terms cancel, the small result can be further off. The tests allow a difference of 2^-10 for `half` and 2^-7 for `bfloat`, relative to one plus the size of the result. The thread count never changes a result.
 - On the CPU, products of INT8 and INT4 weights with 16-bit activations still run through the scalar reference, and so do products and convolutions of `double` operands with narrower outputs.
 - Dropout masks are drawn on the host and uploaded.
-- Whisper's decoder runs over every token so far for each new one, without keeping the keys and values of the earlier ones, and decodes greedily without timestamps.
+- Whisper decodes greedily, without timestamps.
 - Sound is read from WAV files only.
 - `ops.erf` and `ops.gelu_erf` compute to binary64 precision on `double` tensors (rational Chebyshev approximation); `single` and 16-bit tensors use the 5-term approximation with absolute error up to 1.5e-7 before rounding. Their gradients use the analytic derivatives.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
