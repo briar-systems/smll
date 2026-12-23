@@ -10,9 +10,11 @@ use smll.ops;
 use smll.sample;
 use T: smll.tensor;
 use A: std.allocator;
+use std.allocator.page;
 use std.collections.vector;
 use std.collections.vector.Vector;
 use fs: std.filesystem;
+use std.types.error.err;
 use std.types.option.opt;
 use std.types.path.Path;
 use std.types.result.res;
@@ -24,13 +26,9 @@ use smll.autograd;
 #[testing]
 use smll.safetensors;
 #[testing]
-use std.allocator.page;
-#[testing]
 use F: std.math.float;
 #[testing]
 use std.text.string.str_free;
-#[testing]
-use std.types.error.err;
 
 # where a checkpoint names the blocks of each half
 val HEARD:  *u8 = "model.encoder.layers.";
@@ -310,10 +308,24 @@ fun attention(m: *nn.Model, head: *u8, layer: usize, part: *u8, width: usize, ou
 # fill the encoder's position codes: sines over the first half of the width and cosines over the second, at
 # wavelengths growing geometrically from 2 pi to LONGEST_WAVE times that
 fun codes(m: *nn.Model, w: *Whisper) u1 {
-    val c:      *Config = ?w.config;
-    val half:   usize   = c.width / 2;
-    val values: *f64    = T.reserve[f64](?m.memory, c.frames * c.width);
-    if (values == nil) { ret 0; }
+    if (m.deferred) { ret 1; }
+
+    val c:     *Config = ?w.config;
+    val half:  usize   = c.width / 2;
+    val count: usize   = c.frames * c.width;
+
+    var a:     A.Allocator;
+    val ready: err[A.Error] = page.make(?a);
+    if (sel ready.err) {
+        T.fail(?m.memory, T.Error.allocation{});
+        ret 0;
+    }
+    val values: res[*f64, A.Error] = A.allocate[f64](?a, count);
+    if (sel values.err) {
+        T.fail(?m.memory, T.Error.allocation{});
+        ret 0;
+    }
+    fin { A.deallocate[f64](?a, values.ok, count); }
 
     val step: f64   = S.ln_f64(LONGEST_WAVE) / (half - 1)::f64;
     var p:    usize = 0;
@@ -321,13 +333,13 @@ fun codes(m: *nn.Model, w: *Whisper) u1 {
         var j: usize = 0;
         for (j < half) {
             val angle: f64 = p::f64 * S.exp_f64(-step * j::f64);
-            values[p * c.width + j]        = S.sin_f64(angle);
-            values[p * c.width + half + j] = S.cos_f64(angle);
-            j                              = j + 1;
+            values.ok[p * c.width + j]        = S.sin_f64(angle);
+            values.ok[p * c.width + half + j] = S.cos_f64(angle);
+            j                                 = j + 1;
         }
         p = p + 1;
     }
-    ret T.upload(w.places.value, values, c.frames * c.width);
+    ret T.upload(w.places.value, values.ok, count);
 }
 
 # register a model under the parameter names of a Hugging Face WhisperForConditionalGeneration:
@@ -557,6 +569,10 @@ fun ready(work: *T.Tape, w: *Whisper, h: *Heard) u1 {
 # ret:     index into among, the lowest when several are as likely, or choices on failure with the error on the work tape
 pub fun likeliest(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usize, among: *usize, choices: usize) usize {
     if (!ready(work, w, h)) { ret choices; }
+    if (choices == 0 || among == nil) {
+        T.fail(work, T.Error.configuration{});
+        ret choices;
+    }
 
     val host: *f64 = following(work, w, h, ids, count);
     if (host == nil) { ret choices; }
@@ -568,7 +584,9 @@ pub fun likeliest(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usi
             T.fail(work, T.Error.bounds{});
             ret choices;
         }
-        if (host[among[i]] > host[among[best]]) { best = i; }
+        val score: f64 = host[among[i]];
+        val top:   f64 = host[among[best]];
+        if (score > top || (top != top && score == score)) { best = i; }
         i = i + 1;
     }
     ret best;
@@ -586,8 +604,13 @@ pub fun likeliest(work: *T.Tape, w: *Whisper, h: *Heard, ids: *usize, count: usi
 # ret:   one on success, zero with out unchanged on failure, with the error on the work tape
 pub fun transcribe(work: *T.Tape, w: *Whisper, h: *Heard, r: *Rules, limit: usize, out: *Vector[usize]) u1 {
     if (!ready(work, w, h)) { ret 0; }
-    if (r == nil || r.prefix.len == 0) {
+    T.reset(work);
+    if (r == nil || r.prefix.len == 0 || out == nil) {
         T.fail(work, T.Error.configuration{});
+        ret 0;
+    }
+    if (r.prefix.len >= w.config.positions) {
+        T.fail(work, T.Error.bounds{});
         ret 0;
     }
 
@@ -811,4 +834,55 @@ test reads_config_and_rules {
     val part: err[fs.FsError] = fs.write_bytes(file.ok.path, CONFIG_FILE, str_len(CONFIG_FILE) / 2, 0o600);
     if (sel part.err || read(?a, file.ok.path, ?c) || rules(?a, file.ok.path, ?r)) { ret 12; }
     if (read(?a, "/nonexistent/config.json", ?c))                                  { ret 13; }
+}
+
+test whisper_deferred_and_decode_guards {
+    var dm: nn.Model;
+    if (!nn.init(?dm, 1)) { ret 1; }
+    fin { nn.dnit(?dm); }
+    nn.defer(?dm);
+    val dw: *Whisper = build(?dm, tiny());
+    if (dw == nil || !dw.places.value.store.unloaded) { ret 2; }
+
+    var m: nn.Model;
+    if (!nn.init(?m, 1)) { ret 3; }
+    fin { nn.dnit(?m); }
+    val c: Config   = tiny();
+    val w: *Whisper = build(?m, c);
+    if (w == nil) { ret 4; }
+
+    var t:    T.Tape;
+    var work: T.Tape;
+    if (!T.init(?t, 0) || !T.init(?work, 0)) { ret 5; }
+    fin {
+        T.dnit(?t);
+        T.dnit(?work);
+    }
+    val h: *Heard = hear(?t, w, spoken(?t, c, 1));
+    if (h == nil) { ret 6; }
+
+    var ids: [1]usize = [1]usize{0};
+    if (likeliest(?work, w, h, ?ids[0], 1, nil, 0) != 0 || !sel work.failure.configuration) { ret 7; }
+    if (likeliest(?work, w, h, ?ids[0], 1, nil, 2) != 2 || !sel work.failure.configuration) { ret 8; }
+
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 9; }
+    var out: Vector[usize] = vector.init[usize](?a);
+    fin { vector.dnit[usize](?out); }
+
+    var r: Rules = Rules{prefix: vector.init[usize](?a)};
+    fin { release(?r); }
+    var i: usize = 0;
+    for (i < c.positions) {
+        val pushed: res[usize, A.Error] = vector.push[usize](?r.prefix, 1);
+        if (sel pushed.err) { ret 10; }
+        i = i + 1;
+    }
+    if (transcribe(?work, w, h, ?r, 2, nil) || !sel work.failure.configuration) { ret 11; }
+    if (transcribe(?work, w, h, ?r, 2, ?out) || !sel work.failure.bounds)       { ret 12; }
+
+    r.prefix.len = 1;
+    T.fail(?work, T.Error.bounds{});
+    if (!transcribe(?work, w, h, ?r, 0, ?out) || !sel work.failure.ok || out.len != 0) { ret 13; }
 }
