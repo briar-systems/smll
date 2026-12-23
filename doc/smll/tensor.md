@@ -502,6 +502,9 @@ pub fun reset(t: *Tape)
 
 discard tensors, bindings and errors for the next pass, keeping device buffers for reuse
 
+when no spares are evicted, reset does not synchronize the device, so a failed command from the prior pass is
+reported on the next read or sync instead
+
 | Parameter | |
 | :--- | :--- |
 | `t` | initialized tape whose values are no longer needed |
