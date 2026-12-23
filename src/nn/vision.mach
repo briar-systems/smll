@@ -6,6 +6,7 @@ use smll.ops;
 use T: smll.tensor;
 use smll.tensor.Tape;
 use smll.tensor.Tensor;
+use std.types.option.opt;
 use std.types.size.usize;
 
 #[testing]
@@ -307,7 +308,16 @@ fun convolution(t: *Tape, op: B.Operation, dims: [B.RANK]usize, a: *Tensor, b: *
     if (a == nil || b == nil) { ret nil; }
 
     val dtype: B.DType = T.product_dtype(t);
-    if (bias != nil && !B.biases(t.device, op, dtype)) { ret raised(t, convolution(t, op, dims, a, b, nil, s, pull), bias); }
+    if (bias != nil) {
+        var q: B.Query = B.Query{
+            op:   op,
+            y:    opt[B.DType].some{dtype},
+            a:    opt[B.DType].some{a.store.buffer.dtype},
+            b:    opt[B.DType].some{b.store.buffer.dtype},
+            bias: opt[B.DType].some{bias.store.buffer.dtype},
+        };
+        if (!B.supports(t.device, ?q)) { ret raised(t, convolution(t, op, dims, a, b, nil, s, pull), bias); }
+    }
 
     val y: *Tensor = T.blank_as(t, ?dims[0], IMAGE_RANK, T.tracked(a) || T.tracked(b) || (bias != nil && T.tracked(bias)), dtype);
     if (y == nil)                                           { ret nil; }
@@ -735,14 +745,22 @@ fun greatest_pull(n: *T.Node) {
     val s: *B.Convolution = n.context;
     val g: *Tensor        = T.gradient(n.output);
     if (!t.graph) {
-        val dx: *Tensor = T.blank(t, x.dims, IMAGE_RANK, 0);
-        if (dx == nil) { ret; }
-        if (!K.pool_max_grad(dx, x, g, s, 1.0, 0.0)) {
-            T.fail(t, T.Error.backend{});
+        var q: B.Query = B.Query{
+            op: B.Operation.pool_max_grad{},
+            y:  opt[B.DType].some{t.dtype},
+            a:  opt[B.DType].some{x.store.buffer.dtype},
+            b:  opt[B.DType].some{g.store.buffer.dtype},
+        };
+        if (B.supports(t.device, ?q)) {
+            val dx: *Tensor = T.blank(t, x.dims, IMAGE_RANK, 0);
+            if (dx == nil) { ret; }
+            if (!K.pool_max_grad(dx, x, g, s, 1.0, 0.0)) {
+                T.fail(t, T.Error.backend{});
+                ret;
+            }
+            ops.give(x, dx);
             ret;
         }
-        ops.give(x, dx);
-        ret;
     }
 
     # a gradient that is differentiated again is laid out as shares of every window, summed back over the image
@@ -768,6 +786,16 @@ fun regained(t: *Tape, y: *Tensor, s: *B.Convolution) *Tensor {
     ret interior(t, x, p);
 }
 
+# whether a tape's device runs the convolution commands used by avg_pool2d and its derivatives
+fun averages(t: *Tape, a: B.DType) u1 {
+    val ydt: opt[B.DType] = opt[B.DType].some{t.dtype};
+    val adt: opt[B.DType] = opt[B.DType].some{a};
+    var q0:  B.Query      = B.Query{op: B.Operation.conv_output{}, y: ydt, a: adt, b: ydt};
+    var q1:  B.Query      = B.Query{op: B.Operation.conv_image{}, y: ydt, a: ydt, b: ydt};
+    var q2:  B.Query      = B.Query{op: B.Operation.conv_output{}, y: ydt, a: ydt, b: ydt};
+    ret B.supports(t.device, ?q0) && B.supports(t.device, ?q1) && B.supports(t.device, ?q2);
+}
+
 # average the windows of each channel, counting the zeros of the border as PyTorch does by default
 # ---
 # t:   tape owning the result and any saved gradients
@@ -779,7 +807,7 @@ pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
     val s: *B.Convolution = windows(t, x, w);
     if (s == nil) { ret nil; }
 
-    if (B.real(x.store.buffer.dtype) && B.convolves(t.device, t.dtype)) { ret averaged(t, x, repeated(t, s), s); }
+    if (B.real(x.store.buffer.dtype) && averages(t, x.store.buffer.dtype)) { ret averaged(t, x, repeated(t, s), s); }
     ret gathered(t, ops.mean_axis(t, window_taps(t, x, s, 0.0), 1), s);
 }
 
@@ -792,8 +820,8 @@ pub fun avg_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
 pub fun max_pool2d(t: *Tape, x: *Tensor, w: Window) *Tensor {
     if (!T.valid(t, x)) { ret nil; }
     val s: *B.Convolution = windows(t, x, w);
-    if (s == nil)                                                     { ret nil; }
-    if (!B.real(x.store.buffer.dtype) || !B.pools(t.device, t.dtype)) { ret gathered(t, ops.max_axis(t, window_taps(t, x, s, NEG_INFINITY), 1), s); }
+    if (s == nil)                                                                           { ret nil; }
+    if (!B.real(x.store.buffer.dtype) || !B.pools(t.device, t.dtype, x.store.buffer.dtype)) { ret gathered(t, ops.max_axis(t, window_taps(t, x, s, NEG_INFINITY), 1), s); }
 
     var dims: [IMAGE_RANK]usize = B.output_dims(s);
     val y:    *Tensor           = T.blank(t, ?dims[0], IMAGE_RANK, T.tracked(x));
@@ -1434,11 +1462,17 @@ test pointwise_groups_share_filters_across_batch {
 
 # the CPU before it had convolution commands
 #[testing]
-fun without_convolution(context: ptr, op: B.Operation, dtype: B.DType) u1 {
-    ret !B.convolution(op) && cpu.HOST.supports(context, op, dtype);
+fun without_convolution(context: ptr, q: *B.Query) u1 {
+    ret !B.convolution(q.op) && cpu.HOST.supports(context, q);
 }
 
-# the CPU before a convolution could carry a bias, as every device whose backend names no biases is
+# the CPU before a convolution could carry a bias, as every device whose supports rejects bias is
+#[testing]
+fun without_bias_supports(context: ptr, q: *B.Query) u1 {
+    ret !sel q.bias.some && cpu.HOST.supports(context, q);
+}
+
+# the CPU before a convolution could carry a bias, as every device whose supports rejects bias is
 #[testing]
 fun without_bias(context: ptr, c: *B.Command) u1 {
     ret c.bias.buffer == nil && cpu.HOST.dispatch(context, c);
@@ -1540,9 +1574,12 @@ test device_without_convolution {
 # a device that adds no bias never sees one, and gets a command of its own for it
 test device_without_bias {
     var device: B.Device = cpu.HOST;
-    device.biases   = nil;
+    device.supports = without_bias_supports;
     device.dispatch = without_bias;
-    if (!B.convolves(?device, B.DType.double{}) || B.biases(?device, B.Operation.conv_output{}, B.DType.double{})) { ret 3; }
+    val d:  B.DType      = B.DType.double{};
+    val dt: opt[B.DType] = opt[B.DType].some{d};
+    var q:  B.Query      = B.Query{op: B.Operation.conv_output{}, y: dt, a: dt, b: dt, bias: dt};
+    if (!B.convolves(?device, d) || B.supports(?device, ?q)) { ret 3; }
     ret probes_agree(?device);
 }
 
@@ -1570,8 +1607,8 @@ test biased_convolution_in_place {
 
 # the CPU without any command that reads windows of an image where it lies
 #[testing]
-fun without_windows(context: ptr, op: B.Operation, dtype: B.DType) u1 {
-    ret !B.pooling(op) && !B.convolution(op) && cpu.HOST.supports(context, op, dtype);
+fun without_windows(context: ptr, q: *B.Query) u1 {
+    ret !B.pooling(q.op) && !B.convolution(q.op) && cpu.HOST.supports(context, q);
 }
 
 # an output, gradient or product of the second derivative with a vector of one kind of pooling over tied pixels
@@ -1605,7 +1642,7 @@ test device_without_pooling {
         fin { T.dnit(?direct); }
         if (!T.init(?copied, 1)) { ret 1; }
         fin { T.dnit(?copied); }
-        if (!T.place(?copied, ?device) || !B.pools(direct.device, direct.dtype) || B.pools(copied.device, copied.dtype)) { ret 2; }
+        if (!T.place(?copied, ?device) || !B.pools(direct.device, direct.dtype, direct.dtype) || B.pools(copied.device, copied.dtype, copied.dtype)) { ret 2; }
 
         val x: *Tensor = pooled(?direct, (i / 3) != 0, i % 3);
         val y: *Tensor = pooled(?copied, (i / 3) != 0, i % 3);
@@ -1666,5 +1703,162 @@ test grouped_panels_with_a_short_final_batch {
     for (i < w.count) {
         if (T.get(T.gradient(w), i) != 0.0) { ret 6; }
         i = i + 1;
+    }
+}
+
+#[testing]
+rec BiasSpy {
+    orig_context:         ptr;
+    orig_supports:        fun(ptr, *B.Query) u1;
+    orig_dispatch:        fun(ptr, *B.Command) u1;
+    saw_half_bias_query:  u1;
+    half_bias_dispatches: usize;
+}
+
+#[testing]
+fun bias_spy_supports(context: ptr, q: *B.Query) u1 {
+    val spy: *BiasSpy = context;
+    if (sel q.op.conv_output) {
+        if (sel q.bias.some && sel q.bias.some.half) {
+            spy.saw_half_bias_query = 1;
+            ret 0;
+        }
+    }
+    ret spy.orig_supports(spy.orig_context, q);
+}
+
+#[testing]
+fun bias_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *BiasSpy = context;
+    if (sel c.op.conv_output && c.bias.buffer != nil && sel c.bias.buffer.dtype.half) {
+        spy.half_bias_dispatches = spy.half_bias_dispatches + 1;
+    }
+    ret spy.orig_dispatch(spy.orig_context, c);
+}
+
+test biased_conv2d_checks_exact_bias_dtype {
+    var spy: BiasSpy = BiasSpy{
+        orig_context:  cpu.HOST.context,
+        orig_supports: cpu.HOST.supports,
+        orig_dispatch: cpu.HOST.dispatch,
+    };
+    var dev: B.Device = cpu.HOST;
+    dev.context  = ?spy;
+    dev.supports = bias_spy_supports;
+    dev.dispatch = bias_spy_dispatch;
+
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+    if (!T.place(?t, ?dev)) { ret 2; }
+    t.dtype = B.DType.single{};
+
+    var ref_t: Tape;
+    if (!T.init(?ref_t, 0)) { ret 3; }
+    fin { T.dnit(?ref_t); }
+    ref_t.dtype = B.DType.single{};
+
+    var image:     [4]usize = [4]usize{1, 1, 2, 2};
+    var bank:      [4]usize = [4]usize{2, 1, 1, 1};
+    var bias_dims: [1]usize = [1]usize{2};
+    var xv:        [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var kv:        [2]f64   = [2]f64{2.0, -1.0};
+    var bv:        [2]f64   = [2]f64{0.5, -1.5};
+    var bias_half: [2]u16;
+    B.recode(B.DType.half{}, ?bias_half[0], B.DType.double{}, ?bv[0], 2);
+
+    val x: *Tensor = T.from(?t, ?image[0], 4, ?xv[0], 4, 0);
+    val k: *Tensor = T.from(?t, ?bank[0], 4, ?kv[0], 2, 0);
+    val b: *Tensor = T.blank_as(?t, ?bias_dims[0], 1, 0, B.DType.half{});
+    if (x == nil || k == nil || b == nil)                                             { ret 4; }
+    if (!B.transfer(b.store.buffer, 0, ?bias_half[0], 2 * B.size(B.DType.half{}), 1)) { ret 5; }
+
+    val place: Placement = Placement{stride_y: 1, stride_x: 1};
+    val y:     *Tensor   = biased_conv2d(?t, x, k, b, 1, place);
+    if (y == nil)                      { ret 6; }
+    if (!spy.saw_half_bias_query)      { ret 7; }
+    if (spy.half_bias_dispatches != 0) { ret 8; }
+
+    var b_shape: [3]usize = [3]usize{2, 1, 1};
+    val rx:      *Tensor  = T.from(?ref_t, ?image[0], 4, ?xv[0], 4, 0);
+    val rk:      *Tensor  = T.from(?ref_t, ?bank[0], 4, ?kv[0], 2, 0);
+    val rb:      *Tensor  = T.reshape(?ref_t, T.from(?ref_t, ?bias_dims[0], 1, ?bv[0], 2, 0), ?b_shape[0], 3);
+    val ref_y:   *Tensor  = ops.add(?ref_t, conv2d(?ref_t, rx, rk, place), rb);
+    if (ref_y == nil || !same(y, ref_y)) { ret 9; }
+
+    var want: [8]f64 = [8]f64{2.5, 4.5, 6.5, 8.5, -2.5, -3.5, -4.5, -5.5};
+    if (!equals(y, ?want[0], 8)) { ret 10; }
+}
+
+#[testing]
+fun same_dtype_pooling_only(context: ptr, q: *B.Query) u1 {
+    if (sel q.op.pool_max || sel q.op.pool_max_grad || sel q.op.conv_output || sel q.op.conv_image) {
+        if (sel q.y.some) {
+            val y: B.DType = q.y.some;
+            if (sel q.a.some && !B.same(q.a.some, y)) { ret 0; }
+            if (sel q.b.some && !B.same(q.b.some, y)) { ret 0; }
+        }
+    }
+    ret cpu.HOST.supports(context, q);
+}
+
+test pooling_mixed_dtype_falls_back {
+    var dev: B.Device = cpu.HOST;
+    dev.supports = same_dtype_pooling_only;
+
+    var image:     [4]usize = [4]usize{1, 1, 3, 3};
+    var vals:      [9]f64   = [9]f64{1.0, 4.0, 2.0, 7.0, 3.0, 9.0, 5.0, 8.0, 6.0};
+    var half_vals: [9]u16;
+    B.recode(B.DType.half{}, ?half_vals[0], B.DType.double{}, ?vals[0], 9);
+    val w: Window = Window{height: 2, width: 2, stride_y: 1, stride_x: 1};
+
+    var kind: usize = 0;
+    for (kind < 2) {
+        var t:     Tape;
+        var ref_t: Tape;
+        if (!T.init(?t, 1)) { ret 1; }
+        fin { T.dnit(?t); }
+        if (!T.init(?ref_t, 1)) { ret 2; }
+        fin { T.dnit(?ref_t); }
+        if (!T.place(?t, ?dev)) { ret 3; }
+        t.dtype     = B.DType.single{};
+        ref_t.dtype = B.DType.single{};
+
+        val x:  *Tensor = T.blank_as(?t, ?image[0], IMAGE_RANK, 1, B.DType.half{});
+        val rx: *Tensor = T.blank_as(?ref_t, ?image[0], IMAGE_RANK, 1, B.DType.half{});
+        if (x == nil || rx == nil)                                                         { ret 4; }
+        if (!B.transfer(x.store.buffer, 0, ?half_vals[0], 9 * B.size(B.DType.half{}), 1))  { ret 5; }
+        if (!B.transfer(rx.store.buffer, 0, ?half_vals[0], 9 * B.size(B.DType.half{}), 1)) { ret 6; }
+
+        var y:  *Tensor;
+        var ry: *Tensor;
+        if (kind == 0) {
+            y  = max_pool2d(?t, x, w);
+            ry = max_pool2d(?ref_t, rx, w);
+        }
+        or {
+            y  = avg_pool2d(?t, x, w);
+            ry = avg_pool2d(?ref_t, rx, w);
+        }
+        if (y == nil || ry == nil || y.count != ry.count) { ret (10 + kind)::i32; }
+
+        var i: usize = 0;
+        for (i < y.count) {
+            if (F.abs_f64(T.get(y, i) - T.get(ry, i)) > CHECK_TOLERANCE) { ret (20 + kind)::i32; }
+            i = i + 1;
+        }
+
+        if (!autograd.backward(?t, weigh(?t, y)))          { ret (30 + kind)::i32; }
+        if (!autograd.backward(?ref_t, weigh(?ref_t, ry))) { ret (40 + kind)::i32; }
+
+        val gx:  *Tensor = T.gradient(x);
+        val rgx: *Tensor = T.gradient(rx);
+        if (gx == nil || rgx == nil || gx.count != rgx.count) { ret (50 + kind)::i32; }
+        i = 0;
+        for (i < gx.count) {
+            if (F.abs_f64(T.get(gx, i) - T.get(rgx, i)) > CHECK_TOLERANCE) { ret (60 + kind)::i32; }
+            i = i + 1;
+        }
+        kind = kind + 1;
     }
 }

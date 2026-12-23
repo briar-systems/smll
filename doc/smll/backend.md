@@ -10,6 +10,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | :--- | :--- | :--- |
 | [`DType`](#dtype) | `tag` | representation of tensor elements in device storage |
 | [`Operation`](#operation) | `tag` | operations understood by the device dispatcher |
+| [`Query`](#query) | `rec` | precision of every operand slot one exact command carries, absent where the command has no such operand |
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
@@ -41,9 +42,11 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
 | [`command`](#command-1) | a command for one operation with unit scale that overwrites its output |
+| [`same`](#same) | whether two element types are one |
+| [`query`](#query-1) | exact operand-precision query describing one command |
+| [`supports`](#supports) | whether a device runs one exact command described by a query |
 | [`convolves`](#convolves) | whether a device runs all three convolution commands with outputs of a precision |
-| [`pools`](#pools) | whether a device runs both pooling commands with outputs of a precision |
-| [`biases`](#biases) | whether a device adds a bias in the commands of an operation with outputs of a precision |
+| [`pools`](#pools) | whether a device runs both pooling commands with outputs of precision y and inputs of precision a |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
 | [`close`](#close) | release an idle device, refusing to invalidate live tapes |
@@ -187,6 +190,31 @@ operations understood by the device dispatcher. a and b address elements at each
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 | `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+
+### Query
+
+```mach
+pub rec Query {
+    op:   Operation;
+    y:    opt[DType];
+    a:    opt[DType];
+    b:    opt[DType];
+    bias: opt[DType];
+    more: [MORE]opt[DType];
+}
+```
+
+precision of every operand slot one exact command carries, absent where the command has no such operand.
+a slot left out (none) means the command carries no buffer there, not that the caller does not care
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `op` | `Operation` | requested operation |
+| `y` | `opt[DType]` | output precision |
+| `a` | `opt[DType]` | first input precision |
+| `b` | `opt[DType]` | second input precision |
+| `bias` | `opt[DType]` | bias precision |
+| `more` | `[MORE]opt[DType]` | extra output precisions beyond y (see extra_outputs) |
 
 ### Buffer
 
@@ -408,7 +436,7 @@ one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta
 the bias is an operand of its own, and a command without one names no buffer for it. it is one more term of the
 contraction: it joins the sum once, before alpha, and is stored in any real precision. a device that divides a
 contraction gives it to exactly one part, and one that keeps partial sums apart adds it where they are joined. only
-commands whose operation the device biases carry one, see biases, and submit refuses any other
+commands whose device supports a bias for that exact operation and operand precisions carry one, and submit refuses any other
 
 a convolution takes one term for each channel of the image or output it writes, bias.strides[1] apart, and its other
 strides are zero. a range of those channels moves the offset of the bias with that of y. conv_filter takes none
@@ -475,8 +503,7 @@ device buffer capacity in bytes, including size class rounding
 ```mach
 pub rec Device {
     context:     ptr;
-    supports:    fun(ptr, Operation, DType) u1;
-    biases:      fun(ptr, Operation, DType) u1;
+    supports:    fun(ptr, *Query) u1;
     allocate:    fun(ptr, *std.allocator.Allocator, *Buffer) u1;
     release:     fun(ptr, *Buffer);
     transfer:    fun(ptr, *Buffer, usize, ptr, usize, u1) u1;
@@ -497,8 +524,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | Field | Type | |
 | :--- | :--- | :--- |
 | `context` | `ptr` | backend-owned state |
-| `supports` | `fun(ptr, Operation, DType) u1` | capability query for an operation and output precision |
-| `biases` | `fun(ptr, Operation, DType) u1` | whether commands of a supported operation and output precision may carry a bias, nil when none may |
+| `supports` | `fun(ptr, *Query) u1` | whether the device runs one exact command described by a query. callers must ask through backend.supports, which validates operand slots and fixed index precisions first; the device may not keep the pointer to the query after returning |
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
 | `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
@@ -769,6 +795,47 @@ a command for one operation with unit scale that overwrites its output
 | `op` | requested operation |
 | **returns** | command whose views and extents the caller fills in |
 
+### same
+
+```mach
+pub fun same(a: DType, b: DType) u1
+```
+
+whether two element types are one
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first type |
+| `b` | second type |
+| **returns** | one when they are |
+
+### query
+
+```mach
+pub fun query(c: *Command) Query
+```
+
+exact operand-precision query describing one command
+
+| Parameter | |
+| :--- | :--- |
+| `c` | command to inspect, nil for a zeroed query |
+| **returns** | query carrying every non-nil buffer slot's precision |
+
+### supports
+
+```mach
+pub fun supports(d: *Device, q: *Query) u1
+```
+
+whether a device runs one exact command described by a query
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `q` | exact operand-precision query, validated before asking the backend |
+| **returns** | one when the query is valid and the device accepts it, zero otherwise |
+
 ### convolves
 
 ```mach
@@ -788,33 +855,19 @@ the three are one capability, since the gradient of each of them is the other tw
 ### pools
 
 ```mach
-pub fun pools(d: *Device, dtype: DType) u1
+pub fun pools(d: *Device, y: DType, a: DType) u1
 ```
 
-whether a device runs both pooling commands with outputs of a precision
+whether a device runs both pooling commands with outputs of precision y and inputs of precision a
 
 the two are one capability, so a forward pass that uses one can rely on the other
 
 | Parameter | |
 | :--- | :--- |
 | `d` | live device |
-| `dtype` | output precision |
+| `y` | output precision |
+| `a` | input precision |
 | **returns** | zero when either is missing |
-
-### biases
-
-```mach
-pub fun biases(d: *Device, op: Operation, dtype: DType) u1
-```
-
-whether a device adds a bias in the commands of an operation with outputs of a precision
-
-| Parameter | |
-| :--- | :--- |
-| `d` | live device |
-| `op` | requested operation |
-| `dtype` | output precision |
-| **returns** | zero where the operation is unsupported or takes no bias, which then has to be added by a command of its own |
 
 ### count
 
@@ -881,7 +934,7 @@ enqueue a command only when every operand resides on the destination device
 | Parameter | |
 | :--- | :--- |
 | `c` | operation with validated extents and offsets |
-| **returns** | one on submission, zero for unavailable operations, an empty inner axis, a bias the device does not add, unexpected extra outputs, foreign buffers or dispatch failure |
+| **returns** | one on submission, zero for unavailable operations, invalid operand precisions, an empty inner axis, unexpected extra outputs, foreign buffers or dispatch failure |
 
 ### transfer
 
