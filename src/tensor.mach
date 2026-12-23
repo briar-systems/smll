@@ -314,7 +314,7 @@ pub fun place(t: *Tape, d: *B.Device) u1 {
     if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
 
     # spares belong to the previous device, which may close once the tape detaches
-    if (d != t.device && !drain(t, 1)) { ret 0; }
+    if (d != t.device && !drain(t, 1, 0)) { ret 0; }
 
     if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     t.device = d;
@@ -345,12 +345,17 @@ fun discard(t: *Tape, b: *B.Buffer) {
 fun class(n: usize) usize {
     var shift: usize = 0;
     for ((n - 1) >> shift >= (2 << CLASS_BITS)) { shift = shift + 1; }
-    ret (((n - 1) >> shift) + 1) << shift;
+    val rounded: usize = (((n - 1) >> shift) + 1) << shift;
+    if (rounded < n) { ret n; }
+    ret rounded;
 }
 
 # bytes of the capacity class that holds bytes of a precision
 fun capacity(dtype: B.DType, bytes: usize) usize {
-    ret class(bytes / B.size(dtype)) * B.size(dtype);
+    val width: usize = B.size(dtype);
+    val count: usize = class(bytes / width);
+    if (count > (~(0::usize)) / width) { ret bytes; }
+    ret count * width;
 }
 
 fun bucket(dtype: B.DType, bytes: usize) usize {
@@ -370,10 +375,29 @@ pub fun same(a: B.DType, b: B.DType) u1 {
     ret sel b.int32;
 }
 
-# release the spares no tensor took during the current pass, or every spare, once the device has finished with them
-fun drain(t: *Tape, every: u1) u1 {
-    val ok: u1    = B.sync(t.device);
-    var i:  usize = 0;
+# release the spares no tensor took during the current pass, or every spare, once the device has finished with them.
+# force releases spares even if sync fails, for dnit where the backing heap goes away next
+fun drain(t: *Tape, every: u1, force: u1) u1 {
+    var stale: u1    = 0;
+    var i:     usize = 0;
+    for (i < SPARE_BUCKETS && !stale) {
+        var b: *B.Buffer = t.spares[i];
+        for (b != nil) {
+            if (every || b.pass != t.pass) {
+                stale = 1;
+                brk;
+            }
+            b = b.next;
+        }
+        i = i + 1;
+    }
+    if (!stale) { ret 1; }
+
+    # keep spares intact if waiting for the device fails, unless dnit is tearing down the tape
+    val ok: u1 = B.sync(t.device);
+    if (!ok && !force) { ret 0; }
+
+    i = 0;
     for (i < SPARE_BUCKETS) {
         var link: **B.Buffer = ?t.spares[i];
         for (@link != nil) {
@@ -587,7 +611,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
     @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes, pass: t.pass};
     if (t.reusing) { b.bytes = capacity(dtype, bytes); }
     # a device out of memory gets back the spares this pass has not taken, which a pass of other sizes never would
-    if (!t.device.allocate(t.device.context, ?t.keep, b) && (!drain(t, 1) || !t.device.allocate(t.device.context, ?t.keep, b))) {
+    if (!t.device.allocate(t.device.context, ?t.keep, b) && (!drain(t, 1, 0) || !t.device.allocate(t.device.context, ?t.keep, b))) {
         A.deallocate[B.Buffer](?t.keep, b, 1);
         fail(t, Error.allocation{});
         ret nil;
@@ -603,18 +627,21 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
 # t: initialized tape
 pub fun dnit(t: *Tape) {
     recycle(t);
-    drain(t, 1);
-    if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
+    drain(t, 1, 1);
+    if (t.device != nil && t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
     heap.dnit(?t.heap);
     arena.dnit(?t.pool);
     @t = Tape{};
 }
 
 # discard tensors, bindings and errors for the next pass, keeping device buffers for reuse
+#
+# when no spares are evicted, reset does not synchronize the device, so a failed command from the prior pass is
+# reported on the next read or sync instead
 # ---
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
-    val ok: u1 = drain(t, 0);
+    val ok: u1 = drain(t, 0, 0);
     recycle(t);
     arena.reset(?t.pool);
     t.reusing    = 1;
@@ -662,7 +689,10 @@ fun standing(t: *Tape, m: Mark) u1 {
     if (m.pass != t.pass) { ret 0; }
 
     var s: *Storage = t.stores;
-    for (s != nil && s != m.newest) { s = s.next; }
+    for (s != nil && s != m.newest) {
+        if (t.leasing && s == t.floor) { ret 0; }
+        s = s.next;
+    }
     ret s == m.newest;
 }
 
@@ -686,20 +716,27 @@ pub fun rewind(t: *Tape, m: Mark, keep: **Tensor, count: usize) u1 {
     }
     if (t.graph) { ret 1; }
 
-    var kept: *Storage = m.newest;
+    # preserve newest-first order so nested marks remain valid
+    var head: *Storage = nil;
+    var tail: *Storage = nil;
     var s:    *Storage = t.stores;
     for (s != m.newest) {
         val next:  *Storage = s.next;
         val stays: u1       = s.number <= t.guarded || held(s, keep, count);
         s.given = !stays;
         if (stays || s.reader != nil && !s.released) {
-            s.next = kept;
-            kept   = s;
+            if (tail == nil) { head = s; }
+            or               { tail.next = s; }
+            tail = s;
         }
         or { release(t, s); }
         s = next;
     }
-    t.stores  = kept;
+    if (tail != nil) {
+        tail.next = m.newest;
+        t.stores  = head;
+    }
+    or { t.stores = m.newest; }
     t.reusing = 1;
     ret 1;
 }
@@ -757,8 +794,9 @@ pub fun reserve[T](t: *Tape, n: usize) *T {
 # ret: one if the tensor is usable on this tape
 pub fun valid(t: *Tape, x: *Tensor) u1 {
     if (!owns(t, x)) { ret 0; }
-    if (x.store.released) {
-        fail(t, Error.released{});
+    val lack: Error = missing(x);
+    if (!sel lack.ok) {
+        fail(t, lack);
         ret 0;
     }
     ret 1;
@@ -916,6 +954,7 @@ pub fun from(t: *Tape, dims: *usize, rank: usize, values: *f64, n: usize, tracke
 # n:      positive element count
 # ret:    untracked index vector or nil on failure
 pub fun indices(t: *Tape, values: *usize, n: usize) *Tensor {
+    if (n > 0 && values == nil) { ret fail(t, Error.shape{}); }
     val x: *Tensor = blank_as(t, ?n, 1, 0, B.DType.int32{});
     if (x == nil) { ret nil; }
 
@@ -1072,7 +1111,7 @@ pub fun unpack(x: *Tensor, dtype: B.DType, data: ptr, n: usize) u1 {
 # n:      element count
 # ret:    writable byte pointer on direct-read eligibility, or nil to fall back to unpack_range
 pub fun direct_range(x: *Tensor, offset: usize, dtype: B.DType, n: usize) *u8 {
-    if (x == nil || !dense(x) || offset > x.count || n > x.count - offset) { ret nil; }
+    if (x == nil || !dense(x) || x.store.released || offset > x.count || n > x.count - offset) { ret nil; }
     val b: *B.Buffer = x.store.buffer;
     if (b.mapped == nil || !same(dtype, b.dtype)) { ret nil; }
     if (!B.sync(b.device)) {
@@ -1097,6 +1136,10 @@ pub fun direct_range(x: *Tensor, offset: usize, dtype: B.DType, n: usize) *u8 {
 pub fun unpack_range(x: *Tensor, offset: usize, dtype: B.DType, data: ptr, n: usize) u1 {
     if (x == nil) { ret 0; }
     val t: *Tape = x.tape;
+    if (x.store.released) {
+        fail(t, Error.released{});
+        ret 0;
+    }
     if (!dense(x) || offset > x.count || n > x.count - offset || (n > 0 && data == nil)) {
         fail(t, Error.shape{});
         ret 0;
@@ -1170,8 +1213,9 @@ pub fun unpack_range(x: *Tensor, offset: usize, dtype: B.DType, data: ptr, n: us
 # n:   element count of x
 # ret: one on success, zero with the error on the tensor's tape
 pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
+    if (x == nil) { ret 0; }
     val t: *Tape = x.tape;
-    if (out == nil || n != x.count) {
+    if ((n > 0 && out == nil) || n != x.count) {
         fail(t, Error.shape{});
         ret 0;
     }
@@ -1306,8 +1350,13 @@ pub fun transfer(t: *Tape, x: *Tensor, tracked: u1) *Tensor {
 # x:   live tensor of the same shape on any device
 # ret: one on success, zero with the error on the tape of y
 pub fun assign(y: *Tensor, x: *Tensor) u1 {
+    if (y == nil) { ret 0; }
     val t: *Tape = y.tape;
     if (!sel t.failure.ok) { ret 0; }
+    if (y.store.released) {
+        fail(t, Error.released{});
+        ret 0;
+    }
 
     var same: u1    = dense(y) && x != nil && x.rank == y.rank;
     var i:    usize = 0;
@@ -1326,7 +1375,25 @@ pub fun assign(y: *Tensor, x: *Tensor) u1 {
     }
 
     var copied: u1 = 0;
-    if (x.store.buffer.device == y.store.buffer.device) { copied = copy_local(y, x); }
+    if (x.store.buffer == y.store.buffer) {
+        if (x.offset == y.offset && contiguous_layout(x)) { copied = 1; }
+        or {
+            var tmp: Tape;
+            if (!init(?tmp, 0)) {
+                fail(t, Error.allocation{});
+                ret 0;
+            }
+            fin { dnit(?tmp); }
+            tmp.dtype = y.store.buffer.dtype;
+            if (!place(?tmp, y.store.buffer.device)) {
+                fail(t, Error.backend{});
+                ret 0;
+            }
+            val staged: *Tensor = transfer(?tmp, x, 0);
+            if (staged != nil) { copied = copy_local(y, staged); }
+        }
+    }
+    or (x.store.buffer.device == y.store.buffer.device) { copied = copy_local(y, x); }
     or                                                  { copied = copy_remote(y, x); }
     if (!copied) {
         fail(t, Error.backend{});
@@ -1708,24 +1775,32 @@ fun regroup(x: *Tensor, y: *Tensor) u1 {
 pub fun strided(t: *Tape, x: *Tensor, dims: *usize, strides: *usize, rank: usize, offset: usize) *Tensor {
     if (!owns(t, x)) { ret nil; }
 
+    if (rank != 0 && (dims == nil || strides == nil)) { ret fail(t, Error.shape{}); }
+    if (offset > ~(0::usize) - x.offset)              { ret fail(t, Error.bounds{}); }
+
     val y: *Tensor = layout(t, rank);
     if (y == nil) { ret nil; }
 
-    var last:  usize = x.offset + offset;
+    val base:  usize = x.offset + offset;
+    var last:  usize = base;
     var count: usize = 1;
     var i:     usize = 0;
     for (i < rank) {
         if (dims[i] == 0) { ret fail(t, Error.shape{}); }
         y.dims[i]    = dims[i];
         y.strides[i] = strides[i];
-        last         = last + (dims[i] - 1) * strides[i];
-        count        = count * dims[i];
-        i            = i + 1;
+        if (dims[i] > 1) {
+            if (strides[i] > (~(0::usize) - last) / (dims[i] - 1)) { ret fail(t, Error.bounds{}); }
+            last = last + (dims[i] - 1) * strides[i];
+        }
+        if (dims[i] > ~(0::usize) / count) { ret fail(t, Error.shape{}); }
+        count = count * dims[i];
+        i     = i + 1;
     }
     if (last >= x.store.root.count) { ret fail(t, Error.bounds{}); }
 
     y.store  = x.store;
-    y.offset = x.offset + offset;
+    y.offset = base;
     y.count  = count;
     ret y;
 }
@@ -1742,7 +1817,7 @@ pub fun sever(t: *Tape, x: *Tensor) *Tensor {
     val s:    *Storage = reserve[Storage](t, 1);
     val from: *Storage = origin(x);
     if (y == nil || s == nil) { ret nil; }
-    @s           = Storage{buffer: x.store.buffer, root: x.store.root, version: x.store.version, released: x.store.released, severed: from.severed};
+    @s           = Storage{buffer: x.store.buffer, root: x.store.root, version: x.store.version, released: x.store.released, unloaded: x.store.unloaded, severed: from.severed};
     from.severed = s;
     y.store      = s;
     ret y;
@@ -2570,4 +2645,126 @@ test direct_range_eligibility_and_bounds {
     d.transfer            = cpu.HOST.transfer;
 
     if (!check_values(m, ?exp_vals[0], 6)) { ret 16; }
+}
+
+test dnit_zeroed_and_nested_rewind {
+    var empty: Tape;
+    dnit(?empty);
+
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    val m1: Mark    = mark(?t);
+    val x:  *Tensor = scalar(?t, 1.0);
+    val y:  *Tensor = scalar(?t, 2.0);
+    val m2: Mark    = mark(?t);
+    val z:  *Tensor = scalar(?t, 3.0);
+    if (x == nil || y == nil || z == nil) { ret 2; }
+
+    var keep: [3]*Tensor = [3]*Tensor{x, y, z};
+    if (!rewind(?t, m1, ?keep[0], 3))                              { ret 3; }
+    if (!rewind(?t, m2, nil, 0))                                   { ret 4; }
+    if (x.store.released || y.store.released || !z.store.released) { ret 5; }
+
+    # self-aliasing assign transposes through staging without corrupting data
+    var dims:   [2]usize = [2]usize{2, 2};
+    var vals:   [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    val square: *Tensor  = from(?t, ?dims[0], 2, ?vals[0], 4, 0);
+    if (square == nil || !assign(square, transpose(?t, square, 0, 1))) { ret 6; }
+    var expected: [4]f64 = [4]f64{1.0, 3.0, 2.0, 4.0};
+    if (!check_values(square, ?expected[0], 4)) { ret 7; }
+}
+
+test strided_rejects_overflow_and_nil {
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+
+    val x: *Tensor = matrix(?t, 2, 2, 0);
+    if (x == nil)                                                      { ret 2; }
+    if (strided(?t, x, nil, nil, 1, 0) != nil || !sel t.failure.shape) { ret 3; }
+    t.failure = Error.ok{};
+
+    var dims:    [2]usize = [2]usize{2, 2};
+    var strides: [2]usize = [2]usize{~(0::usize), 1};
+    if (strided(?t, x, ?dims[0], ?strides[0], 2, 0) != nil || !sel t.failure.bounds) { ret 4; }
+    t.failure = Error.ok{};
+
+    var big:  [2]usize = [2]usize{3, 1};
+    var wrap: [2]usize = [2]usize{1::usize << 63, 1};
+    if (strided(?t, x, ?big[0], ?wrap[0], 2, 0) != nil || !sel t.failure.bounds) { ret 5; }
+    t.failure = Error.ok{};
+
+    if (indices(?t, nil, 1) != nil || !sel t.failure.shape) { ret 6; }
+    t.failure = Error.ok{};
+
+    # download rejects nil buffer for nonzero count
+    if (download(x, nil, x.count) || !sel t.failure.shape) { ret 7; }
+    t.failure = Error.ok{};
+
+    # unloaded state is preserved across sever and rejected by valid
+    val u: *Tensor = matrix(?t, 2, 2, 0);
+    if (u == nil) { ret 8; }
+    u.store.unloaded = 1;
+    val sev: *Tensor = sever(?t, u);
+    if (sev == nil || !sev.store.unloaded)       { ret 9; }
+    if (valid(?t, u) || !sel t.failure.unloaded) { ret 10; }
+    t.failure = Error.ok{};
+
+    # direct_range, unpack_range, and assign reject released tensors
+    drop(x);
+    if (direct_range(x, 0, B.DType.double{}, 1) != nil)                          { ret 11; }
+    if (unpack_range(x, 0, B.DType.double{}, nil, 0) || !sel t.failure.released) { ret 12; }
+    t.failure = Error.ok{};
+    if (assign(x, sev) || !sel t.failure.released) { ret 13; }
+    t.failure = Error.ok{};
+
+    # rewinding past an active lease floor fails cleanly
+    val before: Mark    = mark(?t);
+    val mid:    *Tensor = scalar(?t, 4.0);
+    if (mid == nil) { ret 14; }
+    lease(?t);
+    val inside: *Tensor = scalar(?t, 5.0);
+    if (inside == nil) {
+        reclaim(?t);
+        ret 15;
+    }
+    if (rewind(?t, before, nil, 0) || !sel t.failure.configuration) {
+        reclaim(?t);
+        ret 16;
+    }
+    reclaim(?t);
+}
+
+#[testing]
+fun failing_sync(context: ptr) u1 {
+    ret 0;
+}
+
+test drain_sync_behavior_and_dnit_cleanup {
+    var d: B.Device = cpu.HOST;
+    d.memory = B.Memory{};
+
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    if (!place(?t, ?d)) {
+        dnit(?t);
+        ret 2;
+    }
+    if (scalar(?t, 1.0) == nil) {
+        dnit(?t);
+        ret 3;
+    }
+    d.pending     = 1;
+    d.synchronize = failing_sync;
+    # reset with no stale spares skips sync and succeeds
+    reset(?t);
+    if (!sel t.failure.ok) {
+        dnit(?t);
+        ret 4;
+    }
+    # dnit releases spares even when sync fails
+    dnit(?t);
+    if (d.memory.reserved != 0 || d.memory.live != 0) { ret 5; }
 }
