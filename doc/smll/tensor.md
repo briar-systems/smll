@@ -154,7 +154,7 @@ pub rec Tape {
     stores:      *Storage;
     made:        u64;
     guarded:     u64;
-    spares:      [SPARE_BUCKETS]*smll.backend.Buffer;
+    spares:      [SPARE_BUCKETS]*Slot;
     reusing:     u1;
     allocations: usize;
     training:    u1;
@@ -191,7 +191,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `stores` | `*Storage` | list of storage recycled on reset, newest first, with what was released since |
 | `made` | `u64` | storage made since the last reset, which numbers it |
 | `guarded` | `u64` | number of the newest storage that a rule stating no reads may need, zero when there is none |
-| `spares` | `[SPARE_BUCKETS]*smll.backend.Buffer` | buffers from the previous pass awaiting reuse, hashed by capacity class |
+| `spares` | `[SPARE_BUCKETS]*Slot` | buffer slots from the previous pass awaiting reuse, hashed by capacity class |
 | `reusing` | `u1` | whether a reset has happened, after which new buffers are sized to their capacity class |
 | `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
 | `training` | `u1` | whether new tensors can track gradients and record operations |
@@ -214,6 +214,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 ```mach
 pub rec Storage {
     buffer:    *smll.backend.Buffer;
+    slot:      *Slot;
     grad:      *Tensor;
     pass:      u64;
     exclusive: u1;
@@ -239,6 +240,7 @@ physical elements shared by all views of an allocation
 | Field | Type | |
 | :--- | :--- | :--- |
 | `buffer` | `*smll.backend.Buffer` | borrowed device allocation shared across views, one that refuses every command once released |
+| `slot` | `*Slot` | owning tape slot while live, nil when released, severed or borrowed |
 | `grad` | `*Tensor` | dense adjoint shaped like root, valid only while pass matches the root tape |
 | `pass` | `u64` | generation in which grad was last written |
 | `exclusive` | `u1` | whether grad is a private buffer that in-place accumulation may overwrite |

@@ -95,7 +95,7 @@ pub tag Autocast: u8 {
 # stores:      list of storage recycled on reset, newest first, with what was released since
 # made:        storage made since the last reset, which numbers it
 # guarded:     number of the newest storage that a rule stating no reads may need, zero when there is none
-# spares:      buffers from the previous pass awaiting reuse, hashed by capacity class
+# spares:      buffer slots from the previous pass awaiting reuse, hashed by capacity class
 # reusing:     whether a reset has happened, after which new buffers are sized to their capacity class
 # allocations: buffers ever requested from the device, the measure of reuse
 # training:    whether new tensors can track gradients and record operations
@@ -124,7 +124,7 @@ pub rec Tape {
     stores:      *Storage;
     made:        u64;
     guarded:     u64;
-    spares:      [SPARE_BUCKETS]*B.Buffer;
+    spares:      [SPARE_BUCKETS]*Slot;
     reusing:     u1;
     allocations: usize;
     training:    u1;
@@ -158,6 +158,7 @@ pub fun product_dtype(t: *Tape) B.DType {
 # physical elements shared by all views of an allocation
 # ---
 # buffer:    borrowed device allocation shared across views, one that refuses every command once released
+# slot:      owning tape slot while live, nil when released, severed or borrowed
 # grad:      dense adjoint shaped like root, valid only while pass matches the root tape
 # pass:      generation in which grad was last written
 # exclusive: whether grad is a private buffer that in-place accumulation may overwrite
@@ -178,6 +179,7 @@ pub fun product_dtype(t: *Tape) B.DType {
 # severed:   storage records that share the buffer without its gradient, and are released with it
 pub rec Storage {
     buffer:    *B.Buffer;
+    slot:      *Slot;
     grad:      *Tensor;
     pass:      u64;
     exclusive: u1;
@@ -256,6 +258,17 @@ rec Binding {
     next:     *Binding;
 }
 
+# heap-backed tape slot owning a device buffer and spare-pool bookkeeping
+# ---
+# buffer: owned device allocation metadata
+# next:   previous spare slot in the same bucket
+# pass:   pass of the owning tape that last handed the slot out
+rec Slot {
+    buffer: B.Buffer;
+    next:   *Slot;
+    pass:   u64;
+}
+
 # initialize a tape over a caller-supplied allocator
 # ---
 # t:        uninitialized destination
@@ -317,11 +330,14 @@ pub fun place(t: *Tape, d: *B.Device) u1 {
     if (d.dispatch == nil || d.supports == nil || d.allocate == nil || d.release == nil || d.transfer == nil) { ret 0; }
 
     # spares belong to the previous device, which may close once the tape detaches
-    if (d != t.device && !drain(t, 1, 0)) { ret 0; }
-
-    if (t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
+    if (d == t.device) { ret 1; }
+    if (!B.attach(d))  { ret 0; }
+    if (!drain(t, 1, 0)) {
+        B.detach(d);
+        ret 0;
+    }
+    B.detach(t.device);
     t.device = d;
-    if (d != ?cpu.HOST) { d.users = d.users + 1; }
     ret 1;
 }
 
@@ -352,12 +368,13 @@ fun activate(t: *Tape, b: *B.Buffer, fresh: u1) {
     or                         { charge(?t.device.memory, b.bytes, fresh); }
 }
 
-fun discard(t: *Tape, b: *B.Buffer) {
+fun discard(t: *Tape, slot: *Slot) {
+    val b: *B.Buffer = ?slot.buffer;
     t.memory.reserved = t.memory.reserved - b.bytes;
     if (b.device == ?cpu.HOST) { atomic.fetch_sub_word(?b.device.memory.reserved, b.bytes); }
     or                         { b.device.memory.reserved = b.device.memory.reserved - b.bytes; }
     b.device.release(b.device.context, b);
-    A.deallocate[B.Buffer](?t.keep, b, 1);
+    A.deallocate[Slot](?t.keep, slot, 1);
 }
 
 # smallest capacity class of at least n elements. classes step by an eighth of each power of two
@@ -387,13 +404,13 @@ fun drain(t: *Tape, every: u1, force: u1) u1 {
     var stale: u1    = 0;
     var i:     usize = 0;
     for (i < SPARE_BUCKETS && !stale) {
-        var b: *B.Buffer = t.spares[i];
-        for (b != nil) {
-            if (every || b.pass != t.pass) {
+        var slot: *Slot = t.spares[i];
+        for (slot != nil) {
+            if (every || slot.pass != t.pass) {
                 stale = 1;
                 brk;
             }
-            b = b.next;
+            slot = slot.next;
         }
         i = i + 1;
     }
@@ -405,34 +422,35 @@ fun drain(t: *Tape, every: u1, force: u1) u1 {
 
     i = 0;
     for (i < SPARE_BUCKETS) {
-        var link: **B.Buffer = ?t.spares[i];
+        var link: **Slot = ?t.spares[i];
         for (@link != nil) {
-            val b: *B.Buffer = @link;
-            if (every || b.pass != t.pass) {
-                @link = b.next;
-                discard(t, b);
+            val slot: *Slot = @link;
+            if (every || slot.pass != t.pass) {
+                @link = slot.next;
+                discard(t, slot);
             }
-            or { link = ?b.next; }
+            or { link = ?slot.next; }
         }
         i = i + 1;
     }
     ret ok;
 }
 
-# keep a buffer as a spare when the device can clear it for reuse, and release it otherwise
-fun shelve(t: *Tape, b: *B.Buffer) {
+# keep a slot as a spare when the device can clear it for reuse, and release it otherwise
+fun shelve(t: *Tape, slot: *Slot) {
+    val b: *B.Buffer = ?slot.buffer;
     t.memory.live = t.memory.live - b.bytes;
     if (b.device == ?cpu.HOST) { atomic.fetch_sub_word(?b.device.memory.live, b.bytes); }
     or                         { b.device.memory.live = b.device.memory.live - b.bytes; }
     var q: B.Query = B.Query{op: B.Operation.fill{}, y: opt[B.DType].some{b.dtype}};
     if (!B.supports(b.device, ?q)) {
-        discard(t, b);
+        discard(t, slot);
         ret;
     }
 
     val i: usize = bucket(b.dtype, b.bytes);
-    b.next      = t.spares[i];
-    t.spares[i] = b;
+    slot.next   = t.spares[i];
+    t.spares[i] = slot;
 }
 
 fun refuses(context: ptr, q: *B.Query) u1 {
@@ -458,16 +476,18 @@ fun gone(dtype: B.DType) *B.Buffer {
 # hand a buffer back to the tape and leave its storage, and every record that shares it, without values. the storage
 # may stay on the tape's list, where releasing it again does nothing
 fun release(t: *Tape, s: *Storage) {
-    if (s.released) { ret; }
+    if (s.released || s.slot == nil) { ret; }
 
-    val b:    *B.Buffer = s.buffer;
-    var each: *Storage  = s;
+    val slot: *Slot    = s.slot;
+    val dt:   B.DType  = slot.buffer.dtype;
+    var each: *Storage = s;
     for (each != nil) {
-        each.buffer   = gone(b.dtype);
+        each.buffer   = gone(dt);
+        each.slot     = nil;
         each.released = 1;
         each          = each.severed;
     }
-    shelve(t, b);
+    shelve(t, slot);
 }
 
 # release every storage of the pass
@@ -502,7 +522,9 @@ pub fun lease(t: *Tape) {
 # ---
 # x: dense tensor made on the tape before its open lease
 pub fun lend(x: *Tensor) {
-    x.tape.lent = origin(x);
+    val s: *Storage = origin(x);
+    if (s.number == 0) { ret; }
+    x.tape.lent = s;
 }
 
 # keep the storage of a tensor that its tape's open lease would hand back past the reclaim
@@ -572,16 +594,18 @@ pub fun drop(x: *Tensor) {
     t.reusing = 1;
 }
 
-fun take(t: *Tape, dtype: B.DType, bytes: usize) *B.Buffer {
-    val i:    usize      = bucket(dtype, bytes);
-    var link: **B.Buffer = ?t.spares[i];
+fun take(t: *Tape, dtype: B.DType, bytes: usize) *Slot {
+    val i:    usize  = bucket(dtype, bytes);
+    var link: **Slot = ?t.spares[i];
     for (@link != nil) {
-        val b: *B.Buffer = @link;
+        val slot: *Slot     = @link;
+        val b:    *B.Buffer = ?slot.buffer;
         if (b.bytes >= bytes && b.bytes <= capacity(dtype, bytes) && B.same(b.dtype, dtype)) {
-            @link = b.next;
-            ret b;
+            @link     = slot.next;
+            slot.next = nil;
+            ret slot;
         }
-        link = ?b.next;
+        link = ?slot.next;
     }
     ret nil;
 }
@@ -596,38 +620,40 @@ fun clear(b: *B.Buffer) u1 {
 }
 
 # zeroed storage owned by the tape, reusing a spare of the same precision and size when one exists
-fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
-    var b: *B.Buffer = take(t, dtype, bytes);
-    if (b != nil) {
-        b.pass = t.pass;
+fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *Slot {
+    var slot: *Slot = take(t, dtype, bytes);
+    if (slot != nil) {
+        val b: *B.Buffer = ?slot.buffer;
+        slot.pass = t.pass;
         activate(t, b, 0);
         if (zeroed && !clear(b)) {
-            shelve(t, b);
+            shelve(t, slot);
             fail(t, Error.backend{});
             ret nil;
         }
-        ret b;
+        ret slot;
     }
 
-    val r: res[*B.Buffer, A.Error] = A.zallocate[B.Buffer](?t.keep, 1);
+    val r: res[*Slot, A.Error] = A.zallocate[Slot](?t.keep, 1);
     if (sel r.err) {
         fail(t, Error.allocation{});
         ret nil;
     }
     # a tape that resets asks for whole classes, so a pass whose shapes drift still finds its buffers
-    b  = r.ok;
-    @b = B.Buffer{device: t.device, dtype: dtype, bytes: bytes, pass: t.pass};
+    slot  = r.ok;
+    @slot = Slot{buffer: B.Buffer{device: t.device, dtype: dtype, bytes: bytes}, pass: t.pass};
+    val b: *B.Buffer = ?slot.buffer;
     if (t.reusing) { b.bytes = capacity(dtype, bytes); }
     # a device out of memory gets back the spares this pass has not taken, which a pass of other sizes never would
     if (!t.device.allocate(t.device.context, ?t.keep, b) && (!drain(t, 1, 0) || !t.device.allocate(t.device.context, ?t.keep, b))) {
-        A.deallocate[B.Buffer](?t.keep, b, 1);
+        A.deallocate[Slot](?t.keep, slot, 1);
         fail(t, Error.allocation{});
         ret nil;
     }
 
     t.allocations = t.allocations + 1;
     activate(t, b, 1);
-    ret b;
+    ret slot;
 }
 
 # release all tape allocations and invalidate its tensors
@@ -636,7 +662,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *B.Buffer {
 pub fun dnit(t: *Tape) {
     recycle(t);
     drain(t, 1, 1);
-    if (t.device != nil && t.device != ?cpu.HOST) { t.device.users = t.device.users - 1; }
+    B.detach(t.device);
     heap.dnit(?t.heap);
     arena.dnit(?t.pool);
     @t = Tape{};
@@ -907,8 +933,10 @@ fun dense_as(t: *Tape, dims: *usize, rank: usize, tracked: u1, dtype: B.DType, z
     x.store.owner   = x;
     x.store.tracked = t.training && tracked && B.real(dtype);
 
-    x.store.buffer = acquire(t, dtype, x.count * B.size(dtype), zeroed);
-    if (x.store.buffer == nil) { ret nil; }
+    val slot: *Slot = acquire(t, dtype, x.count * B.size(dtype), zeroed);
+    if (slot == nil) { ret nil; }
+    x.store.slot   = slot;
+    x.store.buffer = ?slot.buffer;
 
     t.made         = t.made + 1;
     x.store.number = t.made;
@@ -2775,4 +2803,144 @@ test drain_sync_behavior_and_dnit_cleanup {
     # dnit releases spares even when sync fails
     dnit(?t);
     if (d.memory.reserved != 0 || d.memory.live != 0) { ret 5; }
+}
+
+#[testing]
+rec Counted {
+    allocs:   usize;
+    releases: usize;
+}
+
+#[testing]
+fun counted_allocate(context: ptr, owner: *A.Allocator, b: *B.Buffer) u1 {
+    if (!cpu.HOST.allocate(cpu.HOST.context, owner, b)) { ret 0; }
+    val c: *Counted = context;
+    c.allocs = c.allocs + 1;
+    ret 1;
+}
+
+#[testing]
+fun counted_release(context: ptr, b: *B.Buffer) {
+    val c: *Counted = context;
+    c.releases = c.releases + 1;
+    cpu.HOST.release(cpu.HOST.context, b);
+}
+
+#[testing]
+fun counted_dispatch(context: ptr, c: *B.Command) u1 {
+    ret cpu.HOST.dispatch(cpu.HOST.context, c);
+}
+
+#[testing]
+fun noop_close(context: ptr) {}
+
+test place_and_slot_lifecycle {
+    var counted: Counted;
+    var d1:      B.Device = B.Device{
+        context:  ?counted,
+        supports: cpu.HOST.supports,
+        allocate: counted_allocate,
+        release:  counted_release,
+        transfer: cpu.HOST.transfer,
+        dispatch: counted_dispatch,
+        close:    noop_close,
+    };
+    var d2: B.Device = B.Device{
+        context:  ?counted,
+        supports: cpu.HOST.supports,
+        allocate: counted_allocate,
+        release:  counted_release,
+        transfer: cpu.HOST.transfer,
+        dispatch: counted_dispatch,
+        close:    noop_close,
+    };
+
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+    if (t.device != ?cpu.HOST || cpu.HOST.users != 0) { ret 2; }
+
+    if (!place(?t, ?d1) || t.device != ?d1 || d1.users != 1) { ret 3; }
+    if (B.close(?d1) || d1.close == nil)                     { ret 4; }
+
+    # re-placing onto the current device short-circuits even at max users
+    d1.users = ~(0::usize);
+    if (!place(?t, ?d1) || t.device != ?d1 || d1.users != ~(0::usize)) { ret 5; }
+    d1.users = 1;
+
+    # leave a warm spare on d1, then prove attach failure preserves it
+    val w: *Tensor = matrix(?t, 4, 4, 0);
+    if (w == nil || w.store.slot == nil || w.store.buffer == nil) { ret 6; }
+    val w_bytes: usize = w.store.buffer.bytes;
+    reset(?t);
+    if (d1.memory.live != 0 || d1.memory.reserved != w_bytes) { ret 7; }
+
+    d2.users = ~(0::usize);
+    if (place(?t, ?d2))                                                                               { ret 8; }
+    if (t.device != ?d1 || d1.users != 1 || d2.users != ~(0::usize) || d1.memory.reserved != w_bytes) { ret 9; }
+
+    d2.users = 0;
+    if (!place(?t, ?d2) || t.device != ?d2)             { ret 10; }
+    if (d1.users != 0 || d2.users != 1)                 { ret 11; }
+    if (d1.memory.live != 0 || d1.memory.reserved != 0) { ret 12; }
+    if (!B.close(?d1) || d1.close != nil)               { ret 13; }
+    if (B.close(?d2) || d2.close == nil)                { ret 14; }
+
+    # borrowed parameter storage (slot == nil) is untouched by lend + reclaim
+    {
+        var leaves: Tape;
+        if (!init(?leaves, 0)) { ret 15; }
+        fin { dnit(?leaves); }
+        if (!place(?leaves, ?d2) || d2.users != 2) { ret 16; }
+
+        val source: *Tensor = scalar(?leaves, 42.0);
+        if (source == nil) { ret 17; }
+
+        val bound: *Tensor = bind(?t, source);
+        if (bound == nil || bound.store.slot != nil || bound.store.buffer == nil) { ret 18; }
+
+        lease(?t);
+        lend(bound);
+        reclaim(?t);
+        if (bound.store.released || bound.store.slot != nil || bound.store.buffer == nil) { ret 19; }
+        if (get(bound, 0) != 42.0)                                                        { ret 20; }
+
+        reset(?t);
+    }
+    if (d2.users != 1 || d2.memory.live != 0 || d2.memory.reserved != 0) { ret 21; }
+
+    # rewind, sever, spare reuse with identical buffer address, and two-reset expiry
+    val x: *Tensor = matrix(?t, 4, 4, 0);
+    if (x == nil || x.store.slot == nil) { ret 22; }
+    val first:   *B.Buffer = x.store.buffer;
+    val x_bytes: usize     = first.bytes;
+
+    val m: Mark    = mark(?t);
+    val y: *Tensor = matrix(?t, 16, 16, 0);
+    if (y == nil || y.store.slot == nil) { ret 23; }
+    val y_bytes: usize   = y.store.buffer.bytes;
+    val sev:     *Tensor = sever(?t, y);
+    if (sev == nil || sev.store.slot != nil) { ret 24; }
+
+    if (!rewind(?t, m, nil, 0))                                               { ret 25; }
+    if (!y.store.released || y.store.slot != nil)                             { ret 26; }
+    if (!sev.store.released || sev.store.slot != nil)                         { ret 27; }
+    if (d2.memory.live != x_bytes || d2.memory.reserved != x_bytes + y_bytes) { ret 28; }
+
+    reset(?t);
+    if (d2.memory.live != 0 || d2.memory.reserved != x_bytes + y_bytes) { ret 29; }
+
+    val x2: *Tensor = matrix(?t, 4, 4, 0);
+    if (x2 == nil || x2.store.slot == nil || x2.store.buffer != first) { ret 30; }
+
+    reset(?t);
+    if (d2.memory.live != 0 || d2.memory.reserved != x_bytes) { ret 31; }
+
+    reset(?t);
+    if (d2.memory.live != 0 || d2.memory.reserved != 0) { ret 32; }
+
+    dnit(?t);
+    if (d2.users != 0)                                { ret 33; }
+    if (!B.close(?d2) || d2.close != nil)             { ret 34; }
+    if (counted.allocs != 4 || counted.releases != 4) { ret 35; }
 }
