@@ -115,12 +115,18 @@ pub fun file_payload(f: *stream.File, file_size: u64) Payload {
 # len:        number of bytes requested (at most CHUNK_BYTES for buffered sources)
 # ret:        pointer to len readable bytes, or nil on failure
 pub fun read_stretch(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, len: usize) *u8 {
+    if (payload.read == nil || chunk_slot == nil)                  { ret nil; }
+    if (offset > payload.size || len::u64 > payload.size - offset) { ret nil; }
     if (@chunk_slot == nil) {
         val direct: *u8 = payload.read(payload.context, nil, offset, len);
-        if (direct != nil) { ret direct; }
+        if (direct != nil)                       { ret direct; }
+        if (len > CHUNK_BYTES || scratch == nil) { ret nil; }
         val buf: *u8 = T.reserve[u8](scratch, CHUNK_BYTES);
         if (buf == nil) { ret nil; }
         @chunk_slot = buf;
+    }
+    or (len > CHUNK_BYTES) {
+        ret payload.read(payload.context, nil, offset, len);
     }
     ret payload.read(payload.context, @chunk_slot, offset, len);
 }
@@ -195,6 +201,49 @@ pub fun representable_slice(data: *u8, from: B.DType, to: B.DType, count: usize)
     ret representable_full(data, from, to, count);
 }
 
+# outcome of checking a payload's representability
+# ---
+# ok:      every element is finite and representable in the destination precision
+# read:    reading or indexing the payload failed
+# invalid: an element is non-finite or overflows the destination precision
+pub tag Check: u8 {
+    ok;
+    read;
+    invalid;
+}
+
+# validate finite/narrowing representability across element-aligned stretches from a Payload, distinguishing I/O from data errors
+# ---
+# payload:    source payload
+# chunk_slot: pointer to a lazily allocated CHUNK_BYTES buffer slot
+# scratch:    tape owning the lazy chunk buffer
+# offset:     starting byte offset of the tensor data
+# from:       source element type
+# to:         destination element type
+# count:      number of elements to validate
+# ret:        Check.ok when all elements are representable, Check.read on read/overflow error, Check.invalid on non-finite/overflowing element
+pub fun verify_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, from: B.DType, to: B.DType, count: usize) Check {
+    if (count == 0) { ret Check.ok{}; }
+    val width: usize = B.size(from);
+    if (width == 0) { ret Check.read{}; }
+    val max_elems: usize = CHUNK_BYTES / width;
+    if (max_elems == 0)                                                         { ret Check.read{}; }
+    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret Check.read{}; }
+
+    var done: usize = 0;
+    for (done < count) {
+        var take: usize = count - done;
+        if (take > max_elems) { take = max_elems; }
+        val bytes: usize = take * width;
+        val at:    u64   = offset + (done * width)::u64;
+        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
+        if (got == nil)                                { ret Check.read{}; }
+        if (!representable_slice(got, from, to, take)) { ret Check.invalid{}; }
+        done = done + take;
+    }
+    ret Check.ok{};
+}
+
 # validate finite/narrowing representability across element-aligned stretches from a Payload
 # ---
 # payload:    source payload
@@ -206,25 +255,8 @@ pub fun representable_slice(data: *u8, from: B.DType, to: B.DType, count: usize)
 # count:      number of elements to validate
 # ret:        one if all elements are representable, zero on read error, overflow, or invalid value
 pub fun check_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *T.Tape, offset: u64, from: B.DType, to: B.DType, count: usize) u1 {
-    if (count == 0) { ret 1; }
-    val width: usize = B.size(from);
-    if (width == 0) { ret 0; }
-    val max_elems: usize = CHUNK_BYTES / width;
-    if (max_elems == 0)                                                         { ret 0; }
-    if (offset > MAX_OFFSET || count::u64 > (MAX_OFFSET - offset) / width::u64) { ret 0; }
-
-    var done: usize = 0;
-    for (done < count) {
-        var take: usize = count - done;
-        if (take > max_elems) { take = max_elems; }
-        val bytes: usize = take * width;
-        val at:    u64   = offset + (done * width)::u64;
-        val got:   *u8   = read_stretch(payload, chunk_slot, scratch, at, bytes);
-        if (got == nil)                                { ret 0; }
-        if (!representable_slice(got, from, to, take)) { ret 0; }
-        done = done + take;
-    }
-    ret 1;
+    val checked: Check = verify_payload_representable(payload, chunk_slot, scratch, offset, from, to, count);
+    ret sel checked.ok;
 }
 
 # transfer one tensor's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise
@@ -378,4 +410,31 @@ test representable_refuses_bad_ranges {
         if (representable_slice((?word)::*u8, PRECISIONS[i], B.DType.single{}, ~(0::usize))) { ret (30 + i)::i32; }
         i = i + 1;
     }
+}
+
+#[testing]
+fun buffered_only(context: ptr, buf: *u8, offset: u64, len: usize) *u8 {
+    ret buf;
+}
+
+test read_stretch_and_verify_guards {
+    var slot:  *u8     = nil;
+    val empty: Payload = Payload{size: 8};
+    if (read_stretch(empty, ?slot, nil, 0, 4) != nil) { ret 1; }
+
+    var raw:   [4]u8   = [4]u8{0x00, 0x00, 0xc0, 0x7f};
+    var bytes: Bytes   = Bytes{data: ?raw[0], length: 4};
+    val mp:    Payload = memory_payload(?bytes);
+    if (read_stretch(mp, nil, nil, 0, 4) != nil)   { ret 2; }
+    if (read_stretch(mp, ?slot, nil, 5, 1) != nil) { ret 3; }
+    if (read_stretch(mp, ?slot, nil, 2, 4) != nil) { ret 4; }
+
+    val bp: Payload = Payload{size: CHUNK_BYTES::u64 + 16, read: buffered_only};
+    if (read_stretch(bp, ?slot, nil, 0, CHUNK_BYTES + 1) != nil || slot != nil) { ret 5; }
+    if (read_stretch(bp, ?slot, nil, 0, 4) != nil || slot != nil)               { ret 6; }
+
+    val short_chk: Check = verify_payload_representable(mp, ?slot, nil, 0, B.DType.single{}, B.DType.single{}, 2);
+    if (!sel short_chk.read) { ret 7; }
+    val nan_chk: Check = verify_payload_representable(mp, ?slot, nil, 0, B.DType.single{}, B.DType.single{}, 1);
+    if (!sel nan_chk.invalid) { ret 8; }
 }
