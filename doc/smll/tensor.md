@@ -23,7 +23,7 @@ Uses types from [`smll.backend`](backend.md).
 | :--- | :--- |
 | [`product_dtype`](#product_dtype) | select the output precision for a matrix product |
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
-| [`init`](#init) | initialize a page-backed tape |
+| [`init`](#init) | initialize a page-backed tape on the default CPU device |
 | [`place`](#place) | select placement before creating tensors |
 | [`same`](#same) | whether two element types are one |
 | [`lease`](#lease) | open a lease: the storage of every tensor made on the tape from here on is handed back by reclaim, except what persist names |
@@ -382,7 +382,8 @@ initialize a tape over a caller-supplied allocator
 pub fun init(t: *Tape, training: u1) u1
 ```
 
-initialize a page-backed tape
+initialize a page-backed tape on the default CPU device. tapes on different threads may use the default device
+concurrently, while an opened device serves one caller at a time
 
 | Parameter | |
 | :--- | :--- |
