@@ -42,16 +42,16 @@ uv run demo/compare/compare.py
 
 [uv](https://docs.astral.sh/uv/) fetches the PyTorch build the script names into an environment of its own. The script prints the least, median and greatest time of 100 runs after a warmup, and writes every time to `demo/compare/out/compare.json` with the versions and the hardware. Run it while the machine does nothing else.
 
-Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL after 0.2.0 (7bbef06), Mach 8.21.0 and PyTorch 2.16. The script ran three times on an idle machine, and each figure is the middle one of its three medians:
+Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL after 0.5.0 (d056ccc), Mach 8.24.0 and PyTorch 2.16. The script ran three times on an idle machine, and each figure is the middle one of its three medians:
 
 | Workload | Precision | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- | --- |
-| 1024 by 1024 product | `single` | 3.4 | 2.9 | 0.67 | 0.23 |
-| 1024 by 1024 product | `half` | | | 0.21 | 0.10 |
-| 2048 by 2048 product | `single` | 25 | 22 | 2.8 | 1.6 |
-| 2048 by 2048 product | `half` | | | 0.99 | 0.45 |
-| Perceptron training step, 256 rows | `single` | 4.2 | 1.2 | 1.0 | 0.63 |
-| Convolutional training step, 128 images | `single` | 7.2 | 4.4 | 2.6 | 1.2 |
+| 1024 by 1024 product | `single` | 3.3 | 2.9 | 0.69 | 0.24 |
+| 1024 by 1024 product | `half` | | | 0.22 | 0.10 |
+| 2048 by 2048 product | `single` | 24 | 23 | 2.8 | 1.6 |
+| 2048 by 2048 product | `half` | | | 1.0 | 0.45 |
+| Perceptron training step, 256 rows | `single` | 1.6 | 1.2 | 0.66 | 0.61 |
+| Convolutional training step, 128 images | `single` | 6.2 | 4.3 | 2.5 | 1.2 |
 
 Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
 
