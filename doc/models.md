@@ -128,7 +128,7 @@ A session in `single` over weights stored in `half` or `bfloat` can multiply in 
 
 `llama.adapt(?extra, net, llama.attention(), rank, alpha)` adds LoRA adapters to the chosen projections of every block, the query and value projections here and all seven with `llama.every()`. The adapters are registered on a model of the caller's under PEFT's names, so after `nn.freeze_all(?base)` an optimizer over `extra` trains them alone and `safetensors.save(?extra, path)` writes a file PEFT loads. A fresh adapter changes nothing, and a second test loads the adapter file PEFT writes and requires the logits PEFT computes.
 
-To write another architecture, register parameters with `nn.parameter` under the names of its weights file, fill fresh ones with `nn.uniform`, and compose `ops` in a forward function. [The module](../src/models/llama.mach) is about 1,000 lines with its tests and uses nothing private to the library.
+To write another architecture, register parameters with `nn.parameter` under the names of its weights file, fill fresh ones with `nn.uniform`, and compose `ops` in a forward function. [The module](../src/models/llama.mach) is about 1,000 lines before its tests and uses nothing private to the library.
 
 ## Saving weights
 

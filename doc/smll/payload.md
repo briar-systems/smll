@@ -11,6 +11,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`Payload`](#payload) | `rec` | bytes of an archive at an offset |
+| [`Check`](#check) | `tag` | outcome of checking a payload's representability |
 
 | Functions | |
 | :--- | :--- |
@@ -21,6 +22,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`file_payload`](#file_payload) | wrap an open file and its verified byte size as a streaming Payload |
 | [`read_stretch`](#read_stretch) | return readable bytes for a stretch, keeping zero-copy sources allocation-free and lazily allocating one reused chunk buffer otherwise |
 | [`representable_slice`](#representable_slice) | check the rounded value as well as the source for a contiguous slice of elements |
+| [`verify_payload_representable`](#verify_payload_representable) | validate finite/narrowing representability across element-aligned stretches from a Payload, distinguishing I/O from data errors |
 | [`check_payload_representable`](#check_payload_representable) | validate finite/narrowing representability across element-aligned stretches from a Payload |
 | [`transfer_tensor`](#transfer_tensor) | transfer one tensor's elements from a Payload into storage, reading straight into host-mapped equal-precision storage or streaming stretches otherwise |
 | [`transfer_parameter`](#transfer_parameter) | transfer one parameter's elements from a Payload into storage |
@@ -57,6 +59,24 @@ bytes of an archive at an offset
 | `context` | `ptr` | source state passed to read |
 | `size` | `u64` | total archive size in bytes |
 | `read` | `fun(ptr, *u8, u64, usize) *u8` | returns length readable bytes at offset, either its own memory or buffer once filled, nil on failure |
+
+### Check
+
+```mach
+pub tag Check: u8 {
+    ok;
+    read;
+    invalid;
+}
+```
+
+outcome of checking a payload's representability
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `ok` |  | every element is finite and representable in the destination precision |
+| `read` |  | reading or indexing the payload failed |
+| `invalid` |  | an element is non-finite or overflows the destination precision |
 
 ## Functions
 
@@ -169,6 +189,25 @@ where the destination holds every finite value of the source, only the exponents
 | `to` | destination element type |
 | `count` | number of elements to check |
 | **returns** | one if every element and its rounded destination value are finite and in range |
+
+### verify_payload_representable
+
+```mach
+pub fun verify_payload_representable(payload: Payload, chunk_slot: **u8, scratch: *smll.tensor.Tape, offset: u64, from: smll.backend.DType, to: smll.backend.DType, count: usize) Check
+```
+
+validate finite/narrowing representability across element-aligned stretches from a Payload, distinguishing I/O from data errors
+
+| Parameter | |
+| :--- | :--- |
+| `payload` | source payload |
+| `chunk_slot` | pointer to a lazily allocated CHUNK_BYTES buffer slot |
+| `scratch` | tape owning the lazy chunk buffer |
+| `offset` | starting byte offset of the tensor data |
+| `from` | source element type |
+| `to` | destination element type |
+| `count` | number of elements to validate |
+| **returns** | Check.ok when all elements are representable, Check.read on read/overflow error, Check.invalid on non-finite/overflowing element |
 
 ### check_payload_representable
 
