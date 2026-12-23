@@ -7,7 +7,7 @@ and a gated perceptron, under the parameter names Hugging Face publishes, so saf
 
 Source: [`src/models/llama.mach`](../../../src/models/llama.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.nn.cache`](../nn/cache.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -207,8 +207,7 @@ pub rec Session {
     model:    *Llama;
     kept:     smll.tensor.Tape;
     work:     smll.tensor.Tape;
-    keys:     **smll.tensor.Tensor;
-    values:   **smll.tensor.Tensor;
+    held:     smll.nn.cache.Cache;
     cosine:   *smll.tensor.Tensor;
     sine:     *smll.tensor.Tensor;
     ids:      *usize;
@@ -224,8 +223,7 @@ the state of one generation: the keys and values of every position fed so far, s
 | `model` | `*Llama` | model the session runs |
 | `kept` | `smll.tensor.Tape` | tape owning the keys, values and kept token ids, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
-| `keys` | `**smll.tensor.Tensor` | rotated keys per block, one row per position |
-| `values` | `**smll.tensor.Tensor` | values per block, one row per position |
+| `held` | `smll.nn.cache.Cache` | rotated keys and values of every block |
 | `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the session device |
 | `sine` | `*smll.tensor.Tensor` | cached rotary sines on the session device |
 | `ids` | `*usize` | token ids held at positions 0..seen |

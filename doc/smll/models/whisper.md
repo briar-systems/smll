@@ -338,11 +338,11 @@ pub fun transcribe(work: *smll.tensor.Tape, w: *Whisper, h: *Heard, r: *Rules, l
 ```
 
 decode one recording greedily: start from the rules' prefix and pick the likeliest allowed token until the stop
-token or a limit
+token or a limit. the keys and values of the tokens so far are kept, so each token costs one position
 
 | Parameter | |
 | :--- | :--- |
-| `work` | inference tape other than the one h lives on, reset before every token |
+| `work` | inference tape other than the one h lives on, reset before every token and at the end |
 | `w` | model |
 | `h` | what the decoder needs of one recording, from hear |
 | `r` | the prefix, the forbidden tokens and the stop token |

@@ -8,6 +8,7 @@ The directory's root module is [`smll.nn`](../nn.md).
 
 | Module | |
 | :--- | :--- |
+| [`cache`](cache.md) | the keys and values an attention has already computed, kept by position so that a new position costs one pass over itself |
 | [`sample`](sample.md) | choosing the next token from host-side scores |
 | [`vision`](vision.md) | padding, convolution, transposed convolution and pooling on images shaped [batch, channels, height, width] |
 
