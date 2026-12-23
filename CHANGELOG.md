@@ -9,6 +9,8 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 
 - `T.rewind` works on a training tape. It says that nothing made since the mark is read again except the tensors kept, and hands back at once what no backward rule reads, and the rest as soon as backward has read it. The bundled models do this after every block, ResNet after its stem and `autograd.checkpoint` for its segments. The peak of a LoRA step of SmolLM2-135M falls from 1906 to 1241 MiB, and from 1560 to 799 MiB with `bfloat` weights and autocast. That of a ResNet-18 step over 16 images falls from 1180 to 593 MiB. Gradients keep their bits ([#103](https://github.com/briar-systems/smll/issues/103)).
