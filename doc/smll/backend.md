@@ -88,10 +88,15 @@ pub tag DType: u8 {
     half;
     bfloat;
     int32;
+    int8;
+    uint8;
 }
 ```
 
 representation of tensor elements in device storage
+
+converting a floating-point value to an integer truncates toward zero, clamps to the type's range (for example, 300
+becomes 255 and -1 becomes 0 in uint8), and maps NaN to 0 on every target. callers that want rounding must round first
 
 | Case | Payload | |
 | :--- | :--- | :--- |
@@ -100,6 +105,8 @@ representation of tensor elements in device storage
 | `half` |  | binary16 |
 | `bfloat` |  | upper half of a binary32, rounded to nearest even |
 | `int32` |  | two's complement 32-bit integer, used for indices |
+| `int8` |  | two's complement 8-bit integer, used for storage |
+| `uint8` |  | unsigned 8-bit integer, used for storage |
 
 ### Operation
 
@@ -1014,7 +1021,7 @@ encode one element of host-visible storage, rounding to the representation
 | `dtype` | element representation |
 | `data` | first element of the storage |
 | `index` | element index |
-| `value` | value to store, truncated toward zero for integers |
+| `value` | value to store; for integers, truncated toward zero, clamped to the type's range, with NaN stored as 0 |
 
 ### recode
 

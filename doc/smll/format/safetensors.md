@@ -107,7 +107,7 @@ stream a bounded regular safetensors file, validating its layout and optional nu
 | `m` | destination model |
 | `path` | safetensors regular file; must not be modified in place during the call |
 | `limit` | maximum file size in bytes up to 64 GiB |
-| `strict` | require finite values before and after conversion (int32 destinations are always checked) |
+| `strict` | require finite values before and after conversion (integer destinations are always checked) |
 | **returns** | one on success. validation failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use |
 
 ### load_sharded
@@ -143,6 +143,6 @@ and pass 2 verifies each shard's recorded identity and size before transferring 
 | `m` | destination model |
 | `index_path` | path to safetensors index JSON in the same directory as its shards; files must not be modified in place during the call |
 | `limit` | maximum size in bytes per file (index capped at min(limit, HEADER_MAX)), up to 64 GiB |
-| `strict` | require finite values before and after conversion (int32 destinations are always checked) |
+| `strict` | require finite values before and after conversion (integer destinations are always checked) |
 | **returns** | one on success. validation and confinement failures leave the model unchanged. a read or device failure during transfer can leave some parameters replaced, so load the model again before use |
 
