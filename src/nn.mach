@@ -1382,8 +1382,24 @@ fun entropy_pull(n: *Node) {
     descend_rows(t, x, n.right, T.gradient(n.output), tile);
 }
 
+# whether a tape's device computes sparse cross-entropy rows and their gradients
+fun fused_entropy(t: *Tape, scores: B.DType) u1 {
+    val d:   *B.Device    = t.device;
+    val y:   opt[B.DType] = opt[B.DType].some{t.dtype};
+    val a:   opt[B.DType] = opt[B.DType].some{scores};
+    val ids: opt[B.DType] = opt[B.DType].some{B.DType.int32{}};
+    var fwd: B.Query      = B.Query{op: B.Operation.entropy{}, y: y, a: a, b: ids};
+    var bwd: B.Query      = B.Query{op: B.Operation.entropy_grad{}, y: y, a: a, b: ids};
+    ret B.supports(d, ?fwd) && B.supports(d, ?bwd);
+}
+
 fun sparse_loss(t: *Tape, logits: *Tensor, labels: *usize, count: usize) *Tensor {
-    if (logits == nil) { ret nil; }
+    if (logits == nil || !sel t.failure.ok) { ret nil; }
+    var x_dt: B.DType = logits.store.buffer.dtype;
+    if (!T.dense(logits)) { x_dt = t.dtype; }
+    if (!fused_entropy(t, x_dt)) {
+        ret nll(t, log_softmax(t, logits), T.indices(t, labels, count));
+    }
     var x: *Tensor = logits;
     if (!T.dense(x)) { x = O.copy(t, x); }
     val ids:    *Tensor = T.indices(t, labels, count);
@@ -1518,22 +1534,86 @@ fun normalize_pull(n: *Node) {
     standard_pull(t, n.left, n.left, n.right, g, rule.epsilon, over);
 }
 
-fun normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
-    if (gain == nil || !sel t.failure.ok) { ret nil; }
-    var x: *Tensor = input;
-    if (!T.dense(x)) { x = O.copy(t, input); }
-    if (x == nil)    { ret nil; }
+# normalize the last axis in the tape's current precision, optionally centering each row
+fun standard(t: *Tape, x: *Tensor, center: u1, epsilon: f64) *Tensor {
+    var input: *Tensor = x;
+    if (B.size(x.store.buffer.dtype) < B.size(t.dtype)) { input = O.cast(t, x, t.dtype); }
+    val axis:     usize   = x.rank - 1;
+    var centered: *Tensor = input;
+    if (center) { centered = O.sub(t, input, O.mean_axis(t, input, axis)); }
+    val variance: *Tensor = O.mean_axis(t, O.mul(t, centered, centered), axis);
+    ret O.div(t, centered, O.sqrt(t, O.add(t, variance, O.constant(t, epsilon))));
+}
+
+# normalize the last axis with primitive operations in at least binary32, releasing intermediate values
+fun compose_normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
+    val dtype:    B.DType = t.dtype;
+    val wide:     B.DType = B.accumulation(dtype);
+    val training: u1      = t.training;
+    val mark:     T.Mark  = T.mark(t);
+    t.dtype    = wide;
+    t.training = 0;
+    fin {
+        t.dtype    = dtype;
+        t.training = training;
+    }
+
+    var out: *Tensor = standard(t, input, bias != nil, epsilon);
+    var g:   *Tensor = gain;
+    if (B.size(g.store.buffer.dtype) < B.size(wide)) { g = O.cast(t, g, wide); }
+    out = O.mul(t, out, g);
+    if (bias != nil) {
+        var b: *Tensor = bias;
+        if (B.size(b.store.buffer.dtype) < B.size(wide)) { b = O.cast(t, b, wide); }
+        out = O.add(t, out, b);
+    }
+    if (B.size(dtype) < B.size(wide)) { out = O.cast(t, out, dtype); }
+    if (out == nil)                   { ret nil; }
+    val tracked: u1 = T.tracked(input) || T.tracked(gain) || T.tracked(bias);
+    out.store.tracked = training && tracked && B.real(dtype);
+    if (!T.rewind(t, mark, ?out, 1)) { ret nil; }
+    ret out;
+}
+
+# normalize the last axis with a fused backend command
+fun fused_normalized(t: *Tape, x: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64, norm_kind: B.NormKind) *Tensor {
     val tracked: u1      = T.tracked(x) || T.tracked(gain) || T.tracked(bias);
     val y:       *Tensor = T.blank(t, x.dims, x.rank, tracked);
-    if (y == nil) { ret nil; }
+    if (y == nil)                                                                                        { ret nil; }
+    if (bias != nil && !K.pointwise(B.Pointwise.copy{}, y, bias, nil, 1.0, 0.0))                         { ret T.fail(t, T.Error.backend{}); }
+    if (rows(t, B.Kind.norm{B.Norm{kind: norm_kind, epsilon: epsilon}}, x, gain, y, bias != nil) == nil) { ret nil; }
+    ret y;
+}
 
-    var norm_kind: B.NormKind = B.NormKind.rms{};
+fun normalized(t: *Tape, input: *Tensor, gain: *Tensor, bias: *Tensor, epsilon: f64) *Tensor {
+    if (input == nil || gain == nil || !sel t.failure.ok) { ret nil; }
+    if (input.rank == 0)                                  { ret T.fail(t, T.Error.shape{}); }
+    var x_dt: B.DType = input.store.buffer.dtype;
+    if (!T.dense(input)) { x_dt = t.dtype; }
+    var norm_kind: B.NormKind  = B.NormKind.rms{};
+    var norm_op:   B.Operation = B.Operation.rms{};
     if (bias != nil) {
         norm_kind = B.NormKind.layer{};
-        if (!K.pointwise(B.Pointwise.copy{}, y, bias, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+        norm_op   = B.Operation.layer{};
     }
-    if (rows(t, B.Kind.norm{B.Norm{kind: norm_kind, epsilon: epsilon}}, x, gain, y, bias != nil) == nil) { ret nil; }
-    if (!T.tracked(y))                                                                                   { ret y; }
+    var q: B.Query = B.Query{
+        op: norm_op,
+        y:  opt[B.DType].some{t.dtype},
+        a:  opt[B.DType].some{x_dt},
+        b:  opt[B.DType].some{gain.store.buffer.dtype},
+    };
+
+    var x: *Tensor = input;
+    var y: *Tensor = nil;
+    if (!B.supports(t.device, ?q)) {
+        y = compose_normalized(t, input, gain, bias, epsilon);
+    }
+    or {
+        if (!T.dense(x)) { x = O.copy(t, input); }
+        if (x == nil)    { ret nil; }
+        y = fused_normalized(t, x, gain, bias, epsilon, norm_kind);
+    }
+    if (y == nil || !T.tracked(y)) { ret y; }
 
     val rule: *Normalization = T.reserve[Normalization](t, 1);
     if (rule == nil) { ret nil; }
@@ -1556,12 +1636,7 @@ pub fun layer_norm(t: *Tape, x: *Tensor, epsilon: f64) *Tensor {
     t.dtype = wide;
     fin { t.dtype = dtype; }
 
-    var input: *Tensor = x;
-    if (B.size(x.store.buffer.dtype) < B.size(wide)) { input = O.cast(t, x, wide); }
-    val axis:     usize   = x.rank - 1;
-    val center:   *Tensor = O.sub(t, input, O.mean_axis(t, input, axis));
-    val variance: *Tensor = O.mean_axis(t, O.mul(t, center, center), axis);
-    val out:      *Tensor = O.div(t, center, O.sqrt(t, O.add(t, variance, O.constant(t, epsilon))));
+    val out: *Tensor = standard(t, x, 1, epsilon);
     if (B.size(dtype) < B.size(wide)) { ret O.cast(t, out, dtype); }
     ret out;
 }
@@ -4755,6 +4830,8 @@ test ignored_cross_entropy_rows {
 
     T.reset(?t);
     if (cross_entropy_ignore(?t, T.matrix(?t, 1, 2, 1), ?labels[1], 1, 2) != nil || !sel t.failure.domain) { ret 5; }
+    T.reset(?t);
+    if (cross_entropy(?t, T.matrix(?t, 1, 2, 1), ?labels[1], 1) != nil || !sel t.failure.bounds) { ret 6; }
 }
 
 # attention in blocks against one matrix of scores, whose mask is a bias where the blocks count what a row sees
@@ -5182,7 +5259,9 @@ fun give_up(d: *B.Device, g: *Given, gives: u1, strict: u1, twice: u1, out: *f64
 # the host without the commands that fuse several operations, so the rules composed in their place run
 #[testing]
 fun without_fusion(context: ptr, q: *B.Query) u1 {
-    ret !B.pooling(q.op) && !B.convolution(q.op) && !sel q.op.affine && without_softmax(context, q);
+    ret !B.pooling(q.op) && !B.convolution(q.op) && !sel q.op.affine &&
+        !sel q.op.entropy && !sel q.op.entropy_grad && !sel q.op.rms && !sel q.op.layer &&
+        without_softmax(context, q);
 }
 
 # every rule gives the same gradients after all it does not read was given up, and no rule keeps more than it reads
@@ -5440,6 +5519,195 @@ test softmax_mixed_dtype_falls_back {
     i = 0;
     for (i < gx.count) {
         if (F.abs_f64(T.get(gx, i) - T.get(rgx, i)) > 0.0001) { ret 13; }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun without_entropy_grad(context: ptr, q: *B.Query) u1 {
+    ret !sel q.op.entropy_grad && cpu.HOST.supports(context, q);
+}
+
+#[testing]
+fun same_dtype_fusion(context: ptr, q: *B.Query) u1 {
+    val is_norm: u1 = sel q.op.rms || sel q.op.layer;
+    if (sel q.op.entropy || sel q.op.entropy_grad || is_norm) {
+        if (sel q.y.some) {
+            val y: B.DType = q.y.some;
+            if (sel q.a.some && !B.same(q.a.some, y)) { ret 0; }
+            if (is_norm) {
+                if (sel q.b.some && !B.same(q.b.some, y)) { ret 0; }
+            }
+        }
+    }
+    ret cpu.HOST.supports(context, q);
+}
+
+#[testing]
+tag FallbackOp: u8 {
+    entropy;
+    rms;
+    layer;
+}
+
+#[testing]
+rec FallbackCase {
+    op:         FallbackOp;
+    tape_dtype: B.DType;
+    x_dtype:    B.DType;
+    large:      u1;
+    transposed: u1;
+    supports:   fun(ptr, *B.Query) u1;
+}
+
+#[testing]
+fun make_tensor(t: *Tape, dims: *usize, rank: usize, vals: *f64, count: usize, dtype: B.DType, tracked: u1) *Tensor {
+    val x:   *Tensor = T.blank_as(t, dims, rank, tracked, dtype);
+    val n:   usize   = count * B.size(dtype);
+    val raw: *u8     = T.reserve[u8](t, n);
+    if (x == nil || raw == nil) { ret nil; }
+    B.recode(dtype, raw, B.DType.double{}, vals, count);
+    if (!B.transfer(x.store.buffer, 0, raw, n, 1)) { ret nil; }
+    ret x;
+}
+
+#[testing]
+fun close_tensor(got: *Tensor, want: *Tensor, abs_tol: f64, rel_tol: f64) u1 {
+    if (got == nil || want == nil || got.count != want.count) { ret 0; }
+    var i: usize = 0;
+    for (i < got.count) {
+        val a: f64 = T.get(got, i);
+        val b: f64 = T.get(want, i);
+        if (a - a != 0.0 || b - b != 0.0 || F.abs_f64(a - b) > rel_tol * F.abs_f64(b) + abs_tol) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun check_fallback_case(c: *FallbackCase) i32 {
+    var vals:   [12]f64  = [12]f64{0.5, -1.2, 2.3, 0.1, -0.7, 1.8, -0.9, 0.6, 1.4, -0.3, 0.2, -1.5};
+    var big:    [4]f64   = [4]f64{400.0, 200.0, -100.0, 400.0};
+    var gain:   [4]f64   = [4]f64{1.4, -0.7, 2.1, 0.5};
+    var ones:   [4]f64   = [4]f64{1.0, 1.0, 1.0, 1.0};
+    var bias:   [4]f64   = [4]f64{0.3, -0.8, 1.1, 0.2};
+    var zero4:  [4]f64   = [4]f64{0.0, 0.0, 0.0, 0.0};
+    var loss_w: [12]f64  = [12]f64{1.0, 2.0, 3.0, 4.0, -0.5, 1.5, 0.8, -1.2, 0.4, 1.1, -0.7, 0.9};
+    var labels: [3]usize = [3]usize{2, 0, 3};
+    var dims:   [2]usize = [2]usize{3, 4};
+    var tdims:  [2]usize = [2]usize{4, 3};
+    var width:  usize    = 4;
+    var rank:   usize    = 2;
+    var count:  usize    = 12;
+    var xp:     *f64     = ?vals[0];
+    var gp:     *f64     = ?gain[0];
+    var bp:     *f64     = ?bias[0];
+    var dp:     *usize   = ?dims[0];
+    var ref_td: B.DType  = c.tape_dtype;
+    var ref_xd: B.DType  = c.x_dtype;
+    var abs_t:  f64      = CHECK_TOLERANCE;
+    var rel_t:  f64      = 0.0;
+    if (c.transposed) { dp = ?tdims[0]; }
+    if (c.large) {
+        rank   = 1;
+        count  = 4;
+        xp     = ?big[0];
+        gp     = ?ones[0];
+        bp     = ?zero4[0];
+        dp     = ?width;
+        ref_td = B.DType.double{};
+        ref_xd = B.DType.double{};
+        abs_t  = 0.00001;
+        rel_t  = 0.002;
+    }
+    or (!B.same(c.tape_dtype, c.x_dtype)) {
+        abs_t = 0.0001;
+    }
+
+    var dev: B.Device = cpu.HOST;
+    dev.supports = c.supports;
+    var t:     Tape;
+    var ref_t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev) || !T.init(?ref_t, 1)) { ret 1; }
+    fin {
+        T.dnit(?ref_t);
+        T.dnit(?t);
+    }
+    t.dtype     = c.tape_dtype;
+    ref_t.dtype = ref_td;
+
+    val x:  *Tensor = make_tensor(?t, dp, rank, xp, count, c.x_dtype, 1);
+    val rx: *Tensor = make_tensor(?ref_t, dp, rank, xp, count, ref_xd, 1);
+    var xv: *Tensor = x;
+    var rv: *Tensor = rx;
+    if (c.transposed) {
+        xv = T.transpose(?t, x, 0, 1);
+        rv = T.transpose(?ref_t, rx, 0, 1);
+    }
+    var g:  *Tensor = nil;
+    var rg: *Tensor = nil;
+    var b:  *Tensor = nil;
+    var rb: *Tensor = nil;
+    var y:  *Tensor = nil;
+    var ry: *Tensor = nil;
+    if (sel c.op.entropy) {
+        y  = cross_entropy(?t, xv, ?labels[0], 3);
+        ry = cross_entropy(?ref_t, rv, ?labels[0], 3);
+    }
+    or {
+        g  = make_tensor(?t, ?width, 1, gp, 4, c.tape_dtype, 1);
+        rg = make_tensor(?ref_t, ?width, 1, gp, 4, ref_td, 1);
+        if (sel c.op.layer) {
+            b  = make_tensor(?t, ?width, 1, bp, 4, c.tape_dtype, 1);
+            rb = make_tensor(?ref_t, ?width, 1, bp, 4, ref_td, 1);
+        }
+        y  = normalized(?t, xv, g, b, RMS_EPSILON);
+        ry = normalized(?ref_t, rv, rg, rb, RMS_EPSILON);
+    }
+    if (y == nil || ry == nil || !B.same(y.store.buffer.dtype, c.tape_dtype)) { ret 2; }
+    if (!close_tensor(y, ry, abs_t, rel_t))                                   { ret 3; }
+
+    var loss:  *Tensor = y;
+    var rloss: *Tensor = ry;
+    if (!sel c.op.entropy) {
+        var wdp: *usize = ?dims[0];
+        if (c.large) { wdp = ?width; }
+        val w:  *Tensor = make_tensor(?t, wdp, rank, ?loss_w[0], count, c.tape_dtype, 0);
+        val rw: *Tensor = make_tensor(?ref_t, wdp, rank, ?loss_w[0], count, ref_td, 0);
+        loss  = O.sum(?t, O.mul(?t, y, w));
+        rloss = O.sum(?ref_t, O.mul(?ref_t, ry, rw));
+    }
+    if (!autograd.backward(?t, loss) || !autograd.backward(?ref_t, rloss)) { ret 4; }
+    if (!close_tensor(T.gradient(x), T.gradient(rx), abs_t, rel_t))        { ret 5; }
+    if (!sel c.op.entropy) {
+        if (!close_tensor(T.gradient(g), T.gradient(rg), abs_t, rel_t)) { ret 6; }
+        if (sel c.op.layer) {
+            if (!close_tensor(T.gradient(b), T.gradient(rb), abs_t, rel_t)) { ret 7; }
+        }
+    }
+    ret 0;
+}
+
+test fallbacks_match_host {
+    val d:     B.DType          = B.DType.double{};
+    val s:     B.DType          = B.DType.single{};
+    val h:     B.DType          = B.DType.half{};
+    var cases: [10]FallbackCase = [10]FallbackCase{
+        FallbackCase{op: FallbackOp.entropy{}, tape_dtype: d, x_dtype: d, supports: without_fusion},
+        FallbackCase{op: FallbackOp.rms{}, tape_dtype: d, x_dtype: d, supports: without_fusion},
+        FallbackCase{op: FallbackOp.layer{}, tape_dtype: d, x_dtype: d, supports: without_fusion},
+        FallbackCase{op: FallbackOp.rms{}, tape_dtype: h, x_dtype: h, large: 1, supports: without_fusion},
+        FallbackCase{op: FallbackOp.layer{}, tape_dtype: h, x_dtype: h, large: 1, supports: without_fusion},
+        FallbackCase{op: FallbackOp.entropy{}, tape_dtype: s, x_dtype: h, supports: same_dtype_fusion},
+        FallbackCase{op: FallbackOp.rms{}, tape_dtype: s, x_dtype: h, supports: same_dtype_fusion},
+        FallbackCase{op: FallbackOp.layer{}, tape_dtype: s, x_dtype: h, supports: same_dtype_fusion},
+        FallbackCase{op: FallbackOp.layer{}, tape_dtype: d, x_dtype: d, transposed: 1, supports: without_fusion},
+        FallbackCase{op: FallbackOp.entropy{}, tape_dtype: d, x_dtype: d, supports: without_entropy_grad}
+    };
+    var i: usize = 0;
+    for (i < 10) {
+        val rc: i32 = check_fallback_case(?cases[i]);
+        if (rc != 0) { ret (100 + i::i32 * 10 + rc); }
         i = i + 1;
     }
 }
