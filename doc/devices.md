@@ -10,7 +10,7 @@ CPU execution is built in. The shared `cpu.HOST` device runs every command on th
 2. Call `T.place(?t, ?device)` before allocating on a tape, and `nn.place(?model, ?device, dtype)` before registering parameters. The default is the shared CPU device. Reset preserves placement.
 3. Check `backend.supports(device, ?query)` with a `backend.Query` naming the exact operation and every operand precision you need (`none` means the command carries no buffer in that slot). A rejected kernel records a backend error. Submissions and uploads queue in order and may complete asynchronously. Downloads, host reads and buffer releases wait for the work they depend on. Call `backend.sync(?device)` to wait explicitly.
 4. Use `T.transfer(?dst, x, tracked)` to copy logical elements across tapes or devices. Copies within one device stay on that device, including transposed views and precision changes. The copy uses the destination precision and starts a new leaf, so gradients do not cross this boundary. Shared views and parameter bindings stay on their original device.
-5. Release all borrowing tapes before calling `backend.close(?device)`. Closing a device with live tapes fails. Serialize calls to each device.
+5. Attach every caller that holds a closable device with `backend.attach(?device)` and pair it with `backend.detach(?device)` (done automatically by `T.place` and `T.dnit`). Release all attachments before calling `backend.close(?device)`. Closing a device with live attachments fails. Serialize calls to each device.
 
 ### Vulkan
 

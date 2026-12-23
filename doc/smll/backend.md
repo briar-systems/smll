@@ -61,7 +61,9 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`pools`](#pools) | whether a device runs both pooling commands with outputs of precision y and inputs of precision a |
 | [`count`](#count) | number of output elements a command addresses |
 | [`sync`](#sync) | wait for all outstanding operations on a device |
-| [`close`](#close) | release an idle device, refusing to invalidate live tapes |
+| [`attach`](#attach) | attach one caller to a device that can close |
+| [`detach`](#detach) | detach one caller from a device that can close |
+| [`close`](#close) | release an idle device, refusing to invalidate live attachments |
 | [`tap`](#tap) | expand a window command into the copy for one tap |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
 | [`transfer`](#transfer) | copy a byte range between host memory and a device allocation in submission order |
@@ -237,8 +239,6 @@ pub rec Buffer {
     bytes:  usize;
     handle: ptr;
     mapped: ptr;
-    next:   *Buffer;
-    pass:   u64;
 }
 ```
 
@@ -251,8 +251,6 @@ storage shared by every view and parameter binding
 | `bytes` | `usize` | size of the logical allocation in bytes |
 | `handle` | `ptr` | opaque backend allocation |
 | `mapped` | `ptr` | optional coherent host mapping, nil when only transfer reaches the values |
-| `next` | `*Buffer` | previous allocation on this tape |
-| `pass` | `u64` | pass of the owning tape that last handed the allocation out |
 
 ### View
 
@@ -808,9 +806,9 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
 | `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers; may not retain any pointer into the command (including pointers into its family payload) after returning |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |
-| `close` | `fun(ptr)` | release the device context after all tapes have detached |
+| `close` | `fun(ptr)` | release the device context after all attached callers have detached |
 | `pending` | `u1` | whether synchronization is required before host access |
-| `users` | `usize` | number of tapes attached to the device |
+| `users` | `usize` | number of attached callers on a device with close, maintained via attach and detach |
 | `memory` | `Memory` | aggregate buffer usage across attached tapes |
 
 ### Driver
@@ -1160,13 +1158,38 @@ wait for all outstanding operations on a device
 | `d` | live device |
 | **returns** | one on completion, zero on device failure |
 
+### attach
+
+```mach
+pub fun attach(d: *Device) u1
+```
+
+attach one caller to a device that can close
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device to attach, or nil |
+| **returns** | one on success or when the device cannot close, zero on nil or count overflow |
+
+### detach
+
+```mach
+pub fun detach(d: *Device)
+```
+
+detach one caller from a device that can close
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device previously attached, or nil |
+
 ### close
 
 ```mach
 pub fun close(d: *Device) u1
 ```
 
-release an idle device, refusing to invalidate live tapes
+release an idle device, refusing to invalidate live attachments
 
 | Parameter | |
 | :--- | :--- |
