@@ -9,6 +9,20 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
+### Added
+
+- `quant.Format.int4_min` packs weights in four bits with a scale and a min for each 32, in the 20 bytes that `int4` takes. Against the dense model, perplexity rises by 13.0% instead of 16.5% with SmolLM2-360M. `backend.Contraction.q4_min` multiplies by it, on the CPU and with smll-be-vulkan 0.9.0 ([#152](https://github.com/briar-systems/smll/issues/152)).
+- `quant.supports` says whether a device multiplies by a packed format. `quant.blank` and `quant.pack` refuse a format the device does not support ([#152](https://github.com/briar-systems/smll/issues/152)).
+- `smll.backend.profile` adds the samples of a profile up into a row for each label and operation. `backend.profile_current` reads the current label, and `models.llama` labels the parts of a block. `demo/chat` prints where a prompt and a token spend their time with `--profile` ([#146](https://github.com/briar-systems/smll/issues/146)).
+- `backend.conformance` checks packed products of one row, the path of every generated token.
+
+### Changed
+
+- **Breaking:** `llama_gguf.build_packed_gguf` and `gguf.packed_format` keep `Q4_K` and `Q4_1` tensors in four bits, in 20 bytes for 32 weights instead of 36. A SmolLM2-1.7B file in `Q4_K_M` takes 1272 MiB, and its perplexity is 2.8% above the dense model. `build_packed_gguf` still takes `int8` on a device without `q4_min` ([#152](https://github.com/briar-systems/smll/issues/152)).
+- **Breaking:** `evaluate`, `dot` and `encode` of `smll.backend.cpu.packed` take the `backend.Contraction` in place of `four` ([#152](https://github.com/briar-systems/smll/issues/152)).
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
