@@ -9,14 +9,36 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 
 - `sample.Settings.min_p` drops the indices less likely than a share of the best one, and `sample.penalize` lowers the scores of what was already chosen by a repetition, frequency and presence penalty ([#160](https://github.com/briar-systems/smll/issues/160)).
 - `nn.cache` keeps the keys and values of an attention by position, for any decoder that writes one token at a time ([#125](https://github.com/briar-systems/smll/issues/125)).
+- Custom kernels. `kernel.custom` runs a kernel that you write for a backend over whole tensors, in order with the built-in commands and without a manual sync. The backend compiles it to a `backend.Kernel`, which `backend.release_kernel` releases. smll-be-vulkan 0.7.0 compiles SPIR-V, and `demo/vulkan` has an example ([#147](https://github.com/briar-systems/smll/issues/147)).
+- `int8` and `uint8` store one byte per element. They can be filled, copied, converted and gathered on the CPU, and read from and written to safetensors and SMLL files. They hold no gradients and do no arithmetic ([#148](https://github.com/briar-systems/smll/issues/148)).
+- `backend.conformance` checks that a device computes what `smll.backend` says, so a new backend needs no such tests of its own ([#11](https://github.com/briar-systems/smll/issues/11)).
+- `backend.attach` and `backend.detach` count what still uses a device, and `backend.close` refuses while anything does ([#124](https://github.com/briar-systems/smll/issues/124)).
 
 ### Changed
 
 - `whisper.transcribe` keeps the keys and values of the tokens it has written, so each token costs one position instead of all of them. With Whisper tiny, 60 seconds of speech take 0.84 s instead of 1.65 on an RTX 2080 SUPER and 2.0 s instead of 3.7 on a Ryzen 7 5800X3D ([#125](https://github.com/briar-systems/smll/issues/125)).
+- Cross entropy, RMS and layer normalization fall back to basic operations on a device that has no kernel for them, or none for the precisions at hand ([#124](https://github.com/briar-systems/smll/issues/124)).
+- **Breaking:** `backend.Device.supports` takes a `backend.Query`, which names the operation and the precision of every operand, and `biases` is gone. Ask through `backend.supports(device, ?query)` ([#124](https://github.com/briar-systems/smll/issues/124)).
+- **Breaking:** `backend.Command` holds its operation and the settings of it in one tag, `kind`. A backend reads `c.kind`, and `backend.operation(?c.kind)` gives the operation alone ([#124](https://github.com/briar-systems/smll/issues/124)).
+
+  | Old | New |
+  | --- | --- |
+  | `Command.op`, `epsilon`, `unary`, `binary`, `window`, `shape`, `softmax`, `adam` | `Command.kind` |
+  | `backend.command(op: Operation)` | `backend.command(kind: Kind)` |
+  | `backend.tap(c, r, k)` | `backend.tap(c, w, r, k)` |
+  | `backend.rowwise`, `backend.packed` | removed |
+  | `kernel.pointwise(op, y, a, b, alpha, beta, unary, binary)` | `kernel.pointwise(op, y, a, b, alpha, beta)` with a `backend.Pointwise`, `kernel.unary` and `kernel.binary` |
+  | `kernel.reduce` with a `backend.Operation` | `kernel.reduce` with a `backend.Reduction` |
+  | `kernel.convolve` and `kernel.biased_convolve` with a `backend.Operation` | the same with a `backend.ConvolveTarget` |
+
+- **Breaking:** `backend.Buffer` loses `next` and `pass`, which only the tape used ([#124](https://github.com/briar-systems/smll/issues/124)).
+- **Breaking:** `backend.DType` has the cases `int8` and `uint8`, and `backend.Operation` and `backend.Kind` have `custom`. A backend has to refuse what it does not run ([#148](https://github.com/briar-systems/smll/issues/148)), ([#147](https://github.com/briar-systems/smll/issues/147)).
 - **Breaking:** `llama.Session.keys` and `values` are now `held.keys` and `held.values`, in the shared `nn.cache.Cache` ([#125](https://github.com/briar-systems/smll/issues/125)).
 - **Breaking:** reorganized ecosystem modules into layered directories (`nn/`, `data/`, `format/`, `text/`), changing only module paths and imports ([#132](https://github.com/briar-systems/smll/issues/132)).
 
