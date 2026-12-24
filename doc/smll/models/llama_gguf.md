@@ -11,7 +11,7 @@ Uses types from [`smll.format.gguf`](../format/gguf.md), [`smll.models.llama`](l
 | Functions | |
 | :--- | :--- |
 | [`read_gguf`](#read_gguf) | read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts, sliding-window attention, MoE, and rotary scaling |
-| [`build_packed_gguf`](#build_packed_gguf) | register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor type via gguf.packed_format |
+| [`build_packed_gguf`](#build_packed_gguf) | register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor type via gguf.packed_format and falling back to int8 for int4_min projections when the target device does not support q4_min |
 | [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed model from llama.build_packed, llama.build_packed_with, or llama_gguf.build_packed_gguf, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
 
 ---
@@ -40,7 +40,8 @@ pub fun build_packed_gguf(m: *smll.nn.Model, f: *smll.format.gguf.File, out: **s
 ```
 
 register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor
-type via gguf.packed_format. Validates all expected tensors exist and have loadable types before allocating on m;
+type via gguf.packed_format and falling back to int8 for int4_min projections when the target device does not support
+q4_min. Validates all expected tensors exist and have loadable types before allocating on m;
 fill the result with load_gguf. Leaves @out unchanged on failure and m unchanged on validation failure.
 
 | Parameter | |

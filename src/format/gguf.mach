@@ -1407,8 +1407,10 @@ fun loadable_dtype(dtype: u32, out_dtype: *B.DType, out_quant: *u1, out_block: *
     ret 1;
 }
 
-# packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 uses int4 (exact), while
-# Q8_0 (exact), Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and floating-point types use int8
+# packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 (int4) and Q8_0 (int8) are
+# lossless exact transcodes; Q4_1 and Q4_K (int4_min) transcode directly keeping original 4-bit codes while rounding
+# (scale, min) to bfloat16 RNE (refusing non-finite rounded values); Q5_0, Q5_1, Q5_K, Q6_K, and floating-point types
+# use int8
 # ---
 # dtype: GGML tensor type constant
 # out:   receives the chosen packed format
@@ -1419,8 +1421,12 @@ pub fun packed_format(dtype: u32, out: *quant.Format) u1 {
         @out = quant.Format.int4{};
         ret 1;
     }
-    if (dtype == Q8_0 || dtype == Q4_1 || dtype == Q5_0 || dtype == Q5_1 ||
-        dtype == Q4_K || dtype == Q5_K || dtype == Q6_K ||
+    if (dtype == Q4_1 || dtype == Q4_K) {
+        @out = quant.Format.int4_min{};
+        ret 1;
+    }
+    if (dtype == Q8_0 || dtype == Q5_0 || dtype == Q5_1 ||
+        dtype == Q5_K || dtype == Q6_K ||
         dtype == F32 || dtype == F16 || dtype == BF16) {
         @out = quant.Format.int8{};
         ret 1;
@@ -2036,6 +2042,57 @@ fun transcode_q4_0_block(bp: *u8, dst: *u32) u1 {
     ret 1;
 }
 
+fun transcode_q4_1_block(bp: *u8, dst: *u32) u1 {
+    if (f16_bits_nonfinite(decode_u16_le(bp)) || f16_bits_nonfinite(decode_u16_le(?bp[2]))) { ret 0; }
+    if (!host.pack_min_header(load_f16(bp, nil), load_f16(?bp[2], nil), dst))               { ret 0; }
+    val out: *u8   = (?dst[1])::ptr;
+    var j:   usize = 0;
+    for (j < 16) {
+        out[j] = bp[4 + j];
+        j      = j + 1;
+    }
+    ret 1;
+}
+
+fun transcode_q4_K_block(bp: *u8, dst: *u32) u1 {
+    if (f16_bits_nonfinite(decode_u16_le(bp)) || f16_bits_nonfinite(decode_u16_le(?bp[2]))) { ret 0; }
+    val d_f:    f32   = load_f16(bp, nil);
+    val dmin_f: f32   = load_f16(?bp[2], nil);
+    val scales: *u8   = ?bp[4];
+    val qs:     *u8   = ?bp[16];
+    var g:      usize = 0;
+    for (g < 4) {
+        val is:  usize = g * 2;
+        val qg:  *u8   = ?qs[g * 32];
+        var sc0: u8    = 0;
+        var m0:  u8    = 0;
+        var sc1: u8    = 0;
+        var m1:  u8    = 0;
+        get_scale_min_k4(is, scales, ?sc0, ?m0);
+        get_scale_min_k4(is + 1, scales, ?sc1, ?m1);
+
+        val blk0: *u32 = ?dst[is * P.Q4_WORDS::usize];
+        if (!host.pack_min_header(d_f * sc0::f32, -(dmin_f * m0::f32), blk0)) { ret 0; }
+        val out0: *u8   = (?blk0[1])::ptr;
+        var l:    usize = 0;
+        for (l < 16) {
+            out0[l] = (qg[l] & 0x0f) | ((qg[l + 16] & 0x0f) << 4);
+            l       = l + 1;
+        }
+
+        val blk1: *u32 = ?dst[(is + 1) * P.Q4_WORDS::usize];
+        if (!host.pack_min_header(d_f * sc1::f32, -(dmin_f * m1::f32), blk1)) { ret 0; }
+        val out1: *u8 = (?blk1[1])::ptr;
+        l = 0;
+        for (l < 16) {
+            out1[l] = (qg[l] >> 4) | (qg[l + 16] & 0xf0);
+            l       = l + 1;
+        }
+        g = g + 1;
+    }
+    ret 1;
+}
+
 fun transcode_q8_0_block(bp: *u8, dst: *u32) u1 {
     if (f16_bits_nonfinite(decode_u16_le(bp))) { ret 0; }
     val neg: f32 = -load_f16(bp, nil);
@@ -2096,14 +2153,15 @@ fun pack_rows_encode(
                 val col:     usize = g * P.GROUP::usize;
                 val count:   usize = min_usize(m.inputs - col, P.GROUP::usize);
                 val dst_blk: usize = dr * groups + g;
-                widen_unaligned_block(
-                    plan.stage_dtype, ?src_row[col * plan.type_size], count, ?f32_buf[dst_blk * P.GROUP::usize]);
+                val dst:     *f32  = ?f32_buf[dst_blk * P.GROUP::usize];
+                widen_unaligned_block(plan.stage_dtype, ?src_row[col * plan.type_size], count, dst);
+                if (sel m.format.int4_min) { host.pad_first(dst, count); }
                 g = g + 1;
             }
             dr = dr + 1;
         }
     }
-    if (!host.encode(sel m.format.int4, f32_buf, blocks, out_buf)) {
+    if (!host.encode(quant.contraction(m.format), f32_buf, blocks, out_buf)) {
         ret err[Error].err{Error.nonfinite{}};
     }
     ret err[Error].ok{};
@@ -2115,6 +2173,22 @@ fun pack_rows_exact(dtype: u32, got: *u8, blocks: usize, blk_words: usize, out_b
         for (b < blocks) {
             if (!transcode_q4_0_block(?got[b * Q4_0_BYTES], ?out_buf[b * blk_words])) { ret 0; }
             b = b + 1;
+        }
+        ret 1;
+    }
+    if (dtype == Q4_1) {
+        for (b < blocks) {
+            if (!transcode_q4_1_block(?got[b * Q4_1_BYTES], ?out_buf[b * blk_words])) { ret 0; }
+            b = b + 1;
+        }
+        ret 1;
+    }
+    if (dtype == Q4_K) {
+        val supers: usize = blocks / 8;
+        var s:      usize = 0;
+        for (s < supers) {
+            if (!transcode_q4_K_block(?got[s * Q4_K_BYTES], ?out_buf[s * 8 * blk_words])) { ret 0; }
+            s = s + 1;
         }
         ret 1;
     }
@@ -2153,9 +2227,9 @@ pub fun pack_tensor(f: *File, info: *TensorInfo, m: *quant.Matrix, head_dim: usi
     val max_usize: usize = ~(0::usize);
     val groups:    usize = (m.inputs - 1) / P.GROUP::usize + 1;
     var blk_words: usize = P.Q8_WORDS::usize;
-    if (sel m.format.int4)                     { blk_words = P.Q4_WORDS::usize; }
-    if (groups > max_usize / blk_words)        { ret err[Error].err{Error.overflow{}}; }
-    if (m.words.dims[1] != groups * blk_words) { ret err[Error].err{Error.shape{}}; }
+    if (sel m.format.int4 || sel m.format.int4_min) { blk_words = P.Q4_WORDS::usize; }
+    if (groups > max_usize / blk_words)             { ret err[Error].err{Error.overflow{}}; }
+    if (m.words.dims[1] != groups * blk_words)      { ret err[Error].err{Error.shape{}}; }
 
     var src_row_bytes: u64 = 0;
     if (plan.quant) {
@@ -2171,7 +2245,9 @@ pub fun pack_tensor(f: *File, info: *TensorInfo, m: *quant.Matrix, head_dim: usi
     val dst_row_bytes: usize = m.words.dims[1] * $size_of(u32);
     if (dst_row_bytes > PL.CHUNK_BYTES) { ret err[Error].err{Error.overflow{}}; }
 
-    val exact:       u1    = (plan.dtype == Q4_0 && sel m.format.int4) || (plan.dtype == Q8_0 && !sel m.format.int4);
+    val exact: u1 = (plan.dtype == Q4_0 && sel m.format.int4) ||
+        (plan.dtype == Q8_0 && sel m.format.int8) ||
+        ((plan.dtype == Q4_1 || plan.dtype == Q4_K) && sel m.format.int4_min);
     val f32_per_blk: usize = P.GROUP::usize * $size_of(f32);
     if (!exact && groups > PL.CHUNK_BYTES / f32_per_blk) { ret err[Error].err{Error.overflow{}}; }
 
@@ -3556,6 +3632,14 @@ fun q_decode_word(words: *u32, four: u1, k: usize) f64 {
 }
 
 #[testing]
+fun q_decode_word_min(words: *u32, k: usize) f64 {
+    val block:  *u32 = ?words[k / 32 * 5];
+    val scale:  f64  = (block[0] << P.BFLOAT_SHIFT):~f32::f64;
+    val offset: f64  = (block[0] & P.BFLOAT_MASK):~f32::f64;
+    ret scale * q_code4(words, k)::f64 + offset;
+}
+
+#[testing]
 fun q_words_eq(a: *u32, b: *u32, count: usize) u1 {
     var i: usize = 0;
     for (i < count) {
@@ -3986,9 +4070,17 @@ test packed_format_maps_loadable_dtypes {
     var fmt: quant.Format = quant.Format.int8{};
     if (!packed_format(Q4_0, ?fmt) || !sel fmt.int4) { ret 1; }
 
-    var int8_dts: [10]u32 = [10]u32{Q8_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, F32, F16, BF16};
-    var i:        usize   = 0;
-    for (i < 10) {
+    var min_dts: [2]u32 = [2]u32{Q4_1, Q4_K};
+    var k:       usize  = 0;
+    for (k < 2) {
+        fmt = quant.Format.int8{};
+        if (!packed_format(min_dts[k], ?fmt) || !sel fmt.int4_min) { ret 21 + k::i32; }
+        k = k + 1;
+    }
+
+    var int8_dts: [8]u32 = [8]u32{Q8_0, Q5_0, Q5_1, Q5_K, Q6_K, F32, F16, BF16};
+    var i:        usize  = 0;
+    for (i < 8) {
         fmt = quant.Format.int4{};
         if (!packed_format(int8_dts[i], ?fmt) || !sel fmt.int8) { ret 2 + i::i32; }
         i = i + 1;
@@ -3999,6 +4091,8 @@ test packed_format_maps_loadable_dtypes {
     for (j < 4) {
         fmt = quant.Format.int4{};
         if (packed_format(bad_dts[j], ?fmt) || !sel fmt.int4) { ret 12 + j::i32; }
+        fmt = quant.Format.int4_min{};
+        if (packed_format(bad_dts[j], ?fmt) || !sel fmt.int4_min) { ret 24 + j::i32; }
         fmt = quant.Format.int8{};
         if (packed_format(bad_dts[j], ?fmt) || !sel fmt.int8) { ret 16 + j::i32; }
         j = j + 1;
@@ -4702,4 +4796,229 @@ test kquant_and_q5_rope_and_pack {
         }
         i = i + 1;
     }
+}
+
+test pack_tensor_int4_min_transcode_and_guards {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+    var b: Buf;
+    if (!buf_init(?b, ?a, 8192)) { ret 2; }
+    fin { buf_dnit(?b); }
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 3; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var off:   u64 = 0;
+    val o_q41: u64 = off;
+    off = next_off(off, 2 * 20);
+    val o_q4k: u64 = off;
+    off = next_off(off, 4 * 144);
+    val o_f32: u64 = off;
+    off = next_off(off, 3 * 33 * 4);
+    val o_n41d: u64 = off;
+    off = next_off(off, 20);
+    val o_n41m: u64 = off;
+    off = next_off(off, 20);
+    val o_n4kd: u64 = off;
+    off = next_off(off, 144);
+    val o_n4km: u64 = off;
+    off = next_off(off, 144);
+
+    buf_header(?b, 7, 0);
+    buf_tensor_info(?b, "q41", 2, 32, 2, Q4_1, o_q41);
+    buf_tensor_info(?b, "r_q4k", 2, 256, 4, Q4_K, o_q4k);
+    buf_tensor_info(?b, "p_f32", 2, 33, 3, F32, o_f32);
+    buf_tensor_info(?b, "nf_q41_d", 2, 32, 1, Q4_1, o_n41d);
+    buf_tensor_info(?b, "nf_q41_m", 2, 32, 1, Q4_1, o_n41m);
+    buf_tensor_info(?b, "nf_q4k_d", 2, 256, 1, Q4_K, o_n4kd);
+    buf_tensor_info(?b, "nf_q4k_m", 2, 256, 1, Q4_K, o_n4km);
+    buf_pad(?b, 32);
+    val ds: usize = b.len;
+    buf_zeros(?b, off::usize);
+
+    # Q4_1 [2, 32] with non-power-of-two f16 scale/min to exercise bfloat16 RNE and +m sign
+    val q41_base: *u8 = ?b.data[ds + o_q41::usize];
+    q_put_f16(q41_base, 0.375);
+    q_put_f16(?q41_base[2], -1.25);
+    q_put_f16(?q41_base[20], 0.5);
+    q_put_f16(?q41_base[22], 0.75);
+    var j: usize = 0;
+    for (j < 16) {
+        q41_base[4 + j]      = j::u8 | (((15 - j)::u8) << 4);
+        q41_base[20 + 4 + j] = (((j * 3) & 15)::u8) | ((((j * 5 + 1) & 15)::u8) << 4);
+        j                    = j + 1;
+    }
+
+    # Q4_K [4, 256] using ref_fill_q4_k_block with distinct d, dmin
+    val q4k_base: *u8   = ?b.data[ds + o_q4k::usize];
+    var r:        usize = 0;
+    for (r < 4) {
+        ref_fill_q4_k_block(?q4k_base[r * 144], 0x2c00, 0x3000, r);
+        r = r + 1;
+    }
+
+    # F32 [3, 33] (partial last block per row)
+    var i: usize = 0;
+    for (i < 3 * 33) {
+        val v: f32 = ((i::i32 * 11 % 29) - 14)::f32 * 0.25;
+        q_put_f32(?b.data[ds + o_f32::usize + i * 4], v);
+        i = i + 1;
+    }
+
+    # NaN / Inf headers in Q4_1 and Q4_K
+    put_le(?b.data[ds + o_n41d::usize], 0x7e00, 2);
+    put_le(?b.data[ds + o_n41m::usize], 0x3400, 2);
+    put_le(?b.data[ds + o_n41m::usize + 2], 0x7c00, 2);
+    put_le(?b.data[ds + o_n4kd::usize], 0x7c00, 2);
+    put_le(?b.data[ds + o_n4km::usize], 0x3400, 2);
+    put_le(?b.data[ds + o_n4km::usize + 2], 0xfc00, 2);
+
+    var f: File;
+    if (is_err(open_bytes(?f, buf_bytes(?b)))) { ret 4; }
+    fin { dnit(?f); }
+
+    # 1. Q4_1 -> int4_min: verbatim codes, +m header, decoded tolerance, linear parity
+    val ti_q41: *TensorInfo   = tensor_find(?f, "q41");
+    val mq41:   *quant.Matrix = quant.blank(?tape, 2, 32, quant.Format.int4_min{});
+    if (mq41 == nil || is_err(pack_tensor(?f, ti_q41, mq41, 0))) { ret 5; }
+    var w41: [2 * 5]u32;
+    var r41: [2 * 32]f32;
+    if (!q_read_words(mq41, ?w41[0])) { ret 6; }
+    dequant_q4_1(q41_base, ?r41[0], 2);
+    r = 0;
+    for (r < 2) {
+        val bp:     *u8 = ?q41_base[r * 20];
+        var want_h: u32 = 0;
+        if (!host.pack_min_header(load_f16(bp, nil), load_f16(?bp[2], nil), ?want_h)) { ret 7; }
+        if (w41[r * 5] != want_h)                                                     { ret 8; }
+        var c: usize = 0;
+        for (c < 16) {
+            val wbyte: u8 = ((w41[r * 5 + 1 + c / 4] >> (8 * (c % 4))::u32) & 0xff)::u8;
+            if (wbyte != bp[4 + c]) { ret 9; }
+            c = c + 1;
+        }
+        c = 0;
+        for (c < 32) {
+            val got_w:  f64 = q_decode_word_min(?w41[r * 5], c);
+            val ref_w:  f64 = r41[r * 32 + c]::f64;
+            val tol_41: f64 = 0.01 * (1.0 + F.abs_f64(ref_w));
+            if (!(F.abs_f64(got_w - ref_w) <= tol_41)) { ret 10; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    var dx41: [2]usize = [2]usize{2, 32};
+    var xv41: [64]f64;
+    i = 0;
+    for (i < 64) {
+        xv41[i] = ((i::i32 * 7 % 13) - 6)::f64 * 0.25;
+        i       = i + 1;
+    }
+    val x41: *T.Tensor = T.from(?tape, ?dx41[0], 2, ?xv41[0], 64, 0);
+    val d41: *T.Tensor = T.blank_as(?tape, ?dx41[0], 2, 0, B.DType.single{});
+    if (d41 == nil) { ret 11; }
+    var d41v: [64]f64;
+    i = 0;
+    for (i < 64) {
+        d41v[i] = q_decode_word_min(?w41[(i / 32) * 5], i % 32);
+        i       = i + 1;
+    }
+    val w41_dec: *T.Tensor = T.from(?tape, ?dx41[0], 2, ?d41v[0], 64, 0);
+    var diff:    f64       = 0.0;
+    if (is_err(t_load(?f, ti_q41, d41)) || !q_linear_max_diff(?tape, x41, w41_dec, mq41, ?diff) || !(diff <= 0.0001)) {
+        ret 12;
+    }
+
+    # 2. Q4_K -> int4_min with head_dim = 0 and head_dim = 4
+    val ti_q4k: *TensorInfo = tensor_find(?f, "r_q4k");
+    var r4k:    [4 * 256]f32;
+    dequant_q4_K(q4k_base, ?r4k[0], 4);
+    var hd_idx: usize = 0;
+    for (hd_idx < 2) {
+        var hd: usize = 0;
+        if (hd_idx == 1) { hd = 4; }
+        val mq4k: *quant.Matrix = quant.blank(?tape, 4, 256, quant.Format.int4_min{});
+        if (mq4k == nil || is_err(pack_tensor(?f, ti_q4k, mq4k, hd))) { ret 13 + hd_idx::i32; }
+        var w4k: [4 * 8 * 5]u32;
+        if (!q_read_words(mq4k, ?w4k[0])) { ret 15 + hd_idx::i32; }
+        var dec4k: [4 * 256]f64;
+        r = 0;
+        for (r < 4) {
+            var dst_row: usize = r;
+            if (hd > 0) { dst_row = r / hd * hd + (r % hd) / 2 + (r % hd & 1) * (hd / 2); }
+            val bp:     *u8   = ?q4k_base[r * 144];
+            val df:     f32   = load_f16(bp, nil);
+            val dminf:  f32   = load_f16(?bp[2], nil);
+            val scales: *u8   = ?bp[4];
+            val qs:     *u8   = ?bp[16];
+            var g:      usize = 0;
+            for (g < 4) {
+                var sc0: u8 = 0;
+                var m0:  u8 = 0;
+                var sc1: u8 = 0;
+                var m1:  u8 = 0;
+                get_scale_min_k4(g * 2, scales, ?sc0, ?m0);
+                get_scale_min_k4(g * 2 + 1, scales, ?sc1, ?m1);
+                var h0: u32 = 0;
+                var h1: u32 = 0;
+                if (!host.pack_min_header(df * sc0::f32, -(dminf * m0::f32), ?h0) ||
+                    !host.pack_min_header(df * sc1::f32, -(dminf * m1::f32), ?h1)) {
+                    ret 17;
+                }
+                val b0_off: usize = (dst_row * 8 + g * 2) * 5;
+                val b1_off: usize = (dst_row * 8 + g * 2 + 1) * 5;
+                if (w4k[b0_off] != h0 || w4k[b1_off] != h1) { ret 18; }
+                var l: usize = 0;
+                for (l < 32) {
+                    val c0: u32 = q_code4(?w4k[b0_off], l);
+                    val c1: u32 = q_code4(?w4k[b1_off], l);
+                    if (c0 != (qs[g * 32 + l] & 0x0f)::u32 || c1 != (qs[g * 32 + l] >> 4)::u32) { ret 19; }
+                    l = l + 1;
+                }
+                g = g + 1;
+            }
+            var c: usize = 0;
+            for (c < 256) {
+                val gw: f64 = q_decode_word_min(?w4k[dst_row * 40], c);
+                val rw: f64 = r4k[r * 256 + c]::f64;
+                if (!(F.abs_f64(gw - rw) <= 0.01 * (1.0 + F.abs_f64(rw)))) { ret 20; }
+                dec4k[dst_row * 256 + c] = gw;
+                c                        = c + 1;
+            }
+            r = r + 1;
+        }
+        if (hd == 0) {
+            var dxk: [2]usize = [2]usize{2, 256};
+            var dwk: [2]usize = [2]usize{4, 256};
+            var xvk: [512]f64;
+            i = 0;
+            for (i < 512) {
+                xvk[i] = ((i::i32 * 5 % 11) - 5)::f64 * 0.25;
+                i      = i + 1;
+            }
+            val xk: *T.Tensor = T.from(?tape, ?dxk[0], 2, ?xvk[0], 512, 0);
+            val wk: *T.Tensor = T.from(?tape, ?dwk[0], 2, ?dec4k[0], 4 * 256, 0);
+            if (!q_linear_max_diff(?tape, xk, wk, mq4k, ?diff) || !(diff <= 0.0001)) { ret 21; }
+        }
+        hd_idx = hd_idx + 1;
+    }
+
+    # 3. F32 [3, 33] -> int4_min partial-block parity with quant.pack
+    var pwm: [3 * 2 * 5]u32;
+    var rwm: [3 * 2 * 5]u32;
+    if (!ref_check_pack_parity(?f, ?tape, tensor_find(?f, "p_f32"), 3, 33, 0, quant.Format.int4_min{}, ?pwm[0], ?rwm[0], 30)) {
+        ret 22;
+    }
+
+    # 4. NaN/Inf d and dmin/m rejection targeting Format.int4_min matrices
+    val m41_nf: *quant.Matrix = quant.blank(?tape, 1, 32, quant.Format.int4_min{});
+    val m4k_nf: *quant.Matrix = quant.blank(?tape, 1, 256, quant.Format.int4_min{});
+    if (m41_nf == nil || m4k_nf == nil)                                                      { ret 23; }
+    if (!err_eq(pack_tensor(?f, tensor_find(?f, "nf_q41_d"), m41_nf, 0), Error.nonfinite{})) { ret 24; }
+    if (!err_eq(pack_tensor(?f, tensor_find(?f, "nf_q41_m"), m41_nf, 0), Error.nonfinite{})) { ret 25; }
+    if (!err_eq(pack_tensor(?f, tensor_find(?f, "nf_q4k_d"), m4k_nf, 0), Error.nonfinite{})) { ret 26; }
+    if (!err_eq(pack_tensor(?f, tensor_find(?f, "nf_q4k_m"), m4k_nf, 0), Error.nonfinite{})) { ret 27; }
 }

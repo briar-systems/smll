@@ -13,6 +13,8 @@ Uses types from [`smll.backend`](../../backend.md).
 
 | Functions | |
 | :--- | :--- |
+| [`pack_min_header`](#pack_min_header) | pack a bfloat16 scale (low half) and min (high half) into one block header word |
+| [`pad_first`](#pad_first) | fill the trailing slots of a partial block with its first weight so padding does not shift the block range |
 | [`covers`](#covers) | whether evaluate computes a command |
 | [`evaluate`](#evaluate) | compute a covered command in vector lanes |
 | [`dot`](#dot) | one output of any precision, decoding a weight at a time and summing in binary64 |
@@ -22,6 +24,34 @@ Uses types from [`smll.backend`](../../backend.md).
 ---
 
 ## Functions
+
+### pack_min_header
+
+```mach
+pub fun pack_min_header(scale: f32, min: f32, out: *u32) u1
+```
+
+pack a bfloat16 scale (low half) and min (high half) into one block header word
+
+| Parameter | |
+| :--- | :--- |
+| `scale` | block scale; zero is preserved rather than replaced with one |
+| `min` | block offset |
+| `out` | receives the packed header word |
+| **returns** | one on success, zero if out is nil or either operand is non-finite or overflows bfloat16 |
+
+### pad_first
+
+```mach
+pub fun pad_first(values: *f32, count: usize)
+```
+
+fill the trailing slots of a partial block with its first weight so padding does not shift the block range
+
+| Parameter | |
+| :--- | :--- |
+| `values` | block of GROUP binary32 weights with count live entries |
+| `count` | number of live weights in values |
 
 ### covers
 
@@ -40,7 +70,7 @@ whether evaluate computes a command
 ### evaluate
 
 ```mach
-pub fun evaluate(c: *smll.backend.Command, four: u1)
+pub fun evaluate(c: *smll.backend.Command, op: smll.backend.Contraction)
 ```
 
 compute a covered command in vector lanes
@@ -48,22 +78,22 @@ compute a covered command in vector lanes
 | Parameter | |
 | :--- | :--- |
 | `c` | command covers accepts |
-| `four` | one for q4, zero for q8 |
+| `op` | contraction format (q4, q4_min or q8) |
 
 ### dot
 
 ```mach
-pub fun dot(c: *smll.backend.Command, four: u1, a: usize, b: usize) f64
+pub fun dot(c: *smll.backend.Command, op: smll.backend.Contraction, a: usize, b: usize) f64
 ```
 
 one output of any precision, decoding a weight at a time and summing in binary64
 
 | Parameter | |
 | :--- | :--- |
-| `c` | validated q4 or q8 command |
-| `four` | one for q4, zero for q8 |
+| `c` | validated q4, q4_min or q8 command |
+| `op` | contraction format (q4, q4_min or q8) |
 | `a` | first activation |
-| `b` | first scale word |
+| `b` | first header word |
 | **returns** | unblended output |
 
 ### widen
@@ -85,16 +115,16 @@ widen one block of stored weights to binary32, the rest zeros. weights beyond bi
 ### encode
 
 ```mach
-pub fun encode(four: u1, x: *f32, count: usize, out: *u32) u1
+pub fun encode(op: smll.backend.Contraction, x: *f32, count: usize, out: *u32) u1
 ```
 
 pack whole blocks of weights
 
 | Parameter | |
 | :--- | :--- |
-| `four` | one for four-bit codes, zero for eight |
+| `op` | contraction format (q4, q4_min or q8); product returns zero |
 | `x` | count blocks of weights, back to back |
 | `count` | number of blocks |
-| `out` | receives their scales and codes |
-| **returns** | one on success, zero if a weight is not finite |
+| `out` | receives their headers and codes |
+| **returns** | one on success, zero if op is product or a weight cannot be encoded finitely |
 

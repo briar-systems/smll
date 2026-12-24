@@ -162,6 +162,7 @@ pub tag Operation: u8 {
     windows;
     adaptive;
     q4;
+    q4_min;
     q8;
     conv_output;
     conv_image;
@@ -216,6 +217,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `windows` |  | ordered copies for each filter tap, independent across channels and images |
 | `adaptive` |  | a / (sqrt(b) + epsilon), with the usual output blend |
 | `q4` |  | product with packed four-bit weight rows in b |
+| `q4_min` |  | product with packed asymmetric four-bit (scale and min) weight rows in b |
 | `q8` |  | product with packed eight-bit weight rows in b |
 | `conv_output` |  | output channels from an image in a and filters in b, see Convolution |
 | `conv_image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
@@ -516,6 +518,7 @@ parameters of an adaptive update, a / (sqrt(b) + epsilon)
 pub tag Contraction: u8 {
     product;
     q4;
+    q4_min;
     q8;
 }
 ```
@@ -526,6 +529,7 @@ inner-product contractions along Command.inner
 | :--- | :--- | :--- |
 | `product` |  | sum over k of a[k] * b[k] |
 | `q4` |  | product with packed four-bit weight rows in b |
+| `q4_min` |  | product with packed asymmetric four-bit (scale and min) weight rows in b |
 | `q8` |  | product with packed eight-bit weight rows in b |
 
 ### Reduction
@@ -842,7 +846,7 @@ for scatter the output space is [1, 1, segments, columns] and b holds the plan
 segment s adds source rows starts[s] to starts[s + 1] into row rows[s] of y, using a.step and y.step
 as row strides and the last strides for columns. rows are distinct, so no two writers overlap
 
-q4 and q8 multiply inner contiguous features of a by the packed row starting at word b, whose storage is int32.
+q4, q4_min and q8 multiply inner contiguous features of a by the packed row starting at word b, whose storage is int32.
 a row is one block for every 32 features, the last one padded, laid out as smll.backend.packing says
 
 rowwise commands use [matrices, matrices, rows, 1] and one contiguous row of inner values of a per coordinate.
