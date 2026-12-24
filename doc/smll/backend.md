@@ -997,7 +997,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `supports` | `fun(ptr, *Query) u1` | whether the device runs one exact command described by a query. callers must ask through backend.supports, which validates operand slots and fixed index precisions first; the device may not keep the pointer to the query after returning |
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
 | `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
-| `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one; a non-empty download waits for submitted commands to complete before returning |
+| `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one; a download returns once its bytes are in host memory |
 | `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only buffer and kernel.handle references for queued work; copy Custom bindings and params before returning, never retain pointers into the command, kernel, bindings or params, and return zero (never clamping) when a grid or parameter block exceeds device limits |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |
 | `close` | `fun(ptr)` | release the device context after all attached callers have detached |
