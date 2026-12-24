@@ -22,7 +22,7 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--profile` | Print GPU kernel and idle breakdowns for one prompt pass and one token |
 | `--compact` | Keep the weights in the 16 bits they are published in |
 | `--narrow` | With `--compact`, multiply in the 16 bits of the weights |
-| `--pack int8\|int4` | Pack the projections of every block to eight or four bits |
+| `--pack int8\|int4\|int4-min` | Pack the projections of every block to eight, four, or asymmetric four bits (`int4-min` is currently CPU-only until `smll-be-vulkan#49`) |
 
 The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. The host widens the weights as it reads them, so it costs little speed there either.
 

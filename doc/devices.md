@@ -319,14 +319,14 @@ mach run demo/vulkan --profile release -- bench
 - A tape releases intermediate values only where the program rewinds, as the bundled models do after every block, and a training tape keeps those that backward reads until it has read them. Before the models did so while training, a step took 1.5 to 2 times PyTorch's memory at the 135M size. `autograd.checkpoint` trades a second forward pass for memory.
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - CPU products and convolutions sum in binary32 unless the output is `double`, and the scalar reference sums in binary64. A `half` or `bfloat` result is therefore usually the reference's, or its neighbour when the two sums fall on different sides of a halfway point. Where large terms cancel, the small result can be further off. The tests allow a difference of 2^-10 for `half` and 2^-7 for `bfloat`, relative to one plus the size of the result. The thread count never changes a result.
-- On the CPU, products of INT8 and INT4 weights with 16-bit activations still run through the scalar reference, and so do products and convolutions of `double` operands with narrower outputs.
+- On the CPU, products of INT8, INT4, and asymmetric 4-bit `INT4_MIN` (`q4_min`) weights with 16-bit activations still run through the scalar reference, and so do products and convolutions of `double` operands with narrower outputs.
 - Dropout masks are drawn on the host and uploaded.
 - Whisper decodes greedily, without timestamps.
 - Sound is read from WAV files only.
 - `ops.erf` and `ops.gelu_erf` compute to binary64 precision on `double` tensors (rational Chebyshev approximation); `single` and 16-bit tensors use the 5-term approximation with absolute error up to 1.5e-7 before rounding. Their gradients use the analytic derivatives.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Automatic mixed precision (`T.Autocast`) narrows matrix products and convolutions; other operations run in the tape precision. See [training](training.md) for `T.Autocast` and `optim.Scaler`.
-- The Vulkan backend stores no `double`, `int8`, or `uint8`, and one device runs one command stream at a time.
+- The Vulkan backend stores no `double`, `int8`, or `uint8`, does not yet support `int4_min` / `q4_min` (CPU-only until `smll-be-vulkan#49`), and one device runs one command stream at a time.
 
 ## Measuring buffer usage
 

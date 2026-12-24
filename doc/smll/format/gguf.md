@@ -35,7 +35,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.format.payload`](payload
 | [`read_array_i32`](#read_array_i32) | read an INT32 metadata array into caller-provided buffer of exact length count |
 | [`read_array_f32`](#read_array_f32) | read a FLOAT32 metadata array into caller-provided buffer of exact length count |
 | [`tensor_find`](#tensor_find) | look up a tensor descriptor by exact name |
-| [`packed_format`](#packed_format) | packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 uses int4 (exact), while Q8_0 (exact), Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and floating-point types use int8 |
+| [`packed_format`](#packed_format) | packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 (int4) and Q8_0 (int8) are lossless exact transcodes; Q4_1 and Q4_K (int4_min) transcode directly keeping original 4-bit codes while rounding (scale, min) to bfloat16 RNE (refusing non-finite rounded values); Q5_0, Q5_1, Q5_K, Q6_K, and floating-point types use int8 |
 | [`validate_tensor_as`](#validate_tensor_as) | validate tensor shape, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability without a destination tensor |
 | [`validate_tensor`](#validate_tensor) | validate tensor shape, density, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability pre-write |
 | [`transfer_tensor`](#transfer_tensor) | stream tensor data into x after validate_tensor |
@@ -358,8 +358,10 @@ look up a tensor descriptor by exact name
 pub fun packed_format(dtype: u32, out: *smll.quant.Format) u1
 ```
 
-packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 uses int4 (exact), while
-Q8_0 (exact), Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, and floating-point types use int8
+packed format suited to a GGUF tensor type without extra rounding where possible: Q4_0 (int4) and Q8_0 (int8) are
+lossless exact transcodes; Q4_1 and Q4_K (int4_min) transcode directly keeping original 4-bit codes while rounding
+(scale, min) to bfloat16 RNE (refusing non-finite rounded values); Q5_0, Q5_1, Q5_K, Q6_K, and floating-point types
+use int8
 
 | Parameter | |
 | :--- | :--- |

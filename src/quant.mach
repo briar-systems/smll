@@ -28,11 +28,18 @@ val SCRATCH: usize = CHUNK * GROUP + CHUNK * GROUP / 2 + CHUNK * P.Q8_WORDS::usi
 
 # number of bits per weight code
 # ---
-# int8: quant.pack writes -127 to 127 under positive scales; backends also decode negative scales and code 255 (+128)
-# int4: quant.pack writes -7 to 7 under positive scales; backends also decode negative scales and code 15 (+8)
+# int8:     quant.pack writes -127 to 127 under positive scales; backends also decode negative scales and code 255 (+128)
+# int4:     quant.pack writes -7 to 7 under positive scales; backends also decode negative scales and code 15 (+8)
+# int4_min: 5 u32 words (20 bytes / 32 weights). word 0 holds bfloat16 RNE scale in low 16 bits and bfloat16 RNE min in
+#           high 16 bits; words 1..4 hold unsigned 4-bit codes 0..15 in int4 plane order (scale * code + min).
+#           quant.pack rounds scale and min to bfloat16 first, then chooses codes against those rounded values.
+#           equal-weight blocks store scale = 1.0, codes 0, and min = bfloat(w). partial last-block padding uses code
+#           0 (decodes to min, not zero). rejects non-finite weights, non-finite hi - lo span, and values overflowing
+#           bfloat16
 pub tag Format: u8 {
     int8;
     int4;
+    int4_min;
 }
 
 # packed output rows with one binary32 scale per group of 32 input features
@@ -55,8 +62,15 @@ fun blocks(inputs: usize) usize {
 
 # words of one block
 fun width(format: Format) usize {
-    if (sel format.int4) { ret P.Q4_WORDS::usize; }
+    if (sel format.int4 || sel format.int4_min) { ret P.Q4_WORDS::usize; }
     ret P.Q8_WORDS::usize;
+}
+
+# backend contraction tag matching format
+fun contraction(format: Format) B.Contraction {
+    if (sel format.int4)     { ret B.Contraction.q4{}; }
+    if (sel format.int4_min) { ret B.Contraction.q4_min{}; }
+    ret B.Contraction.q8{};
 }
 
 # allocate an uninitialized packed matrix owned by t
@@ -176,12 +190,30 @@ pub fun pack(t: *Tape, weight: *Tensor, format: Format) *Matrix {
             val col:   usize = i % groups * GROUP;
             var count: usize = inputs - col;
             if (count > GROUP) { count = GROUP; }
-            host.widen(source.dtype, raw, i / groups * inputs + col - start, count, ?values[(i - at) * GROUP]);
+            val dst: *f32 = ?values[(i - at) * GROUP];
+            host.widen(source.dtype, raw, i / groups * inputs + col - start, count, dst);
+            if (sel format.int4_min && count < GROUP) {
+                var k: usize = count;
+                for (k < GROUP) {
+                    dst[k] = dst[0];
+                    k      = k + 1;
+                }
+            }
             i = i + 1;
         }
-        if (!host.encode(sel format.int4, values, end - at, packed)) {
+        if (!host.encode(contraction(format), values, end - at, packed)) {
             T.fail(t, T.Error.domain{});
             ret nil;
+        }
+        if (sel format.int4_min && inputs % GROUP != 0) {
+            val live: usize = inputs - (groups - 1) * GROUP;
+            i = at;
+            for (i < end) {
+                if (i % groups == groups - 1) {
+                    host.clear_tail(?packed[(i - at) * P.Q4_WORDS::usize], live);
+                }
+                i = i + 1;
+            }
         }
         if (!put(m, at, end - at, packed)) {
             T.fail(t, T.Error.backend{});
@@ -231,8 +263,7 @@ pub fun linear(t: *Tape, x: *Tensor, m: *Matrix, bias: *Tensor) *Tensor {
     val y: *Tensor = T.blank(t, ?dims[0], x.rank, 0);
     if (y == nil) { ret nil; }
 
-    var c: B.Command = B.command(B.Kind.contract{B.Contraction.q8{}});
-    if (sel m.format.int4) { c.kind = B.Kind.contract{B.Contraction.q4{}}; }
+    var c: B.Command = B.command(B.Kind.contract{contraction(m.format)});
     c.inner   = m.inputs;
     c.dims[2] = x.count / m.inputs;
     c.dims[3] = m.outputs;
@@ -305,15 +336,65 @@ test literal_layout {
         if (got[i] != want8[i]) { ret 6; }
         i = i + 1;
     }
+
+    # int4_min: skewed range with second-half nibbles, equal non-zero block, all-zero block, and partial last block
+    var int4m: [3 * WEIGHTS_ACROSS]f64;
+    i = 0;
+    for (i < 32) {
+        int4m[i]                      = -2.0;
+        int4m[WEIGHTS_ACROSS + i]     = 3.5;
+        int4m[2 * WEIGHTS_ACROSS + i] = 0.0;
+        i                             = i + 1;
+    }
+    int4m[1]                       = 13.0;
+    int4m[2]                       = 0.0;
+    int4m[3]                       = 5.0;
+    int4m[16]                      = 1.0;
+    int4m[17]                      = 10.0;
+    int4m[32]                      = 7.0;
+    int4m[WEIGHTS_ACROSS + 32]     = 3.5;
+    int4m[2 * WEIGHTS_ACROSS + 32] = 0.0;
+    var triple: [2]usize = [2]usize{3, WEIGHTS_ACROSS};
+    val qm:     *Matrix  = pack(?t, T.from(?t, ?triple[0], 2, ?int4m[0], 3 * WEIGHTS_ACROSS, 0), Format.int4_min{});
+    if (qm == nil || qm.words.dims[0] != 3 || qm.words.dims[1] != 10 || bytes(qm) != 120) { ret 7; }
+    var gotm: [30]u32;
+    if (!stored(qm, ?gotm[0])) { ret 8; }
+    val wantm: [30]u32 = [30]u32{
+        0xc0003f80, 0x0702cf30, 0x00000000, 0x00000000, 0x00000000,
+        0x40e03f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x40603f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x40603f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00003f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        0x00003f80, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    };
+    i = 0;
+    for (i < 30) {
+        if (gotm[i] != wantm[i]) { ret 9; }
+        i = i + 1;
+    }
+
+    # partial last block with two distinct weights where dst[0] is max (15.0): padding codes 2..31 must be cleared to 0
+    var tail_w: [34]f64;
+    tail_w[32] = 15.0;
+    tail_w[33] = 0.0;
+    var tail_d: [2]usize = [2]usize{1, 34};
+    val qt:     *Matrix  = pack(?t, T.from(?t, ?tail_d[0], 2, ?tail_w[0], 34, 0), Format.int4_min{});
+    if (qt == nil || !stored(qt, ?gotm[0]))                                                             { ret 10; }
+    if (gotm[5] != 0x00003f80 || gotm[6] != 0x0000000f || gotm[7] != 0 || gotm[8] != 0 || gotm[9] != 0) { ret 11; }
 }
 
 # the weight a packed row holds at column k, read from the documented layout without the encoder's constants
 #[testing]
-fun decoded(words: *u32, four: u1, k: usize) f64 {
-    if (four) {
+fun decoded(words: *u32, format: Format, k: usize) f64 {
+    if (sel format.int4 || sel format.int4_min) {
         val block: *u32 = ?words[k / 32 * 5];
         val word:  u32  = block[1 + k % 16 / 4];
         val code:  u32  = (word >> (8 * (k % 4) + 4 * (k % 32 / 16))::u32) & 15;
+        if (sel format.int4_min) {
+            val scale:  f64 = (block[0] << P.BFLOAT_SHIFT):~f32::f64;
+            val offset: f64 = (block[0] & P.BFLOAT_MASK):~f32::f64;
+            ret scale * code::f64 + offset;
+        }
         ret block[0]:~f32::f64 * (code::f64 - 7.0);
     }
 
@@ -386,7 +467,7 @@ fun projected(d: *B.Device, dtype: B.DType, format: Format, inputs: usize, rows:
     if (!stored(m, ?words[0])) { ret 8; }
     val stride: usize = m.words.dims[1];
     var levels: f64   = 254.0;
-    if (sel format.int4) { levels = 14.0; }
+    if (sel format.int4 || sel format.int4_min) { levels = 14.0; }
 
     var r: usize = 0;
     for (r < rows) {
@@ -398,7 +479,7 @@ fun projected(d: *B.Device, dtype: B.DType, format: Format, inputs: usize, rows:
             var k:     usize = 0;
             for (k < inputs) {
                 val a: f64 = T.get(x, r * inputs + k);
-                want  = want + a * decoded(?words[o * stride], sel format.int4, k);
+                want  = want + a * decoded(?words[o * stride], format, k);
                 exact = exact + a * weights[o * inputs + k];
                 slack = slack + F.abs_f64(a) * 3.125 / levels;
                 k     = k + 1;
@@ -419,14 +500,18 @@ test projections_match_decoded_weights {
         # one row, a whole group of four that share a decoding, and one past it
         var rows: usize = 1;
         for (rows < 6) {
-            val four:  i32 = projected(?cpu.HOST, B.DType.single{}, Format.int4{}, WIDTHS[i], rows);
-            val eight: i32 = projected(?cpu.HOST, B.DType.single{}, Format.int8{}, WIDTHS[i], rows);
-            if (four != 0)  { ret four; }
-            if (eight != 0) { ret 20 + eight; }
+            val four:     i32 = projected(?cpu.HOST, B.DType.single{}, Format.int4{}, WIDTHS[i], rows);
+            val four_min: i32 = projected(?cpu.HOST, B.DType.single{}, Format.int4_min{}, WIDTHS[i], rows);
+            val eight:    i32 = projected(?cpu.HOST, B.DType.single{}, Format.int8{}, WIDTHS[i], rows);
+            if (four != 0)     { ret four; }
+            if (four_min != 0) { ret 10 + four_min; }
+            if (eight != 0)    { ret 20 + eight; }
             rows = rows + 1;
         }
-        val wide: i32 = projected(?cpu.HOST, B.DType.double{}, Format.int4{}, WIDTHS[i], 2);
-        if (wide != 0) { ret 40 + wide; }
+        val wide:     i32 = projected(?cpu.HOST, B.DType.double{}, Format.int4{}, WIDTHS[i], 2);
+        val wide_min: i32 = projected(?cpu.HOST, B.DType.double{}, Format.int4_min{}, WIDTHS[i], 2);
+        if (wide != 0)     { ret 40 + wide; }
+        if (wide_min != 0) { ret 50 + wide_min; }
         i = i + 1;
     }
 }
@@ -487,7 +572,7 @@ test long_matrices_pack_in_stretches {
     val words: *u32 = m.words.store.buffer.mapped;
     i = 0;
     for (i < w.count) {
-        val got: f64 = decoded(?words[i / inputs * 27], 0, i % inputs);
+        val got: f64 = decoded(?words[i / inputs * 27], Format.int8{}, i % inputs);
         if (!(F.abs_f64(got - T.get(w, i)) <= 506.0 / 128.0 / 254.0 * (1.0 + CLOSE))) { ret 5; }
         i = i + 1;
     }
@@ -506,10 +591,28 @@ test refuses_unusable_weights {
     T.write(w, 4, INFINITY);
     if (pack(?t, w, Format.int8{}) != nil || !sel t.failure.domain) { ret 3; }
     T.reset(?t);
+    val infm: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
+    if (infm == nil) { ret 12; }
+    T.write(infm, 4, INFINITY);
+    if (pack(?t, infm, Format.int4_min{}) != nil || !sel t.failure.domain) { ret 13; }
+    T.reset(?t);
     val large: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
     if (large == nil) { ret 4; }
     T.write(large, 0, 1.0e300);
     if (pack(?t, large, Format.int4{}) != nil || !sel t.failure.domain) { ret 5; }
+    T.reset(?t);
+    val bf_ovf: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
+    if (bf_ovf == nil) { ret 14; }
+    T.write(bf_ovf, 0, 3.4e38);
+    T.write(bf_ovf, 1, 3.4e38);
+    T.write(bf_ovf, 2, 3.4e38);
+    if (pack(?t, bf_ovf, Format.int4_min{}) != nil || !sel t.failure.domain) { ret 15; }
+    T.reset(?t);
+    val span_ovf: *Tensor = T.zeros(?t, ?dims[0], 2, 0);
+    if (span_ovf == nil) { ret 16; }
+    T.write(span_ovf, 0, -3.0e38);
+    T.write(span_ovf, 1, 3.0e38);
+    if (pack(?t, span_ovf, Format.int4_min{}) != nil || !sel t.failure.domain) { ret 17; }
 
     # weights below every binary32 scale are zero
     T.reset(?t);
@@ -519,6 +622,9 @@ test refuses_unusable_weights {
     var words: [10]u32;
     val zero:  *Matrix = pack(?t, small, Format.int4{});
     if (zero == nil || !stored(zero, ?words[0]) || words[0] != 0x3f800000 || words[1] != 0x77777777) { ret 7; }
+    val zerom: *Matrix = pack(?t, small, Format.int4_min{});
+    if (zerom == nil || !stored(zerom, ?words[0]) || words[0] != 0x00003f80 ||
+        words[1] != 0 || words[2] != 0 || words[3] != 0 || words[4] != 0) { ret 18; }
 
     # anything but a dense real matrix, and weights no load has filled
     if (pack(?t, T.transpose(?t, small, 0, 1), Format.int8{}) != nil || !sel t.failure.shape) { ret 8; }
@@ -582,25 +688,32 @@ test signed_scale_and_top_code {
     if (!T.init(?t, 0)) { ret 2; }
     fin { T.dnit(?t); }
 
-    val q4: *Matrix = blank(?kept, 2, 32, Format.int4{});
-    val q8: *Matrix = blank(?kept, 2, 32, Format.int8{});
-    if (q4 == nil || q8 == nil) { ret 3; }
+    val q4:  *Matrix = blank(?kept, 2, 32, Format.int4{});
+    val q4m: *Matrix = blank(?kept, 2, 32, Format.int4_min{});
+    val q8:  *Matrix = blank(?kept, 2, 32, Format.int8{});
+    if (q4 == nil || q4m == nil || q8 == nil) { ret 3; }
 
     val pos_s: f32 = 0.25;
     val neg_s: f32 = -0.25;
+    val min_a: f32 = -1.5;
+    val min_b: f32 = 1.0;
 
     # Q4 [2, 32]: all 16 codes 0..15 in both nibble planes under +0.25 and -0.25 (code 15 = +8)
-    var q4w: [10]u32;
+    var q4w:  [10]u32;
+    var q4mw: [10]u32;
     q4w[0] = pos_s:~u32;
     q4w[5] = neg_s:~u32;
+    if (!host.pack_min_header(pos_s, min_a, ?q4mw[0]) || !host.pack_min_header(neg_s, min_b, ?q4mw[5])) { ret 18; }
     var j: usize = 0;
     for (j < 16) {
         val byte: u32   = j::u32 | (((15 - j)::u32) << 4);
         val wi:   usize = 1 + j / 4;
         val sh:   u32   = (8 * (j % 4))::u32;
-        q4w[wi]     = q4w[wi] | (byte << sh);
-        q4w[5 + wi] = q4w[5 + wi] | (byte << sh);
-        j           = j + 1;
+        q4w[wi]      = q4w[wi] | (byte << sh);
+        q4w[5 + wi]  = q4w[5 + wi] | (byte << sh);
+        q4mw[wi]     = q4mw[wi] | (byte << sh);
+        q4mw[5 + wi] = q4mw[5 + wi] | (byte << sh);
+        j            = j + 1;
     }
 
     # Q8 [2, 32]: full range including 0, 1, 126, 127, 128, 254, 255 (+128) under +0.25 and -0.25
@@ -619,8 +732,9 @@ test signed_scale_and_top_code {
         k           = k + 1;
     }
 
-    if (!write(q4, 0, 1, ?q4w[0]) || !write(q4, 1, 1, ?q4w[5])) { ret 4; }
-    if (!write(q8, 0, 2, ?q8w[0]))                              { ret 5; }
+    if (!write(q4, 0, 1, ?q4w[0]) || !write(q4, 1, 1, ?q4w[5]))     { ret 4; }
+    if (!write(q4m, 0, 1, ?q4mw[0]) || !write(q4m, 1, 1, ?q4mw[5])) { ret 19; }
+    if (!write(q8, 0, 2, ?q8w[0]))                                  { ret 5; }
 
     # blank and write refusals
     if (blank(?t, 0, 32, Format.int4{}) != nil) { ret 6; }
@@ -642,29 +756,35 @@ test signed_scale_and_top_code {
     for (di < 2) {
         T.reset(?t);
         t.dtype = kinds[di];
-        val x:  *Tensor = T.from(?t, ?xd[0], 2, ?xv[0], 5 * 32, 0);
-        val y4: *Tensor = linear(?t, x, q4, nil);
-        val y8: *Tensor = linear(?t, x, q8, nil);
-        if (y4 == nil || y4.rank != 2 || y4.dims[0] != 5 || y4.dims[1] != 2) { ret 10 + di::i32; }
-        if (y8 == nil || y8.rank != 2 || y8.dims[0] != 5 || y8.dims[1] != 2) { ret 12 + di::i32; }
+        val x:   *Tensor = T.from(?t, ?xd[0], 2, ?xv[0], 5 * 32, 0);
+        val y4:  *Tensor = linear(?t, x, q4, nil);
+        val y4m: *Tensor = linear(?t, x, q4m, nil);
+        val y8:  *Tensor = linear(?t, x, q8, nil);
+        if (y4 == nil || y4.rank != 2 || y4.dims[0] != 5 || y4.dims[1] != 2)     { ret 10 + di::i32; }
+        if (y4m == nil || y4m.rank != 2 || y4m.dims[0] != 5 || y4m.dims[1] != 2) { ret 20 + di::i32; }
+        if (y8 == nil || y8.rank != 2 || y8.dims[0] != 5 || y8.dims[1] != 2)     { ret 12 + di::i32; }
 
         var r: usize = 0;
         for (r < 5) {
             var o: usize = 0;
             for (o < 2) {
-                var w4: f64 = 0.0;
-                var w8: f64 = 0.0;
+                var w4:  f64 = 0.0;
+                var w4m: f64 = 0.0;
+                var w8:  f64 = 0.0;
                 k = 0;
                 for (k < 32) {
                     val a: f64 = T.get(x, r * 32 + k);
-                    w4 = w4 + a * decoded(?q4w[o * 5], 1, k);
-                    w8 = w8 + a * decoded(?q8w[o * 9], 0, k);
-                    k  = k + 1;
+                    w4  = w4 + a * decoded(?q4w[o * 5], Format.int4{}, k);
+                    w4m = w4m + a * decoded(?q4mw[o * 5], Format.int4_min{}, k);
+                    w8  = w8 + a * decoded(?q8w[o * 9], Format.int8{}, k);
+                    k   = k + 1;
                 }
-                val g4: f64 = T.get(y4, r * 2 + o);
-                val g8: f64 = T.get(y8, r * 2 + o);
-                if (!(F.abs_f64(g4 - w4) <= CLOSE * (1.0 + F.abs_f64(w4)))) { ret 14 + di::i32; }
-                if (!(F.abs_f64(g8 - w8) <= CLOSE * (1.0 + F.abs_f64(w8)))) { ret 16 + di::i32; }
+                val g4:  f64 = T.get(y4, r * 2 + o);
+                val g4m: f64 = T.get(y4m, r * 2 + o);
+                val g8:  f64 = T.get(y8, r * 2 + o);
+                if (!(F.abs_f64(g4 - w4) <= CLOSE * (1.0 + F.abs_f64(w4))))    { ret 14 + di::i32; }
+                if (!(F.abs_f64(g4m - w4m) <= CLOSE * (1.0 + F.abs_f64(w4m)))) { ret 22 + di::i32; }
+                if (!(F.abs_f64(g8 - w8) <= CLOSE * (1.0 + F.abs_f64(w8))))    { ret 16 + di::i32; }
                 o = o + 1;
             }
             r = r + 1;
