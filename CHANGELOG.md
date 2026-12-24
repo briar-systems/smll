@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
+### Added
+
+- A device can time its work. `backend.profile_start` takes an array of samples, `backend.profile_label` names what is submitted from there on, and `backend.profile_stop` fills in when each command and transfer started and how long it took. smll-be-vulkan 0.8.0 supports it, and `demo/vulkan` prints where a training step spends its time ([#149](https://github.com/briar-systems/smll/issues/149)).
+- `backend.operation_name` gives the name of an operation ([#149](https://github.com/briar-systems/smll/issues/149)).
+- `backend.conformance` checks that a download sees what queued commands write ([#181](https://github.com/briar-systems/smll/issues/181)).
+
+### Changed
+
+- Reading a tensor from a device waits for it once instead of twice. On an RTX 2080 SUPER a training step of the small network in `demo/vulkan` takes 0.27 ms instead of 0.33. A backend has to order a download after the commands submitted before it, as `backend.Device` always said, since `backend.transfer` no longer synchronizes first ([#181](https://github.com/briar-systems/smll/issues/181)).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
