@@ -86,6 +86,7 @@ pub tag DType: u8 {
 # pool_max:      greatest pixel of every window over an image in a, see Convolution
 # pool_max_grad: gradient of the image in a from a gradient b of its greatest pixels
 # adam:          fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2]
+# custom:        backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters
 pub tag Operation: u8 {
     fill;
     copy;
@@ -133,6 +134,7 @@ pub tag Operation: u8 {
     pool_max;
     pool_max_grad;
     adam;
+    custom;
 }
 
 # identify activation kernels that read an incoming gradient as their second operand
@@ -518,6 +520,68 @@ pub rec Pool {
     shape:  Convolution;
 }
 
+# how a custom kernel accesses one bound buffer
+#
+# write means the kernel does not read old contents, not permission to discard them: any element the kernel does not
+# write keeps its prior value, so partial-output kernels require tensor.zeros rather than tensor.blank
+# ---
+# read:       kernel only reads the buffer
+# write:      kernel writes without reading prior values; unwritten elements keep their prior values
+# read_write: kernel reads and writes the buffer
+pub tag Access: u8 {
+    read;
+    write;
+    read_write;
+}
+
+# one whole-buffer binding at byte offset zero for a custom kernel
+# ---
+# buffer: live device allocation bound in full from byte zero
+# access: how the kernel accesses this buffer
+pub rec Binding {
+    buffer: *Buffer;
+    access: Access;
+}
+
+# backend-compiled custom compute kernel owned by its caller
+#
+# treat a Kernel as move-only (do not copy it by value); release it exactly once with release_kernel.
+# submit checks that Custom.count and Custom.param_len match the shape recorded here
+# ---
+# device:    device that owns the compiled kernel
+# handle:    opaque backend kernel handle
+# release:   backend destructor taking (device.context, handle), called once by release_kernel
+# bindings:  exact number of buffer bindings the kernel expects
+# param_len: exact parameter block length in bytes the kernel expects
+pub rec Kernel {
+    device:    *Device;
+    handle:    ptr;
+    release:   fun(ptr, ptr);
+    bindings:  usize;
+    param_len: usize;
+}
+
+# payload for dispatching a backend-defined custom compute kernel
+#
+# dispatch copies or records bindings[0..count] and params[0..param_len] before returning and never retains pointers
+# to the Command, kernel, bindings array or params buffer (it may retain buffer and kernel.handle references for
+# queued work). a grid or param_len exceeding device limits makes dispatch return zero rather than clamping
+# ---
+# kernel:    compiled kernel targeting the destination device
+# bindings:  ordered whole-buffer bindings, nil only when count is zero
+# count:     number of bindings, must equal kernel.bindings
+# grid:      workgroup counts along x, y and z; any zero axis is a valid no-op
+# params:    raw parameter bytes, nil only when param_len is zero
+# param_len: byte length of params, must equal kernel.param_len
+pub rec Custom {
+    kernel:    *Kernel;
+    bindings:  *Binding;
+    count:     usize;
+    grid:      [3]u32;
+    params:    ptr;
+    param_len: usize;
+}
+
 # structured command family holding every operation-specific payload by value
 # ---
 # pointwise:    elementwise operations without extra payload (zero-initializes to fill)
@@ -536,6 +600,7 @@ pub rec Pool {
 # convolve:     convolution output, image gradient or filter gradient
 # pool:         max pooling output or image gradient
 # adam:         fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2]
+# custom:       backend-defined compute kernel dispatch carrying transient bindings and parameter pointers
 pub tag Kind: u8 {
     pointwise: Pointwise;
     affine;
@@ -553,6 +618,7 @@ pub tag Kind: u8 {
     convolve: Convolve;
     pool:     Pool;
     adam:     Adam;
+    custom:   Custom;
 }
 
 # one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y
@@ -582,7 +648,8 @@ pub tag Kind: u8 {
 # Convolution lists them, those of the bias the axes of y, and dims are the extents of the operand it writes. y shares
 # no element with a, b or the bias
 #
-# every operation-specific payload lives inside kind by value; adam ignores alpha, beta, b and bias
+# every operation-specific payload lives inside kind across its 17 families (Custom pointers are transient to dispatch);
+# adam ignores alpha, beta, b and bias
 # ---
 # kind:  command family and its by-value payload
 # a:     first input
@@ -644,8 +711,9 @@ pub fun reset_peaks(m: *Memory) {
 # allocate:    create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer
 # release:     destroy a buffer and return its metadata once no submitted command can still use it
 # transfer:    host transfer at a byte offset ordered after submitted commands, upload when the last argument is one
-# dispatch:    submit a validated command, retaining only its buffers; may not retain any pointer into the command
-#              (including pointers into its family payload) after returning
+# dispatch:    submit a validated command, retaining only buffer and kernel.handle references for queued work; copy
+#              Custom bindings and params before returning, never retain pointers into the command, kernel, bindings
+#              or params, and return zero (never clamping) when a grid or parameter block exceeds device limits
 # synchronize: wait for outstanding commands, nil for synchronous execution
 # close:       release the device context after all attached callers have detached
 # pending:     whether synchronization is required before host access
@@ -909,6 +977,7 @@ pub fun operation(kind: *Kind) Operation {
     or (sel kind.convolve)     { ret convolve_op(kind.convolve.target); }
     or (sel kind.pool)         { ret pool_op(kind.pool.target); }
     or (sel kind.adam)         { ret Operation.adam{}; }
+    or (sel kind.custom)       { ret Operation.custom{}; }
 }
 
 # a command for one structured kind with unit scale that overwrites its output
@@ -934,9 +1003,20 @@ pub fun same(a: DType, b: DType) u1 {
         (sel a.uint8 && sel b.uint8);
 }
 
+fun empty_query_slots(q: *Query) u1 {
+    if (sel q.y.some || sel q.a.some || sel q.b.some || sel q.bias.some) { ret 0; }
+    var i: usize = 0;
+    for (i < MORE) {
+        if (sel q.more[i].some) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
 fun valid_query(q: *Query) u1 {
-    if (q == nil)      { ret 0; }
-    if (!sel q.y.some) { ret 0; }
+    if (q == nil)        { ret 0; }
+    if (sel q.op.custom) { ret empty_query_slots(q); }
+    if (!sel q.y.some)   { ret 0; }
     val y:      DType     = q.y.some;
     val op:     Operation = q.op;
     val extras: usize     = extra_outputs(op);
@@ -1108,6 +1188,20 @@ pub fun close(d: *Device) u1 {
     ret 1;
 }
 
+# waits for queued work on the kernel's device, destroys backend state, detaches, and zeroes k
+#
+# safe on nil or already-released kernels; continues teardown even if sync reports device loss
+# ---
+# k: kernel to release
+pub fun release_kernel(k: *Kernel) {
+    if (k == nil || k.device == nil) { ret; }
+    val d: *Device = k.device;
+    sync(d);
+    if (k.release != nil && k.handle != nil) { k.release(d.context, k.handle); }
+    detach(d);
+    @k = Kernel{};
+}
+
 # expand a window command into the copy for one tap
 # ---
 # c:   window command
@@ -1143,13 +1237,42 @@ fun uses_inner(c: *Command) u1 {
         sel c.kind.softmax || sel c.kind.softmax_grad;
 }
 
+fun valid_bindings(d: *Device, bindings: *Binding, count: usize) u1 {
+    if (count == 0)      { ret 1; }
+    if (bindings == nil) { ret 0; }
+    var i: usize = 0;
+    for (i < count) {
+        val b: *Buffer = bindings[i].buffer;
+        if (b == nil || b.device != d) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun submit_custom(c: *Command, custom: *Custom) u1 {
+    if (custom.kernel == nil || custom.kernel.device == nil || custom.kernel.handle == nil) { ret 0; }
+    val d: *Device = custom.kernel.device;
+    if (d.dispatch == nil)                                                                     { ret 0; }
+    if (custom.count != custom.kernel.bindings || custom.param_len != custom.kernel.param_len) { ret 0; }
+    if (!valid_bindings(d, custom.bindings, custom.count))                                     { ret 0; }
+    if (custom.param_len != 0 && custom.params == nil)                                         { ret 0; }
+    var q: Query = query(c);
+    if (!supports(d, ?q))                                                  { ret 0; }
+    if (custom.grid[0] == 0 || custom.grid[1] == 0 || custom.grid[2] == 0) { ret 1; }
+    if (!d.dispatch(d.context, c))                                         { ret 0; }
+    if (d.synchronize != nil)                                              { d.pending = 1; }
+    ret 1;
+}
+
 # enqueue a command only when every operand resides on the destination device
 # ---
 # c:   operation with validated extents and offsets
 # ret: one on submission, zero for unavailable operations, nil host callbacks, invalid operand precisions,
 #      an empty inner axis, unexpected extra outputs, foreign buffers or dispatch failure
 pub fun submit(c: *Command) u1 {
-    if (c == nil || c.y.buffer == nil || c.y.buffer.device == nil) { ret 0; }
+    if (c == nil)                                      { ret 0; }
+    if (sel c.kind.custom)                             { ret submit_custom(c, ?c.kind.custom); }
+    if (c.y.buffer == nil || c.y.buffer.device == nil) { ret 0; }
     val d: *Device = c.y.buffer.device;
     if (c.a.buffer != nil && c.a.buffer.device != d)       { ret 0; }
     if (c.b.buffer != nil && c.b.buffer.device != d)       { ret 0; }
@@ -1297,11 +1420,12 @@ fun same_op(a: Operation, b: Operation) u1 {
     if (sel a.pool_max)      { ret sel b.pool_max; }
     if (sel a.pool_max_grad) { ret sel b.pool_max_grad; }
     if (sel a.adam)          { ret sel b.adam; }
+    if (sel a.custom)        { ret sel b.custom; }
     ret 0;
 }
 
 test operation__maps_every_kind_to_expected_op {
-    var kinds: [46]Kind = [46]Kind{
+    var kinds: [47]Kind = [47]Kind{
         Kind.pointwise{Pointwise.fill{}},
         Kind.pointwise{Pointwise.copy{}},
         Kind.pointwise{Pointwise.add{}},
@@ -1348,8 +1472,9 @@ test operation__maps_every_kind_to_expected_op {
         Kind.pool{Pool{target: PoolTarget.output{}}},
         Kind.pool{Pool{target: PoolTarget.image{}}},
         Kind.adam{Adam{}},
+        Kind.custom{Custom{}},
     };
-    var ops: [46]Operation = [46]Operation{
+    var ops: [47]Operation = [47]Operation{
         Operation.fill{},
         Operation.copy{},
         Operation.add{},
@@ -1396,10 +1521,11 @@ test operation__maps_every_kind_to_expected_op {
         Operation.pool_max{},
         Operation.pool_max_grad{},
         Operation.adam{},
+        Operation.custom{},
     };
 
     var i: usize = 0;
-    for (i < 46) {
+    for (i < 47) {
         val got: Operation = operation(?kinds[i]);
         if (!same_op(got, ops[i])) { ret (i + 1)::i32; }
         i = i + 1;
@@ -1838,4 +1964,164 @@ test attach_detach__closable_and_unclosable {
     var full: Device = Device{close: noop_close, users: ~(0::usize)};
     if (attach(?full) || full.users != ~(0::usize)) { ret 15; }
     if (close(?full) || full.close == nil)          { ret 16; }
+}
+
+#[testing]
+rec LifecycleSpy {
+    sync_calls:            usize;
+    sync_ok:               u1;
+    release_calls:         usize;
+    sync_calls_at_release: usize;
+    pending_at_release:    u1;
+    last_ctx:              ptr;
+    last_handle:           ptr;
+    dev:                   *Device;
+}
+
+#[testing]
+fun lifecycle_sync(context: ptr) u1 {
+    val s: *LifecycleSpy = context;
+    s.sync_calls = s.sync_calls + 1;
+    ret s.sync_ok;
+}
+
+#[testing]
+fun lifecycle_release(context: ptr, handle: ptr) {
+    val s: *LifecycleSpy = context;
+    s.release_calls         = s.release_calls + 1;
+    s.sync_calls_at_release = s.sync_calls;
+    if (s.dev != nil) { s.pending_at_release = s.dev.pending; }
+    s.last_ctx    = context;
+    s.last_handle = handle;
+}
+
+#[testing]
+fun custom_noop_sync(context: ptr) u1 {
+    ret 1;
+}
+
+#[testing]
+fun custom_fail_dispatch(context: ptr, c: *Command) u1 {
+    val s: *QuerySpy = context;
+    s.dispatches = s.dispatches + 1;
+    ret 0;
+}
+
+test custom_query_and_submit_contract {
+    var spy:  QuerySpy;
+    var dev:  Device = Device{context: ?spy, supports: query_spy_supports, dispatch: query_spy_dispatch, synchronize: custom_noop_sync};
+    var fspy: QuerySpy;
+    var fdev: Device = Device{context: ?fspy, supports: query_spy_supports, dispatch: query_spy_dispatch, synchronize: custom_noop_sync};
+    var uspy: QuerySpy;
+    var udev: Device = Device{context: ?uspy, supports: query_spy_refuse_supports, dispatch: query_spy_dispatch, synchronize: custom_noop_sync};
+
+    var b0: Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: size(DType.single{})};
+    var b1: Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: size(DType.single{})};
+    var bf: Buffer = Buffer{device: ?fdev, dtype: DType.single{}, bytes: size(DType.single{})};
+
+    var token:   u8     = 1;
+    var k:       Kernel = Kernel{device: ?dev, handle: ?token, bindings: 2, param_len: 4};
+    var k_unsup: Kernel = Kernel{device: ?udev, handle: ?token, bindings: 0, param_len: 0};
+
+    var good_binds: [2]Binding = [2]Binding{
+        Binding{buffer: ?b0, access: Access.read{}},
+        Binding{buffer: ?b1, access: Access.write{}},
+    };
+    var nil_bind: [2]Binding = [2]Binding{
+        Binding{buffer: nil, access: Access.read{}},
+        Binding{buffer: ?b1, access: Access.write{}},
+    };
+    var foreign_bind: [2]Binding = [2]Binding{
+        Binding{buffer: ?bf, access: Access.read{}},
+        Binding{buffer: ?b1, access: Access.write{}},
+    };
+    var param: u32     = 42;
+    var bad_y: Command = command(Kind.custom{Custom{kernel: ?k, bindings: ?good_binds[0], count: 2, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 4}});
+    bad_y.y = View{buffer: ?b0};
+
+    # refused commands: no kernel, wrong count, wrong length, nil buffer, foreign buffer, filled slot, no support
+    var bad: [7]Command = [7]Command{
+        command(Kind.custom{Custom{kernel: nil, grid: [3]u32{1, 1, 1}}}),
+        command(Kind.custom{Custom{kernel: ?k, bindings: ?good_binds[0], count: 1, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 4}}),
+        command(Kind.custom{Custom{kernel: ?k, bindings: ?good_binds[0], count: 2, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 2}}),
+        command(Kind.custom{Custom{kernel: ?k, bindings: ?nil_bind[0], count: 2, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 4}}),
+        command(Kind.custom{Custom{kernel: ?k, bindings: ?foreign_bind[0], count: 2, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 4}}),
+        bad_y,
+        command(Kind.custom{Custom{kernel: ?k_unsup, grid: [3]u32{1, 1, 1}}}),
+    };
+    var i: usize = 0;
+    for (i < 7) {
+        if (submit(?bad[i]))                             { ret (1 + i)::i32; }
+        if (spy.dispatches != 0 || uspy.dispatches != 0) { ret (10 + i)::i32; }
+        if (dev.pending || udev.pending)                 { ret (20 + i)::i32; }
+        i = i + 1;
+    }
+
+    # one empty grid
+    var zg: Command = command(Kind.custom{Custom{kernel: ?k, bindings: ?good_binds[0], count: 2, grid: [3]u32{0, 1, 1}, params: ?param, param_len: 4}});
+    if (!submit(?zg) || spy.dispatches != 0 || dev.pending) { ret 30; }
+
+    # one valid run
+    var ok_cmd: Command = command(Kind.custom{Custom{kernel: ?k, bindings: ?good_binds[0], count: 2, grid: [3]u32{1, 1, 1}, params: ?param, param_len: 4}});
+    if (!submit(?ok_cmd) || spy.dispatches != 1 || !dev.pending) { ret 31; }
+
+    # one failed dispatch
+    var rspy: QuerySpy;
+    var rdev: Device  = Device{context: ?rspy, supports: query_spy_supports, dispatch: custom_fail_dispatch, synchronize: custom_noop_sync};
+    var rk:   Kernel  = Kernel{device: ?rdev, handle: ?token, bindings: 0, param_len: 0};
+    var rcmd: Command = command(Kind.custom{Custom{kernel: ?rk, grid: [3]u32{1, 1, 1}}});
+    if (submit(?rcmd) || rspy.dispatches != 1 || rdev.pending) { ret 32; }
+}
+
+test custom_kernel_lifecycle {
+    # closable device with pending work: sync runs before release, detach allows close
+    var spy: LifecycleSpy = LifecycleSpy{sync_ok: 1};
+    var dev: Device       = Device{context: ?spy, supports: query_spy_supports, dispatch: query_spy_dispatch, synchronize: lifecycle_sync, close: noop_close, pending: 1};
+    spy.dev = ?dev;
+
+    var token: u8     = 7;
+    var k:     Kernel = Kernel{device: ?dev, handle: ?token, release: lifecycle_release};
+    if (!attach(?dev) || dev.users != 1) { ret 1; }
+    if (close(?dev))                     { ret 2; }
+
+    release_kernel(?k);
+    if (spy.sync_calls != 1 || spy.sync_calls_at_release != 1 || spy.pending_at_release)    { ret 3; }
+    if (dev.pending)                                                                        { ret 4; }
+    if (spy.release_calls != 1 || spy.last_ctx != dev.context || spy.last_handle != ?token) { ret 5; }
+    if (dev.users != 0 || k.device != nil || k.handle != nil || k.release != nil)           { ret 6; }
+
+    # repeat and nil release_kernel are safe no-ops
+    release_kernel(?k);
+    release_kernel(nil);
+    if (spy.release_calls != 1 || spy.sync_calls != 1) { ret 7; }
+
+    # post-release submit fails and close now succeeds
+    var post: Command = command(Kind.custom{Custom{kernel: ?k, grid: [3]u32{1, 1, 1}}});
+    if (submit(?post)) { ret 8; }
+    if (!close(?dev))  { ret 9; }
+
+    # failing sync still releases, detaches, and zeroes k so close succeeds once sync recovers
+    var fspy: LifecycleSpy = LifecycleSpy{sync_ok: 0};
+    var fdev: Device       = Device{context: ?fspy, synchronize: lifecycle_sync, close: noop_close, pending: 1};
+    fspy.dev = ?fdev;
+
+    var fk: Kernel = Kernel{device: ?fdev, handle: ?token, release: lifecycle_release};
+    if (!attach(?fdev) || fdev.users != 1) { ret 10; }
+    release_kernel(?fk);
+    if (fspy.sync_calls != 1 || fspy.sync_calls_at_release != 1)                      { ret 11; }
+    if (fspy.release_calls != 1 || fspy.last_handle != ?token)                        { ret 12; }
+    if (fdev.users != 0 || fk.device != nil || fk.handle != nil || fk.release != nil) { ret 13; }
+    fspy.sync_ok = 1;
+    if (!close(?fdev)) { ret 14; }
+
+    # non-closable device releases cleanly
+    var nspy: LifecycleSpy = LifecycleSpy{sync_ok: 1};
+    var ndev: Device       = Device{context: ?nspy, synchronize: lifecycle_sync, pending: 1};
+    nspy.dev = ?ndev;
+
+    var nk: Kernel = Kernel{device: ?ndev, handle: ?token, release: lifecycle_release};
+    if (!attach(?ndev)) { ret 15; }
+    release_kernel(?nk);
+    if (nspy.release_calls != 1 || nspy.sync_calls_at_release != 1 || nspy.pending_at_release) { ret 16; }
+    if (nk.device != nil || nk.handle != nil || nk.release != nil)                             { ret 17; }
 }

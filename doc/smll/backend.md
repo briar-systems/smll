@@ -29,6 +29,10 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Convolve`](#convolve) | `rec` | parameters of a convolution command |
 | [`PoolTarget`](#pooltarget) | `tag` | which operand a pooling command writes |
 | [`Pool`](#pool) | `rec` | parameters of a pooling command |
+| [`Access`](#access) | `tag` | how a custom kernel accesses one bound buffer |
+| [`Binding`](#binding) | `rec` | one whole-buffer binding at byte offset zero for a custom kernel |
+| [`Kernel`](#kernel) | `rec` | backend-compiled custom compute kernel owned by its caller |
+| [`Custom`](#custom) | `rec` | payload for dispatching a backend-defined custom compute kernel |
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
@@ -64,6 +68,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`attach`](#attach) | attach one caller to a device that can close |
 | [`detach`](#detach) | detach one caller from a device that can close |
 | [`close`](#close) | release an idle device, refusing to invalidate live attachments |
+| [`release_kernel`](#release_kernel) | waits for queued work on the kernel's device, destroys backend state, detaches, and zeroes k |
 | [`tap`](#tap) | expand a window command into the copy for one tap |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
 | [`transfer`](#transfer) | copy a byte range between host memory and a device allocation in submission order |
@@ -158,6 +163,7 @@ pub tag Operation: u8 {
     pool_max;
     pool_max_grad;
     adam;
+    custom;
 }
 ```
 
@@ -211,6 +217,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 | `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `custom` |  | backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters |
 
 ### Query
 
@@ -658,6 +665,96 @@ parameters of a pooling command
 | `target` | `PoolTarget` | operand written by the command |
 | `shape` | `Convolution` | windows over the image |
 
+### Access
+
+```mach
+pub tag Access: u8 {
+    read;
+    write;
+    read_write;
+}
+```
+
+how a custom kernel accesses one bound buffer
+
+write means the kernel does not read old contents, not permission to discard them: any element the kernel does not
+write keeps its prior value, so partial-output kernels require tensor.zeros rather than tensor.blank
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `read` |  | kernel only reads the buffer |
+| `write` |  | kernel writes without reading prior values; unwritten elements keep their prior values |
+| `read_write` |  | kernel reads and writes the buffer |
+
+### Binding
+
+```mach
+pub rec Binding {
+    buffer: *Buffer;
+    access: Access;
+}
+```
+
+one whole-buffer binding at byte offset zero for a custom kernel
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `buffer` | `*Buffer` | live device allocation bound in full from byte zero |
+| `access` | `Access` | how the kernel accesses this buffer |
+
+### Kernel
+
+```mach
+pub rec Kernel {
+    device:    *Device;
+    handle:    ptr;
+    release:   fun(ptr, ptr);
+    bindings:  usize;
+    param_len: usize;
+}
+```
+
+backend-compiled custom compute kernel owned by its caller
+
+treat a Kernel as move-only (do not copy it by value); release it exactly once with release_kernel.
+submit checks that Custom.count and Custom.param_len match the shape recorded here
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `device` | `*Device` | device that owns the compiled kernel |
+| `handle` | `ptr` | opaque backend kernel handle |
+| `release` | `fun(ptr, ptr)` | backend destructor taking (device.context, handle), called once by release_kernel |
+| `bindings` | `usize` | exact number of buffer bindings the kernel expects |
+| `param_len` | `usize` | exact parameter block length in bytes the kernel expects |
+
+### Custom
+
+```mach
+pub rec Custom {
+    kernel:    *Kernel;
+    bindings:  *Binding;
+    count:     usize;
+    grid:      [3]u32;
+    params:    ptr;
+    param_len: usize;
+}
+```
+
+payload for dispatching a backend-defined custom compute kernel
+
+dispatch copies or records bindings[0..count] and params[0..param_len] before returning and never retains pointers
+to the Command, kernel, bindings array or params buffer (it may retain buffer and kernel.handle references for
+queued work). a grid or param_len exceeding device limits makes dispatch return zero rather than clamping
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `kernel` | `*Kernel` | compiled kernel targeting the destination device |
+| `bindings` | `*Binding` | ordered whole-buffer bindings, nil only when count is zero |
+| `count` | `usize` | number of bindings, must equal kernel.bindings |
+| `grid` | `[3]u32` | workgroup counts along x, y and z; any zero axis is a valid no-op |
+| `params` | `ptr` | raw parameter bytes, nil only when param_len is zero |
+| `param_len` | `usize` | byte length of params, must equal kernel.param_len |
+
 ### Kind
 
 ```mach
@@ -678,6 +775,7 @@ pub tag Kind: u8 {
     convolve: Convolve;
     pool:     Pool;
     adam:     Adam;
+    custom:   Custom;
 }
 ```
 
@@ -701,6 +799,7 @@ structured command family holding every operation-specific payload by value
 | `convolve` | `Convolve` | convolution output, image gradient or filter gradient |
 | `pool` | `Pool` | max pooling output or image gradient |
 | `adam` | `Adam` | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `custom` | `Custom` | backend-defined compute kernel dispatch carrying transient bindings and parameter pointers |
 
 ### Command
 
@@ -746,7 +845,8 @@ the strides of every view of a convolution or pooling command walk that operand'
 Convolution lists them, those of the bias the axes of y, and dims are the extents of the operand it writes. y shares
 no element with a, b or the bias
 
-every operation-specific payload lives inside kind by value; adam ignores alpha, beta, b and bias
+every operation-specific payload lives inside kind across its 17 families (Custom pointers are transient to dispatch);
+adam ignores alpha, beta, b and bias
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -811,7 +911,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `allocate` | `fun(ptr, *std.allocator.Allocator, *Buffer) u1` | create zeroed storage, drawing any metadata from the given allocator, which outlives the buffer |
 | `release` | `fun(ptr, *Buffer)` | destroy a buffer and return its metadata once no submitted command can still use it |
 | `transfer` | `fun(ptr, *Buffer, usize, ptr, usize, u1) u1` | host transfer at a byte offset ordered after submitted commands, upload when the last argument is one |
-| `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only its buffers; may not retain any pointer into the command (including pointers into its family payload) after returning |
+| `dispatch` | `fun(ptr, *Command) u1` | submit a validated command, retaining only buffer and kernel.handle references for queued work; copy Custom bindings and params before returning, never retain pointers into the command, kernel, bindings or params, and return zero (never clamping) when a grid or parameter block exceeds device limits |
 | `synchronize` | `fun(ptr) u1` | wait for outstanding commands, nil for synchronous execution |
 | `close` | `fun(ptr)` | release the device context after all attached callers have detached |
 | `pending` | `u1` | whether synchronization is required before host access |
@@ -1202,6 +1302,20 @@ release an idle device, refusing to invalidate live attachments
 | :--- | :--- |
 | `d` | device opened through a driver |
 | **returns** | one when released, zero if still in use or synchronization failed |
+
+### release_kernel
+
+```mach
+pub fun release_kernel(k: *Kernel)
+```
+
+waits for queued work on the kernel's device, destroys backend state, detaches, and zeroes k
+
+safe on nil or already-released kernels; continues teardown even if sync reports device loss
+
+| Parameter | |
+| :--- | :--- |
+| `k` | kernel to release |
 
 ### tap
 
