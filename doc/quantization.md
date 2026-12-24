@@ -18,13 +18,13 @@ Packing pays for products of one row, which is what generating a token at a time
 
 ## How weights are stored
 
-Each row is split into blocks of 32 consecutive input weights, and the padding of a partial last block takes space like any other weight. For `int8` and `int4`, the last block of a row is padded with zeros.
+Each row is split into blocks of 32 consecutive input weights, and the padding of a partial last block takes space like any other weight. Trailing padded codes of a partial last block mean nothing (no kernel may read them; activations beyond `inner` must be zeroed or omitted).
 
 Every `int8` or `int4` block has one binary32 scale, which may be negative, followed by its codes as unsigned bytes (`scale * (code - zero)`). The top code (`255` for INT8, standing for `+128`, and `15` for INT4, standing for `+8`) is valid and decoded by every backend. `quant.pack` writes positive scales, each the block's largest magnitude divided by 127 for INT8 or by 7 for INT4. It rounds ties away from zero to codes `-127..127` or `-7..7`, using a scale of one for a block of zeros. Direct block transcoding (`Q4_0 -> int4` and `Q8_0 -> int8`) may emit negative scales and the top code losslessly. A weight that is infinite or not a number is refused.
 
-Every `int4_min` block also takes 20 bytes (five 32-bit words). Word 0 holds `scale` in the low 16 bits and `min` in the high 16 bits, both as `bfloat16` rounded to nearest-even; words 1..4 hold unsigned 4-bit codes `0..15` in the same nibble plane order as `int4`, and each weight decodes as `scale * code + min`. `quant.pack` rounds `scale` and `min` to `bfloat16` first, then chooses codes against those rounded values. An equal-weight block stores `scale = 1.0`, codes `0`, and `min = bfloat(weight)`. Partial last-block padding uses code `0`, which decodes to `min` (not zero), so kernels must zero or omit padded features. `quant.pack` rejects non-finite weights, non-finite `hi - lo` spans (`hi - lo` must fit in finite `binary32`), and values overflowing `bfloat16`. `int4_min` (`q4_min`) is currently CPU-only until `smll-be-vulkan#49`.
+Every `int4_min` block also takes 20 bytes (five 32-bit words). Word 0 holds `scale` in the low 16 bits and `min` in the high 16 bits, both as `bfloat16` rounded to nearest-even; words 1..4 hold unsigned 4-bit codes `0..15` in the same nibble plane order as `int4`, and each weight decodes as `scale * code + min`. `quant.pack` rounds `scale` and `min` to `bfloat16` first, then chooses codes against those rounded values. An equal-weight block stores `scale = 1.0`, codes `0`, and `min = bfloat(weight)`. Trailing padded codes of a partial last block mean nothing (no kernel may read them; activations beyond `inner` must be zeroed or omitted). `quant.pack` rejects non-finite weights, non-finite `hi - lo` spans (`hi - lo` must fit in finite `binary32`), and values overflowing `bfloat16`. The Vulkan backend does not yet support `int4_min` until `smll-be-vulkan#49`.
 
-`quant.blank(t, outputs, inputs, format)` allocates an uninitialized `Matrix` on `t`, and `quant.write(m, first, rows, words)` copies packed host rows into it. `quant.pack` builds on both helpers.
+`quant.supports(d, format)` reports whether device `d` multiplies by `format` in at least one real precision via `backend.supports`. `quant.blank(t, outputs, inputs, format)` allocates an uninitialized `Matrix` on `t` (refusing unsupported formats with `T.Error.backend`), and `quant.write(m, first, rows, words)` copies packed host rows into it. `quant.pack` builds on both helpers and therefore also refuses unsupported formats with `T.Error.backend` before allocating scratch or downloading weights.
 
 [`smll.backend.packing`](smll/backend/packing.md) gives the exact words, for a backend that computes on them.
 
@@ -82,7 +82,7 @@ if (!llama.feed(?s, ids, count, scores)) { ret 12; }
 
 The source is released at the closing brace, before the session opens. `small` must stay alive while `net` is in use. The embeddings, the normalizations, a separate output projection and any adapters stay dense in the precision `small` was placed in, `bfloat` here. `llama.bytes(net)` reports what the weights take.
 
-The [chat demo](../demo/chat/README.md) and the [evaluation demo](../demo/eval/README.md) both accept `--pack int8|int4|int4-min` (`int4-min` is currently CPU-only until `smll-be-vulkan#49`), with the evaluation demo measuring the quality and speed on your own text.
+The [chat demo](../demo/chat/README.md) and the [evaluation demo](../demo/eval/README.md) both accept `--pack int8|int4|int4-min`, with the evaluation demo measuring the quality and speed on your own text.
 
 ## Pack directly from GGUF
 

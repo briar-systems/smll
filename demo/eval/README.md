@@ -24,7 +24,7 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 - `-s`, `--stride <n>` — sliding window advance (default `256`; capped to `context - 1` so every target token `1..total-1` has left context).
 - `-n`, `--decode <n>` — number of greedy single-token decode steps to time (default `16`).
 - `-r`, `--runs <n>` — timed repetitions for prefill and decode after one untimed warm-up; the best run is reported (default `3`).
-- `-q`, `--pack <int8|int4|int4-min>` — pack the projections of every block, and report how far the logits moved from the dense model's (`int4-min` is currently CPU-only until `smll-be-vulkan#49`).
+- `-q`, `--pack <int8|int4|int4-min>` — pack the projections of every block, and report how far the logits moved from the dense model's.
 - `--json` — emit a single JSON object to stdout.
 
 With `--pack` the dense model is loaded on the device first and scores up to 128 tokens. It is then packed, timed as `pack_ms` with the device synchronized on both sides, and released. The packed model scores the same tokens, and `logit_rms_error` and `logit_max_error` compare every score. All of this happens before the warm-up and the timed runs, and outside the memory peaks.

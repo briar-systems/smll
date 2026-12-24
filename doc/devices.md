@@ -326,7 +326,7 @@ mach run demo/vulkan --profile release -- bench
 - `ops.erf` and `ops.gelu_erf` compute to binary64 precision on `double` tensors (rational Chebyshev approximation); `single` and 16-bit tensors use the 5-term approximation with absolute error up to 1.5e-7 before rounding. Their gradients use the analytic derivatives.
 - A graph-recording pass such as `autograd.hessian_vector` rejects gradient checkpoints.
 - Automatic mixed precision (`T.Autocast`) narrows matrix products and convolutions; other operations run in the tape precision. See [training](training.md) for `T.Autocast` and `optim.Scaler`.
-- The Vulkan backend stores no `double`, `int8`, or `uint8`, does not yet support `int4_min` / `q4_min` (CPU-only until `smll-be-vulkan#49`), and one device runs one command stream at a time.
+- The Vulkan backend stores no `double`, `int8`, or `uint8`, and one device runs one command stream at a time.
 
 ## Measuring buffer usage
 

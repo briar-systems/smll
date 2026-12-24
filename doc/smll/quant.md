@@ -6,13 +6,17 @@ symmetric weight-only quantization for inference on a separate or shared device
 
 Source: [`src/quant.mach`](../../src/quant.mach)
 
+Uses types from [`smll.backend`](backend.md).
+
 | Type | | |
 | :--- | :--- | :--- |
 | [`Format`](#format) | `tag` | number of bits per weight code |
-| [`Matrix`](#matrix) | `rec` | packed output rows with one binary32 scale per group of 32 input features |
+| [`Matrix`](#matrix) | `rec` | packed output rows in groups of 32 input features; int8 and int4 store a binary32 scale in word 0, while int4_min stores bfloat16 scale (low half) and min (high half) in word 0 |
 
 | Functions | |
 | :--- | :--- |
+| [`contraction`](#contraction) | backend contraction tag matching format |
+| [`supports`](#supports) | whether a device multiplies by a packed format in at least one real precision |
 | [`blank`](#blank) | allocate an uninitialized packed matrix owned by t |
 | [`write`](#write) | copy packed rows from host words into m starting at row first |
 | [`pack`](#pack) | pack a dense matrix a bounded stretch at a time |
@@ -39,7 +43,7 @@ number of bits per weight code
 | :--- | :--- | :--- |
 | `int8` |  | quant.pack writes -127 to 127 under positive scales; backends also decode negative scales and code 255 (+128) |
 | `int4` |  | quant.pack writes -7 to 7 under positive scales; backends also decode negative scales and code 15 (+8) |
-| `int4_min` |  | 5 u32 words (20 bytes / 32 weights). word 0 holds bfloat16 RNE scale in low 16 bits and bfloat16 RNE min in high 16 bits; words 1..4 hold unsigned 4-bit codes 0..15 in int4 plane order (scale * code + min). quant.pack rounds scale and min to bfloat16 first, then chooses codes against those rounded values. equal-weight blocks store scale = 1.0, codes 0, and min = bfloat(w). partial last-block padding uses code 0 (decodes to min, not zero). rejects non-finite weights, non-finite hi - lo span, and values overflowing bfloat16 |
+| `int4_min` |  | 5 u32 words (20 bytes / 32 weights). word 0 holds bfloat16 RNE scale in low 16 bits and bfloat16 RNE min in high 16 bits; words 1..4 hold unsigned 4-bit codes 0..15 in int4 plane order (scale * code + min). quant.pack rounds scale and min to bfloat16 first, then chooses codes against those rounded values. equal-weight blocks store scale = 1.0, codes 0, and min = bfloat(w). trailing padded codes of a partial last block mean nothing (no kernel may read them; activations beyond inner must be zeroed or omitted). rejects non-finite weights, non-finite hi - lo span, and values overflowing bfloat16 |
 
 ### Matrix
 
@@ -52,16 +56,44 @@ pub rec Matrix {
 }
 ```
 
-packed output rows with one binary32 scale per group of 32 input features
+packed output rows in groups of 32 input features; int8 and int4 store a binary32 scale in word 0, while int4_min
+stores bfloat16 scale (low half) and min (high half) in word 0
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `format` | `Format` | code layout |
 | `inputs` | `usize` | logical input width before padding |
 | `outputs` | `usize` | number of rows |
-| `words` | `*Tensor` | dense int32 tensor of raw scale and code words, owned by the packing tape |
+| `words` | `*Tensor` | dense int32 tensor of raw header and code words, owned by the packing tape |
 
 ## Functions
+
+### contraction
+
+```mach
+pub fun contraction(format: Format) smll.backend.Contraction
+```
+
+backend contraction tag matching format
+
+| Parameter | |
+| :--- | :--- |
+| `format` | packed code layout |
+| **returns** | matching backend contraction tag |
+
+### supports
+
+```mach
+pub fun supports(d: *smll.backend.Device, format: Format) u1
+```
+
+whether a device multiplies by a packed format in at least one real precision
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `format` | packed code layout |
+| **returns** | one when d accepts the format via backend.supports, zero otherwise |
 
 ### blank
 

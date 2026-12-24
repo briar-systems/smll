@@ -4,8 +4,9 @@
 
 storage layout of packed weights, shared by the packer and every backend
 
-a matrix is stored a row at a time and a row is a run of blocks, each holding GROUP weights under one scale. the last
-block of a row is padded with zeros. a block starts with a word holding the bits of its binary32 scale, which may be
+a matrix is stored a row at a time and a row is a run of blocks, each holding GROUP weights under one scale. trailing
+padded codes of a partial last block mean nothing (no kernel may read them; activations beyond inner must be zeroed
+or omitted). a block starts with a word holding the bits of its binary32 scale, which may be
 negative. its codes follow as bytes, lowest byte of each word first. a weight is its scale times its code less the
 zero code, so the top code (15 for four bits, standing for +8, and 255 for eight bits, standing for +128) is valid and
 decoded by every backend. quant.pack writes positive scales and symmetric codes (-127..127 or -7..7), rounding half
@@ -19,8 +20,8 @@ int4_min / q4_min shares Q4_WORDS (20 bytes per 32 weights) and the same nibble 
 4-bit codes (0..15). word 0 packs scale in the low 16 bits ((word \<\< BFLOAT_SHIFT):~f32) and min in the high 16 bits
 ((word \& BFLOAT_MASK):~f32), both bfloat16 rounded to nearest-even; scale may be negative or zero (for example
 Q4_K sub-blocks with sc == 0). each weight decodes as scale * code + min. an equal-weight block uses scale = 1.0,
-all codes 0, and min = bfloat(w). padding of a partial last block carries code 0, which decodes to min rather than
-zero, so kernels must zero or omit padded features
+all codes 0, and min = bfloat(w). trailing padded codes of a partial last block mean nothing and no kernel may read
+them; activations beyond inner must be zeroed or omitted
 
 Source: [`src/backend/packing.mach`](../../../src/backend/packing.mach)
 
