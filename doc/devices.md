@@ -26,7 +26,7 @@ mach run demo/vulkan
 
 ### Other backends
 
-To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](../src/backend/cpu.mach) shows for every operation. Its `kind` field is a [`backend.Kind`](smll/backend.md) tagged union whose 17 families hold every operation-specific payload by value (pointers inside `backend.Custom` are transient to `dispatch`); call `backend.operation(?c.kind)` when a `backend.Operation` tag is needed for capability matching or reporting. The three convolution commands are the exception to the common space: a [`backend.Convolution`](smll/backend.md) names the extents, strides, gaps and border of an image, a filter bank and an output, and each command computes one of the three from the other two. The two pooling commands, `pool_max` and `pool_max_grad`, lay the windows of the same record over an image without a filter. An average needs no command of its own: it is a convolution of single channels whose filter repeats one stored tap through strides of zero, so a backend must accept such an operand. SMLL checks shapes, bounds and overlap before it submits, so a backend validates nothing. A backend whose `supports` refuses the convolution operations still convolves, through copies of every patch and a product, and one without the pooling commands copies every window before it takes the maximum. One without the affine command multiplies and then adds. `backend.Device.supports` receives a `*backend.Query` describing one exact command — its operation and every operand slot's precision, with `none` meaning no buffer in that slot — and is called only through `backend.supports`, which validates operand slots and fixed index precisions first; the device may not keep the pointer to the query after returning. Whether a `conv_output` or `conv_image` command may carry a bias (a third operand that joins the result before `alpha`) is answered by the same callback with `bias` set: if it refuses, `backend.submit` rejects the command, and SMLL adds the bias of a convolution in a command of its own. One without `softmax` and `softmax_grad` computes probabilities from maxima, sums and exponentials, and attention over long histories a tile of keys at a time. One without `entropy` and `entropy_grad` computes cross-entropy from `log_softmax` and `nll`, and one without `rms` or `layer` computes the normalization from sums, square roots and elementwise arithmetic in at least `single` precision. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. `backend.Device.dispatch` may not retain any pointer into the `Command` (including into its family payload) after returning; copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL.
+To add another backend, implement `backend.Driver` and populate the callbacks on `backend.Device`. A command computes `y = alpha * op(a, b) + beta * y` over a rank-four output space of strided views, as [the reference device](../src/backend/cpu.mach) shows for every operation. Its `kind` field is a [`backend.Kind`](smll/backend.md) tagged union whose 17 families hold every operation-specific payload by value (pointers inside `backend.Custom` are transient to `dispatch`); call `backend.operation(?c.kind)` when a `backend.Operation` tag is needed for capability matching or reporting. The three convolution commands are the exception to the common space: a [`backend.Convolution`](smll/backend.md) names the extents, strides, gaps and border of an image, a filter bank and an output, and each command computes one of the three from the other two. The two pooling commands, `pool_max` and `pool_max_grad`, lay the windows of the same record over an image without a filter. An average needs no command of its own: it is a convolution of single channels whose filter repeats one stored tap through strides of zero, so a backend must accept such an operand. SMLL checks shapes, bounds and overlap before it submits, so a backend validates nothing. A backend whose `supports` refuses the convolution operations still convolves, through copies of every patch and a product, and one without the pooling commands copies every window before it takes the maximum. One without the affine command multiplies and then adds. `backend.Device.supports` receives a `*backend.Query` describing one exact command — its operation and every operand slot's precision, with `none` meaning no buffer in that slot — and is called only through `backend.supports`, which validates operand slots and fixed index precisions first; the device may not keep the pointer to the query after returning. Whether a `conv_output` or `conv_image` command may carry a bias (a third operand that joins the result before `alpha`) is answered by the same callback with `bias` set: if it refuses, `backend.submit` rejects the command, and SMLL adds the bias of a convolution in a command of its own. One without `softmax` and `softmax_grad` computes probabilities from maxima, sums and exponentials, and attention over long histories a tile of keys at a time. One without `entropy` and `entropy_grad` computes cross-entropy from `log_softmax` and `nll`, and one without `rms` or `layer` computes the normalization from sums, square roots and elementwise arithmetic in at least `single` precision. Each allocation belongs to a tape, which recycles it across resets, clearing it with a `fill` command unless the next result overwrites it whole, and releases it once it goes a whole pass unused or the tape is destroyed. Draw buffer metadata from the allocator passed to `allocate` and return it in `release`. `backend.Device.dispatch` may not retain any pointer into the `Command` (including into its family payload) after returning; copy any command metadata needed after dispatch. Order uploads after earlier commands, and complete all queued work before returning from synchronization. The application imports the implementation alongside SMLL. A backend whose queue supports device timestamps may populate `backend.Device.profiler` with the optional [`backend.Profiler`](smll/backend.md) hooks described under [Profiling device kernels](#profiling-device-kernels).
 
 Byte types (`int8` and `uint8`) are for storage: a backend moves and converts them (`fill`, `copy`, and `gather`), and arithmetic happens in a wider type. Floating-point to integer conversion truncates toward zero, clamps to the destination range (for example, `300` becomes `255` and `-1` becomes `0` in `uint8`), and stores `NaN` as `0` on every target; callers that want rounding must round first.
 
@@ -337,3 +337,39 @@ Call `backend.reset_peaks(?device.memory)` after warmup, then read
 `peak_live` and `peak_reserved` after the workload. Tape reset preserves
 both peaks. These numbers include capacity rounding and exclude the host
 arena, driver allocations and backend scratch space.
+
+## Profiling device kernels
+
+A backend that supports device timestamps populates `device.profiler` with the
+optional [`backend.Profiler`](smll/backend.md) hooks (`start`, `label`, `stop`).
+A device that cannot time its work (such as the CPU backend, or a GPU queue
+with `timestampValidBits` of zero) leaves the hooks `nil` or refuses `start`.
+
+1. Allocate an array of [`backend.Sample`](smll/backend.md) entries and call
+   `backend.profile_start(?device, ?samples[0], capacity)` after warmup (call
+   `backend.sync(?device)` first for a clean boundary).
+2. Optionally call `backend.profile_label(?device, "name")` before submitting
+   work, or pass `nil` to clear the label. Each sample records the label that
+   was set when its command or transfer was submitted.
+3. Call `backend.profile_stop(?device, ?seen)` to synchronize the device,
+   populate the recorded samples, forget the array and report how many commands
+   and transfers were seen. `profile_stop` still calls the backend `stop` hook
+   if `sync` fails, returning zero.
+
+Each sample records either a command ([`backend.Work`](smll/backend.md):
+`query`, `dims` and `inner`, with `dims` holding the grid followed by ones for a
+custom kernel) or a transfer (byte count), along with `start_ns` relative to a
+shared run origin and `duration_ns` from the start of its first dispatch to the
+end of its last. Use `backend.operation_name(op)` for lowercase operation names.
+
+- A run starts without a label. Work that `dispatch` or `transfer` refuses is
+  neither recorded nor counted.
+- Samples stand in the order of submission. Work past `capacity` runs untimed
+  and is only counted in `seen`.
+- Keep the sample array and every label alive until `profile_stop` or
+  `backend.close`; backends do not copy strings.
+- Profiling adds no barrier and changes no order, so unbarriered commands may
+  overlap (`duration_ns` can sum past wall time) and a group's span runs from
+  its earliest `start_ns` to its latest `start_ns + duration_ns`.
+- When hooks are unset, `profile_start` and `profile_stop` return zero without
+  synchronizing and `profile_label` does nothing. `backend.submit` is untouched.

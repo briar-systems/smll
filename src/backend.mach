@@ -3,6 +3,8 @@
 use A: std.allocator;
 use std.types.option.opt;
 use std.types.size.usize;
+#[testing]
+use std.types.string.str_equals;
 
 # axes in one command. kernel splits leading axes of higher-rank work into several commands
 pub val RANK: usize = 4;
@@ -699,6 +701,57 @@ pub fun reset_peaks(m: *Memory) {
     m.peak_reserved = m.reserved;
 }
 
+# one submitted command recorded by the profiler
+# ---
+# query: operation and the precision of its operands
+# dims:  output extents, for a custom kernel its grid followed by ones
+# inner: that of the command
+pub rec Work {
+    query: Query;
+    dims:  [RANK]usize;
+    inner: usize;
+}
+
+# what a sample timed
+# ---
+# command:  one command, however many dispatches the backend made of it
+# transfer: bytes copied on the device
+pub tag Timed: u8 {
+    command:  Work;
+    transfer: usize;
+}
+
+# one device timing record written into the caller's sample array by Profiler.stop
+# ---
+# label:       that of the profiler when the work was submitted, nil for none
+# timed:       command or transfer timed
+# start_ns:    device time since an origin shared by the samples of one run
+# duration_ns: from the start of its first dispatch to the end of its last
+pub rec Sample {
+    label:       *u8;
+    timed:       Timed;
+    start_ns:    u64;
+    duration_ns: u64;
+}
+
+# optional hooks for asynchronous device timing, all nil on a device that cannot time its work
+#
+# a run starts without a label. samples stand in the order of submission, and work that dispatch or
+# transfer refuses is neither recorded nor counted. past the capacity work runs untimed and is only
+# counted. the caller keeps the sample array and every label alive until profile_stop or close, so
+# backends do not copy strings. profiling adds no barrier and changes no order. a device that cannot
+# time (for example, timestampValidBits of zero on the queue) leaves the hooks nil or refuses start
+# ---
+# start: time what is submitted from here on into an array of so many samples, zero when it is running already
+# label: name what is submitted from here on, nil for none
+# stop:  called once the device is synchronized. fill in the times, forget the array and give the number of
+#        commands and transfers seen, which may exceed the array
+pub rec Profiler {
+    start: fun(ptr, *Sample, usize) u1;
+    label: fun(ptr, *u8);
+    stop:  fun(ptr, *usize) u1;
+}
+
 # one open device. serialize access and keep its address stable until close
 #
 # tapes keep buffers across reset and reuse them for requests of equal precision and size, clearing each
@@ -719,6 +772,7 @@ pub fun reset_peaks(m: *Memory) {
 # pending:     whether synchronization is required before host access
 # users:       number of attached callers on a device with close, maintained via attach and detach
 # memory:      aggregate buffer usage across attached tapes
+# profiler:    optional device timing hooks, all nil when unsupported
 pub rec Device {
     context:     ptr;
     supports:    fun(ptr, *Query) u1;
@@ -731,6 +785,7 @@ pub rec Device {
     pending:     u1;
     users:       usize;
     memory:      Memory;
+    profiler:    Profiler;
 }
 
 # application-supplied factory, independent of the device lifetime
@@ -980,6 +1035,17 @@ pub fun operation(kind: *Kind) Operation {
     or (sel kind.custom)       { ret Operation.custom{}; }
 }
 
+# static lowercase name of an operation
+# ---
+# op:  operation to name
+# ret: case name as declared on Operation
+pub fun operation_name(op: Operation) *u8 {
+    $each c in $cases(Operation) {
+        if (sel op.[c]) { ret c.name; }
+    }
+    ret "?";
+}
+
 # a command for one structured kind with unit scale that overwrites its output
 # ---
 # kind: command family and its by-value payload
@@ -1200,6 +1266,44 @@ pub fun release_kernel(k: *Kernel) {
     if (k.release != nil && k.handle != nil) { k.release(d.context, k.handle); }
     detach(d);
     @k = Kernel{};
+}
+
+# start timing work submitted on d into a caller-owned sample array
+# ---
+# d:        device to profile
+# samples:  caller-owned array kept alive until profile_stop or close, nil only when capacity is zero
+# capacity: number of entries in samples
+# ret:      one when profiling started, zero when unsupported, already active or invalid
+pub fun profile_start(d: *Device, samples: *Sample, capacity: usize) u1 {
+    if (d == nil || d.profiler.start == nil || d.profiler.stop == nil) { ret 0; }
+    if (capacity != 0 && samples == nil)                               { ret 0; }
+    ret d.profiler.start(d.context, samples, capacity);
+}
+
+# set the label attached to subsequently submitted commands and transfers
+# ---
+# d:     device being profiled
+# label: NUL-terminated label kept alive until profile_stop or close, nil for none
+pub fun profile_label(d: *Device, label: *u8) {
+    if (d == nil || d.profiler.label == nil) { ret; }
+    d.profiler.label(d.context, label);
+}
+
+# synchronize d, fill recorded samples, forget the array and report how many items were seen
+#
+# still invokes the backend stop hook when synchronization fails, returning zero
+# ---
+# d:    device being profiled
+# seen: optional output receiving the count of commands and transfers seen (may exceed capacity)
+# ret:  one when both synchronization and stop succeeded, zero otherwise
+pub fun profile_stop(d: *Device, seen: *usize) u1 {
+    if (seen != nil)                        { @seen = 0; }
+    if (d == nil || d.profiler.stop == nil) { ret 0; }
+    val synced:  u1    = sync(d);
+    var count:   usize = 0;
+    val stopped: u1    = d.profiler.stop(d.context, ?count);
+    if (seen != nil) { @seen = count; }
+    ret synced && stopped;
 }
 
 # expand a window command into the copy for one tap
@@ -2124,4 +2228,146 @@ test custom_kernel_lifecycle {
     release_kernel(?nk);
     if (nspy.release_calls != 1 || nspy.sync_calls_at_release != 1 || nspy.pending_at_release) { ret 16; }
     if (nk.device != nil || nk.handle != nil || nk.release != nil)                             { ret 17; }
+}
+
+test operation_name__covers_every_op {
+    var code: i32 = 1;
+    $each c in $cases(Operation) {
+        if (!str_equals(operation_name(Operation.[c]{}), c.name)) { ret code; }
+        code = code + 1;
+    }
+    if (!str_equals(operation_name(Operation.fill{}), "fill"))               { ret 100; }
+    if (!str_equals(operation_name(Operation.product{}), "product"))         { ret 101; }
+    if (!str_equals(operation_name(Operation.conv_output{}), "conv_output")) { ret 102; }
+    if (!str_equals(operation_name(Operation.custom{}), "custom"))           { ret 103; }
+}
+
+#[testing]
+rec ProfileSpy {
+    start_ok:           u1;
+    stop_ok:            u1;
+    stop_seen:          usize;
+    sync_ok:            u1;
+    start_calls:        usize;
+    label_calls:        usize;
+    stop_calls:         usize;
+    sync_calls:         usize;
+    last_samples:       *Sample;
+    last_capacity:      usize;
+    last_label:         *u8;
+    seen_ptr_valid:     u1;
+    sync_calls_at_stop: usize;
+    pending_at_stop:    u1;
+    dev:                *Device;
+}
+
+#[testing]
+fun spy_profile_sync(context: ptr) u1 {
+    val s: *ProfileSpy = context;
+    s.sync_calls = s.sync_calls + 1;
+    ret s.sync_ok;
+}
+
+#[testing]
+fun spy_profile_start(context: ptr, samples: *Sample, capacity: usize) u1 {
+    val s: *ProfileSpy = context;
+    s.start_calls   = s.start_calls + 1;
+    s.last_samples  = samples;
+    s.last_capacity = capacity;
+    ret s.start_ok;
+}
+
+#[testing]
+fun spy_profile_label(context: ptr, label: *u8) {
+    val s: *ProfileSpy = context;
+    s.label_calls = s.label_calls + 1;
+    s.last_label  = label;
+}
+
+#[testing]
+fun spy_profile_stop(context: ptr, seen: *usize) u1 {
+    val s: *ProfileSpy = context;
+    s.stop_calls         = s.stop_calls + 1;
+    s.sync_calls_at_stop = s.sync_calls;
+    s.seen_ptr_valid     = seen != nil;
+    if (s.dev != nil) { s.pending_at_stop = s.dev.pending; }
+    if (seen != nil)  { @seen = s.stop_seen; }
+    ret s.stop_ok;
+}
+
+test profile__hooks_and_lifecycle {
+    var samples: [2]Sample;
+    var seen:    usize = 99;
+
+    # no hooks: nothing is called and nothing is synchronized
+    if (profile_start(nil, ?samples[0], 2)) { ret 1; }
+    profile_label(nil, "ignored");
+    if (profile_stop(nil, ?seen) || seen != 0) { ret 2; }
+
+    var plain: Device = Device{};
+    if (profile_start(?plain, ?samples[0], 2)) { ret 3; }
+    profile_label(?plain, "ignored");
+    seen = 99;
+    if (profile_stop(?plain, ?seen) || seen != 0) { ret 4; }
+
+    var uspy: ProfileSpy = ProfileSpy{start_ok: 1, stop_ok: 1, sync_ok: 1};
+    var udev: Device     = Device{
+        context:     ?uspy,
+        synchronize: spy_profile_sync,
+        pending:     1,
+        profiler:    Profiler{start: spy_profile_start},
+    };
+    if (profile_start(?udev, ?samples[0], 2) || uspy.start_calls != 0) { ret 5; }
+    profile_label(?udev, "ignored");
+    seen = 99;
+    if (profile_stop(?udev, ?seen) || seen != 0 || uspy.sync_calls != 0 || uspy.label_calls != 0) { ret 6; }
+
+    # set up supported fake device
+    var spy: ProfileSpy = ProfileSpy{start_ok: 1, stop_ok: 1, stop_seen: 4, sync_ok: 1};
+    var dev: Device     = Device{
+        context:     ?spy,
+        synchronize: spy_profile_sync,
+        profiler:    Profiler{start: spy_profile_start, label: spy_profile_label, stop: spy_profile_stop},
+    };
+    spy.dev = ?dev;
+
+    # nil array with positive capacity is refused before the backend sees it; zero capacity is passed on
+    if (profile_start(?dev, nil, 2) || spy.start_calls != 0)  { ret 7; }
+    if (!profile_start(?dev, nil, 0) || spy.start_calls != 1) { ret 8; }
+    if (spy.last_samples != nil || spy.last_capacity != 0)    { ret 9; }
+
+    # start, refused second start, and label forward their arguments and answers
+    if (!profile_start(?dev, ?samples[0], 2) || spy.start_calls != 2) { ret 10; }
+    if (spy.last_samples != ?samples[0] || spy.last_capacity != 2)    { ret 11; }
+    spy.start_ok = 0;
+    if (profile_start(?dev, ?samples[1], 1) || spy.start_calls != 3) { ret 12; }
+    if (spy.last_samples != ?samples[1] || spy.last_capacity != 1)   { ret 13; }
+
+    val label: *u8 = "attn";
+    profile_label(?dev, label);
+    if (spy.label_calls != 1 || spy.last_label != label) { ret 14; }
+    profile_label(?dev, nil);
+    if (spy.label_calls != 2 || spy.last_label != nil) { ret 15; }
+
+    # stop runs after synchronization and passes back seen and the hook result
+    dev.pending = 1;
+    if (!profile_stop(?dev, ?seen) || seen != 4 || !spy.seen_ptr_valid)                                   { ret 16; }
+    if (spy.stop_calls != 1 || spy.sync_calls != 1 || spy.sync_calls_at_stop != 1 || spy.pending_at_stop) { ret 17; }
+
+    spy.stop_ok   = 0;
+    spy.stop_seen = 7;
+    if (profile_stop(?dev, ?seen) || seen != 7 || spy.stop_calls != 2) { ret 18; }
+
+    # failed sync still calls stop, reports seen, and returns zero
+    spy.stop_ok   = 1;
+    spy.sync_ok   = 0;
+    spy.stop_seen = 3;
+    dev.pending   = 1;
+    if (profile_stop(?dev, ?seen) || seen != 3)                                                            { ret 19; }
+    if (spy.stop_calls != 3 || spy.sync_calls != 2 || spy.sync_calls_at_stop != 2 || !spy.pending_at_stop) { ret 20; }
+
+    # seen may be nil
+    spy.sync_ok = 1;
+    dev.pending = 0;
+    if (!profile_stop(?dev, nil) || spy.stop_calls != 4 || !spy.seen_ptr_valid) { ret 21; }
 }

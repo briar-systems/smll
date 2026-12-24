@@ -36,6 +36,10 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
+| [`Work`](#work) | `rec` | one submitted command recorded by the profiler |
+| [`Timed`](#timed) | `tag` | what a sample timed |
+| [`Sample`](#sample) | `rec` | one device timing record written into the caller's sample array by Profiler.stop |
+| [`Profiler`](#profiler) | `rec` | optional hooks for asynchronous device timing, all nil on a device that cannot time its work |
 | [`Device`](#device) | `rec` | one open device |
 | [`Driver`](#driver) | `rec` | application-supplied factory, independent of the device lifetime |
 
@@ -57,6 +61,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`store`](#store) | encode one element of host-visible storage, rounding to the representation |
 | [`recode`](#recode) | convert aligned elements from one representation to another, rounding as store does |
 | [`operation`](#operation-1) | flat Operation tag corresponding to a command's structured kind |
+| [`operation_name`](#operation_name) | static lowercase name of an operation |
 | [`command`](#command-1) | a command for one structured kind with unit scale that overwrites its output |
 | [`same`](#same) | whether two element types are one |
 | [`query`](#query-1) | exact operand-precision query describing one command |
@@ -69,6 +74,9 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`detach`](#detach) | detach one caller from a device that can close |
 | [`close`](#close) | release an idle device, refusing to invalidate live attachments |
 | [`release_kernel`](#release_kernel) | waits for queued work on the kernel's device, destroys backend state, detaches, and zeroes k |
+| [`profile_start`](#profile_start) | start timing work submitted on d into a caller-owned sample array |
+| [`profile_label`](#profile_label) | set the label attached to subsequently submitted commands and transfers |
+| [`profile_stop`](#profile_stop) | synchronize d, fill recorded samples, forget the array and report how many items were seen |
 | [`tap`](#tap) | expand a window command into the copy for one tap |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
 | [`transfer`](#transfer) | copy a byte range between host memory and a device allocation in submission order |
@@ -881,6 +889,84 @@ device buffer capacity in bytes, including size class rounding
 | `peak_live` | `usize` | greatest live capacity since the last reset of the peaks |
 | `peak_reserved` | `usize` | greatest reserved capacity over that interval |
 
+### Work
+
+```mach
+pub rec Work {
+    query: Query;
+    dims:  [RANK]usize;
+    inner: usize;
+}
+```
+
+one submitted command recorded by the profiler
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `query` | `Query` | operation and the precision of its operands |
+| `dims` | `[RANK]usize` | output extents, for a custom kernel its grid followed by ones |
+| `inner` | `usize` | that of the command |
+
+### Timed
+
+```mach
+pub tag Timed: u8 {
+    command:  Work;
+    transfer: usize;
+}
+```
+
+what a sample timed
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `command` | `Work` | one command, however many dispatches the backend made of it |
+| `transfer` | `usize` | bytes copied on the device |
+
+### Sample
+
+```mach
+pub rec Sample {
+    label:       *u8;
+    timed:       Timed;
+    start_ns:    u64;
+    duration_ns: u64;
+}
+```
+
+one device timing record written into the caller's sample array by Profiler.stop
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `label` | `*u8` | that of the profiler when the work was submitted, nil for none |
+| `timed` | `Timed` | command or transfer timed |
+| `start_ns` | `u64` | device time since an origin shared by the samples of one run |
+| `duration_ns` | `u64` | from the start of its first dispatch to the end of its last |
+
+### Profiler
+
+```mach
+pub rec Profiler {
+    start: fun(ptr, *Sample, usize) u1;
+    label: fun(ptr, *u8);
+    stop:  fun(ptr, *usize) u1;
+}
+```
+
+optional hooks for asynchronous device timing, all nil on a device that cannot time its work
+
+a run starts without a label. samples stand in the order of submission, and work that dispatch or
+transfer refuses is neither recorded nor counted. past the capacity work runs untimed and is only
+counted. the caller keeps the sample array and every label alive until profile_stop or close, so
+backends do not copy strings. profiling adds no barrier and changes no order. a device that cannot
+time (for example, timestampValidBits of zero on the queue) leaves the hooks nil or refuses start
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `start` | `fun(ptr, *Sample, usize) u1` | time what is submitted from here on into an array of so many samples, zero when it is running already |
+| `label` | `fun(ptr, *u8)` | name what is submitted from here on, nil for none |
+| `stop` | `fun(ptr, *usize) u1` | called once the device is synchronized. fill in the times, forget the array and give the number of commands and transfers seen, which may exceed the array |
+
 ### Device
 
 ```mach
@@ -896,6 +982,7 @@ pub rec Device {
     pending:     u1;
     users:       usize;
     memory:      Memory;
+    profiler:    Profiler;
 }
 ```
 
@@ -917,6 +1004,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `pending` | `u1` | whether synchronization is required before host access |
 | `users` | `usize` | number of attached callers on a device with close, maintained via attach and detach |
 | `memory` | `Memory` | aggregate buffer usage across attached tapes |
+| `profiler` | `Profiler` | optional device timing hooks, all nil when unsupported |
 
 ### Driver
 
@@ -1152,6 +1240,19 @@ flat Operation tag corresponding to a command's structured kind
 | `kind` | command family and its payload |
 | **returns** | Operation corresponding to kind |
 
+### operation_name
+
+```mach
+pub fun operation_name(op: Operation) *u8
+```
+
+static lowercase name of an operation
+
+| Parameter | |
+| :--- | :--- |
+| `op` | operation to name |
+| **returns** | case name as declared on Operation |
+
 ### command
 
 ```mach
@@ -1316,6 +1417,50 @@ safe on nil or already-released kernels; continues teardown even if sync reports
 | Parameter | |
 | :--- | :--- |
 | `k` | kernel to release |
+
+### profile_start
+
+```mach
+pub fun profile_start(d: *Device, samples: *Sample, capacity: usize) u1
+```
+
+start timing work submitted on d into a caller-owned sample array
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device to profile |
+| `samples` | caller-owned array kept alive until profile_stop or close, nil only when capacity is zero |
+| `capacity` | number of entries in samples |
+| **returns** | one when profiling started, zero when unsupported, already active or invalid |
+
+### profile_label
+
+```mach
+pub fun profile_label(d: *Device, label: *u8)
+```
+
+set the label attached to subsequently submitted commands and transfers
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device being profiled |
+| `label` | NUL-terminated label kept alive until profile_stop or close, nil for none |
+
+### profile_stop
+
+```mach
+pub fun profile_stop(d: *Device, seen: *usize) u1
+```
+
+synchronize d, fill recorded samples, forget the array and report how many items were seen
+
+still invokes the backend stop hook when synchronization fails, returning zero
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device being profiled |
+| `seen` | optional output receiving the count of commands and transfers seen (may exceed capacity) |
+| **returns** | one when both synchronization and stop succeeded, zero otherwise |
 
 ### tap
 
