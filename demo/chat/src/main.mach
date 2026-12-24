@@ -4,11 +4,12 @@ use json.lib.json;
 use posix_threads.backend;
 use B: smll.backend;
 use smll.backend.cpu;
+use P: smll.backend.profile;
+use smll.format.safetensors;
 use smll.models.llama;
 use smll.nn;
-use smll.quant;
-use smll.format.safetensors;
 use smll.nn.sample;
+use smll.quant;
 use T: smll.tensor;
 use smll.text.tokenizer;
 use vulkan: smll_be_vk.device;
@@ -69,6 +70,10 @@ val MILLION:      usize = 1000000;
 # tokens over milliseconds to tenths of a token per second
 val RATE_SCALE: usize = 10000;
 
+val PROFILE_CAP:    usize = 8192;
+val PROFILE_ROWS:   usize = 128;
+val DEFAULT_PROMPT: *u8   = "Why is the sky blue?";
+
 $if ($mach.build.sys == $mach.sys.windows) {
     val LOADER: *u8 = "vulkan-windows";
 }
@@ -96,8 +101,11 @@ val PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'p', value: "format
 val NARROW: std_args.Flag = std_args.Flag{long: "narrow", short: 'n', value: nil, repeat: false, negatable: false,
     help: "with --compact, multiply in the 16 bits of the weights"};
 
-val FLAG_COUNT: usize                      = 5;
-val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK, ?NARROW};
+val PROFILE: std_args.Flag = std_args.Flag{long: "profile", short: 0, value: nil, repeat: false, negatable: false,
+    help: "print GPU kernel and idle breakdowns for one prompt pass and one token"};
+
+val FLAG_COUNT: usize                      = 6;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK, ?NARROW, ?PROFILE};
 
 val ROOT: std_args.Command = std_args.Command{
     name:        "chat", aliases: Slice[str]{data: nil, size: 0}, help: "chat with a SmolLM2 model", usage: "",
@@ -430,21 +438,128 @@ fun packed(g: *Chat, d: *B.Device, stored: B.DType, shape: llama.Config, weights
 
 # what the command line asks for
 # ---
-# size:     model size
-# question: single question, nil to converse
-# checking: compare against PyTorch instead
-# compact:  store dense weights in 16 bits
-# narrow:   round the products of the session to the format of the weights
-# pack:     whether to pack the projections
-# format:   packed code width
+# size:      model size
+# question:  single question, nil to converse
+# checking:  compare against PyTorch instead
+# profiling: print GPU profile for one prompt pass and one token
+# compact:   store dense weights in 16 bits
+# narrow:    round the products of the session to the format of the weights
+# pack:      whether to pack the projections
+# format:    packed code width
 rec Request {
-    size:     *u8;
-    question: *u8;
-    checking: u1;
-    compact:  u1;
-    narrow:   u1;
-    pack:     u1;
-    format:   quant.Format;
+    size:      *u8;
+    question:  *u8;
+    checking:  u1;
+    profiling: u1;
+    compact:   u1;
+    narrow:    u1;
+    pack:      u1;
+    format:    quant.Format;
+}
+
+fun print_profile(kind: *u8, count_note: usize, samples: *B.Sample, seen: usize, wall_ns: u64, sample_ns: u64) u1 {
+    if (seen == 0) { ret fail("profile saw no GPU work"); }
+    var recorded: usize = seen;
+    if (recorded > PROFILE_CAP) {
+        print.printlnf("chat: profile truncated ({} of {} samples recorded)", PROFILE_CAP, seen);
+        recorded = PROFILE_CAP;
+    }
+
+    var rows: [PROFILE_ROWS]P.Row;
+    val sum:  P.Summary = P.summarize(samples, recorded, ?rows[0], PROFILE_ROWS);
+    if (sum.busy_ns == 0 || sum.busy_ns + sum.idle_ns != sum.span_ns) { ret fail("profile accounting"); }
+
+    val wall_100:   u64 = (wall_ns::f64 / 10000.0 + 0.5)::u64;
+    val busy_100:   u64 = (sum.busy_ns::f64 / 10000.0 + 0.5)::u64;
+    val idle_w_100: u64 = (sum.idle_ns::f64 / 10000.0 + 0.5)::u64;
+    val span_100:   u64 = (sum.span_ns::f64 / 10000.0 + 0.5)::u64;
+    val sample_100: u64 = (sample_ns::f64 / 10.0 + 0.5)::u64;
+    print.printlnf("{} ({} tokens, {} samples, wall {}.{:02} ms, busy {}.{:02} ms, idle {}.{:02} ms, span {}.{:02} ms, host sample {}.{:02} us):",
+        kind, count_note, seen, wall_100 / 100, wall_100 % 100, busy_100 / 100, busy_100 % 100,
+        idle_w_100 / 100, idle_w_100 % 100, span_100 / 100, span_100 % 100, sample_100 / 100, sample_100 % 100);
+    if (sum.omitted > 0) {
+        print.printlnf("chat: {} distinct (label, operation) rows omitted (limit {})", sum.omitted, PROFILE_ROWS);
+    }
+    print.printlnf("{:<10} {:<16} {:>6} {:>11} {:>11} {:>8}", "label", "operation", "count", "us", "gap us", "share");
+    var r: usize = 0;
+    for (r < sum.count) {
+        val row:     *P.Row = ?rows[r];
+        val us_100:  u64    = (row.busy_ns::f64 / 10.0 + 0.5)::u64;
+        val gap_100: u64    = (row.gap_ns::f64 / 10.0 + 0.5)::u64;
+        val pct_10:  u64    = (row.busy_ns::f64 * 1000.0 / sum.span_ns::f64 + 0.5)::u64;
+        print.printlnf("{:<10} {:<16} {:>6} {:>8}.{:02} {:>8}.{:02} {:>5}.{}%",
+            row.label, row.name, row.count, us_100 / 100, us_100 % 100, gap_100 / 100, gap_100 % 100, pct_10 / 10, pct_10 % 10);
+        r = r + 1;
+    }
+    val idle_100:    u64 = (sum.idle_ns::f64 / 10.0 + 0.5)::u64;
+    val idle_pct_10: u64 = (sum.idle_ns::f64 * 1000.0 / sum.span_ns::f64 + 0.5)::u64;
+    print.printlnf("{:<10} {:<16} {:>6} {:>8}.{:02} {:>11} {:>5}.{}%",
+        "idle", "-", sum.gaps, idle_100 / 100, idle_100 % 100, "-", idle_pct_10 / 10, idle_pct_10 % 10);
+    ret 1;
+}
+
+fun profile_one(g: *Chat, d: *B.Device, samples: *B.Sample, kind: *u8, count_note: usize, how: sample.Settings, rng: *rand.Rng, next_id: *usize) u1 {
+    val start: time.InstantClock = time.instant();
+    if (sel start.err)                             { ret 0; }
+    if (!B.profile_start(d, samples, PROFILE_CAP)) { ret fail("profile_start"); }
+    val ok_fwd: u1                = advance(g);
+    var seen:   usize             = 0;
+    val ok_stp: u1                = B.profile_stop(d, ?seen);
+    val stop:   time.InstantClock = time.instant();
+    if (sel stop.err) { ret 0; }
+    if (!ok_fwd)      { ret fail("forward pass"); }
+    if (!ok_stp)      { ret fail("profile_stop"); }
+
+    val s0: time.InstantClock = time.instant();
+    if (sel s0.err) { ret 0; }
+    val id: usize             = sample.pick(how, g.logits, g.net.config.vocabulary, rng, g.ranked);
+    val s1: time.InstantClock = time.instant();
+    if (sel s1.err) { ret 0; }
+
+    val wall_ns:   u64 = duration.duration_nsec(time.instant_sub(stop.ok, start.ok))::u64;
+    val sample_ns: u64 = duration.duration_nsec(time.instant_sub(s1.ok, s0.ok))::u64;
+    @next_id = id;
+    ret print_profile(kind, count_note, samples, seen, wall_ns, sample_ns);
+}
+
+fun profile(g: *Chat, d: *B.Device, question: *u8) u1 {
+    if (d.profiler.start == nil || d.profiler.stop == nil) {
+        print.eprintln("chat: device does not support timestamp profiling");
+        ret 0;
+    }
+
+    var text: Vector[u8] = vector.init[u8](g.alloc);
+    fin { vector.dnit[u8](?text); }
+    var prompt: *u8 = question;
+    if (prompt == nil)                                            { prompt = DEFAULT_PROMPT; }
+    if (!turn(?text, 1, prompt))                                  { ret fail("prompt template"); }
+    if (!tokenizer.encode(?g.words, text.data, text.len, ?g.ids)) { ret fail("tokenizer"); }
+    if (g.ids.len + 2 > CONTEXT)                                  { ret fail("conversation length"); }
+    val prompt_len: usize = g.ids.len;
+
+    # warm up both prompt and single-token decode paths before timing
+    if (!advance(g)) { ret fail("warmup prompt"); }
+    val warm_id: usize               = sample.argmax(g.logits, g.net.config.vocabulary);
+    val wp:      res[usize, A.Error] = vector.push[usize](?g.ids, warm_id);
+    if (sel wp.err)  { ret 0; }
+    if (!advance(g)) { ret fail("warmup token"); }
+    if (!B.sync(d))  { ret fail("warmup sync"); }
+    llama.restart(?g.session);
+    g.ids.len = prompt_len;
+
+    val buf: res[*B.Sample, A.Error] = A.allocate[B.Sample](g.alloc, PROFILE_CAP);
+    if (sel buf.err) { ret fail("profile buffer"); }
+    fin { A.deallocate[B.Sample](g.alloc, buf.ok, PROFILE_CAP); }
+
+    var how: sample.Settings = sample.tempered(TEMPERATURE);
+    how.top_p = NUCLEUS;
+    var rng: rand.Rng = rand.make();
+
+    var id: usize = 0;
+    if (!profile_one(g, d, buf.ok, "prompt", prompt_len, how, ?rng, ?id)) { ret 0; }
+    val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
+    if (sel added.err) { ret 0; }
+    ret profile_one(g, d, buf.ok, "token", g.ids.len, how, ?rng, ?id);
 }
 
 fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
@@ -505,6 +620,7 @@ fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
     fin { vector.dnit[usize](?g.ids); }
 
     if (r.checking)        { ret check(g, size); }
+    if (r.profiling)       { ret profile(g, d, r.question); }
     if (r.question != nil) { ret once(g, r.question); }
     ret converse(g);
 }
@@ -517,12 +633,12 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check] [--compact [--narrow]] [--pack int8|int4]");
+        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B] [--check|--profile] [--compact [--narrow]] [--pack int8|int4]");
         ret 2;
     }
 
-    var r: Request = Request{size: DEFAULT, checking: std_args.given(?line, ?CHECK), compact: std_args.given(?line, ?COMPACT),
-        narrow: std_args.given(?line, ?NARROW), pack: std_args.given(?line, ?PACK)};
+    var r: Request = Request{size: DEFAULT, checking: std_args.given(?line, ?CHECK), profiling: std_args.given(?line, ?PROFILE),
+        compact: std_args.given(?line, ?COMPACT), narrow: std_args.given(?line, ?NARROW), pack: std_args.given(?line, ?PACK)};
     if (std_args.given(?line, ?SIZE)) { r.size = std_args.value(?line, ?SIZE); }
     if (r.pack) {
         if (str_equals(std_args.value(?line, ?PACK), "int4")) { r.format = quant.Format.int4{}; }
@@ -533,6 +649,10 @@ fun main(argc: i64, argv: **u8) i64 {
     }
     if (r.pack && r.checking) {
         print.eprintln("chat: packed weights do not reproduce PyTorch's scores, so --check takes no --pack");
+        ret 2;
+    }
+    if (r.profiling && r.checking) {
+        print.eprintln("chat: --profile cannot be combined with --check");
         ret 2;
     }
 

@@ -12,6 +12,7 @@ The directory's root module is [`smll.backend`](../backend.md).
 | [`conformance`](conformance.md) | checks that a device computes what smll.backend says, for the authors of backends |
 | [`cpu`](cpu.md) | reference host device |
 | [`packing`](packing.md) | storage layout of packed weights, shared by the packer and every backend |
+| [`profile`](profile.md) | aggregate device timing samples into per-(label, operation) rows and timeline totals |
 | [`space`](space.md) | lower logical iteration spaces into the fixed-rank commands understood by devices |
 
 | Directory | |
