@@ -39,6 +39,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.tensor`](../tensor.md).
 | `EXPONENT` | `u64` | `0x7ff0000000000000` | IEEE 754 binary64 exponent mask for Inf/NaN checks |
 | `INT_LOW` | `f64` | `-2147483648.0` | smallest value representable as i32 |
 | `INT_HIGH` | `f64` | `2147483647.0` | largest value representable as i32 |
+| `INT8_LOW` | `f64` | `-128.0` | smallest value representable as i8 |
+| `INT8_HIGH` | `f64` | `127.0` | largest value representable as i8 |
+| `UINT8_HIGH` | `f64` | `255.0` | largest value representable as u8 |
 
 ## Types
 
