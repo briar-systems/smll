@@ -22,7 +22,7 @@ mach build demo/vulkan
 mach run demo/vulkan
 ```
 
-[The demo](../demo/vulkan/src/main.mach) runs the [shared checks for backends](#check-a-backend) with cases for the sizes at which its kernels change, then checks hazard ordering, gradients, host callbacks and a full AdamW training run against the host device. `mach run demo/vulkan --profile release -- bench` times products, small commands and a training step.
+[The demo](../demo/vulkan/src/main.mach) runs the [shared checks for backends](#check-a-backend) with cases for the sizes at which its kernels change, then checks hazard ordering, gradients, host callbacks and a full AdamW training run against the host device. `mach run demo/vulkan --profile release -- bench` times products, small commands and a training step, and prints a GPU profile of a training step.
 
 ### Other backends
 

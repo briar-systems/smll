@@ -30,31 +30,33 @@ use std.types.size.usize;
 use std.types.string.str_equals;
 use vk.lib.vk;
 
-val PREFIX_ROWS: usize = 135;
-val ROWS:        usize = 37;
-val INNER:       usize = 29;
-val COLS:        usize = 41;
-val BATCH:       usize = 3;
-val CHAIN:       usize = 40;
-val PERIOD:      usize = 17;
-val CENTER:      f64   = 8.0;
-val SPREAD:      f64   = 0.25;
-val LONG:        usize = 1000003;
-val WIDE:        usize = 5000;
-val VOCAB:       usize = 11;
-val WIDTH:       usize = 6;
-val FEATURES:    usize = 8;
-val HIDDEN:      usize = 32;
-val EXAMPLES:    usize = 64;
-val STEPS:       usize = 25;
-val RATE:        f64   = 0.01;
-val SEED:        u64   = 7;
-val RUNS:        usize = 5;
-val PRODUCTS:    usize = 10;
-val PROJECTIONS: usize = 20;
-val ADDITIONS:   usize = 10000;
-val OUTPUTS:     usize = 64;
-val FIGURES:     f64   = 1000.0;
+val PREFIX_ROWS:  usize = 135;
+val ROWS:         usize = 37;
+val INNER:        usize = 29;
+val COLS:         usize = 41;
+val BATCH:        usize = 3;
+val CHAIN:        usize = 40;
+val PERIOD:       usize = 17;
+val CENTER:       f64   = 8.0;
+val SPREAD:       f64   = 0.25;
+val LONG:         usize = 1000003;
+val WIDE:         usize = 5000;
+val VOCAB:        usize = 11;
+val WIDTH:        usize = 6;
+val FEATURES:     usize = 8;
+val HIDDEN:       usize = 32;
+val EXAMPLES:     usize = 64;
+val STEPS:        usize = 25;
+val RATE:         f64   = 0.01;
+val SEED:         u64   = 7;
+val RUNS:         usize = 5;
+val PRODUCTS:     usize = 10;
+val PROJECTIONS:  usize = 20;
+val ADDITIONS:    usize = 10000;
+val OUTPUTS:      usize = 64;
+val FIGURES:      f64   = 1000.0;
+val PROFILE_CAP:  usize = 256;
+val PROFILE_ROWS: usize = 64;
 
 val MASK_INFINITY: f64   = (0xfff0000000000000u64):~f64;
 val LARGE:         f64   = 1073741824.0;
@@ -1153,7 +1155,9 @@ fun free(n: *Net) {
 # one step on a fixed batch, returning the loss before the update
 fun step(n: *Net, inputs: *f64, targets: *f64) f64 {
     val t: *T.Tape = ?n.tape;
+    fin { B.profile_label(t.device, nil); }
     T.reset(t);
+    B.profile_label(t.device, "forward");
     optim.zero_grad(?n.model);
 
     var xs: [2]usize  = [2]usize{EXAMPLES, FEATURES};
@@ -1162,7 +1166,12 @@ fun step(n: *Net, inputs: *f64, targets: *f64) f64 {
     val y:  *T.Tensor = T.from(t, ?ys[0], 2, targets, EXAMPLES, 0);
     val h:  *T.Tensor = ops.tanh(t, nn.forward(t, n.hidden, x));
     val l:  *T.Tensor = nn.mse(t, nn.forward(t, n.output, h), y);
-    if (l == nil || !autograd.backward(t, l) || !optim.step(?n.opt)) { ret -1.0; }
+    if (l == nil) { ret -1.0; }
+    B.profile_label(t.device, "backward");
+    if (!autograd.backward(t, l)) { ret -1.0; }
+    B.profile_label(t.device, "update");
+    if (!optim.step(?n.opt)) { ret -1.0; }
+    B.profile_label(t.device, "loss");
     ret T.get(l, 0);
 }
 
@@ -1643,6 +1652,133 @@ fun custom_kernel(d: *B.Device) u1 {
     ret same("custom kernel in-place", h, hy, gy);
 }
 
+# accumulated busy time and preceding idle gaps for one (label, operation) pair in the profiling summary table
+rec ProfileRow {
+    label:  *u8;
+    name:   *u8;
+    count:  usize;
+    ns:     u64;
+    gap_ns: u64;
+}
+
+# profile one warmed-up MLP training step and print each (label, operation)'s added busy time and idle gaps
+fun profile(d: *B.Device) u1 {
+    if (d.profiler.start == nil) {
+        print.printlnf("device does not support timestamp profiling");
+        ret 1;
+    }
+
+    var net: Net;
+    fin { free(?net); }
+    if (!build(?net, d)) { ret 0; }
+
+    var inputs:  [EXAMPLES * FEATURES]f64;
+    var targets: [EXAMPLES]f64;
+    var i:       usize = 0;
+    for (i < EXAMPLES * FEATURES) {
+        inputs[i] = ((i % PERIOD)::f64 - CENTER) / PERIOD::f64;
+        i         = i + 1;
+    }
+    if (step(?net, ?inputs[0], ?targets[0]) < 0.0 || !B.sync(d)) { ret 0; }
+
+    var samples: [PROFILE_CAP]B.Sample;
+    if (!B.profile_start(d, ?samples[0], PROFILE_CAP)) { ret 0; }
+    val loss: f64   = step(?net, ?inputs[0], ?targets[0]);
+    var seen: usize = 0;
+    val ok:   u1    = B.profile_stop(d, ?seen);
+    if (loss < 0.0 || !ok || seen == 0 || seen > PROFILE_CAP) { ret 0; }
+
+    var rows:      [PROFILE_ROWS]ProfileRow;
+    var row_count: usize = 0;
+    var cursor:    u64   = 0;
+    var busy_ns:   u64   = 0;
+    var idle_ns:   u64   = 0;
+    var gap_count: usize = 0;
+    var has_fwd:   u1    = 0;
+    var has_bwd:   u1    = 0;
+    var has_upd:   u1    = 0;
+    i = 0;
+    for (i < seen) {
+        val s:   *B.Sample = ?samples[i];
+        val beg: u64       = s.start_ns;
+        val end: u64       = beg + s.duration_ns;
+        var gap: u64       = 0;
+        var add: u64       = 0;
+        if (beg > cursor) {
+            gap       = beg - cursor;
+            gap_count = gap_count + 1;
+            idle_ns   = idle_ns + gap;
+        }
+        if (end > cursor) {
+            var from: u64 = beg;
+            if (from < cursor) { from = cursor; }
+            add    = end - from;
+            cursor = end;
+        }
+        busy_ns = busy_ns + add;
+
+        var lbl: *u8 = s.label;
+        if (lbl == nil)                  { lbl = "-"; }
+        if (str_equals(lbl, "forward"))  { has_fwd = 1; }
+        if (str_equals(lbl, "backward")) { has_bwd = 1; }
+        if (str_equals(lbl, "update"))   { has_upd = 1; }
+
+        var name: *u8 = "transfer";
+        if (sel s.timed.command) { name = B.operation_name(s.timed.command.query.op); }
+
+        var found: u1    = 0;
+        var j:     usize = 0;
+        for (j < row_count) {
+            if (str_equals(rows[j].label, lbl) && str_equals(rows[j].name, name)) {
+                rows[j].count  = rows[j].count + 1;
+                rows[j].ns     = rows[j].ns + add;
+                rows[j].gap_ns = rows[j].gap_ns + gap;
+                found          = 1;
+                brk;
+            }
+            j = j + 1;
+        }
+        if (!found && row_count < PROFILE_ROWS) {
+            rows[row_count] = ProfileRow{label: lbl, name: name, count: 1, ns: add, gap_ns: gap};
+            row_count       = row_count + 1;
+        }
+        i = i + 1;
+    }
+
+    val span_ns: u64 = cursor;
+    if (busy_ns == 0 || busy_ns + idle_ns != span_ns || !has_fwd || !has_bwd || !has_upd) { ret 0; }
+
+    var a: usize = 1;
+    for (a < row_count) {
+        val cur: ProfileRow = rows[a];
+        var b:   usize      = a;
+        for (b > 0 && (rows[b - 1].ns < cur.ns ||
+            (rows[b - 1].ns == cur.ns && rows[b - 1].gap_ns < cur.gap_ns) ||
+            (rows[b - 1].ns == cur.ns && rows[b - 1].gap_ns == cur.gap_ns && rows[b - 1].count < cur.count))) {
+            rows[b] = rows[b - 1];
+            b       = b - 1;
+        }
+        rows[b] = cur;
+        a       = a + 1;
+    }
+
+    print.printlnf("MLP training step profile ({} samples, busy {} us, idle {} us, span {} us):", seen, rounded(busy_ns::f64 / 1000.0), rounded(idle_ns::f64 / 1000.0), rounded(span_ns::f64 / 1000.0));
+    print.printlnf("{:<10} {:<16} {:>6} {:>10} {:>10} {:>8}", "label", "operation", "count", "us", "gap us", "share");
+    var r: usize = 0;
+    for (r < row_count) {
+        val row:     *ProfileRow = ?rows[r];
+        val us_100:  u64         = (row.ns::f64 / 10.0 + 0.5)::u64;
+        val gap_100: u64         = (row.gap_ns::f64 / 10.0 + 0.5)::u64;
+        val pct_10:  u64         = (row.ns::f64 * 1000.0 / span_ns::f64 + 0.5)::u64;
+        print.printlnf("{:<10} {:<16} {:>6} {:>7}.{:02} {:>7}.{:02} {:>5}.{}%", row.label, row.name, row.count, us_100 / 100, us_100 % 100, gap_100 / 100, gap_100 % 100, pct_10 / 10, pct_10 % 10);
+        r = r + 1;
+    }
+    val idle_100:    u64 = (idle_ns::f64 / 10.0 + 0.5)::u64;
+    val idle_pct_10: u64 = (idle_ns::f64 * 1000.0 / span_ns::f64 + 0.5)::u64;
+    print.printlnf("{:<10} {:<16} {:>6} {:>7}.{:02} {:>10} {:>5}.{}%", "idle", "-", gap_count, idle_100 / 100, idle_100 % 100, "-", idle_pct_10 / 10, idle_pct_10 % 10);
+    ret 1;
+}
+
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
     var loader: vk.GetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -1658,6 +1794,7 @@ fun main(argc: i64, argv: **u8) i64 {
     if (argc > 1 && str_equals(argv[1], "bench")) {
         if (!throughput(?first))  { ret 12; }
         if (!projections(?first)) { ret 16; }
+        if (!profile(?first))     { ret 26; }
         ret 0;
     }
 
@@ -1683,5 +1820,6 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!custom_kernel(?first))          { ret 25; }
     if (!throughput(?first))             { ret 12; }
     if (!projections(?first))            { ret 16; }
+    if (!profile(?first))                { ret 26; }
     ret 0;
 }
