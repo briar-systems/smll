@@ -43,7 +43,7 @@ number of bits per weight code
 | :--- | :--- | :--- |
 | `int8` |  | quant.pack writes -127 to 127 under positive scales; backends also decode negative scales and code 255 (+128) |
 | `int4` |  | quant.pack writes -7 to 7 under positive scales; backends also decode negative scales and code 15 (+8) |
-| `int4_min` |  | 5 u32 words (20 bytes / 32 weights). word 0 holds bfloat16 RNE scale in low 16 bits and bfloat16 RNE min in high 16 bits; words 1..4 hold unsigned 4-bit codes 0..15 in int4 plane order (scale * code + min). quant.pack rounds scale and min to bfloat16 first, then chooses codes against those rounded values. equal-weight blocks store scale = 1.0, codes 0, and min = bfloat(w). trailing padded codes of a partial last block mean nothing (no kernel may read them; activations beyond inner must be zeroed or omitted). rejects non-finite weights, non-finite hi - lo span, and values overflowing bfloat16 |
+| `int4_min` |  | 5 u32 words (20 bytes / 32 weights). word 0 holds bfloat16 RNE scale in low 16 bits and bfloat16 RNE min in high 16 bits; words 1..4 hold unsigned 4-bit codes 0..15 in int4 plane order (scale * code + min). quant.pack starts from the bfloat16-rounded range header and tries error-minimizing least-squares refits from tighter lo- and hi-anchored scales, keeping whichever rounded header yields the lowest squared error. equal-weight blocks store scale = 1.0, codes 0, and min = bfloat(w). trailing padded codes of a partial last block mean nothing (no kernel may read them; activations beyond inner must be zeroed or omitted). rejects non-finite weights, non-finite hi - lo span, and values overflowing bfloat16 |
 
 ### Matrix
 

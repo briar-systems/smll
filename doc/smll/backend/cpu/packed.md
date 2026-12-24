@@ -14,7 +14,7 @@ Uses types from [`smll.backend`](../../backend.md).
 | Functions | |
 | :--- | :--- |
 | [`pack_min_header`](#pack_min_header) | pack a bfloat16 scale (low half) and min (high half) into one block header word |
-| [`pad_first`](#pad_first) | fill the trailing slots of a partial block with its first weight so padding does not shift the block range |
+| [`pad_repeat`](#pad_repeat) | fill the trailing slots of a partial block by repeating its live weights in turn so padding preserves the block range without weighting any single entry higher |
 | [`covers`](#covers) | whether evaluate computes a command |
 | [`evaluate`](#evaluate) | compute a covered command in vector lanes |
 | [`dot`](#dot) | one output of any precision, decoding a weight at a time and summing in binary64 |
@@ -40,13 +40,14 @@ pack a bfloat16 scale (low half) and min (high half) into one block header word
 | `out` | receives the packed header word |
 | **returns** | one on success, zero if out is nil or either operand is non-finite or overflows bfloat16 |
 
-### pad_first
+### pad_repeat
 
 ```mach
-pub fun pad_first(values: *f32, count: usize)
+pub fun pad_repeat(values: *f32, count: usize)
 ```
 
-fill the trailing slots of a partial block with its first weight so padding does not shift the block range
+fill the trailing slots of a partial block by repeating its live weights in turn
+so padding preserves the block range without weighting any single entry higher
 
 | Parameter | |
 | :--- | :--- |
