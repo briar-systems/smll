@@ -8,6 +8,10 @@ Source: [`src/kernel.mach`](../../src/kernel.mach)
 
 Uses types from [`smll.backend`](backend.md).
 
+| Type | | |
+| :--- | :--- | :--- |
+| [`Binding`](#binding) | `rec` | one tensor view and access mode passed to a custom kernel |
+
 | Functions | |
 | :--- | :--- |
 | [`fill`](#fill) | write alpha into every element of a view |
@@ -27,8 +31,33 @@ Uses types from [`smll.backend`](backend.md).
 | [`gather`](#gather) | select elements along one axis by an int32 index tensor laid over the output |
 | [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
 | [`adam`](#adam) | submit a fused Adam/AdamW update or check over dense equal-count tensors |
+| [`custom`](#custom) | validate tensor bindings, submit a custom compute kernel, and bump versions on non-zero-grid writes |
 
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_BINDINGS` | `usize` | `32` | most buffer bindings accepted by custom in one dispatch |
+
+## Types
+
+### Binding
+
+```mach
+pub rec Binding {
+    tensor: *Tensor;
+    access: smll.backend.Access;
+}
+```
+
+one tensor view and access mode passed to a custom kernel
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `tensor` | `*Tensor` | live tensor view whose backing buffer is bound in full from byte zero |
+| `access` | `smll.backend.Access` | how the kernel accesses the bound buffer |
 
 ## Functions
 
@@ -340,4 +369,26 @@ submit a fused Adam/AdamW update or check over dense equal-count tensors
 | `flag` | optional dense scalar int32 flag selecting check mode |
 | `params` | step parameters, copied by value into the command |
 | **returns** | one on submission, zero on incompatible arguments or unsupported work |
+
+### custom
+
+```mach
+pub fun custom(k: *smll.backend.Kernel, bindings: *Binding, count: usize, grid: [3]u32, params: ptr, param_len: usize) u1
+```
+
+validate tensor bindings, submit a custom compute kernel, and bump versions on non-zero-grid writes
+
+each binding exposes its tensor's whole buffer at byte offset zero, so views pass offsets and strides in params.
+storage layout is backend-defined (for example, packed 16-bit words); apart checks element spans only.
+write-access non-injective views are checked for zero strides, not overlapping non-zero sliding-window strides
+
+| Parameter | |
+| :--- | :--- |
+| `k` | compiled kernel on the destination device |
+| `bindings` | ordered tensor bindings, nil only when count is zero |
+| `count` | binding count, at most MAX_BINDINGS and equal to k.bindings |
+| `grid` | workgroup counts along x, y and z; any zero axis is a valid no-op that leaves versions unchanged |
+| `params` | raw parameter bytes, nil only when param_len is zero |
+| `param_len` | byte length of params, equal to k.param_len |
+| **returns** | one on submission, zero on invalid arguments, overlap, unsupported device or dispatch failure |
 

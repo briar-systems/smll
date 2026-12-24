@@ -7,6 +7,9 @@ use T: smll.tensor;
 use smll.tensor.Tensor;
 use std.types.size.usize;
 
+#[testing]
+use smll.backend.cpu;
+
 # furthest position a convolution may reach, so kernels count positions in signed 64-bit integers without overflow
 val MAX_REACH: usize = 0x0fffffffffffffff;
 
@@ -605,6 +608,122 @@ pub fun adam(y: *Tensor, m: *Tensor, v: *Tensor, g: *Tensor, flag: *Tensor, para
     ret B.submit(?c);
 }
 
+# most buffer bindings accepted by custom in one dispatch
+pub val MAX_BINDINGS: usize = 32;
+
+# one tensor view and access mode passed to a custom kernel
+# ---
+# tensor: live tensor view whose backing buffer is bound in full from byte zero
+# access: how the kernel accesses the bound buffer
+pub rec Binding {
+    tensor: *Tensor;
+    access: B.Access;
+}
+
+fun writes(a: B.Access) u1 {
+    ret sel a.write || sel a.read_write;
+}
+
+fun valid_view(t: *Tensor, d: *B.Device) u1 {
+    if (t == nil || t.store == nil || t.store.buffer == nil) { ret 0; }
+    if (t.store.released || t.store.unloaded)                { ret 0; }
+    if (t.store.buffer.device != d || t.rank > T.MAX_RANK)   { ret 0; }
+    if (t.rank != 0 && (t.dims == nil || t.strides == nil))  { ret 0; }
+
+    var last: usize = t.offset;
+    var a:    usize = 0;
+    for (a < t.rank) {
+        if (t.dims[a] == 0) { ret 0; }
+        if (t.dims[a] > 1) {
+            if (t.strides[a] > (~(0::usize) - last) / (t.dims[a] - 1)) { ret 0; }
+            last = last + (t.dims[a] - 1) * t.strides[a];
+        }
+        a = a + 1;
+    }
+    ret last < t.store.buffer.bytes / B.size(t.store.buffer.dtype);
+}
+
+fun injective_view(t: *Tensor) u1 {
+    var s: Space = space(t);
+    ret S.injective(?s);
+}
+
+fun check_binding_overlaps(bindings: *Binding, count: usize) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        var j: usize = i + 1;
+        for (j < count) {
+            if ((writes(bindings[i].access) || writes(bindings[j].access)) && !apart(bindings[i].tensor, bindings[j].tensor)) {
+                ret 0;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+fun validate_bindings(bindings: *Binding, count: usize, d: *B.Device) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        val t: *Tensor = bindings[i].tensor;
+        if (!valid_view(t, d))                                { ret 0; }
+        if (writes(bindings[i].access) && !injective_view(t)) { ret 0; }
+        i = i + 1;
+    }
+    ret check_binding_overlaps(bindings, count);
+}
+
+fun bump_versions(bindings: *Binding, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        if (writes(bindings[i].access)) {
+            val s: *T.Storage = bindings[i].tensor.store;
+            s.version = s.version + 1;
+            if (s.root != nil && s.root.store != nil && s.root.store != s) {
+                s.root.store.version = s.root.store.version + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+# validate tensor bindings, submit a custom compute kernel, and bump versions on non-zero-grid writes
+#
+# each binding exposes its tensor's whole buffer at byte offset zero, so views pass offsets and strides in params.
+# storage layout is backend-defined (for example, packed 16-bit words); apart checks element spans only.
+# write-access non-injective views are checked for zero strides, not overlapping non-zero sliding-window strides
+# ---
+# k:         compiled kernel on the destination device
+# bindings:  ordered tensor bindings, nil only when count is zero
+# count:     binding count, at most MAX_BINDINGS and equal to k.bindings
+# grid:      workgroup counts along x, y and z; any zero axis is a valid no-op that leaves versions unchanged
+# params:    raw parameter bytes, nil only when param_len is zero
+# param_len: byte length of params, equal to k.param_len
+# ret:       one on submission, zero on invalid arguments, overlap, unsupported device or dispatch failure
+pub fun custom(k: *B.Kernel, bindings: *Binding, count: usize, grid: [3]u32, params: ptr, param_len: usize) u1 {
+    if (k == nil || k.device == nil || k.handle == nil) { ret 0; }
+    if (count > MAX_BINDINGS || count != k.bindings)    { ret 0; }
+    if (param_len != k.param_len)                       { ret 0; }
+    if (count != 0 && bindings == nil)                  { ret 0; }
+    if (param_len != 0 && params == nil)                { ret 0; }
+    if (!validate_bindings(bindings, count, k.device))  { ret 0; }
+
+    var raw: [MAX_BINDINGS]B.Binding;
+    var i:   usize = 0;
+    for (i < count) {
+        raw[i] = B.Binding{buffer: bindings[i].tensor.store.buffer, access: bindings[i].access};
+        i      = i + 1;
+    }
+    var raw_ptr: *B.Binding = nil;
+    if (count > 0) { raw_ptr = ?raw[0]; }
+
+    var c: B.Command = B.command(B.Kind.custom{B.Custom{kernel: k, bindings: raw_ptr, count: count, grid: grid, params: params, param_len: param_len}});
+    if (!B.submit(?c))                                { ret 0; }
+    if (grid[0] != 0 && grid[1] != 0 && grid[2] != 0) { bump_versions(bindings, count); }
+    ret 1;
+}
+
 test adam_refusals {
     var t: T.Tape;
     if (!T.init(?t, 0)) { ret 1; }
@@ -839,4 +958,244 @@ test kernel_validation_guards {
     if (binary(y, p, nil, unit_binary, 1.0, 0.0)) { ret 19; }
     if (!unary(y, p, unit_unary, 1.0, 0.0))       { ret 20; }
     if (!binary(y, p, p, unit_binary, 1.0, 0.0))  { ret 21; }
+}
+
+#[testing]
+rec CustomMock {
+    dispatches: usize;
+    last_count: usize;
+}
+
+#[testing]
+fun mock_custom_supports(context: ptr, q: *B.Query) u1 {
+    if (sel q.op.custom) { ret 1; }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun mock_custom_dispatch(context: ptr, c: *B.Command) u1 {
+    if (sel c.kind.custom) {
+        val m: *CustomMock = context;
+        m.dispatches = m.dispatches + 1;
+        m.last_count = c.kind.custom.count;
+        val f: fun(*B.Custom) u1 = c.kind.custom.kernel.handle::fun(*B.Custom) u1;
+        ret f(?c.kind.custom);
+    }
+    ret cpu.run(nil, c);
+}
+
+#[testing]
+fun custom_noop(c: *B.Custom) u1 {
+    ret 1;
+}
+
+#[testing]
+fun custom_fail(c: *B.Custom) u1 {
+    ret 0;
+}
+
+#[testing]
+rec CustomCase {
+    kernel:    *B.Kernel;
+    bindings:  *Binding;
+    count:     usize;
+    params:    ptr;
+    param_len: usize;
+}
+
+test custom_validation_and_versioning {
+    var mock: CustomMock;
+    var dev:  B.Device = cpu.HOST;
+    dev.context  = ?mock;
+    dev.supports = mock_custom_supports;
+    dev.dispatch = mock_custom_dispatch;
+
+    var t: T.Tape;
+    if (!T.init(?t, 0) || !T.place(?t, ?dev)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var host_t: T.Tape;
+    if (!T.init(?host_t, 0)) { ret 2; }
+    fin { T.dnit(?host_t); }
+
+    var len:   usize   = 8;
+    val base:  *Tensor = T.zeros(?t, ?len, 1, 0);
+    val other: *Tensor = T.zeros(?t, ?len, 1, 0);
+    val rel_t: *Tensor = T.zeros(?t, ?len, 1, 0);
+    val unl_t: *Tensor = T.zeros(?t, ?len, 1, 0);
+    val f_t:   *Tensor = T.zeros(?host_t, ?len, 1, 0);
+    if (base == nil || other == nil || rel_t == nil || unl_t == nil || f_t == nil) { ret 3; }
+
+    rel_t.store.released = 1;
+    unl_t.store.unloaded = 1;
+    fin {
+        rel_t.store.released = 0;
+        unl_t.store.unloaded = 0;
+    }
+
+    val s_a:  *Tensor = T.slice(?t, base, 0, 0, 4);
+    val s_b:  *Tensor = T.slice(?t, base, 0, 2, 4);
+    val s_c:  *Tensor = T.slice(?t, base, 0, 4, 4);
+    val sc_0: *Tensor = T.zeros(?t, nil, 0, 0);
+    if (s_a == nil || s_b == nil || s_c == nil || sc_0 == nil) { ret 4; }
+    sc_0.store  = base.store;
+    sc_0.offset = 0;
+
+    var sc_0_dup: Tensor = @sc_0;
+    var sc_1:     Tensor = @sc_0;
+    sc_1.offset = 1;
+
+    var bad_dims:    [2]usize = [2]usize{3, 1};
+    var bad_strides: [2]usize = [2]usize{~(0::usize) / 2 + 1, 1};
+    var zero_dims:   [1]usize = [1]usize{0};
+    var one_stride:  [1]usize = [1]usize{1};
+    var zero_stride: [1]usize = [1]usize{0};
+    var bcast_dims:  [1]usize = [1]usize{2};
+
+    var t_rank: Tensor = @base;
+    t_rank.rank = T.MAX_RANK + 1;
+    var t_ndims: Tensor = @base;
+    t_ndims.dims = nil;
+    var t_zdim: Tensor = @base;
+    t_zdim.dims    = ?zero_dims[0];
+    t_zdim.strides = ?one_stride[0];
+    var t_ovf: Tensor = @base;
+    t_ovf.rank    = 2;
+    t_ovf.dims    = ?bad_dims[0];
+    t_ovf.strides = ?bad_strides[0];
+    var t_oob: Tensor = @base;
+    t_oob.offset = len;
+    var t_bcast: Tensor = @base;
+    t_bcast.dims    = ?bcast_dims[0];
+    t_bcast.strides = ?zero_stride[0];
+    t_bcast.count   = 2;
+
+    var k0:     B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: 0, param_len: 0};
+    var k1:     B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: 1, param_len: 0};
+    var k2:     B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: 2, param_len: 0};
+    var kp:     B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: 1, param_len: 4};
+    var k_fail: B.Kernel = B.Kernel{device: ?dev, handle: custom_fail::ptr, bindings: 1, param_len: 0};
+    var krel:   B.Kernel = B.Kernel{device: ?dev, handle: nil, bindings: 0, param_len: 0};
+    var k32:    B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: MAX_BINDINGS, param_len: 0};
+    var k33:    B.Kernel = B.Kernel{device: ?dev, handle: custom_noop::ptr, bindings: MAX_BINDINGS + 1, param_len: 0};
+
+    var b33: [MAX_BINDINGS + 1]Binding;
+    var bi:  usize = 0;
+    for (bi < MAX_BINDINGS + 1) {
+        b33[bi] = Binding{tensor: base, access: B.Access.read{}};
+        bi      = bi + 1;
+    }
+
+    var param:     u32        = 7;
+    var b_nil:     [1]Binding = [1]Binding{Binding{tensor: nil, access: B.Access.read{}}};
+    var b_rel:     [1]Binding = [1]Binding{Binding{tensor: rel_t, access: B.Access.read{}}};
+    var b_unl:     [1]Binding = [1]Binding{Binding{tensor: unl_t, access: B.Access.read{}}};
+    var b_for:     [1]Binding = [1]Binding{Binding{tensor: f_t, access: B.Access.read{}}};
+    var b_rank:    [1]Binding = [1]Binding{Binding{tensor: ?t_rank, access: B.Access.read{}}};
+    var b_ndims:   [1]Binding = [1]Binding{Binding{tensor: ?t_ndims, access: B.Access.read{}}};
+    var b_zdim:    [1]Binding = [1]Binding{Binding{tensor: ?t_zdim, access: B.Access.read{}}};
+    var b_ovf:     [1]Binding = [1]Binding{Binding{tensor: ?t_ovf, access: B.Access.read{}}};
+    var b_oob:     [1]Binding = [1]Binding{Binding{tensor: ?t_oob, access: B.Access.read{}}};
+    var b_bc_w:    [1]Binding = [1]Binding{Binding{tensor: ?t_bcast, access: B.Access.write{}}};
+    var b_bc_rw:   [1]Binding = [1]Binding{Binding{tensor: ?t_bcast, access: B.Access.read_write{}}};
+    var b_ov_ww:   [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.write{}}, Binding{tensor: s_b, access: B.Access.write{}}};
+    var b_ov_rw:   [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read{}}, Binding{tensor: s_b, access: B.Access.write{}}};
+    var b_ov_wr:   [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.write{}}, Binding{tensor: s_b, access: B.Access.read{}}};
+    var b_ov_rwr:  [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read_write{}}, Binding{tensor: s_b, access: B.Access.read{}}};
+    var b_ov_rww:  [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read_write{}}, Binding{tensor: s_b, access: B.Access.write{}}};
+    var b_ov_rwrw: [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read_write{}}, Binding{tensor: s_b, access: B.Access.read_write{}}};
+    var b_sc_same: [2]Binding = [2]Binding{Binding{tensor: sc_0, access: B.Access.write{}}, Binding{tensor: ?sc_0_dup, access: B.Access.write{}}};
+    var b_ok_one:  [1]Binding = [1]Binding{Binding{tensor: other, access: B.Access.read{}}};
+
+    # refusal table: every case returns 0 without dispatching
+    var bad: [27]CustomCase = [27]CustomCase{
+        CustomCase{kernel: nil},
+        CustomCase{kernel: ?krel},
+        CustomCase{kernel: ?k33, bindings: ?b33[0], count: MAX_BINDINGS + 1},
+        CustomCase{kernel: ?k2, bindings: ?b_ok_one[0], count: 1},
+        CustomCase{kernel: ?k2, bindings: ?b33[0], count: 3},
+        CustomCase{kernel: ?kp, bindings: ?b_ok_one[0], count: 1, params: ?param, param_len: 2},
+        CustomCase{kernel: ?kp, bindings: ?b_ok_one[0], count: 1, params: ?param, param_len: 5},
+        CustomCase{kernel: ?k1, bindings: nil, count: 1},
+        CustomCase{kernel: ?kp, bindings: ?b_ok_one[0], count: 1, params: nil, param_len: 4},
+        CustomCase{kernel: ?k1, bindings: ?b_nil[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_rel[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_unl[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_for[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_rank[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_ndims[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_zdim[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_ovf[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_oob[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_bc_w[0], count: 1},
+        CustomCase{kernel: ?k1, bindings: ?b_bc_rw[0], count: 1},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_ww[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_rw[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_wr[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_rwr[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_rww[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_ov_rwrw[0], count: 2},
+        CustomCase{kernel: ?k2, bindings: ?b_sc_same[0], count: 2},
+    };
+    val grid: [3]u32 = [3]u32{1, 1, 1};
+    var i:    usize  = 0;
+    for (i < 27) {
+        if (custom(bad[i].kernel, bad[i].bindings, bad[i].count, grid, bad[i].params, bad[i].param_len)) {
+            ret (10 + i)::i32;
+        }
+        if (mock.dispatches != 0) { ret (40 + i)::i32; }
+        i = i + 1;
+    }
+
+    # allowed cases and store.version / T.fresh tracking
+    var model: T.Tape;
+    if (!T.init(?model, 1) || !T.place(?model, ?dev)) { ret 70; }
+    fin { T.dnit(?model); }
+    var use_t: T.Tape;
+    if (!T.init(?use_t, 1) || !T.place(?use_t, ?dev)) { ret 71; }
+    fin { T.dnit(?use_t); }
+
+    val p: *Tensor = T.zeros(?model, ?len, 1, 1);
+    if (p == nil || T.bind(?use_t, p) == nil || !T.fresh(?use_t)) { ret 72; }
+
+    val pv0: u64 = p.store.version;
+    val bv0: u64 = base.store.version;
+
+    # count == 0
+    if (!custom(?k0, nil, 0, grid, nil, 0) || mock.dispatches != 1) { ret 73; }
+
+    # overlapping (read, read) leaves version unchanged
+    var b_rr: [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read{}}, Binding{tensor: s_b, access: B.Access.read{}}};
+    if (!custom(?k2, ?b_rr[0], 2, grid, nil, 0) || mock.dispatches != 2 || base.store.version != bv0) { ret 74; }
+
+    # read-only on bound param leaves version and T.fresh intact
+    var b_pro: [1]Binding = [1]Binding{Binding{tensor: p, access: B.Access.read{}}};
+    if (!custom(?k1, ?b_pro[0], 1, grid, nil, 0) || mock.dispatches != 3) { ret 75; }
+    if (p.store.version != pv0 || !T.fresh(?use_t))                       { ret 76; }
+
+    # disjoint (read, write) increments version once
+    var b_dis_rw: [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.read{}}, Binding{tensor: s_c, access: B.Access.write{}}};
+    if (!custom(?k2, ?b_dis_rw[0], 2, grid, nil, 0) || mock.dispatches != 4 || base.store.version != bv0 + 1) { ret 78; }
+
+    # disjoint (write, write) increments version
+    val bv1:      u64        = base.store.version;
+    var b_dis_ww: [2]Binding = [2]Binding{Binding{tensor: s_a, access: B.Access.write{}}, Binding{tensor: s_c, access: B.Access.write{}}};
+    if (!custom(?k2, ?b_dis_ww[0], 2, grid, nil, 0) || mock.dispatches != 5 || base.store.version <= bv1) { ret 79; }
+
+    # distinct 0-D scalar offsets on shared buffer (write, write) succeed and increment version
+    val bv2:     u64        = base.store.version;
+    var b_sc_ok: [2]Binding = [2]Binding{Binding{tensor: sc_0, access: B.Access.write{}}, Binding{tensor: ?sc_1, access: B.Access.write{}}};
+    if (!custom(?k2, ?b_sc_ok[0], 2, grid, nil, 0) || mock.dispatches != 6 || base.store.version <= bv2) { ret 80; }
+
+    # failing dispatch on read_write leaves bound param version and T.fresh intact
+    var b_prw: [1]Binding = [1]Binding{Binding{tensor: p, access: B.Access.read_write{}}};
+    if (custom(?k_fail, ?b_prw[0], 1, grid, nil, 0) || mock.dispatches != 7) { ret 81; }
+    if (p.store.version != pv0 || !T.fresh(?use_t))                          { ret 82; }
+
+    # single read_write in-place on bound param increments version once and trips T.fresh
+    if (!custom(?k1, ?b_prw[0], 1, grid, nil, 0) || mock.dispatches != 8) { ret 83; }
+    if (p.store.version != pv0 + 1 || T.fresh(?use_t))                    { ret 84; }
+
+    # count == MAX_BINDINGS (32) read-only bindings succeed
+    if (!custom(?k32, ?b33[0], MAX_BINDINGS, grid, nil, 0) || mock.dispatches != 9) { ret 85; }
 }

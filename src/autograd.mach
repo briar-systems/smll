@@ -1762,3 +1762,195 @@ test checkpoint_matches_gradient_precision {
     if (!B.same(ag0.store.buffer.dtype, ag1.store.buffer.dtype)) { ret 18; }
     if (T.get(ag0, 0) != T.get(ag1, 0))                          { ret 19; }
 }
+
+#[testing]
+rec CustomOpCtx {
+    fwd_kernel: *B.Kernel;
+    bwd_kernel: *B.Kernel;
+    scale:      f64;
+    fwd_calls:  usize;
+    bwd_calls:  usize;
+}
+
+#[testing]
+fun custom_dev_supports(context: ptr, q: *B.Query) u1 {
+    if (sel q.op.custom) { ret 1; }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun custom_dev_dispatch(context: ptr, c: *B.Command) u1 {
+    if (sel c.kind.custom) {
+        val f: fun(*B.Custom) u1 = c.kind.custom.kernel.handle::fun(*B.Custom) u1;
+        ret f(?c.kind.custom);
+    }
+    ret cpu.run(nil, c);
+}
+
+#[testing]
+fun custom_fma_fwd(c: *B.Custom) u1 {
+    if (c.count != 3 || c.param_len != $size_of(f64) || c.params == nil) { ret 0; }
+    val ps:    *f64  = c.params;
+    val scale: f64   = ps[0];
+    val a:     *f64  = c.bindings[0].buffer.mapped;
+    val b:     *f64  = c.bindings[1].buffer.mapped;
+    val y:     *f64  = c.bindings[2].buffer.mapped;
+    val n:     usize = c.grid[0]::usize;
+    var i:     usize = 0;
+    for (i < n) {
+        y[i] = a[i] * b[i] + scale * a[i];
+        i    = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun custom_fma_bwd(c: *B.Custom) u1 {
+    if (c.count != 5 || c.param_len != $size_of(f64) || c.params == nil) { ret 0; }
+    val ps:    *f64  = c.params;
+    val scale: f64   = ps[0];
+    val gy:    *f64  = c.bindings[0].buffer.mapped;
+    val a:     *f64  = c.bindings[1].buffer.mapped;
+    val b:     *f64  = c.bindings[2].buffer.mapped;
+    val da:    *f64  = c.bindings[3].buffer.mapped;
+    val db:    *f64  = c.bindings[4].buffer.mapped;
+    val n:     usize = c.grid[0]::usize;
+    var i:     usize = 0;
+    for (i < n) {
+        da[i] = gy[i] * (b[i] + scale);
+        db[i] = gy[i] * a[i];
+        i     = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun custom_fma_pull(n: *Node) {
+    val t:   *Tape        = n.output.tape;
+    val ctx: *CustomOpCtx = n.context;
+    val g:   *Tensor      = T.gradient(n.output);
+    val a:   *Tensor      = n.left;
+    val b:   *Tensor      = n.right;
+    if (g == nil) { ret; }
+
+    val da: *Tensor = T.zeros(t, a.dims, a.rank, 0);
+    val db: *Tensor = T.zeros(t, b.dims, b.rank, 0);
+    if (da == nil || db == nil) { ret; }
+
+    var binds: [5]K.Binding = [5]K.Binding{
+        K.Binding{tensor: g, access: B.Access.read{}},
+        K.Binding{tensor: a, access: B.Access.read{}},
+        K.Binding{tensor: b, access: B.Access.read{}},
+        K.Binding{tensor: da, access: B.Access.write{}},
+        K.Binding{tensor: db, access: B.Access.write{}},
+    };
+    var s: f64 = ctx.scale;
+    if (!K.custom(ctx.bwd_kernel, ?binds[0], 5, [3]u32{a.count::u32, 1, 1}, ?s, $size_of(f64))) {
+        T.fail(t, T.Error.backend{});
+        ret;
+    }
+    ctx.bwd_calls = ctx.bwd_calls + 1;
+    if (T.tracked(a)) { O.give(a, da); }
+    if (T.tracked(b)) { O.give(b, db); }
+}
+
+#[testing]
+fun custom_scaled_fma(t: *Tape, a: *Tensor, b: *Tensor, ctx: *CustomOpCtx) *Tensor {
+    var q: B.Query = B.Query{op: B.Operation.custom{}};
+    if (!B.supports(t.device, ?q)) {
+        ret O.add(t, O.mul(t, a, b), O.scale(t, a, ctx.scale));
+    }
+
+    val y: *Tensor = T.zeros(t, a.dims, a.rank, 0);
+    if (y == nil) { ret nil; }
+
+    var binds: [3]K.Binding = [3]K.Binding{
+        K.Binding{tensor: a, access: B.Access.read{}},
+        K.Binding{tensor: b, access: B.Access.read{}},
+        K.Binding{tensor: y, access: B.Access.write{}},
+    };
+    var s: f64 = ctx.scale;
+    if (!K.custom(ctx.fwd_kernel, ?binds[0], 3, [3]u32{a.count::u32, 1, 1}, ?s, $size_of(f64))) {
+        ret T.fail(t, T.Error.backend{});
+    }
+    ctx.fwd_calls = ctx.fwd_calls + 1;
+    ret O.attach_reading(t, y, a, b, ctx, custom_fma_pull, T.Reads{left: 1, right: 1});
+}
+
+#[testing]
+fun custom_ro_noop(c: *B.Custom) u1 {
+    ret 1;
+}
+
+test custom_op_autograd_rewind_and_fallback {
+    var dev: B.Device = cpu.HOST;
+    dev.supports = custom_dev_supports;
+    dev.dispatch = custom_dev_dispatch;
+
+    var k_fwd: B.Kernel    = B.Kernel{device: ?dev, handle: custom_fma_fwd::ptr, bindings: 3, param_len: $size_of(f64)};
+    var k_bwd: B.Kernel    = B.Kernel{device: ?dev, handle: custom_fma_bwd::ptr, bindings: 5, param_len: $size_of(f64)};
+    var k_ro:  B.Kernel    = B.Kernel{device: ?dev, handle: custom_ro_noop::ptr, bindings: 1, param_len: 0};
+    var ctx:   CustomOpCtx = CustomOpCtx{fwd_kernel: ?k_fwd, bwd_kernel: ?k_bwd, scale: 2.5};
+
+    var t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var n:  usize   = 4;
+    var xv: [4]f64  = [4]f64{1.0, -2.0, 0.5, 3.0};
+    var wv: [4]f64  = [4]f64{4.0, 1.5, -3.0, 2.0};
+    val x:  *Tensor = T.from(?t, ?n, 1, ?xv[0], n, 1);
+    val w:  *Tensor = T.from(?t, ?n, 1, ?wv[0], n, 1);
+    if (x == nil || w == nil) { ret 2; }
+
+    val m:      T.Mark  = T.mark(?t);
+    val mid:    *Tensor = custom_scaled_fma(?t, x, w, ?ctx);
+    val unused: *Tensor = O.add(?t, mid, w);
+    var y:      *Tensor = O.mul(?t, mid, x);
+    if (mid == nil || unused == nil || y == nil) { ret 3; }
+
+    # rewind keeps mid (read by y's rule) and y (kept), releases unused
+    if (!T.rewind(?t, m, ?y, 1))                { ret 4; }
+    if (mid.store.released || y.store.released) { ret 5; }
+    if (!unused.store.released)                 { ret 6; }
+    var ubind: K.Binding = K.Binding{tensor: unused, access: B.Access.read{}};
+    if (K.custom(?k_ro, ?ubind, 1, [3]u32{1, 1, 1}, nil, 0)) { ret 7; }
+
+    # backward runs custom backward kernel, matches analytical gradients, and settles mid
+    val loss: *Tensor = O.sum(?t, y);
+    if (loss == nil || !backward(?t, loss))       { ret 8; }
+    if (ctx.fwd_calls != 1 || ctx.bwd_calls != 1) { ret 9; }
+    if (!mid.store.released)                      { ret 10; }
+
+    var i: usize = 0;
+    for (i < n) {
+        val want_dx: f64 = 2.0 * xv[i] * (wv[i] + ctx.scale);
+        val want_dw: f64 = xv[i] * xv[i];
+        if (F.abs_f64(grad(x, i) - want_dx) > GRAD_TOLERANCE) { ret (20 + i)::i32; }
+        if (F.abs_f64(grad(w, i) - want_dw) > GRAD_TOLERANCE) { ret (30 + i)::i32; }
+        i = i + 1;
+    }
+
+    # fallback on cpu.HOST produces identical values and gradients without custom dispatch
+    var ht: Tape;
+    if (!T.init(?ht, 1)) { ret 40; }
+    fin { T.dnit(?ht); }
+    var q: B.Query = B.Query{op: B.Operation.custom{}};
+    if (B.supports(ht.device, ?q)) { ret 41; }
+
+    var hctx:  CustomOpCtx = CustomOpCtx{fwd_kernel: ?k_fwd, bwd_kernel: ?k_bwd, scale: 2.5};
+    val hx:    *Tensor     = T.from(?ht, ?n, 1, ?xv[0], n, 1);
+    val hw:    *Tensor     = T.from(?ht, ?n, 1, ?wv[0], n, 1);
+    val hmid:  *Tensor     = custom_scaled_fma(?ht, hx, hw, ?hctx);
+    val hy:    *Tensor     = O.mul(?ht, hmid, hx);
+    val hloss: *Tensor     = O.sum(?ht, hy);
+    if (hx == nil || hw == nil || hloss == nil || !backward(?ht, hloss)) { ret 42; }
+    if (hctx.fwd_calls != 0 || hctx.bwd_calls != 0)                      { ret 43; }
+    if (F.abs_f64(T.get(hloss, 0) - T.get(loss, 0)) > GRAD_TOLERANCE)    { ret 44; }
+    i = 0;
+    for (i < n) {
+        if (F.abs_f64(grad(hx, i) - grad(x, i)) > GRAD_TOLERANCE) { ret (50 + i)::i32; }
+        if (F.abs_f64(grad(hw, i) - grad(w, i)) > GRAD_TOLERANCE) { ret (60 + i)::i32; }
+        i = i + 1;
+    }
+}
