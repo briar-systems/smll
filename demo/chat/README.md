@@ -9,6 +9,7 @@ mach build demo/chat --profile release
 mach run demo/chat --profile release -- vulkan
 mach run demo/chat --profile release -- vulkan "Why is the sky blue?"
 mach run demo/chat --profile release -- vulkan --model 1.7B --compact --pack int4
+mach run demo/chat --profile release -- vulkan --model 360M --compact --profile
 mach run demo/chat --profile release -- vulkan --check
 ```
 
@@ -18,6 +19,7 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | --- | --- |
 | `--model 135M\|360M\|1.7B` | Which fetched size to run, 360M by default |
 | `--check` | Compare against the values recorded from PyTorch instead of chatting |
+| `--profile` | Print GPU kernel and idle breakdowns for one prompt pass and one token |
 | `--compact` | Keep the weights in the 16 bits they are published in |
 | `--narrow` | With `--compact`, multiply in the 16 bits of the weights |
 | `--pack int8\|int4` | Pack the projections of every block to eight or four bits |

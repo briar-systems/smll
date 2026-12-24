@@ -646,6 +646,10 @@ fun rotate(t: *T.Tape, x: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tens
     ret ops.add(t, ops.mul(t, x, cosine), ops.mul(t, turned, sine));
 }
 
+fun phase(t: *T.Tape, name: *u8) {
+    if (!t.training) { B.profile_label(t.device, name); }
+}
+
 # attention of one block over h, shaped [batch, fresh, width]: fresh queries against every key the pass or the
 # session holds, each shared head serving a group of query heads
 fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
@@ -657,13 +661,18 @@ fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tenso
     val fresh: usize   = h.dims[1];
     val depth: usize   = c.width / c.heads;
 
-    var wide:   [4]usize  = [4]usize{batch, fresh, c.heads, depth};
-    var narrow: [4]usize  = [4]usize{batch, fresh, c.shared, depth};
-    val q:      *T.Tensor = rotate(t, T.reshape(t, project(t, ?b.q, h), ?wide[0], 4), cosine, sine);
-    var keys:   *T.Tensor = rotate(t, T.reshape(t, project(t, ?b.k, h), ?narrow[0], 4), cosine, sine);
+    var wide:   [4]usize = [4]usize{batch, fresh, c.heads, depth};
+    var narrow: [4]usize = [4]usize{batch, fresh, c.shared, depth};
+    phase(t, "qkv");
+    val q0:     *T.Tensor = T.reshape(t, project(t, ?b.q, h), ?wide[0], 4);
+    val k0:     *T.Tensor = T.reshape(t, project(t, ?b.k, h), ?narrow[0], 4);
     var values: *T.Tensor = T.reshape(t, project(t, ?b.v, h), ?narrow[0], 4);
-    var held:   usize     = fresh;
+    phase(t, "rope");
+    val q:    *T.Tensor = rotate(t, q0, cosine, sine);
+    var keys: *T.Tensor = rotate(t, k0, cosine, sine);
+    var held: usize     = fresh;
     if (p.session != nil) {
+        phase(t, "cache");
         keys   = cache.extend(t, p.session.held.keys[p.index], keys, p.first);
         values = cache.extend(t, p.session.held.values[p.index], values, p.first);
         held   = p.first + fresh;
@@ -678,12 +687,14 @@ fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tenso
     val vs:      *T.Tensor = T.reshape(t, T.transpose(t, values, 1, 2), ?single[0], 5);
 
     # several positions at once need a causal mask relative to the existing prefix. one position sees all before it
+    phase(t, "attend");
     var mixed: *T.Tensor = nil;
     if (fresh > 1) { mixed = nn.causal_attention_offset(t, qs, ks, vs, p.first); }
     or             { mixed = nn.attention(t, qs, ks, vs); }
 
     var merged: [3]usize  = [3]usize{batch, fresh, c.width};
     val rows:   *T.Tensor = ops.copy(t, T.transpose(t, T.transpose(t, mixed, 2, 3), 1, 2));
+    phase(t, "out");
     ret project(t, ?b.o, T.reshape(t, rows, ?merged[0], 3));
 }
 
@@ -697,8 +708,13 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
     var sine:   *T.Tensor = p.sine;
     if (cosine == nil && !angles(t, t, p.model, p.first, x.dims[1], ?cosine, ?sine)) { ret nil; }
 
-    val y: *T.Tensor = ops.add(t, x, attend(t, p, nn.rescale(t, b.input_norm, x), cosine, sine));
+    phase(t, "norm");
+    val normed: *T.Tensor = nn.rescale(t, b.input_norm, x);
+    val mixed:  *T.Tensor = attend(t, p, normed, cosine, sine);
+    phase(t, "norm");
+    val y: *T.Tensor = ops.add(t, x, mixed);
     val h: *T.Tensor = nn.rescale(t, b.post_norm, y);
+    phase(t, "mlp");
     ret ops.add(t, y, project(t, ?b.down, ops.mul(t, ops.silu(t, project(t, ?b.gate, h)), project(t, ?b.up, h))));
 }
 
@@ -748,12 +764,19 @@ fun head(t: *T.Tape, l: *Llama, x: *T.Tensor) *T.Tensor {
 # batch:  positive number of sequences
 # ret:    scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure
 pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor {
+    fin {
+        if (!t.training) { B.profile_label(t.device, nil); }
+    }
     if (l == nil)                                                      { ret T.fail(t, T.Error.configuration{}); }
     if (!T.valid(t, tokens))                                           { ret nil; }
     if (tokens.rank != 1 || batch == 0 || tokens.dims[0] % batch != 0) { ret T.fail(t, T.Error.shape{}); }
 
     var dims: [3]usize = [3]usize{batch, tokens.dims[0] / batch, l.config.width};
-    ret head(t, l, blocks(t, l, T.reshape(t, nn.lookup(t, l.embed, tokens), ?dims[0], 3), nil, 0));
+    phase(t, "embed");
+    val emb: *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, tokens), ?dims[0], 3);
+    val out: *T.Tensor = blocks(t, l, emb, nil, 0);
+    phase(t, "head");
+    ret head(t, l, out);
 }
 
 # start a generation on the device the model's parameters live on
@@ -816,6 +839,7 @@ pub fun restart(s: *Session) {
 fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 {
     val t: *T.Tape = ?s.work;
     val l: *Llama  = s.model;
+    fin { B.profile_label(t.device, nil); }
     T.reset(t);
     if (!sel t.failure.ok) { ret 0; }
     if (chunk == 0) {
@@ -831,13 +855,17 @@ fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 
         }
         var step: usize = count - at;
         if (step > chunk) { step = chunk; }
-        var dims: [3]usize  = [3]usize{1, step, l.config.width};
-        val x:    *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, T.indices(t, ?ids[at], step)), ?dims[0], 3);
-        val y:    *T.Tensor = blocks(t, l, x, s, at);
+        var dims: [3]usize = [3]usize{1, step, l.config.width};
+        B.profile_label(t.device, "embed");
+        val x: *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, T.indices(t, ?ids[at], step)), ?dims[0], 3);
+        val y: *T.Tensor = blocks(t, l, x, s, at);
         if (y == nil) { ret 0; }
         if (at + step == count) {
+            B.profile_label(t.device, "head");
             val last: *T.Tensor = head(t, l, T.slice(t, y, 1, step - 1, 1));
-            if (last == nil || !T.download(last, scores, l.config.vocabulary)) { ret 0; }
+            if (last == nil) { ret 0; }
+            B.profile_label(t.device, "logits");
+            if (!T.download(last, scores, l.config.vocabulary)) { ret 0; }
         }
         at = at + step;
     }
