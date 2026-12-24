@@ -955,10 +955,11 @@ pub rec Profiler {
 
 optional hooks for asynchronous device timing, all nil on a device that cannot time its work
 
-samples stand in the order of submission. past the capacity work runs untimed and is only counted.
-the caller keeps the sample array and every label alive until profile_stop or close, so backends do
-not copy strings. profiling adds no barrier and changes no order. a device that cannot time (for
-example, timestampValidBits of zero on the queue) leaves the hooks nil or refuses start
+a run starts without a label. samples stand in the order of submission, and work that dispatch or
+transfer refuses is neither recorded nor counted. past the capacity work runs untimed and is only
+counted. the caller keeps the sample array and every label alive until profile_stop or close, so
+backends do not copy strings. profiling adds no barrier and changes no order. a device that cannot
+time (for example, timestampValidBits of zero on the queue) leaves the hooks nil or refuses start
 
 | Field | Type | |
 | :--- | :--- | :--- |

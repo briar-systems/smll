@@ -362,6 +362,8 @@ custom kernel) or a transfer (byte count), along with `start_ns` relative to a
 shared run origin and `duration_ns` from the start of its first dispatch to the
 end of its last. Use `backend.operation_name(op)` for lowercase operation names.
 
+- A run starts without a label. Work that `dispatch` or `transfer` refuses is
+  neither recorded nor counted.
 - Samples stand in the order of submission. Work past `capacity` runs untimed
   and is only counted in `seen`.
 - Keep the sample array and every label alive until `profile_stop` or
