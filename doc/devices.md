@@ -350,11 +350,16 @@ with `timestampValidBits` of zero) leaves the hooks `nil` or refuses `start`.
    `backend.sync(?device)` first for a clean boundary).
 2. Optionally call `backend.profile_label(?device, "name")` before submitting
    work, or pass `nil` to clear the label. Each sample records the label that
-   was set when its command or transfer was submitted.
+   was set when its command or transfer was submitted. Library code that sets
+   phase labels should save `backend.profile_current(?device)` first and
+   restore it in a `fin` block so callers keep their own label.
 3. Call `backend.profile_stop(?device, ?seen)` to synchronize the device,
    populate the recorded samples, forget the array and report how many commands
    and transfers were seen. `profile_stop` still calls the backend `stop` hook
    if `sync` fails, returning zero.
+4. Pass the recorded samples to [`smll.backend.profile.summarize`](smll/backend/profile.md)
+   to fold them into sorted per-`(label, operation)` rows with non-overlapping
+   `busy_ns`, `idle_ns`, `span_ns`, gap count and omitted-row count.
 
 Each sample records either a command ([`backend.Work`](smll/backend.md):
 `query`, `dims` and `inner`, with `dims` holding the grid followed by ones for a

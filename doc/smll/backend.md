@@ -76,6 +76,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`release_kernel`](#release_kernel) | waits for queued work on the kernel's device, destroys backend state, detaches, and zeroes k |
 | [`profile_start`](#profile_start) | start timing work submitted on d into a caller-owned sample array |
 | [`profile_label`](#profile_label) | set the label attached to subsequently submitted commands and transfers |
+| [`profile_current`](#profile_current) | current profiling label set on d, or nil when none is set |
 | [`profile_stop`](#profile_stop) | synchronize d, fill recorded samples, forget the array and report how many items were seen |
 | [`tap`](#tap) | expand a window command into the copy for one tap |
 | [`submit`](#submit) | enqueue a command only when every operand resides on the destination device |
@@ -983,6 +984,7 @@ pub rec Device {
     users:       usize;
     memory:      Memory;
     profiler:    Profiler;
+    label:       *u8;
 }
 ```
 
@@ -1005,6 +1007,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `users` | `usize` | number of attached callers on a device with close, maintained via attach and detach |
 | `memory` | `Memory` | aggregate buffer usage across attached tapes |
 | `profiler` | `Profiler` | optional device timing hooks, all nil when unsupported |
+| `label` | `*u8` | current profiling label set via profile_label, nil when none |
 
 ### Driver
 
@@ -1445,6 +1448,19 @@ set the label attached to subsequently submitted commands and transfers
 | :--- | :--- |
 | `d` | device being profiled |
 | `label` | NUL-terminated label kept alive until profile_stop or close, nil for none |
+
+### profile_current
+
+```mach
+pub fun profile_current(d: *Device) *u8
+```
+
+current profiling label set on d, or nil when none is set
+
+| Parameter | |
+| :--- | :--- |
+| `d` | device to inspect, or nil |
+| **returns** | last label passed to profile_label since profiling started, or nil |
 
 ### profile_stop
 

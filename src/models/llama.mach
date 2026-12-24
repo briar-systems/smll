@@ -20,6 +20,8 @@ use std.types.size.usize;
 use std.types.string.str_len;
 
 #[testing]
+use smll.backend.cpu;
+#[testing]
 use smll.format.safetensors;
 #[testing]
 use std.allocator.page;
@@ -646,6 +648,8 @@ fun rotate(t: *T.Tape, x: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tens
     ret ops.add(t, ops.mul(t, x, cosine), ops.mul(t, turned, sine));
 }
 
+# set a profiling phase label only outside training; during training, autograd.checkpoint replays block inside backward,
+# so inference phase names must not overwrite the caller's label
 fun phase(t: *T.Tape, name: *u8) {
     if (!t.training) { B.profile_label(t.device, name); }
 }
@@ -764,9 +768,8 @@ fun head(t: *T.Tape, l: *Llama, x: *T.Tensor) *T.Tensor {
 # batch:  positive number of sequences
 # ret:    scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure
 pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor {
-    fin {
-        if (!t.training) { B.profile_label(t.device, nil); }
-    }
+    val saved: *u8 = B.profile_current(t.device);
+    fin { phase(t, saved); }
     if (l == nil)                                                      { ret T.fail(t, T.Error.configuration{}); }
     if (!T.valid(t, tokens))                                           { ret nil; }
     if (tokens.rank != 1 || batch == 0 || tokens.dims[0] % batch != 0) { ret T.fail(t, T.Error.shape{}); }
@@ -837,9 +840,10 @@ pub fun restart(s: *Session) {
 
 # run the tokens ids[s.seen, count) in chunks of up to chunk tokens and download the scores after the last of them
 fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 {
-    val t: *T.Tape = ?s.work;
-    val l: *Llama  = s.model;
-    fin { B.profile_label(t.device, nil); }
+    val t:     *T.Tape = ?s.work;
+    val l:     *Llama  = s.model;
+    val saved: *u8     = B.profile_current(t.device);
+    fin { B.profile_label(t.device, saved); }
     T.reset(t);
     if (!sel t.failure.ok) { ret 0; }
     if (chunk == 0) {
@@ -1801,4 +1805,124 @@ test session_zeroing_and_adapt_rollback {
     if (!nn.init(?m3, 9)) { ret 10; }
     fin { nn.dnit(?m3); }
     if (adapt(?m3, l, Targets{q: 1}, 0, 4.0) || l.blocks[0].q.adapter != nil) { ret 11; }
+}
+
+#[testing]
+rec LabelSpy {
+    label_calls: usize;
+    last_label:  *u8;
+    saw_embed:   u1;
+    saw_logits:  u1;
+}
+
+#[testing]
+fun host_supports(context: ptr, q: *B.Query) u1 {
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun host_allocate(context: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    ret cpu.HOST.allocate(nil, a, b);
+}
+
+#[testing]
+fun host_release(context: ptr, b: *B.Buffer) {
+    cpu.HOST.release(nil, b);
+}
+
+#[testing]
+fun host_transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    ret cpu.HOST.transfer(nil, b, offset, host, size, upload);
+}
+
+#[testing]
+fun host_dispatch(context: ptr, c: *B.Command) u1 {
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+fun label_spy_start(context: ptr, samples: *B.Sample, capacity: usize) u1 {
+    ret 1;
+}
+
+#[testing]
+fun label_spy_label(context: ptr, label: *u8) {
+    val s: *LabelSpy = context;
+    s.label_calls = s.label_calls + 1;
+    s.last_label  = label;
+    if (label != nil && str_equals(label, "embed"))  { s.saw_embed = 1; }
+    if (label != nil && str_equals(label, "logits")) { s.saw_logits = 1; }
+}
+
+#[testing]
+fun label_spy_stop(context: ptr, seen: *usize) u1 {
+    if (seen != nil) { @seen = 0; }
+    ret 1;
+}
+
+test profile_label_restored_after_pass_and_logits {
+    var spy: LabelSpy;
+    var dev: B.Device = B.Device{
+        context:  ?spy,
+        supports: host_supports,
+        allocate: host_allocate,
+        release:  host_release,
+        transfer: host_transfer,
+        dispatch: host_dispatch,
+        profiler: B.Profiler{start: label_spy_start, label: label_spy_label, stop: label_spy_stop},
+    };
+
+    var m: nn.Model;
+    if (!nn.init(?m, 7) || !nn.place(?m, ?dev, B.DType.double{})) { ret 1; }
+    fin { nn.dnit(?m); }
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var s: Session;
+    if (!open(?s, l, B.DType.double{}, SMALL_TOKENS)) { ret 3; }
+    fin { close(?s); }
+
+    val outer: *u8 = "outer";
+    if (!B.profile_start(?dev, nil, 0)) { ret 4; }
+    B.profile_label(?dev, outer);
+    if (B.profile_current(?dev) != outer || spy.last_label != outer) { ret 5; }
+
+    var ids:    [4]usize = [4]usize{1, 2, 3, 4};
+    var scores: [23]f64;
+    if (!feed(?s, ?ids[0], 4, ?scores[0]))                           { ret 6; }
+    if (spy.label_calls <= 1 || !spy.saw_embed || !spy.saw_logits)   { ret 7; }
+    if (B.profile_current(?dev) != outer || spy.last_label != outer) { ret 8; }
+
+    var eval_tape: T.Tape;
+    if (!T.init(?eval_tape, 0) || !T.place(?eval_tape, ?dev)) { ret 9; }
+    fin { T.dnit(?eval_tape); }
+    val before_eval: usize = spy.label_calls;
+    if (logits(?eval_tape, l, T.indices(?eval_tape, ?ids[0], 4), 1) == nil) { ret 10; }
+    if (spy.label_calls <= before_eval)                                     { ret 11; }
+    if (B.profile_current(?dev) != outer || spy.last_label != outer)        { ret 12; }
+
+    # nil embedding fails inside nn.lookup after phase("embed") already changed the label
+    val saved_embed: *nn.Embedding = l.embed;
+    val before_err:  usize         = spy.label_calls;
+    spy.saw_embed = 0;
+    l.embed       = nil;
+    val failed: *T.Tensor = logits(?eval_tape, l, T.indices(?eval_tape, ?ids[0], 2), 1);
+    l.embed = saved_embed;
+    if (failed != nil)                                               { ret 13; }
+    if (spy.label_calls < before_err + 2 || !spy.saw_embed)          { ret 14; }
+    if (B.profile_current(?dev) != outer || spy.last_label != outer) { ret 15; }
+
+    # training with checkpointing leaves the caller's label completely untouched
+    l.frugal = 1;
+    var train_tape: T.Tape;
+    if (!T.init(?train_tape, 1) || !T.place(?train_tape, ?dev)) { ret 16; }
+    fin { T.dnit(?train_tape); }
+    val before_train: usize     = spy.label_calls;
+    val out:          *T.Tensor = logits(?train_tape, l, T.indices(?train_tape, ?ids[0], 4), 1);
+    if (out == nil || !autograd.backward(?train_tape, ops.sum(?train_tape, out))) { ret 17; }
+    if (spy.label_calls != before_train)                                          { ret 18; }
+    if (B.profile_current(?dev) != outer || spy.last_label != outer)              { ret 19; }
+
+    if (!B.profile_stop(?dev, nil) || B.profile_current(?dev) != nil) { ret 20; }
 }
