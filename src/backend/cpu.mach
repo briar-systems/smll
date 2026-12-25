@@ -23,8 +23,11 @@ use smll.backend.cpu.sliding;
 use smll.backend.cpu.softmax;
 use A: std.allocator;
 use std.allocator.page;
+#[testing]
+use T: std.allocator.testing;
 use F: std.math.float;
 use std.memory;
+use std.sync.atomic;
 use std.sync.thread;
 use std.system.os;
 use std.types.error.err;
@@ -66,10 +69,130 @@ val BLOCKS_PER_THREAD: usize = 2;
 # taps threads of a convolution share
 val SUMS: usize = 4194304;
 
-# packing space of HOST, one copy per thread so independent default tapes may run on different threads
-#[thread]
+# concurrent HOST commands that keep reusable scratch buffers without allocating per call
+val HOST_SLOTS: usize = 64;
+
+# scratch buffer leased for one HOST command, either from a pooled slot or a transient allocation
+# ---
+# data:      gemm.SCRATCH bytes aligned to LINE
+# slot:      index in host_slots when transient is zero
+# transient: one when all slots were busy and data must be freed on release
+rec HostScratch {
+    data:      *u8;
+    slot:      usize;
+    transient: u1;
+}
+
+# bitmask of busy HOST scratch slots, claimed and released with atomics
 #[align(LINE)]
-var HOST_SCRATCH: [gemm.SCRATCH]u8;
+var host_busy: u64 = 0;
+
+# lazily allocated gemm.SCRATCH buffers, each owned while its bit in host_busy is set
+var host_slots: [HOST_SLOTS]*u8;
+
+fun claim_slot(busy_word: *u64, out_slot: *usize) u1 {
+    var busy: i64 = atomic.load(busy_word::*i64);
+    for {
+        val free: u64 = ~(busy:~u64);
+        if (free == 0) { ret 0; }
+
+        var i: u64 = 0;
+        for (i < HOST_SLOTS::u64) {
+            val bit: u64 = 1u64 << i;
+            if ((free & bit) != 0) {
+                val next: i64 = (busy:~u64 | bit):~i64;
+                if (atomic.cas(busy_word::*i64, ?busy, next)) {
+                    @out_slot = i::usize;
+                    ret 1;
+                }
+                brk;
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fun release_slot(busy_word: *u64, slot: usize) {
+    val mask: u64 = ~(1u64 << slot::u64);
+    var busy: i64 = atomic.load(busy_word::*i64);
+    for {
+        val next: i64 = (busy:~u64 & mask):~i64;
+        if (atomic.cas(busy_word::*i64, ?busy, next)) { ret; }
+    }
+}
+
+fun alloc_scratch(a: *A.Allocator) *u8 {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret nil; }
+        target = ?page_alloc;
+    }
+
+    val fresh: res[ptr, A.Error] = A.allocate_raw(target, gemm.SCRATCH, LINE);
+    if (sel fresh.err) { ret nil; }
+    ret fresh.ok;
+}
+
+fun free_scratch(a: *A.Allocator, data: *u8) {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret; }
+        target = ?page_alloc;
+    }
+
+    A.deallocate_raw(target, data, gemm.SCRATCH, LINE);
+}
+
+# lease gemm.SCRATCH bytes from a slot pool, falling back to a transient allocation when every slot is busy
+# ---
+# busy_word: atomic bitmask guarding slots
+# slots:     lazily filled buffer table of HOST_SLOTS entries
+# a:         allocator for new or transient buffers, nil to use page.make
+# out:       receives the leased buffer on success
+# ret:       one on success, zero if allocation failed (with any claimed slot released)
+fun claim_host_scratch_from(busy_word: *u64, slots: *[HOST_SLOTS]*u8, a: *A.Allocator, out: *HostScratch) u1 {
+    var slot: usize = 0;
+    if (claim_slot(busy_word, ?slot)) {
+        val existing: *u8 = slots[0][slot];
+        if (existing != nil) {
+            @out = HostScratch{data: existing, slot: slot};
+            ret 1;
+        }
+
+        val fresh: *u8 = alloc_scratch(a);
+        if (fresh == nil) {
+            release_slot(busy_word, slot);
+            ret 0;
+        }
+        slots[0][slot] = fresh;
+        @out           = HostScratch{data: fresh, slot: slot};
+        ret 1;
+    }
+
+    val fresh: *u8 = alloc_scratch(a);
+    if (fresh == nil) { ret 0; }
+    @out = HostScratch{data: fresh, transient: 1};
+    ret 1;
+}
+
+fun release_host_scratch_from(busy_word: *u64, a: *A.Allocator, s: *HostScratch) {
+    if (s.data == nil) { ret; }
+    if (s.transient)   { free_scratch(a, s.data); }
+    or                 { release_slot(busy_word, s.slot); }
+    @s = HostScratch{};
+}
+
+fun claim_host_scratch(out: *HostScratch) u1 {
+    ret claim_host_scratch_from(?host_busy, ?host_slots, nil, out);
+}
+
+fun release_host_scratch(s: *HostScratch) {
+    release_host_scratch_from(?host_busy, nil, s);
+}
 
 # state of a device opened through a driver
 # ---
@@ -941,9 +1064,9 @@ fun slid(context: ptr, index: usize, thread: usize) {
 }
 
 # reduce windows over an image on the calling thread, or a large one on every worker
-fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution) {
+fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution, host_scratch: *u8) {
     if (x == nil) {
-        sliding.evaluate(c, maximum, back, k, 0, 1, ?HOST_SCRATCH[0]);
+        sliding.evaluate(c, maximum, back, k, 0, 1, host_scratch);
         ret;
     }
 
@@ -1022,9 +1145,9 @@ fun split(x: *Context, c: *B.Command) {
     pool.execute(?x.workers, ?job);
 }
 
-# what a convolution borrows from an opened device, or from HOST where the context is nil
-fun resources(x: *Context) conv.Resources {
-    if (x == nil) { ret conv.Resources{scratch: ?HOST_SCRATCH[0]}; }
+# what a convolution borrows from an opened device, or from a leased HOST scratch slot where the context is nil
+fun resources(x: *Context, host_scratch: *u8) conv.Resources {
+    if (x == nil) { ret conv.Resources{scratch: host_scratch}; }
     ret conv.Resources{workers: ?x.workers, scratch: x.scratch, sums: x.sums, room: x.room};
 }
 
@@ -1032,31 +1155,45 @@ fun resources(x: *Context) conv.Resources {
 # ---
 # context: nil to run on the calling thread, or the state of an opened device
 # c:       validated command
-# ret:     one on completion, zero for a missing scalar rule
+# ret:     one on completion, zero for a missing scalar rule or failed HOST scratch allocation
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
 
     if (sel c.kind.convolve) {
         var cv:   B.Convolve = c.kind.convolve;
         val back: u1         = sel cv.target.image;
+        var hs:   HostScratch;
+        if (context == nil && !claim_host_scratch(?hs)) { ret 0; }
+        fin { release_host_scratch(?hs); }
         if (!sel cv.target.filter && sliding.covers(c, 0, back, ?cv.shape)) {
-            slide(context, c, 0, back, ?cv.shape);
+            slide(context, c, 0, back, ?cv.shape, hs.data);
         }
         or {
-            var r: conv.Resources = resources(context);
+            var r: conv.Resources = resources(context, hs.data);
             conv.run(c, ?cv, ?r);
         }
     }
     or (sel c.kind.pool) {
         var pl: B.Pool = c.kind.pool;
-        slide(context, c, 1, sel pl.target.image, ?pl.shape);
+        var hs: HostScratch;
+        if (context == nil && !claim_host_scratch(?hs)) { ret 0; }
+        fin { release_host_scratch(?hs); }
+        slide(context, c, 1, sel pl.target.image, ?pl.shape, hs.data);
     }
     or {
         var rows:  B.Command;
         var whole: *B.Command = c;
         if (batched(c, ?rows)) { whole = ?rows; }
-        if (context == nil)    { serial(whole, ?HOST_SCRATCH[0]); }
-        or                     { split(context, whole); }
+        if (context == nil) {
+            if (packable(whole)) {
+                var hs: HostScratch;
+                if (!claim_host_scratch(?hs)) { ret 0; }
+                fin { release_host_scratch(?hs); }
+                serial(whole, hs.data);
+            }
+            or { serial(whole, nil); }
+        }
+        or { split(context, whole); }
     }
     ret 1;
 }
@@ -4619,4 +4756,182 @@ test byte_storage_capabilities {
         if (B.supports(?HOST, ?queries[k]) != want[k]) { ret 1 + k::i32; }
         k = k + 1;
     }
+}
+
+test host_scratch__alloc_failure_releases_slot_and_transient_frees {
+    var t:     T.Testing;
+    val began: err[A.Error] = T.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val a:     *A.Allocator = T.allocator_of(?t);
+    var busy:  u64          = 0;
+    var slots: [HOST_SLOTS]*u8;
+    var hs:    HostScratch;
+
+    # failing the first allocation returns zero and releases the claimed bit so the next claim succeeds
+    T.fail_at_ordinal(?t, T.attempt_count(?t) + 1);
+    if (claim_host_scratch_from(?busy, ?slots, a, ?hs)) { ret 2; }
+    if (busy != 0 || slots[0] != nil || hs.data != nil) { ret 3; }
+
+    if (!claim_host_scratch_from(?busy, ?slots, a, ?hs)) { ret 4; }
+    if (hs.data == nil || hs.transient || hs.slot != 0)  { ret 5; }
+    if ((hs.data::usize & (LINE - 1)) != 0)              { ret 6; }
+    if (busy != 1u64 || slots[0] != hs.data)             { ret 7; }
+    release_host_scratch_from(?busy, a, ?hs);
+    if (busy != 0 || hs.data != nil) { ret 8; }
+
+    # a full pool falls back to a transient allocation that frees on release
+    var full: u64 = ~(0u64);
+    T.fail_at_ordinal(?t, T.attempt_count(?t) + 1);
+    if (claim_host_scratch_from(?full, ?slots, a, ?hs)) { ret 9; }
+    if (full != ~(0u64) || hs.data != nil)              { ret 10; }
+
+    if (!claim_host_scratch_from(?full, ?slots, a, ?hs)) { ret 11; }
+    if (hs.data == nil || !hs.transient)                 { ret 12; }
+    if ((hs.data::usize & (LINE - 1)) != 0)              { ret 13; }
+    release_host_scratch_from(?full, a, ?hs);
+    if (full != ~(0u64) || hs.data != nil) { ret 14; }
+
+    # release the cached slot before checking that testing allocator is clean
+    A.deallocate_raw(a, slots[0], gemm.SCRATCH, LINE);
+    if (!T.clean(?t)) { ret 15; }
+}
+
+test host_scratch__pointwise_skips_allocation {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val n: usize    = 128;
+    var a: B.Buffer = filled(?alloc, B.DType.single{}, n, 1);
+    var b: B.Buffer = filled(?alloc, B.DType.single{}, n, 2);
+    var y: B.Buffer = filled(?alloc, B.DType.single{}, n, 0);
+    fin {
+        release(nil, ?a);
+        release(nil, ?b);
+        release(nil, ?y);
+    }
+
+    var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.add{}});
+    c.dims = [B.RANK]usize{1, 1, 1, n};
+    c.a    = B.View{buffer: ?a, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.b    = B.View{buffer: ?b, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.y    = B.View{buffer: ?y, strides: [B.RANK]usize{0, 0, 0, 1}};
+    if (!run(nil, ?c))  { ret 2; }
+    if (host_busy != 0) { ret 3; }
+
+    var i: usize = 0;
+    for (i < HOST_SLOTS) {
+        if (host_slots[i] != nil) { ret 4; }
+        i = i + 1;
+    }
+
+    var j: usize = 0;
+    for (j < n) {
+        val want: f64 = B.load(B.DType.single{}, a.mapped, j) + B.load(B.DType.single{}, b.mapped, j);
+        val got:  f64 = B.load(B.DType.single{}, y.mapped, j);
+        if (!close_to(got, want, SINGLE_PRODUCT_TOLERANCE)) { ret 5; }
+        j = j + 1;
+    }
+}
+
+#[testing]
+fun host_ops_strides(dims: [B.RANK]usize) [B.RANK]usize {
+    ret [B.RANK]usize{dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1};
+}
+
+test host_scratch__concurrent_ops_match_reference {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    # packed product
+    val m:  usize    = 64;
+    val k:  usize    = 64;
+    val n:  usize    = 64;
+    var pa: B.Buffer = filled(?alloc, B.DType.single{}, m * k, 11);
+    var pb: B.Buffer = filled(?alloc, B.DType.single{}, k * n, 12);
+    var py: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    var pr: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    fin {
+        release(nil, ?pa);
+        release(nil, ?pb);
+        release(nil, ?py);
+        release(nil, ?pr);
+    }
+    var pc: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
+    pc.dims  = [B.RANK]usize{1, 1, m, n};
+    pc.inner = k;
+    pc.a     = B.View{buffer: ?pa, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
+    pc.b     = B.View{buffer: ?pb, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    pc.y     = B.View{buffer: ?pr, strides: [B.RANK]usize{0, 0, n, 1}};
+    if (!run(nil, ?pc)) { ret 2; }
+    pc.y.buffer = ?py;
+
+    # convolution
+    var cs: B.Convolution = B.Convolution{batch: 1, groups: 1, inputs: 8, outputs: 8, height: 10, width: 10,
+        taps_y: 3, taps_x: 3, rows: 10, cols: 10, stride_y: 1, stride_x: 1, top: 1, left: 1, pitch_y: 1, pitch_x: 1};
+    val cimg: [B.RANK]usize = B.image_dims(?cs);
+    val cflt: [B.RANK]usize = B.filter_dims(?cs);
+    val cout: [B.RANK]usize = B.output_dims(?cs);
+    var ca:   B.Buffer      = filled(?alloc, B.DType.single{}, cimg[0] * cimg[1] * cimg[2] * cimg[3], 13);
+    var cb:   B.Buffer      = filled(?alloc, B.DType.single{}, cflt[0] * cflt[1] * cflt[2] * cflt[3], 14);
+    var cy:   B.Buffer      = filled(?alloc, B.DType.single{}, cout[0] * cout[1] * cout[2] * cout[3], 0);
+    var cr:   B.Buffer      = filled(?alloc, B.DType.single{}, cout[0] * cout[1] * cout[2] * cout[3], 0);
+    fin {
+        release(nil, ?ca);
+        release(nil, ?cb);
+        release(nil, ?cy);
+        release(nil, ?cr);
+    }
+    var cc: B.Command = B.command(B.Kind.convolve{B.Convolve{target: B.ConvolveTarget.output{}, shape: cs}});
+    cc.dims = cout;
+    cc.a    = B.View{buffer: ?ca, strides: host_ops_strides(cimg)};
+    cc.b    = B.View{buffer: ?cb, strides: host_ops_strides(cflt)};
+    cc.y    = B.View{buffer: ?cr, strides: host_ops_strides(cout)};
+    if (!run(nil, ?cc)) { ret 3; }
+    cc.y.buffer = ?cy;
+
+    # max pool
+    var ps: B.Convolution = B.Convolution{batch: 4, groups: 8, inputs: 1, outputs: 1, height: 14, width: 14,
+        taps_y: 2, taps_x: 2, rows: 7, cols: 7, stride_y: 2, stride_x: 2, pitch_y: 1, pitch_x: 1};
+    val pimg: [B.RANK]usize = B.image_dims(?ps);
+    val pout: [B.RANK]usize = B.output_dims(?ps);
+    var xa:   B.Buffer      = filled(?alloc, B.DType.single{}, pimg[0] * pimg[1] * pimg[2] * pimg[3], 15);
+    var xy:   B.Buffer      = filled(?alloc, B.DType.single{}, pout[0] * pout[1] * pout[2] * pout[3], 0);
+    var xr:   B.Buffer      = filled(?alloc, B.DType.single{}, pout[0] * pout[1] * pout[2] * pout[3], 0);
+    fin {
+        release(nil, ?xa);
+        release(nil, ?xy);
+        release(nil, ?xr);
+    }
+    var xc: B.Command = B.command(B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: ps}});
+    xc.dims = pout;
+    xc.a    = B.View{buffer: ?xa, strides: host_ops_strides(pimg)};
+    xc.y    = B.View{buffer: ?xr, strides: host_ops_strides(pout)};
+    if (!run(nil, ?xc)) { ret 4; }
+    xc.y.buffer = ?xy;
+
+    var j0: HostRaceJob      = HostRaceJob{cmd: pc, runs: 60};
+    var j1: HostRaceJob      = HostRaceJob{cmd: cc, runs: 60};
+    var j2: HostRaceJob      = HostRaceJob{cmd: xc, runs: 60};
+    var t0: thread.Thread;
+    var t1: thread.Thread;
+    val s0: thread.Operation = thread.spawn_with(host_race_entry, (?j0)::*u8, ?t0);
+    if (sel s0.err) { ret 77; }
+    val s1: thread.Operation = thread.spawn_with(host_race_entry, (?j1)::*u8, ?t1);
+    if (sel s1.err) {
+        thread.join(?t0);
+        ret 77;
+    }
+    host_race_entry((?j2)::*u8);
+    thread.join(?t0);
+    thread.join(?t1);
+
+    if (!j0.ok || !j1.ok || !j2.ok)                        { ret 5; }
+    if (!memory.raw_equal(py.mapped, pr.mapped, py.bytes)) { ret 6; }
+    if (!memory.raw_equal(cy.mapped, cr.mapped, cy.bytes)) { ret 7; }
+    if (!memory.raw_equal(xy.mapped, xr.mapped, xy.bytes)) { ret 8; }
+    if (host_busy != 0)                                    { ret 9; }
 }
