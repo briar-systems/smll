@@ -9,6 +9,25 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
+### Added
+
+- `models.llama` runs Llama 3, Mistral, Qwen2 and Qwen3 models. It takes stretched rotary frequencies, heads with a depth of their own, biases in the attention and normalized queries and keys. Nine small models of these kinds give the scores of Hugging Face `transformers` ([#155](https://github.com/briar-systems/smll/issues/155)).
+- `llama_gguf` reads the same models from GGUF files, and `tokenizer_gguf` takes the rules of Qwen. Files of Llama 3.2 1B, Qwen3 0.6B and Qwen2.5 0.5B give the scores of PyTorch ([#155](https://github.com/briar-systems/smll/issues/155)).
+- `demo/chat --model Qwen2.5-0.5B` ([#155](https://github.com/briar-systems/smll/issues/155)).
+- `tokenizer.append` adds tokens that only `tokenizer.json` lists, and `tokenizer.QWEN2` holds the rules of Qwen ([#155](https://github.com/briar-systems/smll/issues/155)).
+- `ops.rotate` turns pairs of features by an angle for each position ([#204](https://github.com/briar-systems/smll/issues/204)).
+
+### Changed
+
+- The CPU shares the attention of a few rows between threads. SmolLM2-135M in `int8` generates 65 to 77 tokens a second on a Ryzen 7 5800X3D instead of 39 to 54 ([#133](https://github.com/briar-systems/smll/issues/133)).
+- Products of `int8`, `int4` and `int4_min` weights take less time on an x86-64 CPU with AVX2. SmolLM2-360M in `int8` reads 53 tokens in 136 to 155 ms on the same CPU instead of 172 to 184 ([#202](https://github.com/briar-systems/smll/issues/202)).
+- The CPU gathers and scatters whole rows. Looking up 512 rows of 576 takes 0.03 ms instead of 0.80 ([#133](https://github.com/briar-systems/smll/issues/133)).
+- `sample.pick` ranks only the scores it can keep. With 49152 scores, temperature 0.2 and top-p 0.9 a choice takes 0.2 ms instead of 1.2, and the probabilities are the same ([#153](https://github.com/briar-systems/smll/issues/153)).
+- The rotary positions of `models.llama` take fewer commands on a device. A token of SmolLM2-360M takes 773 instead of 997 ([#204](https://github.com/briar-systems/smll/issues/204)).
+- `llama.read` refuses a `config.json` of another `model_type`, which it used to read as a Llama, and attention over a sliding window, as in Mistral 7B v0.1 ([#155](https://github.com/briar-systems/smll/issues/155)).
+
 ## [0.10.0] - 2026-12-25
 
 ### Added
