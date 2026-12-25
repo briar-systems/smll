@@ -23,7 +23,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 ### Changed
 
 - Training convolutions on the CPU takes less time. A step of a small convolutional network takes 7.3 ms instead of 9.3 on a Ryzen 7 5800X3D ([#212](https://github.com/briar-systems/smll/issues/212)).
-- Elementwise operations, sums and activations use AVX2 on an x86-64 CPU that has it. Elementwise operations in `double` take 1.2 to 1.8 times less time ([#133](https://github.com/briar-systems/smll/issues/133)).
+- Elementwise operations in `single` and `double`, maxima, and sums and scatters in `double` use AVX2 on an x86-64 CPU that has it, with results equal to the bit. Those in `double` run 1.2 to 1.8 times as fast ([#133](https://github.com/briar-systems/smll/issues/133)).
 - `quant.linear` follows `autocast`, and `demo/eval` takes `--narrow` together with `--pack` ([#213](https://github.com/briar-systems/smll/pull/213)).
 - **Breaking:** `llama_cache.Store` keeps its blocks in `tree`, in place of `root`, `oldest` and `newest` ([#154](https://github.com/briar-systems/smll/issues/154)).
 
