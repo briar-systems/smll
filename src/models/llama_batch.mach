@@ -14,7 +14,6 @@ use smll.nn;
 use smll.nn.cache;
 use smll.ops;
 use T: smll.tensor;
-use F: std.math.float;
 use std.types.size.usize;
 
 # most rows of a pass
@@ -23,85 +22,35 @@ val PASS_ROWS: usize = 512;
 # most positions whose keys one attention over several sequences gathers, padding included
 val GATHERED: usize = 16384;
 
-val MAX_DEPTH:   usize = 256;
-val MAX_SPLITS:  usize = 32;
-val G_TILE:      usize = 4;
-val PART_HEAD:   usize = 2;
-val SPIRV_MAGIC: u32   = 0x07230203;
-val CODE_SINGLE: u32   = 0;
-val CODE_HALF:   u32   = 1;
-val CODE_BFLOAT: u32   = 2;
-
-#[align(4)]
-#[embed("{artifact.paged_attention.out}")]
-val PAGED_CODE: [_]u8;
-
-# push-constant layout matching attend in paged_attention.mach
-rec AttendParams {
-    batch:        u32;
-    heads:        u32;
-    shared:       u32;
-    depth:        u32;
-    max_blocks:   u32;
-    splits:       u32;
-    q_offset:     u32;
-    k_offset:     u32;
-    v_offset:     u32;
-    table_offset: u32;
-    len_offset:   u32;
-    out_offset:   u32;
-    scale:        f32;
-    q_code:       u32;
-    kv_code:      u32;
-    g_tile:       u32;
-}
-
-# push-constant layout matching combine in paged_attention.mach
-rec CombineParams {
-    batch:      u32;
-    heads:      u32;
-    depth:      u32;
-    splits:     u32;
-    out_offset: u32;
-    out_code:   u32;
-    pad0:       u32;
-    pad1:       u32;
+# inputs to one custom paged-KV decode attention call
+# ---
+# queries: queries shaped [1, batch, heads, depth]
+# keys:    layer key pool shaped [blocks * 16, shared * depth]
+# values:  layer value pool shaped [blocks * 16, shared * depth]
+# table:   int32 block indices shaped [batch * ceil(longest / 16)]
+# lengths: int32 sequence position counts shaped [batch]
+# longest: largest position count across the batch
+# shared:  number of shared key and value heads
+pub rec Decode {
+    queries: *T.Tensor;
+    keys:    *T.Tensor;
+    values:  *T.Tensor;
+    table:   *T.Tensor;
+    lengths: *T.Tensor;
+    longest: usize;
+    shared:  usize;
 }
 
 # optional custom paged-KV decode attention plugged into a Batch
 # ---
 # context: opaque state passed to accepts and attend
-# accepts: optional predicate checking (context, dtype, heads, shared, depth), nil to accept all
-# attend:  computes [1, batch, heads * depth] from q [1, batch, heads, depth], pool keys/values, block table, lengths,
-#          max_keys and shared KV heads. returns nil on failure
+# accepts: optional predicate checking (context, device, dtype, heads, shared, depth), nil to accept all
+# attend:  computes [1, batch, heads * depth] for one Decode request. anything a kernel cannot handle belongs in accepts;
+#          after that, returning nil must set a failure on the tape with T.fail (otherwise Batch sets T.Error.backend)
 pub rec DecodeAttention {
     context: ptr;
-    accepts: fun(ptr, B.DType, usize, usize, usize) u1;
-    attend:  fun(*T.Tape, ptr, *T.Tensor, *T.Tensor, *T.Tensor, *T.Tensor, *T.Tensor, usize, usize) *T.Tensor;
-}
-
-# description of one embedded SPIR-V compute entry point ready for a backend's compiler
-# ---
-# code:      4-byte-aligned SPIR-V module bytes
-# bytes:     byte length of code
-# entry:     NUL-terminated entry-point name
-# bindings:  number of storage buffer bindings in descriptor set 0
-# param_len: push-constant byte length
-pub rec KernelProgram {
-    code:      *u8;
-    bytes:     usize;
-    entry:     *u8;
-    bindings:  usize;
-    param_len: usize;
-}
-
-# compiled paged-KV decode attention kernels owned by the caller
-# ---
-# attend:  main FlashDecoding kernel over paged KV blocks
-# combine: split-K reduction kernel used when splits > 1
-pub rec PagedKernels {
-    attend:  B.Kernel;
-    combine: B.Kernel;
+    accepts: fun(ptr, *B.Device, B.DType, usize, usize, usize) u1;
+    attend:  fun(*T.Tape, ptr, *Decode) *T.Tensor;
 }
 
 # the tokens one sequence is to hold after a feed
@@ -226,173 +175,6 @@ pub rec Batch {
     spare:     usize;
     scores:    *f64;
     decode:    DecodeAttention;
-}
-
-# program descriptor for the embedded paged-KV decode attention entry point
-# ---
-# ret: descriptor to pass to the backend's shader compiler (for example vulkan.compile)
-pub fun paged_attend_program() KernelProgram {
-    ret KernelProgram{
-        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "attend", bindings: 6, param_len: $size_of(AttendParams)
-    };
-}
-
-# program descriptor for the embedded split-K reduction entry point
-# ---
-# ret: descriptor to pass to the backend's shader compiler (for example vulkan.compile)
-pub fun paged_combine_program() KernelProgram {
-    ret KernelProgram{
-        code: ?PAGED_CODE[0], bytes: $length_of(PAGED_CODE), entry: "combine", bindings: 2, param_len: $size_of(CombineParams)
-    };
-}
-
-# release both compiled paged-KV kernels and clear the record
-# ---
-# k: kernel pair to release, nil safe
-pub fun release_paged(k: *PagedKernels) {
-    if (k == nil) { ret; }
-    B.release_kernel(?k.attend);
-    B.release_kernel(?k.combine);
-    @k = PagedKernels{};
-}
-
-fun storage_code(dtype: B.DType, out: *u32) u1 {
-    if (sel dtype.single) {
-        @out = CODE_SINGLE;
-        ret 1;
-    }
-    if (sel dtype.half) {
-        @out = CODE_HALF;
-        ret 1;
-    }
-    if (sel dtype.bfloat) {
-        @out = CODE_BFLOAT;
-        ret 1;
-    }
-    ret 0;
-}
-
-fun paged_accepts(context: ptr, dtype: B.DType, heads: usize, shared: usize, depth: usize) u1 {
-    val k: *PagedKernels = context;
-    if (k == nil || k.attend.device == nil || k.combine.device == nil) { ret 0; }
-    if (k.attend.device != k.combine.device)                           { ret 0; }
-    if (heads == 0 || shared == 0 || heads % shared != 0)              { ret 0; }
-    if (depth == 0 || depth > MAX_DEPTH || (depth & 1) != 0)           { ret 0; }
-    var code: u32 = 0;
-    ret storage_code(dtype, ?code);
-}
-
-fun choose_splits(batch: usize, y_groups: usize, max_blocks: usize) usize {
-    val base_wgs: usize = batch * y_groups;
-    if (max_blocks <= 4 || base_wgs >= 256) { ret 1; }
-    var splits: usize = (320 + base_wgs - 1) / base_wgs;
-    val cap:    usize = max_blocks / 2;
-    if (splits > cap)        { splits = cap; }
-    if (splits > MAX_SPLITS) { splits = MAX_SPLITS; }
-    if (splits == 0)         { splits = 1; }
-    ret splits;
-}
-
-fun paged_attend(
-    t: *T.Tape,
-    context: ptr,
-    q: *T.Tensor,
-    k_pool: *T.Tensor,
-    v_pool: *T.Tensor,
-    block_table: *T.Tensor,
-    lengths: *T.Tensor,
-    max_keys: usize,
-    shared: usize) *T.Tensor {
-    val pk: *PagedKernels = context;
-    if (pk == nil || q == nil || k_pool == nil || v_pool == nil || block_table == nil || lengths == nil) { ret nil; }
-    if (t.device != pk.attend.device || t.device != pk.combine.device)                                   { ret nil; }
-
-    val batch:      usize = q.dims[1];
-    val heads:      usize = q.dims[2];
-    val depth:      usize = q.dims[3];
-    val max_blocks: usize = covering(max_keys);
-    if (batch == 0 || heads == 0 || shared == 0 || depth == 0 || depth > MAX_DEPTH || (depth & 1) != 0) { ret nil; }
-    if (heads % shared != 0 || block_table.count != batch * max_blocks || lengths.count != batch)       { ret nil; }
-
-    var q_code:  u32 = 0;
-    var kv_code: u32 = 0;
-    if (!storage_code(q.store.buffer.dtype, ?q_code) || !storage_code(k_pool.store.buffer.dtype, ?kv_code)) { ret nil; }
-    if (!B.same(k_pool.store.buffer.dtype, v_pool.store.buffer.dtype))                                      { ret nil; }
-
-    # blank_as avoids a redundant fill because attend writes every element of out (and parts when split)
-    var out_dims: [3]usize  = [3]usize{1, batch, heads * depth};
-    val out:      *T.Tensor = T.blank_as(t, ?out_dims[0], 3, 0, q.store.buffer.dtype);
-    if (out == nil)                                     { ret nil; }
-    if (q_code != CODE_SINGLE && (out.offset & 1) != 0) { ret nil; }
-
-    val group_size: usize = heads / shared;
-    var g_tile:     usize = 1;
-    if (group_size > 1 && depth <= 128) { g_tile = G_TILE; }
-    val tiles_per_kv: usize = (group_size + g_tile - 1) / g_tile;
-    val y_groups:     usize = shared * tiles_per_kv;
-    val splits:       usize = choose_splits(batch, y_groups, max_blocks);
-
-    var ap: AttendParams = AttendParams{
-        batch:        batch::u32, heads: heads::u32, shared: shared::u32, depth: depth::u32,
-        max_blocks:   max_blocks::u32, splits: splits::u32,
-        q_offset:     q.offset::u32, k_offset: k_pool.offset::u32, v_offset: v_pool.offset::u32,
-        table_offset: block_table.offset::u32, len_offset: lengths.offset::u32, out_offset: out.offset::u32,
-        scale:        (1.0 / F.sqrt_f64(depth::f64))::f32, q_code: q_code, kv_code: kv_code, g_tile: g_tile::u32
-    };
-
-    if (splits == 1) {
-        var bindings: [6]K.Binding = [6]K.Binding{
-            K.Binding{tensor: q, access: B.Access.read{}},
-            K.Binding{tensor: k_pool, access: B.Access.read{}},
-            K.Binding{tensor: v_pool, access: B.Access.read{}},
-            K.Binding{tensor: block_table, access: B.Access.read{}},
-            K.Binding{tensor: lengths, access: B.Access.read{}},
-            K.Binding{tensor: out, access: B.Access.write{}}
-        };
-        if (!K.custom(?pk.attend, ?bindings[0], 6, [3]u32{1, y_groups::u32, batch::u32}, ?ap, $size_of(AttendParams))) {
-            ret T.fail(t, T.Error.backend{});
-        }
-        ret out;
-    }
-
-    # split-K writes FP32 partial (m, l, acc[D]) slices, then combines into out
-    var part_dims: [4]usize  = [4]usize{batch, heads, splits, depth + PART_HEAD};
-    val parts:     *T.Tensor = T.blank_as(t, ?part_dims[0], 4, 0, B.DType.single{});
-    if (parts == nil) { ret nil; }
-    ap.out_offset = parts.offset::u32;
-
-    var abind: [6]K.Binding = [6]K.Binding{
-        K.Binding{tensor: q, access: B.Access.read{}},
-        K.Binding{tensor: k_pool, access: B.Access.read{}},
-        K.Binding{tensor: v_pool, access: B.Access.read{}},
-        K.Binding{tensor: block_table, access: B.Access.read{}},
-        K.Binding{tensor: lengths, access: B.Access.read{}},
-        K.Binding{tensor: parts, access: B.Access.write{}}
-    };
-    if (!K.custom(?pk.attend, ?abind[0], 6, [3]u32{splits::u32, y_groups::u32, batch::u32}, ?ap, $size_of(AttendParams))) {
-        ret T.fail(t, T.Error.backend{});
-    }
-
-    var cp: CombineParams = CombineParams{
-        batch:      batch::u32, heads: heads::u32, depth: depth::u32, splits: splits::u32,
-        out_offset: out.offset::u32, out_code: q_code
-    };
-    var cbind: [2]K.Binding = [2]K.Binding{
-        K.Binding{tensor: parts, access: B.Access.read{}},
-        K.Binding{tensor: out, access: B.Access.write{}}
-    };
-    if (!K.custom(?pk.combine, ?cbind[0], 2, [3]u32{1, heads::u32, batch::u32}, ?cp, $size_of(CombineParams))) {
-        ret T.fail(t, T.Error.backend{});
-    }
-    ret out;
-}
-
-# build a DecodeAttention hook backed by compiled paged-KV kernels
-# ---
-# k:   compiled kernel pair that must outlive the Batch using the returned hook
-# ret: hook to assign to Batch.decode
-pub fun paged_decode(k: *PagedKernels) DecodeAttention {
-    ret DecodeAttention{context: k, accepts: paged_accepts, attend: paged_attend};
 }
 
 # blocks that a number of positions takes
@@ -728,7 +510,7 @@ fun use_paged(b: *Batch) u1 {
     if (b.decode.attend == nil)  { ret 0; }
     if (b.decode.accepts == nil) { ret 1; }
     val c: *llama.Config = ?b.model.config;
-    ret b.decode.accepts(b.decode.context, b.kept.dtype, c.heads, c.shared, llama.head_depth(@c));
+    ret b.decode.accepts(b.decode.context, b.kept.device, b.kept.dtype, c.heads, c.shared, llama.head_depth(@c));
 }
 
 # compute some rows, keep their keys and values and report the scores of the turns they complete
@@ -899,8 +681,19 @@ fun recall(t: *T.Tape, context: ptr, index: usize, q: *T.Tensor, keys: *T.Tensor
             B.profile_label(t.device, "attend");
             var qdims: [4]usize  = [4]usize{1, g.batch, q.dims[2], q.dims[3]};
             val qview: *T.Tensor = T.reshape(t, T.slice(t, q, 1, g.row, g.rows), ?qdims[0], 4);
-            parts[i] = a.batch.decode.attend(t, a.batch.decode.context, qview, T.bind(t, pool.keys[index]),
-                T.bind(t, pool.values[index]), g.blocks, g.lengths, g.keys, shared);
+            var req:   Decode    = Decode{
+                queries: qview,
+                keys:    T.bind(t, pool.keys[index]),
+                values:  T.bind(t, pool.values[index]),
+                table:   g.blocks,
+                lengths: g.lengths,
+                longest: g.keys,
+                shared:  shared
+            };
+            parts[i] = a.batch.decode.attend(t, a.batch.decode.context, ?req);
+            if (parts[i] == nil && sel t.failure.ok) {
+                T.fail(t, T.Error.backend{});
+            }
         }
         or {
             B.profile_label(t.device, "cache");
@@ -1107,51 +900,50 @@ test refuses_what_it_cannot_hold {
 
 #[testing]
 rec HookProbe {
-    allow:      u1;
-    calls:      usize;
-    last_batch: usize;
-    last_keys:  usize;
+    allow:        u1;
+    fail_nil:     u1;
+    set_fail:     u1;
+    calls:        usize;
+    last_batch:   usize;
+    last_keys:    usize;
+    last_shared:  usize;
+    last_device:  *B.Device;
+    seen_table:   u1;
+    seen_lengths: u1;
 }
 
 #[testing]
-fun probe_accepts(context: ptr, dtype: B.DType, heads: usize, shared: usize, depth: usize) u1 {
+fun probe_accepts(context: ptr, device: *B.Device, dtype: B.DType, heads: usize, shared: usize, depth: usize) u1 {
     val p: *HookProbe = context;
+    p.last_device = device;
     ret p.allow;
 }
 
 #[testing]
-fun probe_attend(
-    t: *T.Tape,
-    context: ptr,
-    q: *T.Tensor,
-    k_pool: *T.Tensor,
-    v_pool: *T.Tensor,
-    block_table: *T.Tensor,
-    lengths: *T.Tensor,
-    max_keys: usize,
-    shared: usize) *T.Tensor {
+fun probe_attend(t: *T.Tape, context: ptr, req: *Decode) *T.Tensor {
     val p: *HookProbe = context;
-    p.calls      = p.calls + 1;
-    p.last_batch = q.dims[1];
-    p.last_keys  = max_keys;
+    p.calls        = p.calls + 1;
+    p.last_batch   = req.queries.dims[1];
+    p.last_keys    = req.longest;
+    p.last_shared  = req.shared;
+    p.seen_table   = req.table != nil;
+    p.seen_lengths = req.lengths != nil;
 
-    var out_dims: [3]usize = [3]usize{1, q.dims[1], q.dims[2] * q.dims[3]};
-    ret T.zeros_as(t, ?out_dims[0], 3, 0, q.store.buffer.dtype);
+    if (p.fail_nil) {
+        if (p.set_fail) { ret T.fail(t, T.Error.configuration{}); }
+        ret nil;
+    }
+    var out_dims: [3]usize = [3]usize{1, req.queries.dims[1], req.queries.dims[2] * req.queries.dims[3]};
+    ret T.zeros_as(t, ?out_dims[0], 3, 0, req.queries.store.buffer.dtype);
 }
 
-test paged_programs_and_hook_dispatch {
-    val ap: KernelProgram = paged_attend_program();
-    val cp: KernelProgram = paged_combine_program();
-    if (ap.code == nil || ap.bytes < 20 || ap.bytes % 4 != 0 || (ap.code:~*u32)[0] != SPIRV_MAGIC) { ret 1; }
-    if (cp.code == nil || cp.bytes != ap.bytes || ap.bindings != 6 || cp.bindings != 2)            { ret 2; }
-    if (ap.param_len != 64 || cp.param_len != 32)                                                  { ret 3; }
-
+test decode_hook_dispatch_and_fallback {
     var m: nn.Model;
-    if (!nn.init(?m, 7)) { ret 4; }
+    if (!nn.init(?m, 7)) { ret 1; }
     fin { nn.dnit(?m); }
     val l: *llama.Llama = small(?m, 0);
     var b: Batch;
-    if (l == nil || !open(?b, l, B.DType.single{}, 3, 120, 20)) { ret 5; }
+    if (l == nil || !open(?b, l, B.DType.single{}, 3, 120, 20)) { ret 2; }
     fin { close(?b); }
 
     # prefill three sequences of heavily skewed lengths
@@ -1167,24 +959,34 @@ test paged_programs_and_hook_dispatch {
 
     var probe: HookProbe = HookProbe{allow: 1};
     b.decode = DecodeAttention{context: ?probe, accepts: probe_accepts, attend: probe_attend};
-    if (!feed(?b, ?turns[0], 3)) { ret 6; }
-    if (probe.calls != 0)        { ret 7; }
+    if (!feed(?b, ?turns[0], 3))                                { ret 3; }
+    if (probe.calls != 0 || probe.last_device != b.kept.device) { ret 4; }
 
     # one new token each must merge all three skewed lengths into a single paged group per layer
     turns[0].count = 5;
     turns[1].count = 41;
     turns[2].count = 101;
-    if (!feed(?b, ?turns[0], 3))                                             { ret 8; }
-    if (probe.calls != 2 || probe.last_batch != 3 || probe.last_keys != 101) { ret 9; }
+    if (!feed(?b, ?turns[0], 3))                                             { ret 5; }
+    if (probe.calls != 2 || probe.last_batch != 3 || probe.last_keys != 101) { ret 6; }
+    if (probe.last_shared != 2 || !probe.seen_table || !probe.seen_lengths)  { ret 7; }
+
+    # returning nil preserves an explicit tape failure and falls back to backend when none was set
+    probe.fail_nil = 1;
+    probe.set_fail = 1;
+    turns[0].count = 6;
+    turns[1].count = 42;
+    turns[2].count = 102;
+    if (feed(?b, ?turns[0], 3) || !sel b.work.failure.configuration) { ret 8; }
+
+    probe.set_fail = 0;
+    if (feed(?b, ?turns[0], 3) || !sel b.work.failure.backend) { ret 9; }
 
     # forgetting clears the polluted layer-1 KV rows from the zero stub; declining falls back to read + llama.mix
     forget(?b, 0);
     forget(?b, 1);
     forget(?b, 2);
     probe.allow    = 0;
+    probe.fail_nil = 0;
     probe.calls    = 0;
-    turns[0].count = 6;
-    turns[1].count = 42;
-    turns[2].count = 102;
     if (!agrees(?b, ?turns[0], 3) || probe.calls != 0) { ret 10; }
 }
