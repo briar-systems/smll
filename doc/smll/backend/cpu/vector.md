@@ -14,6 +14,7 @@ Source: [`src/backend/cpu/vector.mach`](../../../../src/backend/cpu/vector.mach)
 | [`choose`](#choose) | lanes of one vector where a comparison holds and of another elsewhere |
 | [`horner`](#horner) | one step of a polynomial, from its highest coefficient down |
 | [`total`](#total) | sum of the lanes of a vector in binary64 |
+| [`highest`](#highest) | greatest of a row of elements and a value before them, passing over nan |
 
 ---
 
@@ -112,4 +113,24 @@ sum of the lanes of a vector in binary64
 | `[L]` | array of as many T |
 | `v` | lanes |
 | **returns** | their sum |
+
+### highest
+
+```mach
+#[inline("always")]
+pub fun highest[T, V, U, L](z: *T, n: usize, before: T) T
+```
+
+greatest of a row of elements and a value before them, passing over nan
+
+| Parameter | |
+| :--- | :--- |
+| `[T]` | lane type |
+| `[V]` | vector of T |
+| `[U]` | vector of unsigned integers of the same shape |
+| `[L]` | array of as many T |
+| `z` | elements, readable up to a whole vector past n |
+| `n` | number of elements |
+| `before` | value no result is below |
+| **returns** | the greatest |
 

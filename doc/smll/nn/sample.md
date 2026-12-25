@@ -136,9 +136,10 @@ pub fun pick(how: Settings, scores: *f64, count: usize, rng: *std.rand.Rng, scra
 choose one index under the settings, without allocating and without changing the scores
 
 finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
-O(count log top_k) and one comparison for each score that does not make the cut. a nucleus of n indices out of
-the k kept takes O(k + n log k), and min_p and the draw O(k). greedy settings stop after the first step and draw nothing,
-every valid random draw advances rng by one value
+O(count log top_k) and one comparison for each score that does not make the cut. without top_k only the c indices that
+top_p and min_p could keep are ranked, which are few unless the scores are nearly equal, and a nucleus of n of them
+takes O(count + n log c). greedy settings stop after the first step and draw nothing, every valid random draw advances
+rng by one value
 
 | Parameter | |
 | :--- | :--- |

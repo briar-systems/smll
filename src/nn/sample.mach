@@ -2,6 +2,8 @@
 # sampling, and penalize lowers the scores of what was already chosen
 
 use S: math.scalar;
+use smll.backend.cpu.exponential;
+use smll.backend.cpu.vector;
 use std.rand;
 use std.types.size.usize;
 
@@ -20,12 +22,21 @@ val UNIT_SCALE:   f64 = 9007199254740992.0;
 # nucleus mass that keeps every token
 val WHOLE: f64 = 1.0;
 
+# scores read at a time, and those a draw over every index steps over at a time
+val LANES: usize = 4;
+val BLOCK: usize = 64;
+
+# share of a limit that decides which scores are looked at closely, so that rounding never drops one that belongs
+val MARGIN: f64 = 0.5;
+
 #[testing]
 val VOCABULARY:   usize = 50257;
 #[testing]
 val TOP:          usize = 40;
 #[testing]
 val SMALL:        usize = 8;
+#[testing]
+val ROW:          usize = 131;
 #[testing]
 val DRAWS:        usize = 20000;
 #[testing]
@@ -108,13 +119,21 @@ pub fun tempered(temperature: f64) Settings {
 # count:  positive number of scores
 # ret:    index below count
 pub fun argmax(scores: *f64, count: usize) usize {
-    var top: usize = 0;
-    var i:   usize = 1;
+    val even: usize = count / LANES * LANES;
+    var peak: f64   = vector.highest[f64, f64x4, u64x4, [LANES]f64](scores, even, NEG_INFINITY);
+    var i:    usize = even;
     for (i < count) {
-        if (before(scores, i, top)) { top = i; }
+        if (scores[i] > peak) { peak = scores[i]; }
         i = i + 1;
     }
-    ret top;
+
+    # without a score above negative infinity the best is the first that is a number, if any is
+    i = 0;
+    for (i < count) {
+        if (scores[i] == peak) { ret i; }
+        i = i + 1;
+    }
+    ret 0;
 }
 
 # whether index a ranks before index b: the higher score, or the lower index between equal scores
@@ -164,10 +183,12 @@ fun select(scores: *f64, count: usize, ids: *usize, kept: usize) {
 
     # the root is the worst index kept, so one comparison rejects most of the rest
     heapify(scores, ids, kept, 1);
+    var edge: f64 = scores[ids[0]];
     for (i < count) {
-        if (before(scores, i, ids[0])) {
+        if (!(scores[i] <= edge) && before(scores, i, ids[0])) {
             ids[0] = i;
             sift(scores, ids, kept, 0, 1);
+            edge = scores[ids[0]];
         }
         i = i + 1;
     }
@@ -189,17 +210,76 @@ fun mass(w: *Weights, ids: *usize, from: usize, to: usize) f64 {
     ret total;
 }
 
-# move the most likely indices to the end of ids, best last, until their mass reaches top_p of the whole
+# mass of the scores in [from, to)
+#[inline("always")]
+fun lanes(w: *Weights, from: usize, to: usize) f64 {
+    val peak:  f64x4 = vector.each[f64, f64x4](w.peak);
+    val scale: f64x4 = vector.each[f64, f64x4](w.temperature);
+    val zero:  f64x4 = vector.each[f64, f64x4](0.0);
+    val one:   f64x4 = vector.each[f64, f64x4](WHOLE);
+    var sum:   f64x4 = zero;
+    var i:     usize = from;
+    for (i + LANES <= to) {
+        # the peak has weight one even at infinity, where its distance from itself is a nan like that of a nan
+        val x:    f64x4 = w.scores[i, LANES]::f64x4;
+        val gap:  f64x4 = (x - peak) / scale;
+        val some: f64x4 = vector.choose[f64x4, u64x4](gap <= zero, exponential.flushed[f64, f64x4, u64x4](gap), zero);
+        sum = sum + vector.choose[f64x4, u64x4](x == peak, one, some);
+        i   = i + LANES;
+    }
+
+    var total: f64 = vector.total[f64, f64x4, [LANES]f64](sum);
+    for (i < to) {
+        total = total + weight(w, i);
+        i     = i + 1;
+    }
+    ret total;
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_span(w: *Weights, from: usize, to: usize) f64 {
+        ret lanes(w, from, to);
+    }
+}
+
+# mass of the scores in [from, to), several at a time and the same on every processor
+fun span(w: *Weights, from: usize, to: usize) f64 {
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) { ret wide_span(w, from, to); }
+    }
+    ret lanes(w, from, to);
+}
+
+# write the indices whose weight can reach least into ids in ascending order, with some just below it and every nan
 # ---
-# w:     weights of the indices
-# ids:   kept indices in any order
-# kept:  number of indices
-# top_p: share of the whole mass the nucleus must reach
-# ret:   position where the nucleus starts, at least one index before kept
-fun nucleus(w: *Weights, ids: *usize, kept: usize, top_p: f64) usize {
-    val target: f64   = top_p * mass(w, ids, 0, kept);
-    var size:   usize = kept;
-    var held:   f64   = 0.0;
+# w:     weights of the scores
+# count: number of scores
+# least: positive weight, at most one
+# ids:   pointer to count writable indices
+# ret:   number of indices written, at least one
+fun gather(w: *Weights, count: usize, least: f64, ids: *usize) usize {
+    val floor: f64   = w.peak + w.temperature * S.ln_f64(least * MARGIN);
+    var kept:  usize = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        ids[kept] = i;
+        kept      = kept + (!(w.scores[i] < floor))::usize;
+        i         = i + 1;
+    }
+    ret kept;
+}
+
+# move the most likely indices to the end of ids, best last, until their mass reaches a target
+# ---
+# w:      weights of the indices
+# ids:    kept indices in any order
+# kept:   number of indices
+# target: mass the nucleus must reach
+# ret:    position where the nucleus starts, at least one index before kept
+fun nucleus(w: *Weights, ids: *usize, kept: usize, target: f64) usize {
+    var size: usize = kept;
+    var held: f64   = 0.0;
     heapify(w.scores, ids, kept, 0);
     for (size > 0) {
         size = size - 1;
@@ -284,12 +364,41 @@ fun uniform(rng: *rand.Rng) f64 {
     ret (rand.next(rng) >> RANDOM_SHIFT)::f64 / UNIT_SCALE;
 }
 
+# the index at a point of the mass of every score, counted from the last one down
+# ---
+# w:     weights of the scores
+# count: number of scores
+# point: distance into their mass
+# top:   index of the highest score, for a point that rounding left past every weight
+# ret:   index the point falls on
+fun land(w: *Weights, count: usize, point: f64, top: usize) usize {
+    var left: f64   = point;
+    var end:  usize = count;
+    for (end > 0) {
+        val start: usize = (end - 1) / BLOCK * BLOCK;
+        val part:  f64   = span(w, start, end);
+        if (left >= part) { left = left - part; }
+        or {
+            var i: usize = end;
+            for (i > start) {
+                i = i - 1;
+                val share: f64 = weight(w, i);
+                if (left < share) { ret i; }
+                left = left - share;
+            }
+        }
+        end = start;
+    }
+    ret top;
+}
+
 # choose one index under the settings, without allocating and without changing the scores
 #
 # finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
-# O(count log top_k) and one comparison for each score that does not make the cut. a nucleus of n indices out of
-# the k kept takes O(k + n log k), and min_p and the draw O(k). greedy settings stop after the first step and draw nothing,
-# every valid random draw advances rng by one value
+# O(count log top_k) and one comparison for each score that does not make the cut. without top_k only the c indices that
+# top_p and min_p could keep are ranked, which are few unless the scores are nearly equal, and a nucleus of n of them
+# takes O(count + n log c). greedy settings stop after the first step and draw nothing, every valid random draw advances
+# rng by one value
 # ---
 # how:     settings
 # scores:  pointer to count readable scores, higher for more likely, NaNs ignored and positive infinities share all mass
@@ -302,13 +411,33 @@ pub fun pick(how: Settings, scores: *f64, count: usize, rng: *rand.Rng, scratch:
     if (scores[top] != scores[top] || scores[top] == NEG_INFINITY) { ret 0; }
     if (!(how.temperature > 0.0))                                  { ret top; }
 
-    var kept: usize = count;
-    if (how.top_k != 0 && how.top_k < count) { kept = how.top_k; }
-    select(scores, count, scratch, kept);
+    var w:      Weights = Weights{scores: scores, peak: scores[top], temperature: how.temperature};
+    var kept:   usize   = count;
+    var target: f64     = 0.0;
+    if (how.top_k != 0 && how.top_k < count) {
+        kept = how.top_k;
+        select(scores, count, scratch, kept);
+        if (how.top_p < WHOLE) { target = how.top_p * mass(?w, scratch, 0, kept); }
+    }
+    or (how.top_p < WHOLE || how.min_p > 0.0) {
+        var least: f64 = how.min_p;
+        if (how.top_p < WHOLE) {
+            val whole: f64 = span(?w, 0, count);
+            target = how.top_p * whole;
 
-    var w:     Weights = Weights{scores: scores, peak: scores[top], temperature: how.temperature};
-    var first: usize   = 0;
-    if (how.top_p < WHOLE) { first = nucleus(?w, scratch, kept, how.top_p); }
+            # all the scores below this together weigh less than what the nucleus leaves out
+            var rest: f64 = WHOLE - how.top_p;
+            if (rest > WHOLE) { rest = WHOLE; }
+            val tail: f64 = rest * whole / count::f64;
+            if (!(least > tail)) { least = tail; }
+        }
+        if (least > WHOLE) { least = WHOLE; }
+        kept = gather(?w, count, least, scratch);
+    }
+    or { ret land(?w, count, uniform(rng) * span(?w, 0, count), top); }
+
+    var first: usize = 0;
+    if (how.top_p < WHOLE) { first = nucleus(?w, scratch, kept, target); }
     if (how.min_p > 0.0)   { first = trim(?w, scratch, first, kept, how.min_p); }
 
     # rounding can leave the point past every weight, and the highest score takes that remainder
@@ -705,4 +834,94 @@ test penalties_refuse_and_keep {
 
     if (!penalize(how, ?scores[0], 4, ?ids[0], 4, ?scratch[0]) || scores[3] != -1.0)       { ret 6; }
     if (scores[0] == scores[0] || scores[1] != NEG_INFINITY || scores[2] != -NEG_INFINITY) { ret 7; }
+}
+
+test best_score_in_any_lane {
+    var scores: [ROW]f64;
+    var i:      usize = 0;
+    for (i < ROW) {
+        scores[i] = NAN_SCORE;
+        i         = i + 1;
+    }
+    if (argmax(?scores[0], ROW) != 0) { ret 1; }
+
+    # negative infinity still ranks above a nan
+    scores[ROW - 2] = NEG_INFINITY;
+    scores[ROW - 1] = NEG_INFINITY;
+    if (argmax(?scores[0], ROW) != ROW - 2) { ret 2; }
+
+    # of two equal scores the first wins, wherever they stand in a vector
+    i = ROW - 1;
+    for (i > 0) {
+        i             = i - 1;
+        scores[i]     = 1.0;
+        scores[i + 1] = 1.0;
+        if (argmax(?scores[0], ROW) != i) { ret 3; }
+        scores[i + 1] = NAN_SCORE;
+    }
+}
+
+test every_index_holds_its_share {
+    # a row of whole vectors and a rest, with a nan and a negative infinity that weigh nothing
+    var scores: [ROW]f64;
+    var i:      usize = 0;
+    for (i < ROW) {
+        scores[i] = ((i * 7) % 10)::f64 * 0.5;
+        i         = i + 1;
+    }
+    scores[5]  = NAN_SCORE;
+    scores[70] = NEG_INFINITY;
+
+    val top: usize   = argmax(?scores[0], ROW);
+    var w:   Weights = Weights{scores: ?scores[0], peak: scores[top], temperature: 2.0};
+    var sum: f64     = 0.0;
+    i = ROW;
+    for (i > 0) {
+        i = i - 1;
+        val share: f64 = weight(?w, i);
+        if (i == 5 || i == 70) {
+            if (share != 0.0) { ret 1; }
+        }
+        or (land(?w, ROW, sum + share / 2.0, top) != i) { ret 2; }
+        sum = sum + share;
+    }
+    val off: f64 = span(?w, 0, ROW) - sum;
+    if (off > COLD || off < -COLD)            { ret 3; }
+    if (land(?w, ROW, sum + 1.0, top) != top) { ret 4; }
+
+    # equal infinities share the mass, and nothing else has any
+    scores[9]   = -NEG_INFINITY;
+    scores[130] = -NEG_INFINITY;
+    w.peak      = -NEG_INFINITY;
+    if (span(?w, 0, ROW) != 2.0)                                    { ret 5; }
+    if (land(?w, ROW, 0.5, 9) != 130 || land(?w, ROW, 1.5, 9) != 9) { ret 6; }
+}
+
+test only_likely_scores_are_ranked {
+    # probabilities halve with each index
+    var scores: [ROW]f64;
+    var ids:    [ROW]usize;
+    var i:      usize = 0;
+    for (i < ROW) {
+        scores[i] = -(i::f64) * S.ln_f64(2.0);
+        i         = i + 1;
+    }
+
+    # every index that reaches the limit is there, in order, and few below it
+    var w:    Weights = Weights{scores: ?scores[0], temperature: 1.0};
+    val kept: usize   = gather(?w, ROW, 0.0009765625, ?ids[0]);
+    if (kept < 11 || kept > 13) { ret 1; }
+    i = 0;
+    for (i < kept) {
+        if (ids[i] != i) { ret 2; }
+        i = i + 1;
+    }
+
+    # limits past one keep the highest score alone
+    var rng: rand.Rng = rand.seed(1, 2, 3, 4);
+    var how: Settings = tempered(HOT);
+    how.min_p = 2.0;
+    if (pick(how, ?scores[0], ROW, ?rng, ?ids[0]) != 0) { ret 3; }
+    how.top_p = -1.0;
+    if (pick(how, ?scores[0], ROW, ?rng, ?ids[0]) != 0) { ret 4; }
 }
