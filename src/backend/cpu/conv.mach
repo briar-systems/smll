@@ -454,7 +454,11 @@ fun lanes_from[T, V, L](to: *T, from: *T, by: usize, n: usize) {
     }
     if (by == 1 && n >= gemm.STRANDS) {
         gemm.group[T](to, from);
-        gemm.group[T](?to[n - gemm.STRANDS], ?from[n - gemm.STRANDS]);
+        l = gemm.STRANDS;
+        for (l < n) {
+            to[l] = from[l];
+            l     = l + 1;
+        }
         ret;
     }
     for (l < n) {
@@ -504,12 +508,34 @@ fun pack_whole[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, width: usize, 
 
     # a short run copies a whole group of lanes where the source goes on, since later runs pack the rest
     val spare: u1    = by == 1 && r.count < gemm.STRANDS && r.lane + gemm.STRANDS <= width;
+    var from:  *T    = ?data[first];
+    var dst:   *T    = to;
     var u:     usize = 0;
+    if (by == 1 && r.count == gemm.STRANDS + 1) {
+        for (u < n) {
+            gemm.group[T](dst, from);
+            dst[gemm.STRANDS] = from[gemm.STRANDS];
+            from              = ?from[along];
+            dst               = ?dst[width];
+            u                 = u + 1;
+        }
+        ret;
+    }
+    if (by == 1 && r.count == gemm.STRANDS) {
+        for (u < n) {
+            gemm.group[T](dst, from);
+            from = ?from[along];
+            dst  = ?dst[width];
+            u    = u + 1;
+        }
+        ret;
+    }
     for (u < n) {
-        val from: *T = ?data[first::i64 + u::i64 * along];
-        if (spare && at + u::i64 * s.across.pitch + gemm.STRANDS::i64 <= s.width::i64) { gemm.group[T](?to[u * width], from); }
-        or                                                                             { lanes_from[T, V, L](?to[u * width], from, by, r.count); }
-        u = u + 1;
+        if (spare && at + u::i64 * s.across.pitch + gemm.STRANDS::i64 <= s.width::i64) { gemm.group[T](dst, from); }
+        or                                                                             { lanes_from[T, V, L](dst, from, by, r.count); }
+        from = ?from[along];
+        dst  = ?dst[width];
+        u    = u + 1;
     }
 }
 
@@ -532,6 +558,22 @@ fun pack_part[T, V, L](s: *Sweep, r: *Run, at: i64, line: usize, to: *T) {
     val first: usize = line + (at + lo::i64 * s.across.step)::usize * s.source.strides[3];
     val data:  *T    = s.source.buffer.mapped;
     lanes_from[T, V, L](?to[lo], ?data[first], by, hi - lo);
+}
+
+# zero count leading elements of n rows spaced by steps, avoiding generic memset dispatch on short borders
+#[inline("always")]
+fun zero_rows[T](count: usize, steps: usize, n: usize, out: *T) {
+    var row: *T    = out;
+    var c:   usize = 0;
+    for (c < n) {
+        var l: usize = 0;
+        for (l < count) {
+            row[l] = 0.0::T;
+            l      = l + 1;
+        }
+        row = ?row[steps];
+        c   = c + 1;
+    }
 }
 
 # pack a run as pack_run does under a few taps that recur in many channels, one tap over every channel of the block at a
@@ -561,8 +603,8 @@ fun pack_channels[T, V, L](s: *Sweep, r: *Run, width: usize, depth: usize, lengt
         var lo: usize = 0;
         var hi: usize = 0;
         if (inside(row, s.height)) { within(at, s.across.step, r.count, s.width, ?lo, ?hi); }
-        if (lo != 0)               { gemm.blank[T](lo, steps, n, to); }
-        if (hi != r.count)         { gemm.blank[T](r.count - hi, steps, n, ?to[hi]); }
+        if (lo != 0)               { zero_rows[T](lo, steps, n, to); }
+        if (hi != r.count)         { zero_rows[T](r.count - hi, steps, n, ?to[hi]); }
         if (lo < hi) {
             val first: *T = ?from[row::usize * s.source.strides[2] + (at + lo::i64 * s.across.step)::usize * s.source.strides[3]];
             if (along == 1 && hi - lo >= $length_of(L)) { follow[T, V, L](?to[lo], steps, first, apart::i64, hi - lo, n); }
@@ -724,11 +766,105 @@ fun block_depth[T](s: *Sweep, k: *Kernel[T]) usize {
     ret ceiling(terms(s), ceiling(terms(s), k.product.depth));
 }
 
+# pack all runs of an unclipped unit-stride binary32 strip in one pass over each row of the micro-panel
+#[inline("always")]
+fun pack_strip_whole_f32(s: *Sweep, runs: *Run, n: usize, width: usize, depth: usize, length: usize, out: *f32) {
+    val data:  *f32  = s.source.buffer.mapped;
+    val s1:    usize = s.source.strides[1];
+    val s2:    usize = s.source.strides[2];
+    val oy:    usize = s.down.origin::usize;
+    val ox:    usize = s.across.origin::usize;
+    var bases: [gemm.COLUMN_UNIT]*f32;
+    var i:     usize = 0;
+    for (i < n) {
+        val r: *Run = ?runs[i];
+        bases[i] = ?data[s.source.offset + r.image * s.source.strides[0] + (r.row + oy) * s2 + r.col + ox];
+        i        = i + 1;
+    }
+
+    var channel: usize = depth / (s.taps_y * s.taps_x);
+    var v:       usize = depth / s.taps_x % s.taps_y;
+    var u:       usize = depth % s.taps_x;
+    var q:       usize = 0;
+    var q_ptr:   *f32  = out;
+    for (q < length) {
+        val n_u: usize = least(s.taps_x - u, length - q);
+        var off: usize = channel * s1 + v * s2 + u;
+        var t:   usize = 0;
+        for (t < n_u) {
+            i = 0;
+            for (i < n) {
+                val r:   *Run = ?runs[i];
+                val dst: *f32 = ?q_ptr[r.lane];
+                val src: *f32 = ?bases[i][off];
+                if (r.count == 5) {
+                    dst[0, 4] = src[0, 4]::f32x4::[4]f32;
+                    dst[4]    = src[4];
+                }
+                or (r.count == 4) { dst[0, 4] = src[0, 4]::f32x4::[4]f32; }
+                or (r.count == 1) { dst[0] = src[0]; }
+                or {
+                    var l: usize = 0;
+                    for (l < r.count) {
+                        dst[l] = src[l];
+                        l      = l + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            off   = off + 1;
+            q_ptr = ?q_ptr[width];
+            t     = t + 1;
+        }
+        q = q + n_u;
+        u = 0;
+        v = v + 1;
+        if (v == s.taps_y) {
+            v       = 0;
+            channel = channel + 1;
+        }
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_strip_whole_f32(s: *Sweep, runs: *Run, n: usize, width: usize, depth: usize, length: usize, out: *f32) {
+        pack_strip_whole_f32(s, runs, n, width, depth, length, out);
+    }
+}
+
+fun strip_whole_fits(s: *Sweep, length: usize) u1 {
+    if (!sel s.source.buffer.dtype.single)                                 { ret 0; }
+    if (s.taps_y * s.taps_x * RECURRENCES <= length)                       { ret 0; }
+    if (s.source.strides[3] != 1)                                          { ret 0; }
+    if (s.across.step != 1 || s.across.pitch != 1)                         { ret 0; }
+    if (s.down.step != 1 || s.down.pitch != 1)                             { ret 0; }
+    if (s.down.origin < 0 || s.across.origin < 0)                          { ret 0; }
+    if ((s.rows - 1) + (s.taps_y - 1) + s.down.origin::usize >= s.height)  { ret 0; }
+    if ((s.cols - 1) + (s.taps_x - 1) + s.across.origin::usize >= s.width) { ret 0; }
+    ret 1;
+}
+
 # pack the columns one register tile computes over a block of the contraction
 fun pack_strip[T](s: *Sweep, k: *Kernel[T], column: usize, count: usize, width: usize, depth: usize, length: usize, out: *T) {
     var runs: [gemm.COLUMN_UNIT]Run;
     val n:    usize = split(s.rows, s.cols, column, count, ?runs[0]);
-    val bits: ptr   = narrow.bits[T](s.source.buffer.dtype, out, width * length);
+    $if ($type_of(out[0]) == f32) {
+        if (strip_whole_fits(s, length)) {
+            $if ($mach.build.arch == $mach.arch.x86_64) {
+                if (vector.wide()) {
+                    wide_strip_whole_f32(s, ?runs[0], n, width, depth, length, out);
+                    gemm.blank[f32](width - count, width, length, ?out[count]);
+                    ret;
+                }
+            }
+            pack_strip_whole_f32(s, ?runs[0], n, width, depth, length, out);
+            gemm.blank[f32](width - count, width, length, ?out[count]);
+            ret;
+        }
+    }
+
+    val bits: ptr = narrow.bits[T](s.source.buffer.dtype, out, width * length);
 
     # each run may spill into the lanes after it
     var i: usize = 0;
@@ -747,52 +883,49 @@ fun term[T](s: *Sweep, map: usize) T {
     ret B.load(s.bias.buffer.dtype, s.bias.buffer.mapped, s.bias.offset + map * s.bias.step)::T;
 }
 
-# add one term for each map to the first count lanes of their sums
-#[inline("always")]
-fun raise[T, V, L](tile: *T, width: usize, count: usize, bias: *T, maps: usize) {
-    val lanes: usize = $length_of(L);
-    var m:     usize = 0;
-    for (m < maps) {
-        val row:  *T    = ?tile[m * width];
-        val each: V     = vector.each[T, V](bias[m]);
-        var l:    usize = 0;
-        for (l + lanes <= count) {
-            row[l, $length_of(L)] = (row[l, $length_of(L)]::V + each)::L;
-            l                     = l + lanes;
-        }
-        for (l < count) {
-            row[l] = row[l] + bias[m];
-            l      = l + 1;
-        }
-        m = m + 1;
-    }
-}
-
 # write the sums of a tile over one contraction block, settling every element as gemm.settle_row does. a bias, one term
 # for each map, joins the sums in the tile, and is nil where there is none to add
 #[inline("always")]
 fun store[T, V, L](s: *Sweep, runs: *Run, n: usize, tile: *T, width: usize, map: usize, maps: usize, bias: *T, first: u1) {
     val lanes: usize = $length_of(L);
     val out:   *T    = s.out;
+    val unit:  u1    = s.alpha == 1.0;
     val alpha: V     = vector.each[T, V](s.alpha::T);
     val whole: u1    = s.strides[3] == 1 && (!first || s.beta == 0.0);
-    if (bias != nil) { raise[T, V, L](tile, width, runs[n - 1].lane + runs[n - 1].count, bias, maps); }
 
     var m: usize = 0;
     for (m < maps) {
-        var i: usize = 0;
+        var b_val: T = 0.0::T;
+        var b_vec: V = vector.each[T, V](b_val);
+        if (bias != nil) {
+            b_val = bias[m];
+            b_vec = vector.each[T, V](b_val);
+        }
+        val map_off: usize = (map + m) * s.strides[1];
+        var i:       usize = 0;
         for (i < n) {
             val r:    *Run  = ?runs[i];
-            val to:   *T    = ?out[r.image * s.strides[0] + (map + m) * s.strides[1] + r.row * s.strides[2] + r.col * s.strides[3]];
+            val to:   *T    = ?out[r.image * s.strides[0] + map_off + r.row * s.strides[2] + r.col * s.strides[3]];
             val from: *T    = ?tile[m * width + r.lane];
             var l:    usize = 0;
             for (whole && l + lanes <= r.count) {
-                var sums: V = alpha * from[l, $length_of(L)]::V;
-                if (!first) { sums = sums + to[l, $length_of(L)]::V; }
+                var sums: V = from[l, $length_of(L)]::V;
+                if (bias != nil) { sums = sums + b_vec; }
+                if (!unit)       { sums = alpha * sums; }
+                if (!first)      { sums = sums + to[l, $length_of(L)]::V; }
                 to[l, $length_of(L)] = sums::L;
                 l                    = l + lanes;
             }
-            if (l < r.count) { gemm.settle_row[T](?to[l * s.strides[3]], s.strides[3], ?from[l], r.count - l, s.alpha, s.beta, first); }
+            if (l < r.count) {
+                if (bias != nil) {
+                    var t: usize = l;
+                    for (t < r.count) {
+                        from[t] = from[t] + b_val;
+                        t       = t + 1;
+                    }
+                }
+                gemm.settle_row[T](?to[l * s.strides[3]], s.strides[3], ?from[l], r.count - l, s.alpha, s.beta, first);
+            }
             i = i + 1;
         }
         m = m + 1;
@@ -1507,6 +1640,357 @@ fun covers(c: *B.Command) u1 {
     ret !sel c.a.buffer.dtype.double && !sel c.b.buffer.dtype.double;
 }
 
+# valid stride-1 binary32 conv_image evaluated as col2im(W^T @ dY), avoiding border zero work and im2col packing
+rec Col2Im {
+    c:      *B.Command;
+    k:      *B.Convolution;
+    r:      *Resources;
+    w_pack: *f32;
+    taps:   usize;
+    tp:     usize;
+    np:     usize;
+    depth:  usize;
+    parts:  usize;
+}
+
+fun col2im_fits(c: *B.Command, cv: *B.Convolve, r: *Resources) u1 {
+    if (!sel cv.target.image)                                                                         { ret 0; }
+    if (!sel c.y.buffer.dtype.single || !sel c.a.buffer.dtype.single || !sel c.b.buffer.dtype.single) { ret 0; }
+    val k: *B.Convolution = ?cv.shape;
+    if (k.stride_y != 1 || k.stride_x != 1 || k.pitch_y != 1 || k.pitch_x != 1) { ret 0; }
+    if (k.top != 0 || k.left != 0)                                              { ret 0; }
+    if (k.rows + k.taps_y - 1 > k.height || k.cols + k.taps_x - 1 > k.width)    { ret 0; }
+    if (k.rows * k.cols >= k.height * k.width)                                  { ret 0; }
+    if (c.a.strides[2] != k.cols * c.a.strides[3])                              { ret 0; }
+
+    val gemm_k: gemm.Kernel[f32] = gemm.single_kernel();
+    if (k.outputs > gemm_k.depth) { ret 0; }
+
+    val taps:     usize = k.taps_y * k.taps_x;
+    val tp:       usize = ceiling(taps, gemm.ROW_UNIT) * gemm.ROW_UNIT;
+    val n:        usize = k.rows * k.cols;
+    val np:       usize = ceiling(n, gemm.COLUMN_UNIT) * gemm.COLUMN_UNIT;
+    val hw:       usize = k.height * k.width;
+    val w_bytes:  usize = k.groups * k.inputs * tp * k.outputs * $size_of(f32);
+    val dy_bytes: usize = np * k.outputs * $size_of(f32);
+    val ac_bytes: usize = k.inputs * hw * $size_of(f32);
+    if (dy_bytes + ac_bytes > gemm.SCRATCH) { ret 0; }
+    if (r.room >= w_bytes)                  { ret 1; }
+    ret (r.workers == nil || pool.size(r.workers) == 1) && w_bytes + dy_bytes + ac_bytes <= gemm.SCRATCH;
+}
+
+fun pack_col2im_weights(c: *B.Command, k: *B.Convolution, tp: usize, out: *f32) {
+    val w_data: *f32  = c.b.buffer.mapped;
+    val bs0:    usize = c.b.strides[0];
+    val bs1:    usize = c.b.strides[1];
+    val bs2:    usize = c.b.strides[2];
+    val bs3:    usize = c.b.strides[3];
+    val taps:   usize = k.taps_y * k.taps_x;
+    val depth:  usize = k.outputs;
+
+    var g: usize = 0;
+    for (g < k.groups) {
+        var i: usize = 0;
+        for (i < k.inputs) {
+            var t: usize = 0;
+            for (t < tp) {
+                val used:  usize = least(gemm.ROW_UNIT, taps - t);
+                val panel: *f32  = ?out[(g * k.inputs + i) * tp * depth + t * depth];
+                var q:     usize = 0;
+                for (q < depth) {
+                    val o_base: usize = c.b.offset + (g * depth + q) * bs0 + i * bs1;
+                    var r_idx:  usize = 0;
+                    for (r_idx < used) {
+                        val tap: usize = t + r_idx;
+                        # order taps by (u, v) so consecutive rows in a tile scatter to distinct image rows
+                        panel[q * gemm.ROW_UNIT + r_idx] = w_data[o_base + (tap % k.taps_y) * bs2 + (tap / k.taps_y) * bs3];
+                        r_idx                            = r_idx + 1;
+                    }
+                    for (r_idx < gemm.ROW_UNIT) {
+                        panel[q * gemm.ROW_UNIT + r_idx] = 0.0;
+                        r_idx                            = r_idx + 1;
+                    }
+                    q = q + 1;
+                }
+                t = t + gemm.ROW_UNIT;
+            }
+            i = i + 1;
+        }
+        g = g + 1;
+    }
+}
+
+rec SpanRun {
+    row:  usize;
+    col:  usize;
+    done: usize;
+    len:  usize;
+}
+
+#[inline("always")]
+fun split_spans(ox: usize, j: usize, cols: usize, spans: *SpanRun) usize {
+    var n:    usize = 0;
+    var done: usize = 0;
+    var r:    usize = j / ox;
+    var col:  usize = j % ox;
+    for (done < cols) {
+        val len: usize = least(ox - col, cols - done);
+        spans[n] = SpanRun{row: r, col: col, done: done, len: len};
+        done     = done + len;
+        col      = 0;
+        r        = r + 1;
+        n        = n + 1;
+    }
+    ret n;
+}
+
+#[inline("always")]
+fun col2im_add_span[V, L](dst: *f32, src: *f32, len: usize) {
+    val lanes: usize = $length_of(L);
+    var l:     usize = 0;
+    for (l + lanes <= len) {
+        dst[l, $length_of(L)] = (dst[l, $length_of(L)]::V + src[l, $length_of(L)]::V)::L;
+        l                     = l + lanes;
+    }
+    for (l + 4 <= len) {
+        dst[l, 4] = (dst[l, 4]::f32x4 + src[l, 4]::f32x4)::[4]f32;
+        l         = l + 4;
+    }
+    for (l < len) {
+        dst[l] = dst[l] + src[l];
+        l      = l + 1;
+    }
+}
+
+#[inline("always")]
+fun col2im_add_span4[V, L](dst: *f32, d_step: usize, src: *f32, s_step: usize, len: usize) {
+    val lanes: usize = $length_of(L);
+    var l:     usize = 0;
+    for (l + lanes <= len) {
+        dst[l, $length_of(L)]              = (dst[l, $length_of(L)]::V + src[l, $length_of(L)]::V)::L;
+        dst[d_step + l, $length_of(L)]     = (dst[d_step + l, $length_of(L)]::V + src[s_step + l, $length_of(L)]::V)::L;
+        dst[2 * d_step + l, $length_of(L)] = (dst[2 * d_step + l, $length_of(L)]::V + src[2 * s_step + l, $length_of(L)]::V)::L;
+        dst[3 * d_step + l, $length_of(L)] = (dst[3 * d_step + l, $length_of(L)]::V + src[3 * s_step + l, $length_of(L)]::V)::L;
+        l                                  = l + lanes;
+    }
+    for (l + 4 <= len) {
+        dst[l, 4]              = (dst[l, 4]::f32x4 + src[l, 4]::f32x4)::[4]f32;
+        dst[d_step + l, 4]     = (dst[d_step + l, 4]::f32x4 + src[s_step + l, 4]::f32x4)::[4]f32;
+        dst[2 * d_step + l, 4] = (dst[2 * d_step + l, 4]::f32x4 + src[2 * s_step + l, 4]::f32x4)::[4]f32;
+        dst[3 * d_step + l, 4] = (dst[3 * d_step + l, 4]::f32x4 + src[3 * s_step + l, 4]::f32x4)::[4]f32;
+        l                      = l + 4;
+    }
+    for (l < len) {
+        dst[l]              = dst[l] + src[l];
+        dst[d_step + l]     = dst[d_step + l] + src[s_step + l];
+        dst[2 * d_step + l] = dst[2 * d_step + l] + src[2 * s_step + l];
+        dst[3 * d_step + l] = dst[3 * d_step + l] + src[3 * s_step + l];
+        l                   = l + 1;
+    }
+}
+
+#[inline("always")]
+fun col2im_eval[V, L](job: *Col2Im, index: usize, scratch: ptr) {
+    val c:          *B.Command       = job.c;
+    val k:          *B.Convolution   = job.k;
+    val gk:         gemm.Kernel[f32] = gemm.single_kernel();
+    val lanes:      usize            = $length_of(L);
+    val a_data:     *f32             = c.a.buffer.mapped;
+    val y_data:     *f32             = c.y.buffer.mapped;
+    val n:          usize            = k.rows * k.cols;
+    val hw:         usize            = k.height * k.width;
+    val depth:      usize            = job.depth;
+    val dy_p:       *f32             = scratch;
+    val acc:        *f32             = ?dy_p[job.np * depth];
+    val unit:       u1               = c.alpha == 1.0;
+    val over:       u1               = c.beta == 0.0;
+    val dense:      u1               = c.y.strides[3] == 1 && c.y.strides[2] == k.width;
+    val direct_out: u1               = unit && over && dense && c.bias.buffer == nil;
+    var tile:       [gemm.TILE]f32;
+    var spans:      [gemm.COLUMN_UNIT]SpanRun;
+
+    val total: usize = k.groups * k.batch;
+    val first: usize = total * index / job.parts;
+    val last:  usize = total * (index + 1) / job.parts;
+
+    var gb: usize = first;
+    for (gb < last) {
+        val g: usize = gb / k.batch;
+        val b: usize = gb % k.batch;
+
+        # pack dY[b, g*O..(g+1)*O, 0..oy, 0..ox] into column micro-panels
+        val dy_base: usize = c.a.offset + b * c.a.strides[0] + g * depth * c.a.strides[1];
+        var j:       usize = 0;
+        for (j < n) {
+            val width: usize = gemm.tile_width[f32](?gk, j, n);
+            val used:  usize = least(width, n - j);
+            val panel: *f32  = ?dy_p[j * depth];
+            gemm.interleave[f32](?a_data[dy_base + j * c.a.strides[3]], c.a.strides[3], c.a.strides[1]::i64, used, width, depth, panel);
+            if (used < width) { zero_rows[f32](width - used, width, depth, ?panel[used]); }
+            j = j + width;
+        }
+
+        # initialize per-channel accumulators (directly in y when possible, else in acc)
+        var i: usize = 0;
+        for (i < k.inputs) {
+            var bv: f32 = 0.0;
+            if (c.bias.buffer != nil) { bv = B.load(c.bias.buffer.dtype, c.bias.buffer.mapped, c.bias.offset + (g * k.inputs + i) * c.bias.strides[1])::f32; }
+            val bvec: V    = vector.each[f32, V](bv);
+            var dst:  *f32 = ?acc[i * hw];
+            if (direct_out) { dst = ?y_data[c.y.offset + b * c.y.strides[0] + (g * k.inputs + i) * c.y.strides[1]]; }
+            var p: usize = 0;
+            for (p + lanes <= hw) {
+                dst[p, $length_of(L)] = bvec::L;
+                p                     = p + lanes;
+            }
+            for (p < hw) {
+                dst[p] = bv;
+                p      = p + 1;
+            }
+            i = i + 1;
+        }
+
+        # compute W^T @ dY tile by tile and scatter-add immediately with precomputed row spans
+        j = 0;
+        for (j < n) {
+            val width:  usize                        = gemm.tile_width[f32](?gk, j, n);
+            val cols:   usize                        = least(width, n - j);
+            val nspans: usize                        = split_spans(k.cols, j, cols, ?spans[0]);
+            val rpanel: *f32                         = ?dy_p[j * depth];
+            val fn_ptr: fun(*f32, *f32, usize, *f32) = gk.tiles[width / gk.lanes - 1];
+            i = 0;
+            for (i < k.inputs) {
+                val w_base: *f32 = ?job.w_pack[(g * k.inputs + i) * job.tp * depth];
+                var a_chan: *f32 = ?acc[i * hw];
+                if (direct_out) { a_chan = ?y_data[c.y.offset + b * c.y.strides[0] + (g * k.inputs + i) * c.y.strides[1]]; }
+                var v: usize = 0;
+                var u: usize = 0;
+                var t: usize = 0;
+                for (t < job.taps) {
+                    val used: usize = least(gemm.ROW_UNIT, job.taps - t);
+                    fn_ptr(?w_base[t * depth], rpanel, depth, ?tile[0]);
+                    if (used == 4 && v + 4 <= k.taps_y) {
+                        val tap_off: usize = v * k.width + u;
+                        var sp:      usize = 0;
+                        for (sp < nspans) {
+                            val sr: *SpanRun = ?spans[sp];
+                            col2im_add_span4[V, L](?a_chan[tap_off + sr.row * k.width + sr.col], k.width, ?tile[sr.done], width, sr.len);
+                            sp = sp + 1;
+                        }
+                        v = v + 4;
+                        if (v == k.taps_y) {
+                            v = 0;
+                            u = u + 1;
+                        }
+                    }
+                    or {
+                        var r_idx: usize = 0;
+                        for (r_idx < used) {
+                            val tap_off: usize = v * k.width + u;
+                            val row_src: *f32  = ?tile[r_idx * width];
+                            var sp:      usize = 0;
+                            for (sp < nspans) {
+                                val sr: *SpanRun = ?spans[sp];
+                                col2im_add_span[V, L](?a_chan[tap_off + sr.row * k.width + sr.col], ?row_src[sr.done], sr.len);
+                                sp = sp + 1;
+                            }
+                            v = v + 1;
+                            if (v == k.taps_y) {
+                                v = 0;
+                                u = u + 1;
+                            }
+                            r_idx = r_idx + 1;
+                        }
+                    }
+                    t = t + gemm.ROW_UNIT;
+                }
+                i = i + 1;
+            }
+            j = j + width;
+        }
+
+        if (direct_out) {
+            gb = gb + 1;
+            cnt;
+        }
+
+        # write acc to output applying alpha and beta
+        val alpha: V = vector.each[f32, V](c.alpha::f32);
+        val beta:  V = vector.each[f32, V](c.beta::f32);
+        i = 0;
+        for (i < k.inputs) {
+            val out_base: usize = c.y.offset + b * c.y.strides[0] + (g * k.inputs + i) * c.y.strides[1];
+            val src:      *f32  = ?acc[i * hw];
+            if (dense) {
+                val dst: *f32  = ?y_data[out_base];
+                var p:   usize = 0;
+                for (p + lanes <= hw) {
+                    var v: V = src[p, $length_of(L)]::V;
+                    if (!unit) { v = alpha * v; }
+                    if (!over) { v = v + beta * dst[p, $length_of(L)]::V; }
+                    dst[p, $length_of(L)] = v::L;
+                    p                     = p + lanes;
+                }
+                for (p < hw) {
+                    var s: f32 = src[p];
+                    if (!unit) { s = c.alpha::f32 * s; }
+                    if (!over) { s = s + c.beta::f32 * dst[p]; }
+                    dst[p] = s;
+                    p      = p + 1;
+                }
+            }
+            or {
+                var ry: usize = 0;
+                for (ry < k.height) {
+                    gemm.settle_row[f32](?y_data[out_base + ry * c.y.strides[2]], c.y.strides[3], ?src[ry * k.width], k.width, c.alpha, c.beta, c.beta == 0.0);
+                    ry = ry + 1;
+                }
+            }
+            i = i + 1;
+        }
+        gb = gb + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2", "fma")]
+    fun wide_col2im_part(context: ptr, index: usize, thread: usize) {
+        val job: *Col2Im = context;
+        col2im_eval[f32x8, [8]f32](job, index, scratch_of(job.r, thread));
+    }
+}
+
+fun col2im_part(context: ptr, index: usize, thread: usize) {
+    val job: *Col2Im = context;
+    col2im_eval[f32x4, [4]f32](job, index, scratch_of(job.r, thread));
+}
+
+fun run_col2im(c: *B.Command, cv: *B.Convolve, r: *Resources) {
+    val k:    *B.Convolution = ?cv.shape;
+    val taps: usize          = k.taps_y * k.taps_x;
+    val tp:   usize          = ceiling(taps, gemm.ROW_UNIT) * gemm.ROW_UNIT;
+    val n:    usize          = k.rows * k.cols;
+    val np:   usize          = ceiling(n, gemm.COLUMN_UNIT) * gemm.COLUMN_UNIT;
+    val hw:   usize          = k.height * k.width;
+    var w_p:  *f32           = r.sums;
+    if (r.room < k.groups * k.inputs * tp * k.outputs * $size_of(f32)) {
+        val bytes: *u8 = scratch_of(r, 0);
+        w_p = (?bytes[(np * k.outputs + k.inputs * hw) * $size_of(f32)])::ptr;
+    }
+    pack_col2im_weights(c, k, tp, w_p);
+
+    val work:  usize  = k.groups * k.batch * k.inputs * k.outputs * taps * n;
+    val parts: usize  = least(portions(r, work, GRAIN), k.groups * k.batch);
+    var job:   Col2Im = Col2Im{c: c, k: k, r: r, w_pack: w_p, taps: taps, tp: tp, np: np, depth: k.outputs, parts: parts};
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            execute(r, ?job, wide_col2im_part, parts);
+            ret;
+        }
+    }
+    execute(r, ?job, col2im_part, parts);
+}
+
 # run a convolution command, splitting a large one over the threads of a device. narrower outputs of binary64 operands
 # are evaluated by the reference
 # ---
@@ -1518,6 +2002,10 @@ pub fun run(c: *B.Command, cv: *B.Convolve, r: *Resources) {
     if (!covers(c)) {
         var e: Reference = Reference{c: c, cv: cv, parts: least(portions(r, products(k), REFERENCE_GRAIN), B.count(c))};
         execute(r, ?e, reference_part, e.parts);
+        ret;
+    }
+    if (col2im_fits(c, cv, r)) {
+        run_col2im(c, cv, r);
         ret;
     }
 
