@@ -1,12 +1,14 @@
 #!/bin/sh
-# download a SmolLM2 instruct model and its tokenizer files into out/data/<size> next to this script
+# download an instruct model and its tokenizer files into out/data/<size> next to this script
 #
-# usage: fetch.sh [135M|360M|1.7B]
+# usage: fetch.sh [135M|360M|1.7B|Qwen2.5-0.5B]
 set -eu
 
 SIZE="${1:-360M}"
 
-# the tokenizer files are the same in every size
+REPOSITORY="HuggingFaceTB/SmolLM2-$SIZE-Instruct"
+
+# the tokenizer files are the same in every size of SmolLM2
 VOCAB="82b84012e3add4d01d12ba14442026e49b8cbbaead1f79ecf3d919784f82dc79"
 MERGES="0b54e8aa4e53d5383e2e4bc635a56b43f9647f7b13832d5d9ecd8f82dac4f510"
 
@@ -30,13 +32,23 @@ case "$SIZE" in
     CONFIG="994f50b16abb4ae00880baefe03c10260b5bd608d2bf586f7056ca05a534feea"
     MODEL="f55217be716b6a997b97b9d8d7eb6fad02e00858f5010ec24f64603c3a98a0e8"
     ;;
+Qwen2.5-0.5B)
+    REPOSITORY="Qwen/Qwen2.5-0.5B-Instruct"
+    REVISION="7ae557604adf67be50417f59c2c2f167def9a775"
+    CONFIG="18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+    MODEL="fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+    VOCAB="ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    MERGES="599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+    TOKENIZER="c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+    TEMPLATE="5b5d4f65d0acd3b2d56a35b56d374a36cbc1c8fa5cf3b3febbbfabf22f359583"
+    ;;
 *)
-    echo "usage: fetch.sh [135M|360M|1.7B]" >&2
+    echo "usage: fetch.sh [135M|360M|1.7B|Qwen2.5-0.5B]" >&2
     exit 2
     ;;
 esac
 
-BASE="https://huggingface.co/HuggingFaceTB/SmolLM2-$SIZE-Instruct/resolve/$REVISION"
+BASE="https://huggingface.co/$REPOSITORY/resolve/$REVISION"
 DIR="$(cd "$(dirname "$0")" && pwd)/out/data/$SIZE"
 
 digest() {

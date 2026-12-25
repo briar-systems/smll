@@ -1,6 +1,6 @@
 # Chat
 
-A conversation with SmolLM2, a Llama-style chat model, run from the weights and tokenizer files its authors publish. The program reads the model's dimensions from `config.json`, so the same executable runs the 135M, 360M and 1.7B sizes.
+A conversation with SmolLM2, a Llama-style chat model, run from the weights and tokenizer files its authors publish. The program reads the model's dimensions from `config.json`, so the same executable runs the 135M, 360M and 1.7B sizes, and Qwen2.5 0.5B, whose queries, keys and values have biases.
 
 ```sh
 ./demo/chat/fetch.sh
@@ -13,11 +13,11 @@ mach run demo/chat --profile release -- vulkan --model 360M --compact --profile
 mach run demo/chat --profile release -- vulkan --check
 ```
 
-The first argument is `host` or `vulkan`. With no question the program reads one turn per line from standard input and keeps the conversation until an empty line or the end of input. With a question it answers once and prints the token rate. Answers are sampled at temperature 0.2 from the top 0.9 of the probability mass, the settings the model card recommends, and stop at 256 tokens.
+The first argument is `host` or `vulkan`. With no question the program reads one turn per line from standard input and keeps the conversation until an empty line or the end of input. With a question it answers once and prints the token rate. Answers are sampled at temperature 0.2 from the top 0.9 of the probability mass, the settings the model card of SmolLM2 recommends, and stop at 256 tokens.
 
 | Flag | Meaning |
 | --- | --- |
-| `--model 135M\|360M\|1.7B` | Which fetched size to run, 360M by default |
+| `--model 135M\|360M\|1.7B\|Qwen2.5-0.5B` | Which fetched model to run, SmolLM2 360M by default |
 | `--check` | Compare against the values recorded from PyTorch instead of chatting |
 | `--profile` | Print GPU kernel and idle breakdowns for one prompt pass and one token |
 | `--compact` | Keep the weights in the 16 bits they are published in |
@@ -64,11 +64,12 @@ Dense on an idle machine:
 The model is `smll.models.llama` in the library, and [the fine-tune demo](../finetune) trains the same module. It is built from:
 
 - Root mean square normalization (`nn.rmsnorm`) before attention and before the perceptron.
-- Rotary positions: each pair of query and key features is turned by an angle that grows with the position. The module computes the cosine and sine tables on the host and applies them with `ops.mul`, `ops.concat` and `ops.add`.
+- Rotary positions: each pair of query and key features is turned by an angle that grows with the position. `smll.models.rope` gives the angles, stretched for models that ask for it, and `ops.rotate` applies their cosines and sines.
 - Grouped attention: the 135M and 360M sizes have a third as many key and value heads as query heads. Queries are viewed as `[shared heads, group, positions, depth]` and broadcast against keys shaped `[shared heads, 1, positions, depth]`, so nothing is repeated.
 - A gated perceptron: `down(silu(gate(x)) * up(x))`.
-- Bias-free projections in PyTorch's `[outputs, inputs]` layout, registered as plain parameters under the published names and filled by `safetensors.load`.
+- Projections in PyTorch's `[outputs, inputs]` layout, registered as plain parameters under the published names and filled by `safetensors.load`.
 - The output projection is the token embedding table.
+- Qwen2.5 adds a bias to the queries, keys and values.
 
 A `llama.Session` caches the rotated keys and the values of every position, so each new token costs one position, and rewinds its tape after every block. The program opens one of 2048 positions, which bounds a conversation. A full one starts over.
 
@@ -82,16 +83,18 @@ A `llama.Session` caches the rotated keys and the values of every position, so e
 
 With `--narrow` the listed logits have to agree within 0.5 and the most likely token still has to be the same. The continuation is not required to be, because a small difference turns a near tie into another text. The check prints how many of the 40 tokens agree before the first that does not. Across the three sizes on Vulkan the largest logit difference is 0.28, the most likely token is always the same, and 10 of the 15 continuations are identical, all five of the 1.7B size among them.
 
-The conversations cover digits, accented text, a blank line inside a question and a second turn. Without `--narrow` the largest logit difference across all three sizes on either device is 0.00005.
+The conversations cover digits, accented text, a blank line inside a question and a second turn. Without `--narrow` the largest logit difference across the three sizes of SmolLM2 on either device is 0.00005, and that of Qwen2.5-0.5B on Vulkan is 0.00005 too.
 
-`python demo/chat/reference.py [135M|360M|1.7B]` regenerates a reference from `out/data/<size>`. It needs `torch` and `transformers` and uses no network.
+`python demo/chat/reference.py [135M|360M|1.7B|Qwen2.5-0.5B]` regenerates a reference from `out/data/<name>`. It needs `torch` and `transformers` and uses no network.
 
-- `fetch.sh [135M|360M|1.7B]` downloads `config.json`, `model.safetensors`, `vocab.json` and `merges.txt` from `HuggingFaceTB/SmolLM2-<size>-Instruct` at a pinned revision into `out/data/<size>`, with `tokenizer.json` and `tokenizer_config.json` for `reference.py` alone. It verifies each sha256 and skips a file that is already valid.
+- `fetch.sh [135M|360M|1.7B|Qwen2.5-0.5B]` downloads `config.json`, `model.safetensors`, `vocab.json` and `merges.txt` from `HuggingFaceTB/SmolLM2-<size>-Instruct` or `Qwen/Qwen2.5-0.5B-Instruct` at a pinned revision into `out/data/<name>`, with `tokenizer.json` and `tokenizer_config.json` for `reference.py` alone. It verifies each sha256 and skips a file that is already valid.
 
 ## Tokenizer
 
 SmolLM2 uses a byte-level BPE tokenizer like GPT-2's with three differences, all handled by `smll.text.tokenizer`:
 
-- Every digit is a piece of its own (`tokenizer.isolate_digits`).
+- Every digit is a piece of its own (`tokenizer.SMOLLM`).
 - The vocabulary lacks 21 of the 256 bytes. A byte without a token is dropped.
 - `<|im_start|>` and `<|im_end|>` mark the turns and encode whole (`tokenizer.special`).
+
+Qwen2.5 cuts text by the rules of `tokenizer.QWEN2`. Its `vocab.json` lacks the tokens that mark the turns, which only `tokenizer.json` lists, so `tokenizer.append` adds them.

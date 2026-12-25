@@ -7,12 +7,13 @@ and a gated perceptron, under the parameter names Hugging Face publishes, so saf
 
 Source: [`src/models/llama.mach`](../../../src/models/llama.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.nn.cache`](../nn/cache.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), [`smll.nn`](../nn.md), [`smll.nn.cache`](../nn/cache.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Bias`](#bias) | `tag` | which projections of the attention add a learned bias |
 | [`Config`](#config) | `rec` | dimensions of a model, as a Hugging Face config.json states them |
-| [`Projection`](#projection) | `rec` | one bias-free projection of a block |
+| [`Projection`](#projection) | `rec` | one projection of a block |
 | [`Block`](#block) | `rec` | one transformer block |
 | [`Targets`](#targets) | `rec` | the projections of every block that adapters are trained on |
 | [`Formats`](#formats) | `rec` | packed format of each projection of one transformer block |
@@ -21,8 +22,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.n
 
 | Functions | |
 | :--- | :--- |
+| [`head_depth`](#head_depth) | features of one head |
 | [`valid`](#valid) | whether dimensions describe a model this module can build |
-| [`read`](#read) | read the dimensions from a Hugging Face config.json |
+| [`read`](#read) | read the dimensions from the Hugging Face config.json of a Llama, Mistral, Qwen2 or Qwen3 model |
 | [`build`](#build) | register a model under the parameter names of a Hugging Face Llama checkpoint: model.embed_tokens.weight, model.layers.\<n>.self_attn.q_proj.weight and optionally lm_head.weight |
 | [`build_packed`](#build_packed) | register a deferred inference model whose block projections are blank packed matrices filled by a loader |
 | [`build_packed_with`](#build_packed_with) | register a deferred inference model whose block projections are blank packed matrices whose per-layer formats come from choose(context, layer, ?formats) |
@@ -44,6 +46,24 @@ Uses types from [`smll.backend`](../backend.md), [`smll.nn`](../nn.md), [`smll.n
 
 ## Types
 
+### Bias
+
+```mach
+pub tag Bias: u8 {
+    none;
+    inputs;
+    every;
+}
+```
+
+which projections of the attention add a learned bias
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `none` |  | none of them |
+| `inputs` |  | queries, keys and values |
+| `every` |  | the output too |
+
 ### Config
 
 ```mach
@@ -57,6 +77,10 @@ pub rec Config {
     epsilon:    f64;
     untied:     u1;
     theta:      f64;
+    depth:      usize;
+    bias:       Bias;
+    normed:     u1;
+    scaling:    smll.models.rope.Scaling;
 }
 ```
 
@@ -67,12 +91,16 @@ dimensions of a model, as a Hugging Face config.json states them
 | `vocabulary` | `usize` | tokens, vocab_size |
 | `width` | `usize` | features per position, hidden_size |
 | `layers` | `usize` | transformer blocks, num_hidden_layers |
-| `heads` | `usize` | query heads dividing the width into even depths, num_attention_heads |
+| `heads` | `usize` | query heads, num_attention_heads |
 | `shared` | `usize` | key and value heads, each serving heads / shared query heads, num_key_value_heads |
 | `hidden` | `usize` | width of the gated perceptron, intermediate_size |
 | `epsilon` | `f64` | positive stabilizer of every normalization, rms_norm_eps |
 | `untied` | `u1` | register a separate lm_head.weight instead of sharing the embedding table |
 | `theta` | `f64` | base of the rotary frequencies, above one, rope_theta |
+| `depth` | `usize` | even number of features of one head, head_dim, zero for an equal share of the width |
+| `bias` | `Bias` | projections of the attention with a bias |
+| `normed` | `u1` | normalize the queries and keys of every head before they are rotated |
+| `scaling` | `smll.models.rope.Scaling` | how the rotary frequencies are stretched, rope_scaling |
 
 ### Projection
 
@@ -80,16 +108,18 @@ dimensions of a model, as a Hugging Face config.json states them
 pub rec Projection {
     weight:  *smll.nn.Parameter;
     packed:  *smll.quant.Matrix;
+    bias:    *smll.nn.Parameter;
     adapter: *smll.nn.Lora;
 }
 ```
 
-one bias-free projection of a block
+one projection of a block
 
 | Field | Type | |
 | :--- | :--- | :--- |
 | `weight` | `*smll.nn.Parameter` | matrix shaped [outputs, inputs], nil when packed |
 | `packed` | `*smll.quant.Matrix` | the same matrix in packed form, nil when dense |
+| `bias` | `*smll.nn.Parameter` | one value added to each output, nil for none |
 | `adapter` | `*smll.nn.Lora` | low-rank correction added to either, nil for none |
 
 ### Block
@@ -101,6 +131,8 @@ pub rec Block {
     k:          Projection;
     v:          Projection;
     o:          Projection;
+    q_norm:     *smll.nn.RmsNorm;
+    k_norm:     *smll.nn.RmsNorm;
     post_norm:  *smll.nn.RmsNorm;
     gate:       Projection;
     up:         Projection;
@@ -113,10 +145,12 @@ one transformer block
 | Field | Type | |
 | :--- | :--- | :--- |
 | `input_norm` | `*smll.nn.RmsNorm` | normalization before attention |
-| `q` | `Projection` | query projection, [width, width] |
+| `q` | `Projection` | query projection, [heads * depth, width] |
 | `k` | `Projection` | key projection, [shared * depth, width] |
 | `v` | `Projection` | value projection, [shared * depth, width] |
-| `o` | `Projection` | attention output projection, [width, width] |
+| `o` | `Projection` | attention output projection, [width, heads * depth] |
+| `q_norm` | `*smll.nn.RmsNorm` | normalization of each query, nil unless the model has it |
+| `k_norm` | `*smll.nn.RmsNorm` | normalization of each key, nil unless the model has it |
 | `post_norm` | `*smll.nn.RmsNorm` | normalization before the perceptron |
 | `gate` | `Projection` | projection whose SiLU gates the perceptron, [hidden, width] |
 | `up` | `Projection` | projection the gate multiplies, [hidden, width] |
@@ -232,6 +266,19 @@ the state of one generation: the keys and values of every position fed so far, s
 
 ## Functions
 
+### head_depth
+
+```mach
+pub fun head_depth(c: Config) usize
+```
+
+features of one head
+
+| Parameter | |
+| :--- | :--- |
+| `c` | dimensions with a positive number of heads |
+| **returns** | the stated depth, or an equal share of the width when none is |
+
 ### valid
 
 ```mach
@@ -243,7 +290,7 @@ whether dimensions describe a model this module can build
 | Parameter | |
 | :--- | :--- |
 | `c` | dimensions |
-| **returns** | one when every count is positive, the heads divide evenly into even depths and the constants are in range |
+| **returns** | one when every count is positive, the heads have an even depth and form equal groups, and the constants are in range |
 
 ### read
 
@@ -251,14 +298,16 @@ whether dimensions describe a model this module can build
 pub fun read(a: *std.allocator.Allocator, path: Path, out: *Config) u1
 ```
 
-read the dimensions from a Hugging Face config.json
+read the dimensions from the Hugging Face config.json of a Llama, Mistral, Qwen2 or Qwen3 model
+
+a file without a model_type is read as a Llama. attention over a sliding window is refused
 
 | Parameter | |
 | :--- | :--- |
 | `a` | allocator for the file and its parse, released before returning |
-| `path` | config.json of a Llama-style model |
+| `path` | config.json |
 | `out` | receives the dimensions |
-| **returns** | one on success, zero on missing dimensions or unsupported activation, bias, head depth or rotary settings |
+| **returns** | one on success, zero on another model type, missing dimensions, or a setting this module lacks |
 
 ### build
 

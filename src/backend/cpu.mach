@@ -38,8 +38,11 @@ val POS_INFINITY: f64 = (0x7ff0000000000000u64):~f64;
 # least work, in element operations, worth one part of a split command
 val GRAIN: usize = 32768;
 
-# least multiply-adds worth one part of a packed product, whose kernel runs far faster per operation
+# least multiply-adds worth one part of a product that packs its operands, whose kernel runs far faster per operation
 val PRODUCT_GRAIN: usize = 1048576;
+
+# elements of the shortest gathered row worth a copy of its own
+val COPIED: usize = 16;
 
 # contracted elements a matrix product adds up in the working precision for an output of its own
 val LONE: usize = 4096;
@@ -89,8 +92,8 @@ rec Context {
 # ---
 # c:       packable product
 # scratch: packing space by thread index
-# rows:    rows per block, a multiple of gemm.ROW_UNIT
-# cols:    columns per block, a multiple of gemm.COLUMN_UNIT
+# rows:    rows per block, a multiple of the unit of the product
+# cols:    columns per block, a multiple of the unit of the product
 # across:  row blocks per batch
 # down:    column blocks per batch
 rec Tiling {
@@ -195,6 +198,14 @@ fun element(c: *B.Command, a: usize, b: usize) f64 {
 
 # rows of the segment plan, then starts, then source rows. segments first to last write distinct rows
 fun scatter(c: *B.Command, first_segment: usize, last_segment: usize) {
+    if (lanes.covers_scatter(c)) {
+        lanes.evaluate_scatter(c, first_segment, last_segment);
+        ret;
+    }
+    scatter_scalar(c, first_segment, last_segment);
+}
+
+fun scatter_scalar(c: *B.Command, first_segment: usize, last_segment: usize) {
     val segments: usize = c.dims[2];
     val starts:   usize = c.b.offset + segments;
     val order:    usize = starts + segments + 1;
@@ -404,7 +415,7 @@ fun adam_scalar(c: *B.Command, p: *B.Adam) {
 fun evaluate(c: *B.Command) {
     if (sel c.kind.indexed) {
         if (sel c.kind.indexed.scatter) {
-            scatter(c, 0, c.dims[2]);
+            scatter_scalar(c, 0, c.dims[2]);
             ret;
         }
     }
@@ -668,7 +679,37 @@ fun serial(c: *B.Command, scratch: ptr) {
         if (adam.covers(c)) { adam.evaluate(c, ?p); }
         or                  { evaluate(c); }
     }
-    or (sel c.kind.indexed) { evaluate(c); }
+    or (sel c.kind.indexed) {
+        val op: B.Indexed = c.kind.indexed;
+        if (sel op.scatter)                             { scatter(c, 0, c.dims[2]); }
+        or (c.b.strides[3] == 0 && c.dims[3] >= COPIED) { gathered(c); }
+        or                                              { evaluate(c); }
+    }
+}
+
+# copy the row that each index selects
+fun gathered(c: *B.Command) {
+    val ids: *i32      = c.b.buffer.mapped;
+    var row: B.Command = @c;
+    row.kind = B.Kind.pointwise{B.Pointwise.copy{}};
+    row.dims = [B.RANK]usize{1, 1, 1, c.dims[3]};
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val at: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
+                row.a.offset = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2] + ids[at]::usize * c.a.step;
+                row.y.offset = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
+                serial(?row, nil);
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
 }
 
 # element operations a command performs, the measure for splitting it
@@ -786,22 +827,24 @@ fun tile(context: ptr, index: usize, thread: usize) {
     multiply(?p, ?r, scratch_of(t.scratch, thread));
 }
 
-# halve the larger block until every part has a few, keeping whole register tiles
+# halve the larger block until every part has a few, keeping whole units
 fun tiling(x: *Context, c: *B.Command, parts: usize) Tiling {
     val m:       usize = c.dims[rows_axis(c)];
     val n:       usize = c.dims[cols_axis(c)];
     val batches: usize = c.dims[0] * c.dims[1];
     val wanted:  usize = BLOCKS_PER_THREAD * parts;
 
-    var t: Tiling = Tiling{c: c, scratch: x.scratch, rows: least(gemm.BLOCK_ROWS, m), cols: least(gemm.BLOCK_COLS, n)};
+    var p:    gemm.Product = matrices(c, 0, 0);
+    val unit: gemm.Unit    = gemm.unit(?p);
+    var t:    Tiling       = Tiling{c: c, scratch: x.scratch, rows: least(gemm.BLOCK_ROWS, m), cols: least(gemm.BLOCK_COLS, n)};
     for {
         t.across = ceiling(m, t.rows);
         t.down   = ceiling(n, t.cols);
         if (batches * t.across * t.down >= wanted) { brk; }
 
         # half of each extent rounded up, so a single row or column is never halved to nothing
-        val rows: usize = ceiling((t.rows + 1) / 2, gemm.ROW_UNIT) * gemm.ROW_UNIT;
-        val cols: usize = ceiling((t.cols + 1) / 2, gemm.COLUMN_UNIT) * gemm.COLUMN_UNIT;
+        val rows: usize = ceiling((t.rows + 1) / 2, unit.rows) * unit.rows;
+        val cols: usize = ceiling((t.cols + 1) / 2, unit.cols) * unit.cols;
         if (t.rows >= t.cols && rows < t.rows) { t.rows = rows; }
         or (cols < t.cols)                     { t.cols = cols; }
         or (rows < t.rows)                     { t.rows = rows; }
@@ -914,10 +957,46 @@ fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution) 
     pool.execute(?x.workers, ?job);
 }
 
+# take the third axis of a product for a batch where both operands move along it, as in one row of queries for each head
+#
+# such a product is a matrix product of a single row for each coordinate of that axis, once a unit axis takes its place
+# ---
+# c:   validated command
+# out: receives the command with two axes exchanged
+# ret: one when out is computed straight from its operands and c is not
+fun batched(c: *B.Command, out: *B.Command) u1 {
+    if (!sel c.kind.contract)                                         { ret 0; }
+    if (c.dims[3] == 1 || c.a.strides[2] == 0 || c.b.strides[2] == 0) { ret 0; }
+    if ((c.a.strides[3] == 0) == (c.b.strides[3] == 0))               { ret 0; }
+    if (c.dims[0] != 1 && c.dims[1] != 1)                             { ret 0; }
+
+    var free: usize = 0;
+    if (c.dims[1] == 1) { free = 1; }
+    @out           = @c;
+    out.dims[free] = c.dims[2];
+    out.dims[2]    = 1;
+    exchange(?out.a, free);
+    exchange(?out.b, free);
+    exchange(?out.y, free);
+    if (!packable(out)) { ret 0; }
+
+    var p: gemm.Product = matrices(out, 0, 0);
+    ret gemm.direct(?p);
+}
+
+# move the stride of the third axis to a unit axis
+fun exchange(v: *B.View, free: usize) {
+    v.strides[free] = v.strides[2];
+    v.strides[2]    = 0;
+}
+
 # parts worth splitting a command into, at most one per thread
 fun portions(c: *B.Command, threads: usize) usize {
     var parts: usize = work(c) / GRAIN;
-    if (packable(c))     { parts = work(c) / PRODUCT_GRAIN; }
+    if (packable(c)) {
+        var p: gemm.Product = matrices(c, 0, 0);
+        if (!gemm.direct(?p)) { parts = work(c) / PRODUCT_GRAIN; }
+    }
     if (parts > threads) { parts = threads; }
     ret parts;
 }
@@ -928,7 +1007,10 @@ fun split(x: *Context, c: *B.Command) {
         serial(c, x.scratch);
         ret;
     }
-    if (packable(c)) {
+
+    # many small matrices are shared a run at a time, any others in blocks of their own
+    val batches: usize = c.dims[0] * c.dims[1];
+    if (packable(c) && (batches < BLOCKS_PER_THREAD * parts || work(c) / batches >= GRAIN)) {
         multiplied(x, c, parts);
         ret;
     }
@@ -969,8 +1051,13 @@ pub fun run(context: ptr, c: *B.Command) u1 {
         var pl: B.Pool = c.kind.pool;
         slide(context, c, 1, sel pl.target.image, ?pl.shape);
     }
-    or (context == nil) { serial(c, ?HOST_SCRATCH[0]); }
-    or                  { split(context, c); }
+    or {
+        var rows:  B.Command;
+        var whole: *B.Command = c;
+        if (batched(c, ?rows)) { whole = ?rows; }
+        if (context == nil)    { serial(whole, ?HOST_SCRATCH[0]); }
+        or                     { split(context, whole); }
+    }
     ret 1;
 }
 
@@ -1716,6 +1803,76 @@ test slim_products_match {
 
     c.b = B.View{buffer: ?right, strides: [B.RANK]usize{0, 0, 0, depth}, step: 1};
     if (!near(?c, ?alloc, B.DType.double{}, rows * cols, DOUBLE_PRODUCT_TOLERANCE)) { ret 12; }
+}
+
+# one row of a matrix product for each head is computed like a matrix, and so are a few rows for each of many heads
+test batched_rows_match {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    val heads:  usize    = 7;
+    val keys:   usize    = 333;
+    val width:  usize    = 67;
+    val single: B.DType  = B.DType.single{};
+    var short:  B.Buffer = filled(?alloc, single, 3 * heads * width, 2);
+    var long:   B.Buffer = filled(?alloc, single, 3 * heads * keys, 4);
+    var matrix: B.Buffer = filled(?alloc, single, heads * keys * width, 3);
+    fin {
+        release(nil, ?short);
+        release(nil, ?long);
+        release(nil, ?matrix);
+    }
+
+    # scores of every key, with the heads along the third axis
+    var c:    B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
+    var rows: B.Command;
+    c.dims  = [B.RANK]usize{1, 1, heads, keys};
+    c.inner = width;
+    c.a     = B.View{buffer: ?short, strides: [B.RANK]usize{0, 0, width, 0}, step: 1};
+    c.b     = B.View{buffer: ?matrix, strides: [B.RANK]usize{0, 0, keys * width, width}, step: 1};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, keys, 1}};
+    if (!agrees(?c, ?device, ?alloc, single, heads * keys))                        { ret 3; }
+    if (!resembles(?c, ?alloc, single, heads * keys, 0, SINGLE_PRODUCT_TOLERANCE)) { ret 4; }
+    c.y.buffer = ?short;
+    if (!batched(?c, ?rows) || rows.dims[1] != heads || rows.dims[2] != 1) { ret 12; }
+
+    # the sum of the keys weighted by them, with the operands exchanged and blended into the output
+    c.dims  = [B.RANK]usize{1, 1, heads, width};
+    c.inner = keys;
+    c.alpha = 2.0;
+    c.beta  = 0.5;
+    c.a     = B.View{buffer: ?matrix, strides: [B.RANK]usize{0, 0, keys * width, 1}, step: width};
+    c.b     = B.View{buffer: ?long, strides: [B.RANK]usize{0, 0, keys, 0}, step: 1};
+    c.y     = B.View{strides: [B.RANK]usize{0, 0, width, 1}};
+    if (!agrees(?c, ?device, ?alloc, single, heads * width))                        { ret 5; }
+    if (!resembles(?c, ?alloc, single, heads * width, 0, SINGLE_PRODUCT_TOLERANCE)) { ret 6; }
+    c.y.buffer = ?short;
+    if (!batched(?c, ?rows) || rows.dims[1] != heads || rows.dims[2] != 1) { ret 13; }
+
+    # three rows for each head, shared by rows
+    c.dims     = [B.RANK]usize{1, heads, 3, width};
+    c.a        = B.View{buffer: ?long, strides: [B.RANK]usize{0, 3 * keys, keys, 0}, step: 1};
+    c.b        = B.View{buffer: ?matrix, strides: [B.RANK]usize{0, keys * width, 0, 1}, step: width};
+    c.y        = B.View{strides: [B.RANK]usize{0, 3 * width, width, 1}};
+    c.y.buffer = ?short;
+    if (batched(?c, ?rows))                                                     { ret 7; }
+    if (!agrees(?c, ?device, ?alloc, single, 3 * heads * width))                { ret 8; }
+    if (!near(?c, ?alloc, single, 3 * heads * width, SINGLE_PRODUCT_TOLERANCE)) { ret 9; }
+
+    # matrices of a few elements each, shared a run at a time
+    val many: usize = heads * keys * width / 9;
+    c.dims  = [B.RANK]usize{1, many, 3, 3};
+    c.inner = 3;
+    c.a     = B.View{buffer: ?matrix, strides: [B.RANK]usize{0, 9, 3, 0}, step: 1};
+    c.b     = B.View{buffer: ?matrix, strides: [B.RANK]usize{0, 9, 0, 1}, step: 3};
+    c.y     = B.View{strides: [B.RANK]usize{0, 9, 3, 1}};
+    if (!agrees(?c, ?device, ?alloc, single, 9 * many))                { ret 10; }
+    if (!near(?c, ?alloc, single, 9 * many, SINGLE_PRODUCT_TOLERANCE)) { ret 11; }
 }
 
 #[testing]
@@ -3048,6 +3205,79 @@ test split_pointwise_and_reductions_match {
     c.inner = rows;
     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
     if (!agrees(?c, ?device, ?alloc, B.DType.single{}, cols)) { ret 6; }
+}
+
+# whole rows gathered and scattered by their indices equal the reference in every precision, blended or not
+test indexed_rows_match_reference {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # two tables of rows with a tail after every vector width, each segment with none to six of them
+    val rows:     usize      = 900;
+    val width:    usize      = 83;
+    val segments: usize      = 200;
+    val sources:  usize      = 600;
+    val length:   usize      = 2 * segments + 1 + sources;
+    val dtypes:   [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var ids:      B.Buffer   = B.Buffer{dtype: B.DType.int32{}, bytes: rows * B.size(B.DType.int32{})};
+    var plan:     B.Buffer   = B.Buffer{dtype: B.DType.int32{}, bytes: length * B.size(B.DType.int32{})};
+    if (!allocate(nil, ?alloc, ?ids) || !allocate(nil, ?alloc, ?plan)) { ret 3; }
+    fin {
+        release(nil, ?ids);
+        release(nil, ?plan);
+    }
+
+    var i: usize = 0;
+    for (i < rows) {
+        B.store(ids.dtype, ids.mapped, i, ((i * 37) % rows)::f64);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < segments) {
+        B.store(plan.dtype, plan.mapped, i, ((3 * i) % rows)::f64);
+        B.store(plan.dtype, plan.mapped, segments + i, (i / 2 * 6)::f64);
+        i = i + 1;
+    }
+    B.store(plan.dtype, plan.mapped, 2 * segments, sources::f64);
+    i = 0;
+    for (i < sources) {
+        B.store(plan.dtype, plan.mapped, 2 * segments + 1 + i, ((7 * i) % rows)::f64);
+        i = i + 1;
+    }
+
+    var k: usize = 0;
+    for (k < 8) {
+        val dtype: B.DType  = dtypes[k / 2];
+        val code:  i32      = 10 + 4 * k::i32;
+        var table: B.Buffer = filled(?alloc, dtype, rows * width, 8);
+        fin { release(nil, ?table); }
+
+        var c: B.Command = B.command(B.Kind.indexed{B.Indexed.gather{}});
+        if (k % 2 == 1) {
+            c.alpha = 0.75;
+            c.beta  = 2.0;
+        }
+        c.dims = [B.RANK]usize{1, 1, rows, width};
+        c.a    = B.View{buffer: ?table, strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+        c.b    = B.View{buffer: ?ids, strides: [B.RANK]usize{0, 0, 1, 0}};
+        c.y    = B.View{strides: [B.RANK]usize{0, 0, width, 1}};
+        if (!agrees(?c, ?device, ?alloc, dtype, rows * width))   { ret code; }
+        if (!resembles(?c, ?alloc, dtype, rows * width, 0, 0.0)) { ret code + 1; }
+
+        c.kind  = B.Kind.indexed{B.Indexed.scatter{}};
+        c.dims  = [B.RANK]usize{1, 1, segments, width};
+        c.inner = length;
+        c.b     = B.View{buffer: ?plan};
+        c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+        if (!agrees(?c, ?device, ?alloc, dtype, rows * width))   { ret code + 2; }
+        if (!resembles(?c, ?alloc, dtype, rows * width, 0, 0.0)) { ret code + 3; }
+        k = k + 1;
+    }
 }
 
 test split_scatter_matches {
