@@ -1,0 +1,298 @@
+# rotary position frequencies and the ways published models stretch them to longer contexts
+
+use json.lib.json;
+use S:   math.scalar;
+use cfg: smll.models.config;
+use F:   std.math.float;
+use std.types.size.usize;
+
+#[testing]
+use std.allocator;
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.types.error.err;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.string.str_len;
+
+val TURN: f64 = 6.283185307179586;
+
+# YaRN's published settings, for a configuration that leaves them out
+val FAST: f64 = 32.0;
+val SLOW: f64 = 1.0;
+
+# the frequencies Llama 3.1 and later were trained with
+# ---
+# factor:   divides every frequency that turns fewer than low times over the original context
+# low:      turns below which a frequency is divided whole
+# high:     turns above which a frequency is kept, those between are blended
+# original: positions of the context before stretching
+pub rec Llama3 {
+    factor:   f64;
+    low:      f64;
+    high:     f64;
+    original: usize;
+}
+
+# frequencies stretched by YaRN
+# ---
+# factor:   divides the slow frequencies
+# fast:     turns over the original context above which a frequency is kept
+# slow:     turns below which it is divided whole, those between are blended by their index
+# original: positions of the context before stretching
+# gain:     scale of every rotated query and key
+pub rec Yarn {
+    factor:   f64;
+    fast:     f64;
+    slow:     f64;
+    original: usize;
+    gain:     f64;
+}
+
+# how the frequencies differ from the plain powers of theta
+# ---
+# none:   they do not
+# linear: all are divided by one factor
+# llama3: slow ones are divided, judged by their own turns
+# yarn:   slow ones are divided, judged by their index, and the rotated features are scaled
+pub tag Scaling: u8 {
+    none;
+    linear: f64;
+    llama3: Llama3;
+    yarn:   Yarn;
+}
+
+fun finite(x: f64) u1 {
+    ret x - x == 0.0;
+}
+
+# whether a stretch has settings in range
+# ---
+# s:   stretch
+# ret: one when factors are finite and at least one, bounds are ordered and positive, and the original context is not empty
+pub fun valid(s: Scaling) u1 {
+    if (sel s.linear) { ret s.linear >= 1.0 && finite(s.linear); }
+    if (sel s.llama3) {
+        ret s.llama3.factor >= 1.0 && finite(s.llama3.factor) && s.llama3.low > 0.0 && s.llama3.high > s.llama3.low &&
+            finite(s.llama3.high) && s.llama3.original > 0;
+    }
+    if (sel s.yarn) {
+        ret s.yarn.factor >= 1.0 && finite(s.yarn.factor) && s.yarn.slow > 0.0 && s.yarn.fast > s.yarn.slow &&
+            finite(s.yarn.fast) && s.yarn.original > 0 && s.yarn.gain > 0.0 && finite(s.yarn.gain);
+    }
+    ret 1;
+}
+
+# scale of the cosines and sines that rotate queries and keys
+# ---
+# s:   stretch
+# ret: its gain, one for every kind but YaRN
+pub fun gain(s: Scaling) f64 {
+    if (sel s.yarn) { ret s.yarn.gain; }
+    ret 1.0;
+}
+
+# one frequency of Llama 3.1, blended by how often it turns over the original context
+fun blended(rate: f64, l: Llama3) f64 {
+    val turns: f64 = l.original::f64 * rate / TURN;
+    if (turns > l.high) { ret rate; }
+    if (turns < l.low)  { ret rate / l.factor; }
+
+    val kept: f64 = (turns - l.low) / (l.high - l.low);
+    ret (1.0 - kept) * rate / l.factor + kept * rate;
+}
+
+# index, as a fraction of a pair, of the frequency that turns a number of times over the original context
+fun turning(turns: f64, y: Yarn, pairs: usize, theta: f64) f64 {
+    ret pairs::f64 * S.ln_f64(y.original::f64 / (turns * TURN)) / S.ln_f64(theta);
+}
+
+# angle that each pair of features turns by from one position to the next
+# ---
+# out:   receives pairs values, from the fastest to the slowest
+# pairs: half the depth of a head
+# theta: base of the frequencies, above one
+# s:     stretch valid accepts
+pub fun rates(out: *f64, pairs: usize, theta: f64, s: Scaling) {
+    var low:  f64 = 0.0;
+    var span: f64 = 0.0;
+    if (sel s.yarn) {
+        low = F.floor_f64(turning(s.yarn.fast, s.yarn, pairs, theta));
+        if (low < 0.0) { low = 0.0; }
+        var high: f64 = F.ceil_f64(turning(s.yarn.slow, s.yarn, pairs, theta));
+        val last: f64 = (2 * pairs - 1)::f64;
+        if (high > last) { high = last; }
+
+        # bounds that meet leave a step between two indices
+        span = high - low;
+        if (span == 0.0) { span = 0.001; }
+    }
+
+    var i: usize = 0;
+    for (i < pairs) {
+        val rate: f64 = S.pow_f64(theta, -(i::f64) / pairs::f64);
+        out[i] = rate;
+        if (sel s.linear) { out[i] = rate / s.linear; }
+        if (sel s.llama3) { out[i] = blended(rate, s.llama3); }
+        if (sel s.yarn) {
+            var part: f64 = (i::f64 - low) / span;
+            if (part < 0.0) { part = 0.0; }
+            if (part > 1.0) { part = 1.0; }
+            out[i] = rate / s.yarn.factor * part + rate * (1.0 - part);
+        }
+        i = i + 1;
+    }
+}
+
+# read a number that may be left out
+fun optional(root: *json.Value, key: *u8, absent: f64, out: *f64) u1 {
+    @out = absent;
+    if (!cfg.present(root, key)) { ret 1; }
+    ret cfg.real(root, key, out);
+}
+
+# gain YaRN's authors derive from a factor and its weight
+fun derived(factor: f64, weight: f64) f64 {
+    if (factor <= 1.0) { ret 1.0; }
+    ret 0.1 * weight * S.ln_f64(factor) + 1.0;
+}
+
+fun read_yarn(v: *json.Value, factor: f64, original: usize, out: *Scaling) u1 {
+    if (cfg.present(v, "truncate") && !cfg.enabled(v, "truncate")) { ret 0; }
+
+    var y:        Yarn = Yarn{factor: factor, original: original};
+    var weight:   f64;
+    var weight_k: f64;
+    if (!optional(v, "beta_fast", FAST, ?y.fast) || !optional(v, "beta_slow", SLOW, ?y.slow))   { ret 0; }
+    if (!optional(v, "mscale", 0.0, ?weight) || !optional(v, "mscale_all_dim", 0.0, ?weight_k)) { ret 0; }
+
+    var stated: f64 = derived(factor, 1.0);
+    if (weight != 0.0 && weight_k != 0.0)                  { stated = derived(factor, weight) / derived(factor, weight_k); }
+    if (!optional(v, "attention_factor", stated, ?y.gain)) { ret 0; }
+    @out = Scaling.yarn{y};
+    ret 1;
+}
+
+# read theta and the stretch from a Hugging Face config.json, which holds them in rope_theta and rope_scaling or
+# together in rope_parameters
+# ---
+# root:  configuration object
+# theta: receives the base of the frequencies
+# out:   receives the stretch, one valid accepts
+# ret:   one on success, zero for a missing theta, a kind this module lacks or settings out of range
+pub fun read(root: *json.Value, theta: *f64, out: *Scaling) u1 {
+    @out = Scaling.none{};
+    if (cfg.present(root, "partial_rotary_factor")) {
+        var part: f64;
+        if (!cfg.real(root, "partial_rotary_factor", ?part) || part != 1.0) { ret 0; }
+    }
+
+    var v: *json.Value = nil;
+    if (cfg.present(root, "rope_parameters")) { v = cfg.member(root, "rope_parameters"); }
+    or (cfg.present(root, "rope_scaling"))    { v = cfg.member(root, "rope_scaling"); }
+    if (v != nil && !json.value_is_object(v)) { ret 0; }
+
+    if (!cfg.real(root, "rope_theta", theta) && (v == nil || !cfg.real(v, "rope_theta", theta))) { ret 0; }
+    if (v == nil)                                                                                { ret 1; }
+
+    # older files call the kind type
+    var kind: *u8 = "rope_type";
+    if (!cfg.present(v, kind))          { kind = "type"; }
+    if (cfg.equals(v, kind, "default")) { ret 1; }
+
+    var factor: f64;
+    if (!cfg.real(v, "factor", ?factor)) { ret 0; }
+    if (cfg.equals(v, kind, "linear")) {
+        @out = Scaling.linear{factor};
+        ret valid(@out);
+    }
+
+    var original: usize;
+    if (!cfg.count(v, "original_max_position_embeddings", ?original) &&
+        !cfg.count(root, "max_position_embeddings", ?original)) { ret 0; }
+    if (cfg.equals(v, kind, "llama3")) {
+        var l: Llama3 = Llama3{factor: factor, original: original};
+        if (!cfg.real(v, "low_freq_factor", ?l.low) || !cfg.real(v, "high_freq_factor", ?l.high)) { ret 0; }
+        @out = Scaling.llama3{l};
+        ret valid(@out);
+    }
+    ret cfg.equals(v, kind, "yarn") && read_yarn(v, factor, original, out) && valid(@out);
+}
+
+#[testing]
+fun follows(got: *f64, want: *f64, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (!(F.abs_f64(got[i] - want[i]) <= 0.000000000001 * want[i])) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test rates_follow_each_stretch {
+    var got: [8]f64;
+    rates(?got[0], 8, 10000.0, Scaling.linear{4.0});
+    if (got[0] != 0.25 || !(F.abs_f64(got[2] - 0.025) < 0.000000001) || gain(Scaling.linear{4.0}) != 1.0) { ret 1; }
+
+    # the settings of Llama 3.1, whose fourth and fifth frequencies are blended
+    val newer: Scaling = Scaling.llama3{Llama3{factor: 8.0, low: 1.0, high: 4.0, original: 8192}};
+    var blend: [8]f64  = [8]f64{
+        1.0, 0.19392274474868576, 0.03760603093086393, 0.007292664737217109,
+        0.0005248461609929547, 0.00003428102195952591, 0.000006647869871181235, 0.0000012891731721515574
+    };
+    rates(?got[0], 8, 500000.0, newer);
+    if (!follows(?got[0], ?blend[0], 8)) { ret 2; }
+
+    val far:  Scaling = Scaling.yarn{Yarn{factor: 4.0, fast: FAST, slow: SLOW, original: 2048, gain: 1.25}};
+    var ramp: [8]f64  = [8]f64{
+        1.0, 0.31622776601683794, 0.1, 0.02569350598886808, 0.00625, 0.001383496476323666, 0.00025, 0.00007905694150420948
+    };
+    rates(?got[0], 8, 10000.0, far);
+    if (!follows(?got[0], ?ramp[0], 8) || gain(far) != 1.25) { ret 3; }
+}
+
+#[testing]
+fun parsed(a: *allocator.Allocator, text: *u8, theta: *f64, out: *Scaling) u1 {
+    var r: res[json.Document, json.JsonError] = json.parse(text, str_len(text), a);
+    if (sel r.err) { ret 0; }
+    fin { json.dnit(?r.ok); }
+    ret read(json.document_root(?r.ok), theta, out);
+}
+
+test reads_every_layout {
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    var theta: f64;
+    var s:     Scaling;
+    if (!parsed(?a, "{\"rope_theta\": 5000, \"rope_scaling\": null}", ?theta, ?s) || !sel s.none || theta != 5000.0)  { ret 2; }
+    if (!parsed(?a, "{\"rope_parameters\": {\"rope_theta\": 7000.0, \"rope_type\": \"default\"}}", ?theta, ?s))       { ret 3; }
+    if (!sel s.none || theta != 7000.0)                                                                               { ret 4; }
+    if (!parsed(?a, "{\"rope_theta\": 5000, \"rope_scaling\": {\"type\": \"linear\", \"factor\": 2.0}}", ?theta, ?s)) { ret 5; }
+    if (!sel s.linear)                                                                                                { ret 16; }
+    if (s.linear != 2.0)                                                                                              { ret 6; }
+
+    val newer: *u8 =
+        \\{"rope_theta": 500000.0, "rope_scaling": {"factor": 32.0, "high_freq_factor": 4.0, "low_freq_factor": 1.0,
+        \\ "original_max_position_embeddings": 8192, "rope_type": "llama3"}}
+    ;
+    if (!parsed(?a, newer, ?theta, ?s))                                                                      { ret 7; }
+    if (!sel s.llama3)                                                                                       { ret 17; }
+    if (s.llama3.factor != 32.0 || s.llama3.low != 1.0 || s.llama3.high != 4.0 || s.llama3.original != 8192) { ret 8; }
+
+    # the gain comes from the factor unless it is stated, and the context from the model unless the stretch has its own
+    val far: *u8 = "{\"rope_theta\": 10000, \"max_position_embeddings\": 2048, \"rope_scaling\": {\"type\": \"yarn\", \"factor\": 4.0}}";
+    if (!parsed(?a, far, ?theta, ?s))                                         { ret 9; }
+    if (!sel s.yarn)                                                          { ret 18; }
+    if (s.yarn.fast != 32.0 || s.yarn.slow != 1.0 || s.yarn.original != 2048) { ret 10; }
+    if (!(F.abs_f64(s.yarn.gain - 1.138629436111989) < 0.000000000001))       { ret 11; }
+
+    # a missing theta, a kind that is not here, no kind and a factor out of range
+    if (parsed(?a, "{\"vocab_size\": 5}", ?theta, ?s))                                                                { ret 12; }
+    if (parsed(?a, "{\"rope_theta\": 5000, \"rope_scaling\": {\"type\": \"dynamic\", \"factor\": 2.0}}", ?theta, ?s)) { ret 13; }
+    if (parsed(?a, "{\"rope_theta\": 5000, \"rope_scaling\": {\"factor\": 2.0}}", ?theta, ?s))                        { ret 14; }
+    if (parsed(?a, "{\"rope_theta\": 5000, \"rope_scaling\": {\"type\": \"linear\", \"factor\": 0.5}}", ?theta, ?s))  { ret 15; }
+}

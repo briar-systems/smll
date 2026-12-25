@@ -1,6 +1,6 @@
-# values PyTorch and Hugging Face produce for a SmolLM2 instruct model, for the chat demo to check itself against
+# values PyTorch and Hugging Face produce for one of the instruct models, for the chat demo to check itself against
 #
-# usage: python demo/chat/reference.py [135M|360M|1.7B]
+# usage: python demo/chat/reference.py [135M|360M|1.7B|Qwen2.5-0.5B]
 import json, pathlib, sys
 
 import torch, transformers
@@ -8,6 +8,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 HERE = pathlib.Path(__file__).resolve().parent
 SIZE = sys.argv[1] if len(sys.argv) > 1 else "360M"
+MODEL = f"Qwen/{SIZE}-Instruct" if SIZE.startswith("Qwen") else f"HuggingFaceTB/SmolLM2-{SIZE}-Instruct"
 TOP, GREEDY = 10, 40
 
 # questions and the answers given to them alternate, ending on a question
@@ -42,5 +43,5 @@ with torch.no_grad():
         print(repr(tok.decode(greedy)))
 
 out = HERE / "reference" / f"{SIZE}.json"
-out.write_text(json.dumps({"source": {"model": f"HuggingFaceTB/SmolLM2-{SIZE}-Instruct", "torch": torch.__version__,
+out.write_text(json.dumps({"source": {"model": MODEL, "torch": torch.__version__,
                                       "transformers": transformers.__version__}, "prompts": prompts}, indent=1) + "\n")
