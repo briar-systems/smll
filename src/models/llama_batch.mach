@@ -1,0 +1,827 @@
+# several generations at once, whose keys and values share one pool of blocks on the device
+#
+# every pass takes the new tokens of all sequences as rows of one matrix, so only the attention knows whose they are and
+# nothing is padded outside it. a sequence holds a table of blocks, takes them as it grows and shares those of 16 tokens
+# another one computed
+
+use B: smll.backend;
+use K: smll.kernel;
+use smll.models.llama;
+use smll.models.prefix;
+use smll.models.prefix.BLOCK;
+use smll.models.prefix.Node;
+use smll.nn;
+use smll.nn.cache;
+use smll.ops;
+use T: smll.tensor;
+use std.types.size.usize;
+
+# most rows of a pass
+val PASS_ROWS: usize = 512;
+
+# most positions whose keys one attention over several sequences gathers, padding included
+val GATHERED: usize = 16384;
+
+# the tokens one sequence is to hold after a feed
+# ---
+# sequence: number of the sequence, below the sequences of the batch
+# ids:      count token ids below the vocabulary, from the start of the sequence
+# count:    length of the sequence, from 1 to the capacity of the batch
+# scores:   receives one score per vocabulary entry for the token after the sequence, nil to only take the tokens in
+pub rec Turn {
+    sequence: usize;
+    ids:      *usize;
+    count:    usize;
+    scores:   *f64;
+}
+
+# one sequence of a batch
+# ---
+# ids:   token ids held at positions 0..seen
+# table: blocks held, in order of position
+# held:  number of those
+# whole: how many of them are in the tree, which nobody writes to again
+# seen:  positions held
+# next:  position the next pass begins at
+rec Sequence {
+    ids:   *usize;
+    table: *usize;
+    held:  usize;
+    whole: usize;
+    seen:  usize;
+    next:  usize;
+}
+
+# the rows one sequence has in a pass
+# ---
+# turn:  what is asked of it
+# owner: the sequence
+# first: position of the first row
+# count: number of rows
+# row:   row of the pass they begin at
+rec Piece {
+    turn:  *Turn;
+    owner: *Sequence;
+    first: usize;
+    count: usize;
+    row:   usize;
+}
+
+# pieces that attend together, either one or several of one row each
+# ---
+# row:    first row
+# rows:   number of rows
+# batch:  number of sequences
+# keys:   positions each query is scored against
+# first:  position of the first row, for a single sequence
+# start:  first of the consecutive blocks of a single sequence
+# blocks: blocks to gather, those of each sequence side by side, nil for consecutive ones
+# hidden: bias that hides what is past the end of each sequence, nil for a single one
+rec Group {
+    row:    usize;
+    rows:   usize;
+    batch:  usize;
+    keys:   usize;
+    first:  usize;
+    start:  usize;
+    blocks: *T.Tensor;
+    hidden: *T.Tensor;
+}
+
+# what the blocks of the model need to know of a pass
+# ---
+# batch:  generations being continued
+# places: plan that writes every row to its position
+# rows:   number of rows
+# groups: what attends together
+# count:  number of groups
+rec Pass {
+    batch:  *Batch;
+    places: *T.Tensor;
+    rows:   usize;
+    groups: *Group;
+    count:  usize;
+}
+
+# the state of several generations
+# ---
+# model:     model they run
+# kept:      tape owning the pool and the tables, never reset
+# work:      tape of one pass, reset before each
+# pool:      rotated keys and values of every block of the model, 16 positions for each block of the pool
+# cosine:    cached rotary cosines on the device
+# sine:      cached rotary sines on the device
+# sequences: what each sequence holds
+# most:      number of sequences
+# capacity:  positions one sequence can hold
+# blocks:    blocks of the pool
+# used:      blocks some sequence holds
+# tree:      whole blocks, also those no sequence holds any more, which stay until the pool needs them
+# nodes:     memory of the tree, one node for each block of the pool
+# free:      blocks that hold nothing
+# spare:     number of those
+# scores:    room for the scores of every sequence
+pub rec Batch {
+    model:     *llama.Llama;
+    kept:      T.Tape;
+    work:      T.Tape;
+    pool:      cache.Cache;
+    cosine:    *T.Tensor;
+    sine:      *T.Tensor;
+    sequences: *Sequence;
+    most:      usize;
+    capacity:  usize;
+    blocks:    usize;
+    used:      usize;
+    tree:      prefix.Tree;
+    nodes:     *Node;
+    free:      *usize;
+    spare:     usize;
+    scores:    *f64;
+}
+
+# blocks that a number of positions takes
+fun covering(positions: usize) usize {
+    ret (positions + BLOCK - 1) / BLOCK;
+}
+
+# start with empty sequences on the device the model's parameters live on
+# ---
+# b:         uninitialized batch, whose address must stay stable until close
+# l:         model that outlives the batch
+# dtype:     real precision the passes compute and the keys and values are kept in
+# sequences: positive number of sequences
+# capacity:  positive number of positions one sequence can hold
+# blocks:    positive number of blocks of 16 positions for all sequences together
+# ret:       one on success, zero with nothing held when memory or the device refuses
+pub fun open(b: *Batch, l: *llama.Llama, dtype: B.DType, sequences: usize, capacity: usize, blocks: usize) u1 {
+    if (b == nil) { ret 0; }
+    @b = Batch{};
+    if (l == nil || sequences == 0 || capacity == 0 || blocks == 0 || blocks > ~(0::usize) / BLOCK || !B.real(dtype)) { ret 0; }
+    if (!T.init(?b.kept, 0))                                                                                          { ret 0; }
+    if (!T.init(?b.work, 0)) {
+        T.dnit(?b.kept);
+        ret 0;
+    }
+
+    b.model      = l;
+    b.most       = sequences;
+    b.capacity   = capacity;
+    b.blocks     = blocks;
+    b.kept.dtype = dtype;
+    b.work.dtype = dtype;
+
+    val device: *B.Device = l.embed.table.value.store.buffer.device;
+    if (T.place(?b.kept, device) && T.place(?b.work, device) && stores(b)) { ret 1; }
+    close(b);
+    ret 0;
+}
+
+# the pool and the tables, on the tape that is never reset
+fun stores(b: *Batch) u1 {
+    val c: *llama.Config = ?b.model.config;
+    if (!llama.angles(?b.kept, ?b.work, b.model, 0, b.capacity, ?b.cosine, ?b.sine))                   { ret 0; }
+    if (!cache.reserve(?b.kept, ?b.pool, c.layers, b.blocks * BLOCK, llama.head_depth(@c) * c.shared)) { ret 0; }
+    b.nodes     = T.reserve[Node](?b.kept, b.blocks);
+    b.free      = T.reserve[usize](?b.kept, b.blocks);
+    b.scores    = T.reserve[f64](?b.kept, b.most * c.vocabulary);
+    b.sequences = T.reserve[Sequence](?b.kept, b.most);
+    if (b.sequences == nil) { ret 0; }
+
+    # the first blocks are taken first, so a sequence alone lies in one piece
+    var i: usize = 0;
+    for (i < b.blocks) {
+        b.free[i] = b.blocks - 1 - i;
+        i         = i + 1;
+    }
+    b.spare = b.blocks;
+
+    i = 0;
+    for (i < b.most) {
+        b.sequences[i].ids   = T.reserve[usize](?b.kept, b.capacity);
+        b.sequences[i].table = T.reserve[usize](?b.kept, covering(b.capacity));
+        if (b.sequences[i].table == nil) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# release the tapes of a batch
+# ---
+# b: batch open succeeded on, or failed on
+pub fun close(b: *Batch) {
+    if (b == nil) { ret; }
+    T.dnit(?b.work);
+    T.dnit(?b.kept);
+    @b = Batch{};
+}
+
+# number of the block a node of the tree stands for
+fun number(b: *Batch, n: *Node) usize {
+    ret (n::usize - b.nodes::usize) / $size_of(Node);
+}
+
+# last block of a sequence that is in the tree, nil for none
+fun last(b: *Batch, s: *Sequence) *Node {
+    if (s.whole == 0) { ret nil; }
+    ret ?b.nodes[s.table[s.whole - 1]];
+}
+
+# a block to write to: one that holds nothing, or the one no sequence has held for longest
+fun take(b: *Batch) usize {
+    b.used = b.used + 1;
+    if (b.spare > 0) {
+        b.spare = b.spare - 1;
+        ret b.free[b.spare];
+    }
+    val n: *Node = prefix.idle(?b.tree);
+    prefix.remove(?b.tree, n);
+    ret number(b, n);
+}
+
+# give back a block that is not in the tree
+fun put(b: *Batch, block: usize) {
+    b.free[b.spare] = block;
+    b.spare         = b.spare + 1;
+    b.used          = b.used - 1;
+}
+
+# let a sequence go on with a block of the tree
+fun join(b: *Batch, s: *Sequence, n: *Node) {
+    if (n.users == 0) { b.used = b.used + 1; }
+    n.users          = n.users + 1;
+    s.table[s.whole] = number(b, n);
+    s.whole          = s.whole + 1;
+    if (s.held < s.whole) { s.held = s.whole; }
+}
+
+# keep the first positions of a sequence and leave the other blocks. one in the tree goes as a whole, since another
+# sequence may read it
+fun trim(b: *Batch, s: *Sequence, positions: usize) {
+    var seen: usize = positions;
+    if (seen < s.whole * BLOCK) { seen = seen / BLOCK * BLOCK; }
+    for (s.held > covering(seen)) {
+        s.held = s.held - 1;
+        val block: usize = s.table[s.held];
+        if (s.held < s.whole) {
+            val n: *Node = ?b.nodes[block];
+            n.users = n.users - 1;
+            if (n.users == 0) { b.used = b.used - 1; }
+            s.whole = s.held;
+        }
+        or { put(b, block); }
+    }
+    s.seen = seen;
+}
+
+# forget a sequence, so its number can stand for another one
+#
+# its whole blocks stay for sequences that begin alike, until the pool needs them
+# ---
+# b:        open batch
+# sequence: number of the sequence
+pub fun forget(b: *Batch, sequence: usize) {
+    if (sequence < b.most) { trim(b, ?b.sequences[sequence], 0); }
+}
+
+# whether every turn asks for something a sequence can hold, and no two for the same one
+fun accepts(b: *Batch, turns: *Turn, count: usize) u1 {
+    if (turns == nil || count == 0 || count > b.most) { ret 0; }
+    var i: usize = 0;
+    for (i < count) {
+        val a: *Turn = ?turns[i];
+        if (a.sequence >= b.most || a.ids == nil || a.count == 0 || a.count > b.capacity) { ret 0; }
+        var j: usize = 0;
+        for (j < i) {
+            if (turns[j].sequence == a.sequence) { ret 0; }
+            j = j + 1;
+        }
+        j = 0;
+        for (j < a.count) {
+            if (a.ids[j] >= b.model.config.vocabulary) { ret 0; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# bring a sequence as far into its turn as what it and the tree hold
+# ---
+# ret: blocks the rest of the turn takes
+fun prepare(b: *Batch, a: *Turn) usize {
+    val s: *Sequence = ?b.sequences[a.sequence];
+
+    # the scores come from the last token, which is always computed for them
+    var most: usize = a.count;
+    if (a.scores != nil) { most = most - 1; }
+    var shared: usize = 0;
+    for (shared < s.seen && shared < most && s.ids[shared] == a.ids[shared]) { shared = shared + 1; }
+    trim(b, s, shared);
+
+    for ((s.whole + 1) * BLOCK <= most) {
+        val from: usize = s.whole * BLOCK;
+        val n:    *Node = prefix.after(?b.tree, last(b, s), ?a.ids[from]);
+        if (n == nil) { brk; }
+
+        # the block replaces the one the sequence had begun
+        trim(b, s, from);
+        join(b, s, n);
+        var i: usize = from;
+        for (i < from + BLOCK) {
+            s.ids[i] = a.ids[i];
+            i        = i + 1;
+        }
+        s.seen = from + BLOCK;
+    }
+    prefix.touch(?b.tree, last(b, s));
+    s.next = s.seen;
+    ret covering(a.count) - s.held;
+}
+
+# note what a sequence holds after its turn, and put its whole blocks into the tree
+fun settle(b: *Batch, a: *Turn) {
+    val s: *Sequence = ?b.sequences[a.sequence];
+    for (s.seen < a.count) {
+        s.ids[s.seen] = a.ids[s.seen];
+        s.seen        = s.seen + 1;
+    }
+    for ((s.whole + 1) * BLOCK <= s.seen) {
+        val from: usize = s.whole * BLOCK;
+        val mine: usize = s.table[s.whole];
+        var n:    *Node = prefix.after(?b.tree, last(b, s), ?s.ids[from]);
+
+        # another turn of the same feed may have computed the same block
+        if (n != nil) { put(b, mine); }
+        or {
+            n = ?b.nodes[mine];
+            prefix.insert(?b.tree, n, last(b, s), ?s.ids[from]);
+            b.used = b.used - 1;
+        }
+        join(b, s, n);
+    }
+}
+
+# extend sequences together, each reusing the prefix it holds or another one left, and report the scores that follow them
+#
+# a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are
+#
+# turns that are empty, too long, name a sequence twice or hold an id outside the vocabulary fail with T.Error.bounds and change nothing. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
+# ---
+# b:     open batch
+# turns: count turns of different sequences
+# count: positive number of turns
+# ret:   one on success, zero with the failure on b.work
+pub fun feed(b: *Batch, turns: *Turn, count: usize) u1 {
+    b.work.failure = T.Error.ok{};
+    if (!accepts(b, turns, count)) {
+        T.fail(?b.work, T.Error.bounds{});
+        ret 0;
+    }
+
+    var wanted: usize = 0;
+    var i:      usize = 0;
+    for (i < count) {
+        wanted = wanted + prepare(b, ?turns[i]);
+        i      = i + 1;
+    }
+    if (wanted > b.blocks - b.used) {
+        T.fail(?b.work, T.Error.allocation{});
+        ret 0;
+    }
+    i = 0;
+    for (i < count) {
+        val s: *Sequence = ?b.sequences[turns[i].sequence];
+        for (s.held < covering(turns[i].count)) {
+            s.table[s.held] = take(b);
+            s.held          = s.held + 1;
+        }
+        i = i + 1;
+    }
+
+    val done: u1 = run(b, turns, count);
+    i = 0;
+    for (i < count) {
+        val s: *Sequence = ?b.sequences[turns[i].sequence];
+        if (done) { settle(b, ?turns[i]); }
+        or        { trim(b, s, s.seen); }
+        i = i + 1;
+    }
+    ret done;
+}
+
+# every pass the turns need
+fun run(b: *Batch, turns: *Turn, count: usize) u1 {
+    val t:     *T.Tape = ?b.work;
+    val saved: *u8     = B.profile_current(t.device);
+    fin { B.profile_label(t.device, saved); }
+
+    var read: u1 = 1;
+    for {
+        T.reset(t);
+        if (!sel t.failure.ok) { ret 0; }
+        var n:      usize  = 0;
+        val pieces: *Piece = T.reserve[Piece](t, count);
+        if (pieces == nil) { ret 0; }
+        val rows: usize = cut(b, turns, count, pieces, ?n);
+        if (rows == 0)                        { brk; }
+        if (!pass(b, pieces, n, rows, ?read)) { ret 0; }
+    }
+
+    # reading scores reports what failed on the device before them. without any the device is asked
+    if (read || B.sync(t.device)) { ret 1; }
+    T.fail(t, T.Error.backend{});
+    ret 0;
+}
+
+# give the next pass its rows, single ones first and from the longest sequence to the shortest
+# ---
+# pieces: receives n pieces in the order of their rows
+# ret:    number of rows, zero when every turn is done
+fun cut(b: *Batch, turns: *Turn, count: usize, pieces: *Piece, n: *usize) usize {
+    var rows: usize = 0;
+    var i:    usize = 0;
+    @n = 0;
+    for (i < count && rows < PASS_ROWS) {
+        val s:    *Sequence = ?b.sequences[turns[i].sequence];
+        var some: usize     = turns[i].count - s.next;
+        if (some > PASS_ROWS - rows) { some = PASS_ROWS - rows; }
+        if (some > 0) {
+            var at: usize = @n;
+            for (some == 1 && at > 0 && (pieces[at - 1].count > 1 || pieces[at - 1].first < s.next)) {
+                pieces[at] = pieces[at - 1];
+                at         = at - 1;
+            }
+            pieces[at] = Piece{turn: ?turns[i], owner: s, first: s.next, count: some};
+            @n         = @n + 1;
+            rows       = rows + some;
+        }
+        i = i + 1;
+    }
+
+    var row: usize = 0;
+    i = 0;
+    for (i < @n) {
+        pieces[i].row = row;
+        row           = row + pieces[i].count;
+        i             = i + 1;
+    }
+    ret rows;
+}
+
+# compute some rows, keep their keys and values and report the scores of the turns they complete
+# ---
+# read: receives whether the pass ended by reading from the device
+fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
+    val t:         *T.Tape = ?b.work;
+    val ids:       *usize  = T.reserve[usize](t, rows);
+    val positions: *usize  = T.reserve[usize](t, rows);
+    val places:    *usize  = T.reserve[usize](t, 3 * rows + 1);
+    val ends:      *usize  = T.reserve[usize](t, n);
+    if (ends == nil) { ret 0; }
+
+    # each row is a segment of the plan on its own, written over what its position held
+    var done: usize = 0;
+    var i:    usize = 0;
+    for (i < n) {
+        val p: *Piece = ?pieces[i];
+        var j: usize  = 0;
+        for (j < p.count) {
+            val row: usize = p.row + j;
+            val at:  usize = p.first + j;
+            ids[row]                   = p.turn.ids[at];
+            positions[row]             = at;
+            places[row]                = p.owner.table[at / BLOCK] * BLOCK + at % BLOCK;
+            places[rows + row]         = row;
+            places[2 * rows + 1 + row] = row;
+            j                          = j + 1;
+        }
+        p.owner.next = p.first + p.count;
+        if (p.owner.next == p.turn.count && p.turn.scores != nil) {
+            ends[done] = p.row + p.count - 1;
+            done       = done + 1;
+        }
+        i = i + 1;
+    }
+    places[2 * rows] = rows;
+
+    var a: Pass = Pass{batch: b, rows: rows, places: T.indices(t, places, 3 * rows + 1), groups: T.reserve[Group](t, n)};
+    if (a.groups == nil || !gathers(b, pieces, n, ?a)) { ret 0; }
+    val where:  *T.Tensor    = T.indices(t, positions, rows);
+    val cosine: *T.Tensor    = ops.gather(t, T.bind(t, b.cosine), where);
+    val sine:   *T.Tensor    = ops.gather(t, T.bind(t, b.sine), where);
+    var m:      llama.Memory = llama.Memory{context: ?a, attend: recall};
+    val y:      *T.Tensor    = llama.states(t, b.model, T.indices(t, ids, rows), ?m, cosine, sine);
+    if (y == nil) { ret 0; }
+    @read = done > 0;
+    if (done == 0) { ret 1; }
+
+    val each: usize     = b.model.config.vocabulary;
+    val x:    *T.Tensor = llama.score(t, b.model, ops.index_select(t, y, 1, T.indices(t, ends, done)));
+    if (x == nil) { ret 0; }
+    B.profile_label(t.device, "logits");
+    if (!T.download(x, b.scores, done * each)) { ret 0; }
+
+    # the scores lie in the order of the pieces
+    done = 0;
+    i    = 0;
+    for (i < n) {
+        val p: *Piece = ?pieces[i];
+        if (p.first + p.count == p.turn.count && p.turn.scores != nil) {
+            var j: usize = 0;
+            for (j < each) {
+                p.turn.scores[j] = b.scores[done * each + j];
+                j                = j + 1;
+            }
+            done = done + 1;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# decide which pieces attend together and where their keys lie
+#
+# single rows of sequences of similar length share one attention, padded to the longest by less than its half
+fun gathers(b: *Batch, pieces: *Piece, n: usize, a: *Pass) u1 {
+    val t: *T.Tape = ?b.work;
+    var i: usize   = 0;
+    for (i < n) {
+        val p:      *Piece = ?pieces[i];
+        val held:   usize  = p.first + p.count;
+        val blocks: usize  = covering(held);
+        var g:      Group  = Group{row: p.row, rows: p.count, batch: 1, keys: held, first: p.first, start: p.owner.table[0]};
+        for (p.count == 1 && i + g.batch < n && pieces[i + g.batch].count == 1 && 2 * (pieces[i + g.batch].first + 1) > held &&
+            (g.batch + 1) * blocks * BLOCK <= GATHERED) {
+            g.batch = g.batch + 1;
+        }
+
+        # blocks past the end of a shorter sequence are hidden, so any will do
+        val list:    *usize = T.reserve[usize](t, g.batch * blocks);
+        val lengths: *usize = T.reserve[usize](t, g.batch);
+        if (lengths == nil) { ret 0; }
+        var apart: u1    = g.batch > 1;
+        var j:     usize = 0;
+        for (j < g.batch * blocks) {
+            val s: *Sequence = pieces[i + j / blocks].owner;
+            lengths[j / blocks] = pieces[i + j / blocks].first + 1;
+            if (j % blocks < s.held)    { list[j] = s.table[j % blocks]; }
+            if (list[j] != g.start + j) { apart = 1; }
+            j = j + 1;
+        }
+        if (apart) {
+            g.blocks = T.indices(t, list, g.batch * blocks);
+            if (g.blocks == nil) { ret 0; }
+        }
+        if (g.batch > 1) {
+            var wide: [5]usize = [5]usize{g.batch, 1, 1, 1, blocks * BLOCK};
+            g.rows   = g.batch;
+            g.keys   = blocks * BLOCK;
+            g.hidden = T.reshape(t, nn.padding_bias(t, lengths, g.batch, g.keys), ?wide[0], 5);
+            if (g.hidden == nil) { ret 0; }
+        }
+        a.groups[a.count] = g;
+        a.count           = a.count + 1;
+        i                 = i + g.batch;
+    }
+    ret 1;
+}
+
+# write the keys or values of a pass to their positions
+fun write(t: *T.Tape, a: *Pass, store: *T.Tensor, rows: *T.Tensor) u1 {
+    var flat:  [2]usize  = [2]usize{a.rows, store.dims[1]};
+    val bound: *T.Tensor = T.bind(t, store);
+    val moved: *T.Tensor = T.reshape(t, rows, ?flat[0], 2);
+    if (bound == nil || moved == nil)                           { ret 0; }
+    if (K.scatter(bound, moved, a.places, a.rows, 0, 1.0, 0.0)) { ret 1; }
+    T.fail(t, T.Error.backend{});
+    ret 0;
+}
+
+# the keys or values a group attends to, shaped [batch, keys, shared, depth]
+fun read(t: *T.Tape, g: *Group, store: *T.Tensor, shared: usize) *T.Tensor {
+    val width: usize     = store.dims[1];
+    val bound: *T.Tensor = T.bind(t, store);
+    var dims:  [4]usize  = [4]usize{g.batch, g.keys, shared, width / shared};
+    if (g.blocks == nil) { ret T.reshape(t, T.slice(t, bound, 0, g.start * BLOCK, g.keys), ?dims[0], 4); }
+
+    var table: [2]usize  = [2]usize{store.dims[0] / BLOCK, BLOCK * width};
+    var rows:  [2]usize  = [2]usize{g.blocks.count * BLOCK, width};
+    val found: *T.Tensor = ops.gather(t, T.reshape(t, bound, ?table[0], 2), g.blocks);
+    ret T.reshape(t, T.slice(t, T.reshape(t, found, ?rows[0], 2), 0, 0, g.batch * g.keys), ?dims[0], 4);
+}
+
+# keep the keys and values of a pass and let each group attend to those of its sequences
+fun recall(t: *T.Tape, context: ptr, index: usize, q: *T.Tensor, keys: *T.Tensor, values: *T.Tensor) *T.Tensor {
+    val a:      *Pass        = context;
+    val pool:   *cache.Cache = ?a.batch.pool;
+    val shared: usize        = keys.dims[2];
+    val parts:  **T.Tensor   = T.reserve[*T.Tensor](t, a.count);
+    B.profile_label(t.device, "cache");
+    if (parts == nil || !write(t, a, pool.keys[index], keys) || !write(t, a, pool.values[index], values)) { ret nil; }
+
+    var i: usize = 0;
+    for (i < a.count) {
+        val g:    *Group   = ?a.groups[i];
+        var dims: [4]usize = [4]usize{g.batch, g.rows / g.batch, q.dims[2], q.dims[3]};
+        var flat: [3]usize = [3]usize{1, g.rows, q.dims[2] * q.dims[3]};
+        B.profile_label(t.device, "cache");
+        val k: *T.Tensor = read(t, g, pool.keys[index], shared);
+        val v: *T.Tensor = read(t, g, pool.values[index], shared);
+        val x: *T.Tensor = T.reshape(t, T.slice(t, q, 1, g.row, g.rows), ?dims[0], 4);
+        parts[i] = T.reshape(t, llama.mix(t, x, k, v, g.first, g.hidden), ?flat[0], 3);
+        if (parts[i] == nil) { ret nil; }
+        i = i + 1;
+    }
+    if (a.count == 1) { ret parts[0]; }
+    ret ops.join(t, parts, a.count, 1);
+}
+
+#[testing]
+val WORDS: usize = 23;
+#[testing]
+val LONG:  usize = 600;
+
+# a small model, with the options of newer ones when asked
+#[testing]
+fun small(m: *nn.Model, newer: u1) *llama.Llama {
+    var c: llama.Config = llama.Config{vocabulary: WORDS, width: 24, layers: 2, heads: 6, shared: 2, hidden: 40, epsilon: 0.00001, theta: 5000.0};
+    if (newer) {
+        c.depth  = 6;
+        c.bias   = llama.Bias.every{};
+        c.normed = 1;
+    }
+    ret llama.build(m, c);
+}
+
+# tokens that differ from the first one on for every seed
+#[testing]
+fun words(out: *usize, count: usize, seed: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        out[i] = (seed + i * (seed + 3) + i / 7) % WORDS;
+        i      = i + 1;
+    }
+}
+
+# feed turns together and compare the scores of each with those of a session that computes its sequence alone
+#[testing]
+fun agrees(b: *Batch, turns: *Turn, count: usize) u1 {
+    if (!feed(b, turns, count)) { ret 0; }
+    var i: usize = 0;
+    for (i < count) {
+        val a: *Turn = ?turns[i];
+        if (b.sequences[a.sequence].seen != a.count) { ret 0; }
+        if (a.scores != nil) {
+            var alone: llama.Session;
+            var want:  [WORDS]f64;
+            if (!llama.open(?alone, b.model, b.kept.dtype, a.count)) { ret 0; }
+            val fed: u1 = llama.feed(?alone, a.ids, a.count, ?want[0]);
+            llama.close(?alone);
+            if (!fed) { ret 0; }
+
+            var j: usize = 0;
+            for (j < WORDS) {
+                val gap: f64 = a.scores[j] - want[j];
+                if (!(gap < 0.0001 && gap > -0.0001)) { ret 0; }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test sequences_score_as_they_would_alone {
+    var k: usize = 0;
+    for (k < 2) {
+        var m: nn.Model;
+        if (!nn.init(?m, 7)) { ret 1; }
+        fin { nn.dnit(?m); }
+        val l: *llama.Llama = small(?m, k == 1);
+        var b: Batch;
+        if (l == nil || !open(?b, l, B.DType.single{}, 5, LONG, 80)) { ret 2; }
+        fin { close(?b); }
+
+        # prompts of every kind of length, one of them longer than a pass
+        var ids:    [5 * LONG]usize;
+        var scores: [5 * WORDS]f64;
+        var turns:  [5]Turn;
+        var counts: [5]usize = [5]usize{16, 1, 540, 37, 20};
+        var i:      usize    = 0;
+        for (i < 5) {
+            words(?ids[i * LONG], LONG, i);
+            turns[i] = Turn{sequence: 4 - i, ids: ?ids[i * LONG], count: counts[i], scores: ?scores[i * WORDS]};
+            i        = i + 1;
+        }
+        if (!agrees(?b, ?turns[0], 5)) { ret 3; }
+
+        # a token each, with one sequence ending and another taking in part of a prompt meanwhile
+        i = 0;
+        for (i < 20) {
+            var j: usize = 0;
+            for (j < 4) {
+                turns[j].count = turns[j].count + 1;
+                j              = j + 1;
+            }
+            if (i == 5) {
+                turns[1].count  = 60;
+                turns[1].scores = nil;
+            }
+            or { turns[1].scores = ?scores[WORDS]; }
+            var live: usize = 4;
+            if (i > 12)                       { live = 3; }
+            if (!agrees(?b, ?turns[0], live)) { ret 4; }
+            i = i + 1;
+        }
+
+        # shortened, unchanged and edited
+        turns[0].count = 18;
+        ids[LONG + 40] = (ids[LONG + 40] + 1) % WORDS;
+        if (!agrees(?b, ?turns[0], 4)) { ret 5; }
+        k = k + 1;
+    }
+}
+
+test sequences_share_blocks_and_give_them_back {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 3, 100, 6)) { ret 2; }
+    fin { close(?b); }
+
+    # x and y begin with the same 40 tokens
+    var x:      [100]usize;
+    var y:      [100]usize;
+    var scores: [3 * WORDS]f64;
+    words(?x[0], 100, 1);
+    words(?y[0], 100, 1);
+    y[40] = (y[40] + 1) % WORDS;
+    var turns: [3]Turn;
+    turns[0] = Turn{sequence: 0, ids: ?x[0], count: 48, scores: ?scores[0]};
+    turns[1] = Turn{sequence: 1, ids: ?y[0], count: 41, scores: ?scores[WORDS]};
+    turns[2] = Turn{sequence: 2, ids: ?x[0], count: 41, scores: ?scores[2 * WORDS]};
+    if (!agrees(?b, ?turns[0], 1) || b.used != 3)                                        { ret 10; }
+    if (!agrees(?b, ?turns[1], 2) || b.used != 5)                                        { ret 11; }
+    if (b.sequences[0].table[1] != b.sequences[1].table[1] || b.sequences[2].whole != 2) { ret 12; }
+
+    # equal turns of one feed compute the same blocks and keep one of each
+    forget(?b, 0);
+    forget(?b, 1);
+    forget(?b, 2);
+    if (b.used != 0) { ret 20; }
+    words(?y[0], 100, 5);
+    turns[0] = Turn{sequence: 0, ids: ?y[0], count: 33, scores: ?scores[0]};
+    turns[1] = Turn{sequence: 1, ids: ?y[0], count: 33, scores: ?scores[WORDS]};
+    if (!agrees(?b, ?turns[0], 2) || b.used != 4 || b.sequences[0].table[0] != b.sequences[1].table[0]) { ret 21; }
+
+    # more than the pool has: nothing is lost, and there is room once a sequence is forgotten
+    turns[2] = Turn{sequence: 2, ids: ?x[0], count: 49, scores: ?scores[2 * WORDS]};
+    if (feed(?b, ?turns[2], 1) || !sel b.work.failure.allocation || b.sequences[2].seen > 32) { ret 30; }
+    turns[0].count = 34;
+    if (!agrees(?b, ?turns[0], 2)) { ret 31; }
+    forget(?b, 1);
+    forget(?b, 0);
+    if (!agrees(?b, ?turns[2], 1) || b.used != 4) { ret 32; }
+
+    # the blocks of a forgotten sequence serve until they are needed
+    val before: *Node = prefix.after(?b.tree, nil, ?y[0]);
+    turns[2].count = 96;
+    if (before == nil || !agrees(?b, ?turns[2], 1) || b.used != 6 || prefix.after(?b.tree, nil, ?y[0]) != nil) { ret 33; }
+}
+
+test refuses_what_it_cannot_hold {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || open(?b, l, B.DType.single{}, 0, 20, 4) || open(?b, l, B.DType.single{}, 2, 20, 0)) { ret 2; }
+    if (!open(?b, l, B.DType.single{}, 2, 20, 4))                                                       { ret 3; }
+    fin { close(?b); }
+
+    var ids:    [30]usize;
+    var scores: [2 * WORDS]f64;
+    words(?ids[0], 30, 2);
+    var good: Turn = Turn{sequence: 0, ids: ?ids[0], count: 10, scores: ?scores[0]};
+    if (!agrees(?b, ?good, 1)) { ret 4; }
+
+    # an empty turn, one too long, an unknown sequence, one named twice and a word the model lacks
+    var k: usize = 0;
+    for (k < 5) {
+        var turns: [2]Turn = [2]Turn{good, good};
+        turns[1].sequence = 1;
+        turns[1].scores   = ?scores[WORDS];
+        if (k == 0)                                                                            { turns[1].count = 0; }
+        if (k == 1)                                                                            { turns[1].count = 21; }
+        if (k == 2)                                                                            { turns[1].sequence = 2; }
+        if (k == 3)                                                                            { turns[1].sequence = 0; }
+        if (k == 4)                                                                            { ids[9] = WORDS; }
+        if (feed(?b, ?turns[0], 2) || !sel b.work.failure.bounds || b.sequences[0].seen != 10) { ret (10 + k)::i32; }
+        k = k + 1;
+    }
+    words(?ids[0], 30, 2);
+    if (!agrees(?b, ?good, 1)) { ret 20; }
+}

@@ -8,6 +8,8 @@ use B: smll.backend;
 use smll.backend.cpu;
 use smll.format.safetensors;
 use smll.models.llama;
+use smll.models.llama_batch;
+use smll.models.prefix;
 use smll.nn;
 use smll.nn.sample;
 use smll.quant;
@@ -95,10 +97,13 @@ val FLAG_PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'q', value: "i
 val FLAG_NARROW: std_args.Flag = std_args.Flag{long: "narrow", short: 'w', value: nil, repeat: false, negatable: false,
     help: "multiply in the 16 bits of the weights, with --dtype half or bfloat"};
 
-val FLAG_COUNT: usize                      = 11;
+val FLAG_TOGETHER: std_args.Flag = std_args.Flag{long: "together", short: 'b', value: "n", repeat: false, negatable: false,
+    help: "also time the decode steps of n sequences at once"};
+
+val FLAG_COUNT: usize                      = 12;
 val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{
     ?FLAG_DEVICE, ?FLAG_DTYPE, ?FLAG_DIR, ?FLAG_TEXT, ?FLAG_CONTEXT, ?FLAG_STRIDE, ?FLAG_DECODE, ?FLAG_RUNS, ?FLAG_JSON, ?FLAG_PACK,
-    ?FLAG_NARROW,
+    ?FLAG_NARROW, ?FLAG_TOGETHER,
 };
 
 val ROOT: std_args.Command = std_args.Command{
@@ -119,13 +124,15 @@ rec Options {
     stride:     usize;
     decode:     usize;
     runs:       usize;
+    together:   usize;
     json:       u1;
     pack:       u1;
     format:     quant.Format;
     autocast:   T.Autocast;
 }
 
-# collected evaluation results. packing time and logit error are zero for a dense model
+# collected evaluation results. packing time and logit error are zero for a dense model, and together_tok_s counts the
+# tokens of all sequences decoded at once
 rec Report {
     device:              *u8;
     dtype:               *u8;
@@ -145,6 +152,8 @@ rec Report {
     decode_tokens:       usize;
     decode_ms:           f64;
     decode_tok_s:        f64;
+    together:            usize;
+    together_tok_s:      f64;
     peak_live_bytes:     usize;
     peak_reserved_bytes: usize;
 }
@@ -260,6 +269,9 @@ fun parse_options(line: *std_args.Parsed, opts: *Options) u1 {
     }
     if (!parse_usize_flag(line, ?FLAG_RUNS, DEFAULT_RUNS, ?opts.runs) || opts.runs == 0) {
         ret refuse("invalid --runs (must be positive integer)");
+    }
+    if (!parse_usize_flag(line, ?FLAG_TOGETHER, 0, ?opts.together)) {
+        ret refuse("invalid --together (must be non-negative integer)");
     }
     ret 1;
 }
@@ -435,6 +447,76 @@ fun measure_throughput(
     ret 1;
 }
 
+# feed every turn, then add its best next token
+fun decode_together(b: *llama_batch.Batch, turns: *llama_batch.Turn, count: usize, steps: usize) u1 {
+    var step: usize = 0;
+    for (step < steps) {
+        var i: usize = 0;
+        for (i < count) {
+            turns[i].ids[turns[i].count] = sample.argmax(turns[i].scores, b.model.config.vocabulary);
+            turns[i].count               = turns[i].count + 1;
+            i                            = i + 1;
+        }
+        if (!llama_batch.feed(b, turns, count)) { ret fail("batch decode feed"); }
+        step = step + 1;
+    }
+    ret 1;
+}
+
+# time the decode steps of several sequences at once, where sequence i holds the prompt from its token i on
+fun measure_together(alloc: *A.Allocator, compute: B.DType, opts: *Options, net: *llama.Llama, prompt_ids: *usize, prefill_len: usize, r: *Report) u1 {
+    val count: usize = opts.together;
+    if (opts.decode == 0 || count >= prefill_len) { ret refuse("--together needs --decode and fewer sequences than prompt tokens"); }
+    val capacity: usize = prefill_len + opts.decode;
+    val blocks:   usize = count * ((capacity + prefix.BLOCK - 1) / prefix.BLOCK);
+    val vocab:    usize = net.config.vocabulary;
+
+    var b: llama_batch.Batch;
+    if (!llama_batch.open(?b, net, compute, count, capacity, blocks)) { ret fail("batch open"); }
+    fin { llama_batch.close(?b); }
+    b.work.autocast = opts.autocast;
+
+    val made_ids: res[*usize, A.Error] = A.allocate[usize](alloc, count * capacity);
+    if (sel made_ids.err) { ret fail("batch sequence buffer"); }
+    fin { A.deallocate[usize](alloc, made_ids.ok, count * capacity); }
+    val made_scores: res[*f64, A.Error] = A.allocate[f64](alloc, count * vocab);
+    if (sel made_scores.err) { ret fail("batch logits buffer"); }
+    fin { A.deallocate[f64](alloc, made_scores.ok, count * vocab); }
+    val made_turns: res[*llama_batch.Turn, A.Error] = A.allocate[llama_batch.Turn](alloc, count);
+    if (sel made_turns.err) { ret fail("batch turns"); }
+    fin { A.deallocate[llama_batch.Turn](alloc, made_turns.ok, count); }
+
+    # the first round is an untimed warm-up
+    var best: i64   = 0;
+    var rep:  usize = 0;
+    for (rep <= opts.runs) {
+        var i: usize = 0;
+        for (i < count) {
+            val ids: *usize = ?made_ids.ok[i * capacity];
+            var j:   usize  = 0;
+            for (j < prefill_len - i) {
+                ids[j] = prompt_ids[i + j];
+                j      = j + 1;
+            }
+            llama_batch.forget(?b, i);
+            made_turns.ok[i] = llama_batch.Turn{sequence: i, ids: ids, count: prefill_len - i, scores: ?made_scores.ok[i * vocab]};
+            i                = i + 1;
+        }
+        if (!llama_batch.feed(?b, made_turns.ok, count)) { ret fail("batch prefill feed"); }
+
+        val start: time.InstantClock = time.instant();
+        if (sel start.err)                                           { ret fail("batch clock"); }
+        if (!decode_together(?b, made_turns.ok, count, opts.decode)) { ret 0; }
+        val took: time.Elapsed = time.elapsed(start.ok);
+        if (sel took.err)                            { ret fail("batch elapsed"); }
+        if (rep == 1 || (rep > 1 && took.ok < best)) { best = took.ok; }
+        rep = rep + 1;
+    }
+    r.together = count;
+    if (best > 0) { r.together_tok_s = (count * opts.decode)::f64 / (best::f64 / NS_PER_MS / MS_PER_SEC); }
+    ret 1;
+}
+
 # load a dense model into an initialized nn.Model
 fun load_dense(m: *nn.Model, device: *B.Device, stored: B.DType, cfg: llama.Config, file: *u8) *llama.Llama {
     if (!nn.place(m, device, stored) || !nn.defer(m)) { ret nil; }
@@ -565,6 +647,7 @@ fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report
     if (!measure_throughput(alloc, compute, opts.autocast, net, ids.data, prefill_len, opts.decode, opts.runs, r)) {
         ret 0;
     }
+    if (opts.together > 0 && !measure_together(alloc, compute, opts, net, ids.data, prefill_len, r)) { ret 0; }
 
     r.peak_live_bytes     = device.memory.peak_live;
     r.peak_reserved_bytes = device.memory.peak_reserved;
@@ -618,6 +701,10 @@ fun write_json_report(w: *writer.Writer, r: *Report) err[WriteError] {
     if (sel e_dec_ms.err) { ret e_dec_ms; }
     val e_dec_tps: err[WriteError] = json_f64(?o, "decode_tok_s", r.decode_tok_s);
     if (sel e_dec_tps.err) { ret e_dec_tps; }
+    val e_together: err[WriteError] = ndjson.field_i64(?o, "together", r.together::i64);
+    if (sel e_together.err) { ret e_together; }
+    val e_together_tps: err[WriteError] = json_f64(?o, "together_tok_s", r.together_tok_s);
+    if (sel e_together_tps.err) { ret e_together_tps; }
     val e_live: err[WriteError] = ndjson.field_i64(?o, "peak_live_bytes", r.peak_live_bytes::i64);
     if (sel e_live.err) { ret e_live; }
     val e_res: err[WriteError] = ndjson.field_i64(?o, "peak_reserved_bytes", r.peak_reserved_bytes::i64);
@@ -645,6 +732,7 @@ fun print_human(r: *Report) {
     print.printlnf("perplexity: {} (mean_nll={} scored_tokens={})", r.perplexity, r.mean_nll, r.scored_tokens);
     print.printlnf("prefill: {} tokens in {} ms ({} tok/s)", r.prefill_tokens, r.prefill_ms, r.prefill_tok_s);
     print.printlnf("decode: {} tokens in {} ms ({} tok/s)", r.decode_tokens, r.decode_ms, r.decode_tok_s);
+    if (r.together > 0) { print.printlnf("decode of {} sequences at once: {} tok/s", r.together, r.together_tok_s); }
     print.printlnf("memory: peak_live={} bytes, peak_reserved={} bytes", r.peak_live_bytes, r.peak_reserved_bytes);
 }
 
@@ -656,7 +744,7 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat [-w]] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [-q int8|int4|int4-min] [--json]");
+        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat [-w]] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [-b together] [-q int8|int4|int4-min] [--json]");
         ret 2;
     }
 
