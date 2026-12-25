@@ -33,6 +33,8 @@ Uses types from [`smll.backend`](../../backend.md).
 | [`evaluate_unary`](#evaluate_unary) | evaluate a unary callback command this module covers |
 | [`evaluate_binary`](#evaluate_binary) | evaluate a binary callback command this module covers |
 | [`evaluate_reduce`](#evaluate_reduce) | evaluate a reduction command this module covers |
+| [`covers_scatter`](#covers_scatter) | whether a segmented scatter is evaluated here |
+| [`evaluate_scatter`](#evaluate_scatter) | evaluate some segments of a scatter covers_scatter accepts |
 
 ---
 
@@ -169,4 +171,31 @@ evaluate a reduction command this module covers
 | :--- | :--- |
 | `c` | validated reduce command for which covers_reduce holds |
 | `op` | reduction kind from c.kind.reduce |
+
+### covers_scatter
+
+```mach
+pub fun covers_scatter(c: *smll.backend.Command) u1
+```
+
+whether a segmented scatter is evaluated here
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated scatter command |
+| **returns** | one when the source and the output share one real precision and their rows are contiguous |
+
+### evaluate_scatter
+
+```mach
+pub fun evaluate_scatter(c: *smll.backend.Command, from: usize, to: usize)
+```
+
+evaluate some segments of a scatter covers_scatter accepts
+
+| Parameter | |
+| :--- | :--- |
+| `c` | command |
+| `from` | first segment |
+| `to` | segment after the last |
 

@@ -41,6 +41,9 @@ val GRAIN: usize = 32768;
 # least multiply-adds worth one part of a product that packs its operands, whose kernel runs far faster per operation
 val PRODUCT_GRAIN: usize = 1048576;
 
+# elements of the shortest gathered row worth a copy of its own
+val COPIED: usize = 16;
+
 # contracted elements a matrix product adds up in the working precision for an output of its own
 val LONE: usize = 4096;
 
@@ -195,6 +198,14 @@ fun element(c: *B.Command, a: usize, b: usize) f64 {
 
 # rows of the segment plan, then starts, then source rows. segments first to last write distinct rows
 fun scatter(c: *B.Command, first_segment: usize, last_segment: usize) {
+    if (lanes.covers_scatter(c)) {
+        lanes.evaluate_scatter(c, first_segment, last_segment);
+        ret;
+    }
+    scatter_scalar(c, first_segment, last_segment);
+}
+
+fun scatter_scalar(c: *B.Command, first_segment: usize, last_segment: usize) {
     val segments: usize = c.dims[2];
     val starts:   usize = c.b.offset + segments;
     val order:    usize = starts + segments + 1;
@@ -404,7 +415,7 @@ fun adam_scalar(c: *B.Command, p: *B.Adam) {
 fun evaluate(c: *B.Command) {
     if (sel c.kind.indexed) {
         if (sel c.kind.indexed.scatter) {
-            scatter(c, 0, c.dims[2]);
+            scatter_scalar(c, 0, c.dims[2]);
             ret;
         }
     }
@@ -668,7 +679,37 @@ fun serial(c: *B.Command, scratch: ptr) {
         if (adam.covers(c)) { adam.evaluate(c, ?p); }
         or                  { evaluate(c); }
     }
-    or (sel c.kind.indexed) { evaluate(c); }
+    or (sel c.kind.indexed) {
+        val op: B.Indexed = c.kind.indexed;
+        if (sel op.scatter)                             { scatter(c, 0, c.dims[2]); }
+        or (c.b.strides[3] == 0 && c.dims[3] >= COPIED) { gathered(c); }
+        or                                              { evaluate(c); }
+    }
+}
+
+# copy the row that each index selects
+fun gathered(c: *B.Command) {
+    val ids: *i32      = c.b.buffer.mapped;
+    var row: B.Command = @c;
+    row.kind = B.Kind.pointwise{B.Pointwise.copy{}};
+    row.dims = [B.RANK]usize{1, 1, 1, c.dims[3]};
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val at: usize = c.b.offset + i0 * c.b.strides[0] + i1 * c.b.strides[1] + i2 * c.b.strides[2];
+                row.a.offset = c.a.offset + i0 * c.a.strides[0] + i1 * c.a.strides[1] + i2 * c.a.strides[2] + ids[at]::usize * c.a.step;
+                row.y.offset = c.y.offset + i0 * c.y.strides[0] + i1 * c.y.strides[1] + i2 * c.y.strides[2];
+                serial(?row, nil);
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
 }
 
 # element operations a command performs, the measure for splitting it
@@ -3164,6 +3205,79 @@ test split_pointwise_and_reductions_match {
     c.inner = rows;
     c.a     = B.View{buffer: ?x, strides: [B.RANK]usize{0, 0, 0, 1}, step: cols};
     if (!agrees(?c, ?device, ?alloc, B.DType.single{}, cols)) { ret 6; }
+}
+
+# whole rows gathered and scattered by their indices equal the reference in every precision, blended or not
+test indexed_rows_match_reference {
+    var device: B.Device;
+    if (!opened(?device)) { ret 1; }
+    fin { B.close(?device); }
+
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 2; }
+
+    # two tables of rows with a tail after every vector width, each segment with none to six of them
+    val rows:     usize      = 900;
+    val width:    usize      = 83;
+    val segments: usize      = 200;
+    val sources:  usize      = 600;
+    val length:   usize      = 2 * segments + 1 + sources;
+    val dtypes:   [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var ids:      B.Buffer   = B.Buffer{dtype: B.DType.int32{}, bytes: rows * B.size(B.DType.int32{})};
+    var plan:     B.Buffer   = B.Buffer{dtype: B.DType.int32{}, bytes: length * B.size(B.DType.int32{})};
+    if (!allocate(nil, ?alloc, ?ids) || !allocate(nil, ?alloc, ?plan)) { ret 3; }
+    fin {
+        release(nil, ?ids);
+        release(nil, ?plan);
+    }
+
+    var i: usize = 0;
+    for (i < rows) {
+        B.store(ids.dtype, ids.mapped, i, ((i * 37) % rows)::f64);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < segments) {
+        B.store(plan.dtype, plan.mapped, i, ((3 * i) % rows)::f64);
+        B.store(plan.dtype, plan.mapped, segments + i, (i / 2 * 6)::f64);
+        i = i + 1;
+    }
+    B.store(plan.dtype, plan.mapped, 2 * segments, sources::f64);
+    i = 0;
+    for (i < sources) {
+        B.store(plan.dtype, plan.mapped, 2 * segments + 1 + i, ((7 * i) % rows)::f64);
+        i = i + 1;
+    }
+
+    var k: usize = 0;
+    for (k < 8) {
+        val dtype: B.DType  = dtypes[k / 2];
+        val code:  i32      = 10 + 4 * k::i32;
+        var table: B.Buffer = filled(?alloc, dtype, rows * width, 8);
+        fin { release(nil, ?table); }
+
+        var c: B.Command = B.command(B.Kind.indexed{B.Indexed.gather{}});
+        if (k % 2 == 1) {
+            c.alpha = 0.75;
+            c.beta  = 2.0;
+        }
+        c.dims = [B.RANK]usize{1, 1, rows, width};
+        c.a    = B.View{buffer: ?table, strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+        c.b    = B.View{buffer: ?ids, strides: [B.RANK]usize{0, 0, 1, 0}};
+        c.y    = B.View{strides: [B.RANK]usize{0, 0, width, 1}};
+        if (!agrees(?c, ?device, ?alloc, dtype, rows * width))   { ret code; }
+        if (!resembles(?c, ?alloc, dtype, rows * width, 0, 0.0)) { ret code + 1; }
+
+        c.kind  = B.Kind.indexed{B.Indexed.scatter{}};
+        c.dims  = [B.RANK]usize{1, 1, segments, width};
+        c.inner = length;
+        c.b     = B.View{buffer: ?plan};
+        c.y     = B.View{strides: [B.RANK]usize{0, 0, 0, 1}, step: width};
+        if (!agrees(?c, ?device, ?alloc, dtype, rows * width))   { ret code + 2; }
+        if (!resembles(?c, ?alloc, dtype, rows * width, 0, 0.0)) { ret code + 3; }
+        k = k + 1;
+    }
 }
 
 test split_scatter_matches {
