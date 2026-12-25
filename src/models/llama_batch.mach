@@ -22,6 +22,37 @@ val PASS_ROWS: usize = 512;
 # most positions whose keys one attention over several sequences gathers, padding included
 val GATHERED: usize = 16384;
 
+# inputs to one custom paged-KV decode attention call
+# ---
+# queries: queries shaped [1, batch, heads, depth]
+# keys:    layer key pool shaped [blocks * 16, shared * depth]
+# values:  layer value pool shaped [blocks * 16, shared * depth]
+# table:   int32 block indices shaped [batch * ceil(longest / 16)]
+# lengths: int32 sequence position counts shaped [batch]
+# longest: largest position count across the batch
+# shared:  number of shared key and value heads
+pub rec Decode {
+    queries: *T.Tensor;
+    keys:    *T.Tensor;
+    values:  *T.Tensor;
+    table:   *T.Tensor;
+    lengths: *T.Tensor;
+    longest: usize;
+    shared:  usize;
+}
+
+# optional custom paged-KV decode attention plugged into a Batch
+# ---
+# context: opaque state passed to accepts and attend
+# accepts: optional predicate checking (context, device, dtype, heads, shared, depth), nil to accept all
+# attend:  computes [1, batch, heads * depth] for one Decode request. anything a kernel cannot handle belongs in accepts;
+#          after that, returning nil must set a failure on the tape with T.fail (otherwise Batch sets T.Error.backend)
+pub rec DecodeAttention {
+    context: ptr;
+    accepts: fun(ptr, *B.Device, B.DType, usize, usize, usize) u1;
+    attend:  fun(*T.Tape, ptr, *Decode) *T.Tensor;
+}
+
 # the tokens one sequence is to hold after a feed
 # ---
 # sequence: number of the sequence, below the sequences of the batch
@@ -69,23 +100,25 @@ rec Piece {
 
 # pieces that attend together, either one or several of one row each
 # ---
-# row:    first row
-# rows:   number of rows
-# batch:  number of sequences
-# keys:   positions each query is scored against
-# first:  position of the first row, for a single sequence
-# start:  first of the consecutive blocks of a single sequence
-# blocks: blocks to gather, those of each sequence side by side, nil for consecutive ones
-# hidden: bias that hides what is past the end of each sequence, nil for a single one
+# row:     first row
+# rows:    number of rows
+# batch:   number of sequences
+# keys:    positions each query is scored against
+# first:   position of the first row, for a single sequence
+# start:   first of the consecutive blocks of a single sequence
+# blocks:  blocks to gather, those of each sequence side by side, nil for consecutive ones
+# lengths: exact position count of each sequence when using paged decode attention, nil otherwise
+# hidden:  bias that hides what is past the end of each sequence, nil for a single one
 rec Group {
-    row:    usize;
-    rows:   usize;
-    batch:  usize;
-    keys:   usize;
-    first:  usize;
-    start:  usize;
-    blocks: *T.Tensor;
-    hidden: *T.Tensor;
+    row:     usize;
+    rows:    usize;
+    batch:   usize;
+    keys:    usize;
+    first:   usize;
+    start:   usize;
+    blocks:  *T.Tensor;
+    lengths: *T.Tensor;
+    hidden:  *T.Tensor;
 }
 
 # what the blocks of the model need to know of a pass
@@ -95,12 +128,14 @@ rec Group {
 # rows:   number of rows
 # groups: what attends together
 # count:  number of groups
+# paged:  whether single-row groups dispatch through batch.decode
 rec Pass {
     batch:  *Batch;
     places: *T.Tensor;
     rows:   usize;
     groups: *Group;
     count:  usize;
+    paged:  u1;
 }
 
 # the state of several generations
@@ -121,6 +156,7 @@ rec Pass {
 # free:      blocks that hold nothing
 # spare:     number of those
 # scores:    room for the scores of every sequence
+# decode:    optional custom paged-KV decode attention hook; when unset or declined, falls back to read + llama.mix
 pub rec Batch {
     model:     *llama.Llama;
     kept:      T.Tape;
@@ -138,6 +174,7 @@ pub rec Batch {
     free:      *usize;
     spare:     usize;
     scores:    *f64;
+    decode:    DecodeAttention;
 }
 
 # blocks that a number of positions takes
@@ -469,6 +506,13 @@ fun cut(b: *Batch, turns: *Turn, count: usize, pieces: *Piece, n: *usize) usize 
     ret rows;
 }
 
+fun use_paged(b: *Batch) u1 {
+    if (b.decode.attend == nil)  { ret 0; }
+    if (b.decode.accepts == nil) { ret 1; }
+    val c: *llama.Config = ?b.model.config;
+    ret b.decode.accepts(b.decode.context, b.kept.device, b.kept.dtype, c.heads, c.shared, llama.head_depth(@c));
+}
+
 # compute some rows, keep their keys and values and report the scores of the turns they complete
 # ---
 # read: receives whether the pass ended by reading from the device
@@ -505,7 +549,7 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
     }
     places[2 * rows] = rows;
 
-    var a: Pass = Pass{batch: b, rows: rows, places: T.indices(t, places, 3 * rows + 1), groups: T.reserve[Group](t, n)};
+    var a: Pass = Pass{batch: b, rows: rows, places: T.indices(t, places, 3 * rows + 1), groups: T.reserve[Group](t, n), paged: use_paged(b)};
     if (a.groups == nil || !gathers(b, pieces, n, ?a)) { ret 0; }
     val where:  *T.Tensor    = T.indices(t, positions, rows);
     val cosine: *T.Tensor    = ops.gather(t, T.bind(t, b.cosine), where);
@@ -542,17 +586,19 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
 
 # decide which pieces attend together and where their keys lie
 #
-# single rows of sequences of similar length share one attention, padded to the longest by less than its half
+# single rows of sequences of similar length share one attention, padded to the longest by less than its half. when
+# paged decode attention is attached, all single-row sequences share one unpadded group regardless of length skew
 fun gathers(b: *Batch, pieces: *Piece, n: usize, a: *Pass) u1 {
     val t: *T.Tape = ?b.work;
     var i: usize   = 0;
     for (i < n) {
-        val p:      *Piece = ?pieces[i];
-        val held:   usize  = p.first + p.count;
-        val blocks: usize  = covering(held);
-        var g:      Group  = Group{row: p.row, rows: p.count, batch: 1, keys: held, first: p.first, start: p.owner.table[0]};
-        for (p.count == 1 && i + g.batch < n && pieces[i + g.batch].count == 1 && 2 * (pieces[i + g.batch].first + 1) > held &&
-            (g.batch + 1) * blocks * BLOCK <= GATHERED) {
+        val p:           *Piece = ?pieces[i];
+        val held:        usize  = p.first + p.count;
+        val blocks:      usize  = covering(held);
+        val paged_group: u1     = a.paged && p.count == 1;
+        var g:           Group  = Group{row: p.row, rows: p.count, batch: 1, keys: held, first: p.first, start: p.owner.table[0]};
+        for (p.count == 1 && i + g.batch < n && pieces[i + g.batch].count == 1 &&
+            (paged_group || (2 * (pieces[i + g.batch].first + 1) > held && (g.batch + 1) * blocks * BLOCK <= GATHERED))) {
             g.batch = g.batch + 1;
         }
 
@@ -560,7 +606,7 @@ fun gathers(b: *Batch, pieces: *Piece, n: usize, a: *Pass) u1 {
         val list:    *usize = T.reserve[usize](t, g.batch * blocks);
         val lengths: *usize = T.reserve[usize](t, g.batch);
         if (lengths == nil) { ret 0; }
-        var apart: u1    = g.batch > 1;
+        var apart: u1    = g.batch > 1 || paged_group;
         var j:     usize = 0;
         for (j < g.batch * blocks) {
             val s: *Sequence = pieces[i + j / blocks].owner;
@@ -573,7 +619,13 @@ fun gathers(b: *Batch, pieces: *Piece, n: usize, a: *Pass) u1 {
             g.blocks = T.indices(t, list, g.batch * blocks);
             if (g.blocks == nil) { ret 0; }
         }
-        if (g.batch > 1) {
+        if (paged_group) {
+            g.rows    = g.batch;
+            g.keys    = held;
+            g.lengths = T.indices(t, lengths, g.batch);
+            if (g.lengths == nil) { ret 0; }
+        }
+        or (g.batch > 1) {
             var wide: [5]usize = [5]usize{g.batch, 1, 1, 1, blocks * BLOCK};
             g.rows   = g.batch;
             g.keys   = blocks * BLOCK;
@@ -625,11 +677,31 @@ fun recall(t: *T.Tape, context: ptr, index: usize, q: *T.Tensor, keys: *T.Tensor
         val g:    *Group   = ?a.groups[i];
         var dims: [4]usize = [4]usize{g.batch, g.rows / g.batch, q.dims[2], q.dims[3]};
         var flat: [3]usize = [3]usize{1, g.rows, q.dims[2] * q.dims[3]};
-        B.profile_label(t.device, "cache");
-        val k: *T.Tensor = read(t, g, pool.keys[index], shared);
-        val v: *T.Tensor = read(t, g, pool.values[index], shared);
-        val x: *T.Tensor = T.reshape(t, T.slice(t, q, 1, g.row, g.rows), ?dims[0], 4);
-        parts[i] = T.reshape(t, llama.mix(t, x, k, v, g.first, g.hidden), ?flat[0], 3);
+        if (a.paged && g.rows == g.batch && g.lengths != nil) {
+            B.profile_label(t.device, "attend");
+            var qdims: [4]usize  = [4]usize{1, g.batch, q.dims[2], q.dims[3]};
+            val qview: *T.Tensor = T.reshape(t, T.slice(t, q, 1, g.row, g.rows), ?qdims[0], 4);
+            var req:   Decode    = Decode{
+                queries: qview,
+                keys:    T.bind(t, pool.keys[index]),
+                values:  T.bind(t, pool.values[index]),
+                table:   g.blocks,
+                lengths: g.lengths,
+                longest: g.keys,
+                shared:  shared
+            };
+            parts[i] = a.batch.decode.attend(t, a.batch.decode.context, ?req);
+            if (parts[i] == nil && sel t.failure.ok) {
+                T.fail(t, T.Error.backend{});
+            }
+        }
+        or {
+            B.profile_label(t.device, "cache");
+            val k: *T.Tensor = read(t, g, pool.keys[index], shared);
+            val v: *T.Tensor = read(t, g, pool.values[index], shared);
+            val x: *T.Tensor = T.reshape(t, T.slice(t, q, 1, g.row, g.rows), ?dims[0], 4);
+            parts[i] = T.reshape(t, llama.mix(t, x, k, v, g.first, g.hidden), ?flat[0], 3);
+        }
         if (parts[i] == nil) { ret nil; }
         i = i + 1;
     }
@@ -824,4 +896,171 @@ test refuses_what_it_cannot_hold {
     }
     words(?ids[0], 30, 2);
     if (!agrees(?b, ?good, 1)) { ret 20; }
+}
+
+#[testing]
+rec HookProbe {
+    allow:        u1;
+    fail_nil:     u1;
+    set_fail:     u1;
+    calls:        usize;
+    last_batch:   usize;
+    last_keys:    usize;
+    last_shared:  usize;
+    last_device:  *B.Device;
+    seen_table:   u1;
+    seen_lengths: u1;
+}
+
+#[testing]
+fun probe_accepts(context: ptr, device: *B.Device, dtype: B.DType, heads: usize, shared: usize, depth: usize) u1 {
+    val p: *HookProbe = context;
+    p.last_device = device;
+    ret p.allow;
+}
+
+#[testing]
+fun probe_attend(t: *T.Tape, context: ptr, req: *Decode) *T.Tensor {
+    val p: *HookProbe = context;
+    p.calls        = p.calls + 1;
+    p.last_batch   = req.queries.dims[1];
+    p.last_keys    = req.longest;
+    p.last_shared  = req.shared;
+    p.seen_table   = req.table != nil;
+    p.seen_lengths = req.lengths != nil;
+
+    if (p.fail_nil) {
+        if (p.set_fail) { ret T.fail(t, T.Error.configuration{}); }
+        ret nil;
+    }
+    var out_dims: [3]usize = [3]usize{1, req.queries.dims[1], req.queries.dims[2] * req.queries.dims[3]};
+    ret T.zeros_as(t, ?out_dims[0], 3, 0, req.queries.store.buffer.dtype);
+}
+
+#[testing]
+fun any_accepts(context: ptr, device: *B.Device, dtype: B.DType, heads: usize, shared: usize, depth: usize) u1 {
+    ret 1;
+}
+
+# attention of one Decode request by the common operations, one sequence after another
+#[testing]
+fun plain_attend(t: *T.Tape, context: ptr, req: *Decode) *T.Tensor {
+    val batch:  usize      = req.queries.dims[1];
+    val heads:  usize      = req.queries.dims[2];
+    val depth:  usize      = req.queries.dims[3];
+    val wide:   usize      = covering(req.longest);
+    val table:  *f64       = T.reserve[f64](t, batch * wide);
+    val counts: *f64       = T.reserve[f64](t, batch);
+    val parts:  **T.Tensor = T.reserve[*T.Tensor](t, batch);
+    if (parts == nil || !T.download(req.table, table, batch * wide) || !T.download(req.lengths, counts, batch)) { ret nil; }
+
+    var i: usize = 0;
+    for (i < batch) {
+        val count: usize  = counts[i]::usize;
+        val rows:  *usize = T.reserve[usize](t, count);
+        if (rows == nil) { ret nil; }
+        var j: usize = 0;
+        for (j < count) {
+            rows[j] = table[i * wide + j / BLOCK]::usize * BLOCK + j % BLOCK;
+            j       = j + 1;
+        }
+
+        val at:     *T.Tensor = T.indices(t, rows, count);
+        var held:   [4]usize  = [4]usize{1, count, req.shared, depth};
+        val keys:   *T.Tensor = T.reshape(t, ops.gather(t, req.keys, at), ?held[0], 4);
+        val values: *T.Tensor = T.reshape(t, ops.gather(t, req.values, at), ?held[0], 4);
+        parts[i] = llama.mix(t, T.slice(t, req.queries, 1, i, 1), keys, values, 0, nil);
+        if (parts[i] == nil) { ret nil; }
+        i = i + 1;
+    }
+    var flat: [3]usize = [3]usize{1, batch, heads * depth};
+    ret T.reshape(t, ops.join(t, parts, batch, 1), ?flat[0], 3);
+}
+
+test decode_hook_reads_every_sequence_through_the_table {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 3, 120, 20)) { ret 2; }
+    fin { close(?b); }
+    b.decode = DecodeAttention{accepts: any_accepts, attend: plain_attend};
+
+    # the steps cross the end of a block, and a forgotten sequence leaves its blocks apart for the next
+    var ids:    [3 * 120]usize;
+    var scores: [3 * WORDS]f64;
+    var turns:  [3]Turn;
+    var i:      usize = 0;
+    for (i < 3) {
+        words(?ids[i * 120], 120, i + 1);
+        turns[i] = Turn{sequence: i, ids: ?ids[i * 120], count: 14 + 33 * i, scores: ?scores[i * WORDS]};
+        i        = i + 1;
+    }
+    i = 0;
+    for (i < 6) {
+        if (i == 3) {
+            forget(?b, 1);
+            words(?ids[120], 120, 5);
+        }
+        if (!agrees(?b, ?turns[0], 3)) { ret 3 + i::i32; }
+        turns[0].count = turns[0].count + 1;
+        turns[1].count = turns[1].count + 1;
+        turns[2].count = turns[2].count + 1;
+        i              = i + 1;
+    }
+}
+
+test decode_hook_dispatch_and_fallback {
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 3, 120, 20)) { ret 2; }
+    fin { close(?b); }
+
+    # prefill three sequences of heavily skewed lengths
+    var ids:    [3 * 120]usize;
+    var scores: [3 * WORDS]f64;
+    var turns:  [3]Turn;
+    words(?ids[0], 120, 1);
+    words(?ids[120], 120, 2);
+    words(?ids[240], 120, 3);
+    turns[0] = Turn{sequence: 0, ids: ?ids[0], count: 4, scores: ?scores[0]};
+    turns[1] = Turn{sequence: 1, ids: ?ids[120], count: 40, scores: ?scores[WORDS]};
+    turns[2] = Turn{sequence: 2, ids: ?ids[240], count: 100, scores: ?scores[2 * WORDS]};
+
+    var probe: HookProbe = HookProbe{allow: 1};
+    b.decode = DecodeAttention{context: ?probe, accepts: probe_accepts, attend: probe_attend};
+    if (!feed(?b, ?turns[0], 3))                                { ret 3; }
+    if (probe.calls != 0 || probe.last_device != b.kept.device) { ret 4; }
+
+    # one new token each must merge all three skewed lengths into a single paged group per layer
+    turns[0].count = 5;
+    turns[1].count = 41;
+    turns[2].count = 101;
+    if (!feed(?b, ?turns[0], 3))                                             { ret 5; }
+    if (probe.calls != 2 || probe.last_batch != 3 || probe.last_keys != 101) { ret 6; }
+    if (probe.last_shared != 2 || !probe.seen_table || !probe.seen_lengths)  { ret 7; }
+
+    # returning nil preserves an explicit tape failure and falls back to backend when none was set
+    probe.fail_nil = 1;
+    probe.set_fail = 1;
+    turns[0].count = 6;
+    turns[1].count = 42;
+    turns[2].count = 102;
+    if (feed(?b, ?turns[0], 3) || !sel b.work.failure.configuration) { ret 8; }
+
+    probe.set_fail = 0;
+    if (feed(?b, ?turns[0], 3) || !sel b.work.failure.backend) { ret 9; }
+
+    # forgetting clears the polluted layer-1 KV rows from the zero stub; declining falls back to read + llama.mix
+    forget(?b, 0);
+    forget(?b, 1);
+    forget(?b, 2);
+    probe.allow    = 0;
+    probe.fail_nil = 0;
+    probe.calls    = 0;
+    if (!agrees(?b, ?turns[0], 3) || probe.calls != 0) { ret 10; }
 }
