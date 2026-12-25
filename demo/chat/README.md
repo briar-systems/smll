@@ -21,7 +21,7 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--check` | Compare against the values recorded from PyTorch instead of chatting |
 | `--profile` | Print GPU kernel and idle breakdowns for one prompt pass and one token |
 | `--compact` | Keep the weights in the 16 bits they are published in |
-| `--narrow` | With `--compact`, multiply in the 16 bits of the weights |
+| `--narrow`, `--no-narrow` | With `--compact`, multiply in the 16 bits of the weights or in `single`. Vulkan narrows by default, the CPU and `--check` do not |
 | `--pack int8\|int4\|int4-min` | Pack the projections of every block to eight, four, or asymmetric four bits |
 
 The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. The host widens the weights as it reads them, so it costs little speed there either.
@@ -30,10 +30,10 @@ The published weights are `bfloat`, so `--compact` loses nothing: the logits are
 
 | | Question | Each token after it |
 | --- | --- | --- |
-| without | 403 ms | 31 ms |
-| with `--narrow` | 149 ms | 17 ms |
+| with `--no-narrow` | 403 ms | 31 ms |
+| narrowed | 149 ms | 17 ms |
 
-The first question of a run takes 1.5 to 3 s more either way, while the driver builds the shaders. The scores change. Over 4096 positions of text they differ by 0.045 on average from those without `--narrow`, by 0.69 at most, and 4031 positions keep their most likely token.
+The first question of a run takes 1.5 to 3 s more either way, while the driver builds the shaders. The scores change. Over 4096 positions of text they differ by 0.045 on average from those without `--narrow`, by 0.69 at most, and 4031 positions keep their most likely token. The perplexity of all three sizes over two texts stays within 0.1%, measured with [the evaluation demo](../eval/README.md). On the CPU the added conversions cost more than they save.
 
 `--pack` loads the weights on the host, packs the projections onto the device with `llama.pack` and frees the host copy, so the device never holds them dense. The embedding table and the normalizations stay dense, in 16 bits with `--compact`. Packing rounds the weights, so the answers differ from the dense model's and `--check` refuses it.
 
