@@ -9,6 +9,20 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
+### Added
+
+- `demo/eval --narrow` measures the perplexity and the speed of a model that multiplies in the 16 bits of its weights ([#194](https://github.com/briar-systems/smll/issues/194)).
+
+### Changed
+
+- `optim.step` updates once where it wrote a trial first. It measures the gradients in one read, and with Adam or AdamW in `single` or `double` and no L2 penalty their norm shows that no value can leave the finite range. A step still applies everything or changes nothing. On an RTX 2080 SUPER a step over 60 layers of 512 takes 2.2 ms instead of 2.6 ([#196](https://github.com/briar-systems/smll/issues/196)).
+- Clipping by norm adds the squares of the gradients in runs that do not wait for each other. The same step with `optim.Clip.norm` takes 2.3 ms instead of 11.3 ([#193](https://github.com/briar-systems/smll/issues/193)).
+- `quant.pack` chooses the scale and min of an `int4_min` block by its squared error and not by its range. Perplexity falls from 41.1 to 38.6 with SmolLM2-135M, from 27.2 to 26.9 with 360M and from 20.8 to 20.3 with 1.7B. Packing takes three to four times as long. A `Q4_K_M` file is still better ([#187](https://github.com/briar-systems/smll/issues/187)).
+- `demo/chat --compact` multiplies in 16 bits by default on Vulkan. SmolLM2-1.7B reads 512 tokens in 199 ms instead of 541 and draws 52 tokens a second instead of 27, with its perplexity within 0.1%. `--no-narrow` turns it off ([#194](https://github.com/briar-systems/smll/issues/194)).
+- **Breaking:** `smll.backend.cpu.packed.pad_first` is `pad_repeat`, and fills a short block by repeating its weights in turn ([#187](https://github.com/briar-systems/smll/issues/187)).
+
 ## [0.9.0] - 2026-12-24
 
 ### Added
