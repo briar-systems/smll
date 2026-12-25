@@ -13,6 +13,10 @@ Source: [`src/models/config.mach`](../../../src/models/config.mach)
 | [`whole`](#whole) | read a nonnegative integer |
 | [`count`](#count) | read a nonnegative integer field |
 | [`real`](#real) | read a numeric field |
+| [`present`](#present) | whether a field holds anything |
+| [`enabled`](#enabled) | whether a switch is on |
+| [`disabled`](#disabled) | whether a switch that defaults to off is off |
+| [`equals`](#equals) | whether a field is one string |
 | [`accepts`](#accepts) | check a setting for which the model implements only its default |
 
 ---
@@ -93,6 +97,63 @@ read a numeric field
 | `key` | field name |
 | `out` | destination |
 | **returns** | one on success |
+
+### present
+
+```mach
+pub fun present(root: *json.lib.json.Value, key: *u8) u1
+```
+
+whether a field holds anything
+
+| Parameter | |
+| :--- | :--- |
+| `root` | configuration object |
+| `key` | field name |
+| **returns** | one unless the field is absent or null |
+
+### enabled
+
+```mach
+pub fun enabled(root: *json.lib.json.Value, key: *u8) u1
+```
+
+whether a switch is on
+
+| Parameter | |
+| :--- | :--- |
+| `root` | configuration object |
+| `key` | field name |
+| **returns** | one when the field is true, zero for anything else |
+
+### disabled
+
+```mach
+pub fun disabled(root: *json.lib.json.Value, key: *u8) u1
+```
+
+whether a switch that defaults to off is off
+
+| Parameter | |
+| :--- | :--- |
+| `root` | configuration object |
+| `key` | field name |
+| **returns** | one when the field is absent, null or false |
+
+### equals
+
+```mach
+pub fun equals(root: *json.lib.json.Value, key: *u8, expected: *u8) u1
+```
+
+whether a field is one string
+
+| Parameter | |
+| :--- | :--- |
+| `root` | configuration object |
+| `key` | field name |
+| `expected` | string to compare with |
+| **returns** | one when present and equal to expected |
 
 ### accepts
 

@@ -21,6 +21,7 @@ Source: [`src/text/tokenizer.mach`](../../../src/text/tokenizer.mach)
 | [`from_tokens`](#from_tokens) | build a tokenizer from pre-loaded token slices and kinds, unspelling KIND_NORMAL tokens from GPT-2's byte alphabet |
 | [`add_merge`](#add_merge) | register one space-separated merge rule spelled in GPT-2's byte alphabet, keeping the first rank for repeated pairs |
 | [`special`](#special) | make encode emit a token whole wherever text spells it, as Hugging Face does for \<\|endoftext\|> |
+| [`append`](#append) | add tokens a vocabulary leaves to its tokenizer.json, whose added_tokens follow it, and make them special |
 | [`isolate_digits`](#isolate_digits) | make encode cut every number character into a pre-token of its own before the byte-level pattern applies, as Hugging Face's Digits pre-tokenizer with individual digits does |
 | [`encode`](#encode) | append the token ids of text |
 | [`decode`](#decode) | append the bytes that token ids spell |
@@ -42,6 +43,7 @@ Source: [`src/text/tokenizer.mach`](../../../src/text/tokenizer.mach)
 | `KIND_BYTE` | `u8` | `6` |  |
 | `GPT2` | `Pattern` | `Pattern{...}` |  |
 | `SMOLLM` | `Pattern` | `Pattern{...}` |  |
+| `QWEN2` | `Pattern` | `Pattern{...}` |  |
 | `LLAMA3` | `Pattern` | `Pattern{...}` |  |
 
 ## Types
@@ -251,6 +253,21 @@ make encode emit a token whole wherever text spells it, as Hugging Face does for
 | `token` | bytes of a token in the vocabulary |
 | `length` | number of token bytes |
 | **returns** | one on success, zero when the vocabulary lacks the token, the token is empty or allocation fails |
+
+### append
+
+```mach
+pub fun append(tok: *Tokenizer, texts: **u8, count: usize) u1
+```
+
+add tokens a vocabulary leaves to its tokenizer.json, whose added_tokens follow it, and make them special
+
+| Parameter | |
+| :--- | :--- |
+| `tok` | tokenizer from vocab.json and merges.txt |
+| `texts` | count tokens as strings in the order of their ids, the first taking the id count(tok) gives now |
+| `count` | positive number of tokens |
+| **returns** | one on success, zero with tok unchanged for an empty token, one the vocabulary holds, a tokenizer built from GGUF or a failed allocation |
 
 ### isolate_digits
 
