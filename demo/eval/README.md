@@ -27,6 +27,7 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 - `-r`, `--runs <n>` — timed repetitions for prefill and decode after one untimed warm-up; the best run is reported (default `3`).
 - `-w`, `--narrow` — multiply in the 16 bits of the weights, for the perplexity and the times. Needs `--dtype half` or `bfloat` and takes no `--pack`. `products` in the report names the precision.
 - `-q`, `--pack <int8|int4|int4-min>` — pack the projections of every block, and report how far the logits moved from the dense model's.
+- `-b`, `--together <n>` — also time the decode steps of `n` sequences at once through `llama_batch`, reported as `together_tok_s` over all of them. Sequence `i` starts at token `i` of the prompt, so no two are alike or of one length.
 - `--json` — emit a single JSON object to stdout.
 
 With `--pack` the dense model is loaded on the device first and scores up to 128 tokens. It is then packed, timed as `pack_ms` with the device synchronized on both sides, and released. The packed model scores the same tokens, and `logit_rms_error` and `logit_max_error` compare every score. All of this happens before the warm-up and the timed runs, and outside the memory peaks.

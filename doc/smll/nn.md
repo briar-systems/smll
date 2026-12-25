@@ -75,6 +75,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn.vision`](nn/vision.md).
 | [`layer_norm`](#layer_norm) | standardize the last axis using population variance |
 | [`dropout`](#dropout) | randomly zero elements during training and rescale survivors |
 | [`attention`](#attention) | apply scaled dot-product attention with broadcast batch axes |
+| [`masked_attention`](#masked_attention) | apply scaled dot-product attention after adding a bias to every score, such as one that hides keys by negative infinity |
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
 | [`causal_attention_offset`](#causal_attention_offset) | causal attention over a suffix of queries against a longer key and value history |
 | [`padding_bias`](#padding_bias) | an attention bias that hides the padding of right-padded sequences from every query: zero over the first lengths[b] keys of sequence b and negative infinity over the rest |
@@ -1162,6 +1163,24 @@ apply scaled dot-product attention with broadcast batch axes
 | `q` | queries shaped [..., query length, depth] |
 | `k` | keys shaped [..., key length, depth] |
 | `v` | values shaped [..., key length, value depth] |
+| **returns** | weighted values or nil on failure |
+
+### masked_attention
+
+```mach
+pub fun masked_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor) *Tensor
+```
+
+apply scaled dot-product attention after adding a bias to every score, such as one that hides keys by negative
+infinity
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `q` | queries shaped [..., query length, depth] |
+| `k` | keys shaped [..., key length, depth] |
+| `v` | values shaped [..., key length, value depth] |
+| `bias` | tensor on this tape that broadcasts against scores shaped [..., query length, key length] |
 | **returns** | weighted values or nil on failure |
 
 ### causal_attention

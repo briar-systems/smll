@@ -19,6 +19,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`Formats`](#formats) | `rec` | packed format of each projection of one transformer block |
 | [`Llama`](#llama) | `rec` | a model registered on an nn.Model, which owns it |
 | [`Session`](#session) | `rec` | the state of one generation: the keys and values of every position fed so far, so each new token costs one position |
+| [`Memory`](#memory) | `rec` | where the blocks of a pass find the keys and values of the tokens before it |
 
 | Functions | |
 | :--- | :--- |
@@ -33,6 +34,10 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
 | [`every`](#every) | every projection of a block |
 | [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
+| [`angles`](#angles) | cosines and sines of the rotary angles of consecutive positions, each shaped [count, 1, depth / 2] to turn every head alike |
+| [`mix`](#mix) | mix values by the scores of queries whose heads share the keys and values in groups |
+| [`states`](#states) | what the blocks make of tokens that continue sequences held in a memory |
+| [`score`](#score) | scores of the token after each of some states |
 | [`logits`](#logits) | scores of the next token after every position of whole sequences, for training and evaluation |
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
@@ -264,6 +269,24 @@ the state of one generation: the keys and values of every position fed so far, s
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
 
+### Memory
+
+```mach
+pub rec Memory {
+    context: ptr;
+    attend:  fun(*smll.tensor.Tape, ptr, usize, *smll.tensor.Tensor, *smll.tensor.Tensor, *smll.tensor.Tensor) *smll.tensor.Tensor;
+}
+```
+
+where the blocks of a pass find the keys and values of the tokens before it
+
+attend keeps what a pass adds and mixes the values that each of its rows may see. it is given the number of the block, then queries shaped [1, rows, heads, depth], keys and values shaped [1, rows, shared, depth], queries and keys rotated, and returns a dense tensor shaped [1, rows, heads * depth], or nil on failure
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `context` | `ptr` | what attend is given beside the tape |
+| `attend` | `fun(*smll.tensor.Tape, ptr, usize, *smll.tensor.Tensor, *smll.tensor.Tensor, *smll.tensor.Tensor) *smll.tensor.Tensor` | attention of one block |
+
 ## Functions
 
 ### head_depth
@@ -441,6 +464,77 @@ safetensors.save(m) writes the adapters alone, as PEFT's adapter_model.safetenso
 | `rank` | positive rank of every correction |
 | `alpha` | positive strength, each correction is scaled by alpha / rank |
 | **returns** | one on success, zero with the error on m's memory tape |
+
+### angles
+
+```mach
+pub fun angles(t: *smll.tensor.Tape, scratch: *smll.tensor.Tape, l: *Llama, first: usize, count: usize, cosine: **smll.tensor.Tensor, sine: **smll.tensor.Tensor) u1
+```
+
+cosines and sines of the rotary angles of consecutive positions, each shaped [count, 1, depth / 2] to turn every head
+alike
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results |
+| `scratch` | tape for what is computed on the host, which may be t |
+| `l` | model |
+| `first` | first position |
+| `count` | positive number of positions |
+| `cosine` | receives the cosines |
+| `sine` | receives the sines |
+| **returns** | one on success, zero with the failure on t |
+
+### mix
+
+```mach
+pub fun mix(t: *smll.tensor.Tape, q: *smll.tensor.Tensor, keys: *smll.tensor.Tensor, values: *smll.tensor.Tensor, first: usize, hidden: *smll.tensor.Tensor) *smll.tensor.Tensor
+```
+
+mix values by the scores of queries whose heads share the keys and values in groups
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape of the operands |
+| `q` | rotated queries shaped [batch, fresh, heads, depth] |
+| `keys` | rotated keys shaped [batch, held, shared, depth], where shared divides heads |
+| `values` | values shaped like the keys |
+| `first` | keys before the one of the first query, so query i sees the first first + i + 1. one query sees every key |
+| `hidden` | bias that broadcasts against scores shaped [batch, shared, group, 1, held] of one query, nil for none |
+| **returns** | dense tensor shaped [batch, fresh, heads * depth], or nil on failure |
+
+### states
+
+```mach
+pub fun states(t: *smll.tensor.Tape, l: *Llama, ids: *smll.tensor.Tensor, m: *Memory, cosine: *smll.tensor.Tensor, sine: *smll.tensor.Tensor) *smll.tensor.Tensor
+```
+
+what the blocks make of tokens that continue sequences held in a memory
+
+| Parameter | |
+| :--- | :--- |
+| `t` | inference tape of the pass |
+| `l` | model |
+| `ids` | int32 vector of tokens in any order the memory knows, from T.indices |
+| `m` | keys and values of the tokens before them |
+| `cosine` | cosines of the rotary angle of each token's position, shaped as by angles |
+| `sine` | sines of the same angles |
+| **returns** | states shaped [1, tokens, width] for score, or nil on failure |
+
+### score
+
+```mach
+pub fun score(t: *smll.tensor.Tape, l: *Llama, x: *smll.tensor.Tensor) *smll.tensor.Tensor
+```
+
+scores of the token after each of some states
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape of the states |
+| `l` | model |
+| `x` | states shaped [1, tokens, width], nil after a failure |
+| **returns** | scores shaped [1, tokens, vocabulary], or nil on failure |
 
 ### logits
 
