@@ -166,8 +166,8 @@ project the last axis through packed rows without materializing floating point w
 | Parameter | |
 | :--- | :--- |
 | `t` | inference tape on the packed matrix device |
-| `x` | real tensor shaped [..., inputs] |
+| `x` | real tensor shaped [..., inputs], cast to t's autocast precision when set |
 | `m` | packed weight matrix |
 | `bias` | optional output bias on t |
-| **returns** | real tensor shaped [..., outputs] or nil on failure |
+| **returns** | real tensor shaped [..., outputs] in t's product precision, or nil on failure |
 
