@@ -25,8 +25,22 @@ val QUIET_NAN:     f64 = (0x7ff8000000000000u64):~f64;
 val TOLERANCE:     f64 = 0.00000001;
 val PI:            f64 = 3.141592653589793;
 # below these a square may round to zero, in double and in any other precision
-val DOUBLE_FLOOR: f64   = 1.0e-120;
-val SINGLE_FLOOR: f64   = 1.0e-10;
+val DOUBLE_FLOOR: f64 = 1.0e-120;
+val SINGLE_FLOOR: f64 = 1.0e-10;
+
+# 2^900 and 2^100, far below half the last place of the largest double and single, so a finite value plus less than
+# this stays finite, and their inverses are far above the smallest normal number
+val DOUBLE_ROOM: f64 = (0x7830000000000000u64):~f64;
+val SINGLE_ROOM: f64 = (0x4630000000000000u64):~f64;
+
+# least 1 - beta for which rounding keeps a moment within twice the largest value it averages
+val LEAST_SHARE: f64 = 0.000002;
+
+# squares one output adds up while a norm is measured, so that a long gradient spreads over the device
+val RUN: usize = 4096;
+
+# version no storage reaches, for values no accepted update has left
+val FOREIGN:      u64   = ~(0::u64);
 #[testing]
 val REUSE_PASSES: usize = 4;
 #[testing]
@@ -166,8 +180,10 @@ pub tag Clip: u8 {
 # zero:     scalar zero used to propagate non-finite values into flag
 # peak:     largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it
 # norm:     sum of the squares of all gradients
+# partials: sums of the squares of up to RUN elements each, before they are added into norm
 # spare:    scalar the peak is computed through
 # status:   int32 scalar flag raised by fused Adam/AdamW overflow checks, nil when unfused
+# bound:    at least one and at least every moment and the root of every second moment, up to rounding. zero while unknown
 pub rec Optimizer {
     model:    *Model;
     method:   Method;
@@ -183,8 +199,10 @@ pub rec Optimizer {
     zero:     *Tensor;
     peak:     *Tensor;
     norm:     *Tensor;
+    partials: *Tensor;
     spare:    *Tensor;
     status:   *Tensor;
+    bound:    f64;
 }
 
 # shared update settings copied to selected parameters
@@ -223,7 +241,8 @@ pub fun assign(o: *Optimizer, p: *Parameter, group: Group) u1 {
 # ---
 # param:     borrowed trainable parameter
 # master:    full precision weight for 16-bit parameters, otherwise nil
-# version:   parameter value version represented by master
+# version:   parameter value version the last accepted update left, which master represents. FOREIGN before one
+# left:      sum of the versions of the slots that the last accepted update left, FOREIGN before one
 # rounded:   shared scratch for checking the proposed value in model precision
 # slots:     method state shaped like the parameter, nil past the method's slot count
 # steps:     updates applied to this parameter
@@ -237,6 +256,7 @@ pub rec State {
     param:     *Parameter;
     master:    *Tensor;
     version:   u64;
+    left:      u64;
     rounded:   *Tensor;
     slots:     [MAX_SLOTS]*Tensor;
     steps:     u64;
@@ -391,9 +411,13 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
     o.memory.dtype = B.accumulation(dtype);
 
     var widest: usize      = 1;
+    var runs:   usize      = 1;
     var p:      *Parameter = m.first;
     for (p != nil) {
-        if (p.trainable && p.value.count > widest) { widest = p.value.count; }
+        if (p.trainable) {
+            if (p.value.count > widest) { widest = p.value.count; }
+            runs = runs + p.value.count / RUN + 1;
+        }
         p = p.next;
     }
 
@@ -421,9 +445,10 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
         o.zero = T.zeros(?o.memory, nil, 0, 0);
     }
 
-    o.peak  = T.blank(?o.memory, nil, 0, 0);
-    o.norm  = T.blank(?o.memory, nil, 0, 0);
-    o.spare = T.zeros(?o.memory, nil, 0, 0);
+    o.peak     = T.blank(?o.memory, nil, 0, 0);
+    o.norm     = T.blank(?o.memory, nil, 0, 0);
+    o.partials = T.blank(?o.memory, ?runs, 1, 0);
+    o.spare    = T.zeros(?o.memory, nil, 0, 0);
     if (!sel o.memory.failure.ok || o.spare == nil || (use_adam && o.status == nil)) {
         dnit(o);
         ret 0;
@@ -438,7 +463,7 @@ pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
                 dnit(o);
                 ret 0;
             }
-            @s     = State{param: p};
+            @s     = State{param: p, version: FOREIGN, left: FOREIGN};
             @tail  = s;
             tail   = ?s.next;
             s.work = shaped(?o.memory, work, p.value);
@@ -530,17 +555,53 @@ fun effective(s: *State, g: *Tensor, value: *Tensor, decay: f64, scale: f64) *Te
     ret s.gradient;
 }
 
+# update rule and learning rate of one parameter
+# ---
+# base:   scheduled rate of the optimizer
+# method: receives the rule of the parameter's group, or the optimizer's
+# ret:    rate of the parameter
+fun settings(o: *Optimizer, s: *State, base: f64, method: *Method) f64 {
+    @method = o.method;
+    if (s.group.factor == 0.0) { ret base; }
+    @method = s.group.method;
+    ret base * s.group.factor;
+}
+
+# numbers of the next Adam or AdamW update of one parameter
+# ---
+# method: adam or adamw
+# lr:     rate of the parameter
+# scale:  factor the clip limit leaves
+fun terms(s: *State, method: Method, lr: f64, scale: f64) B.Adam {
+    var c:    Adam   = Adam{};
+    var out:  B.Adam = B.Adam{scale: scale, keep: 1.0, round: s.param.value.store.buffer.dtype};
+    val step: f64    = (s.steps + 1)::f64;
+
+    # decoupled decay shrinks the value and stays out of the gradient
+    if (sel method.adam) {
+        c           = method.adam;
+        out.penalty = c.decay;
+    }
+    or (sel method.adamw) {
+        c        = method.adamw;
+        out.keep = 1.0 - lr * c.decay;
+    }
+
+    # bias correction folds into the step size and the stabilizer
+    val root: f64 = F.sqrt_f64(1.0 - S.pow_f64(c.beta2, step));
+    out.beta1   = c.beta1;
+    out.beta2   = c.beta2;
+    out.step    = lr * root / (1.0 - S.pow_f64(c.beta1, step));
+    out.epsilon = c.epsilon * root;
+    ret out;
+}
+
 # apply one update to value and slots, which are either the originals or their scratch copies
 fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, base: f64, scale: f64, flag: *Tensor) u1 {
     val g:      *Tensor = T.gradient(s.param.value);
-    val step:   f64     = (s.steps + 1)::f64;
-    var method: Method  = o.method;
-    var lr:     f64     = base;
-    if (s.group.factor != 0.0) {
-        method = s.group.method;
-        lr     = base * s.group.factor;
-        if (!finite(lr)) { ret 0; }
-    }
+    var method: Method;
+    val lr:     f64     = settings(o, s, base, ?method);
+    if (!finite(lr)) { ret 0; }
 
     if (sel method.sgd) {
         val c: Sgd     = method.sgd;
@@ -573,37 +634,15 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
         ret K.adaptive(velocity, d, square, c.epsilon, 1.0, c.momentum) && copy(value, velocity, -lr, 1.0);
     }
 
-    var c:         Adam = Adam{};
-    var decoupled: u1   = 0;
-    if (sel method.adam) { c = method.adam; }
-    or (sel method.adamw) {
-        c         = method.adamw;
-        decoupled = 1;
-    }
-
-    # decoupled decay shrinks the value and stays out of the gradient
-    var penalty: f64 = c.decay;
-    var keep:    f64 = 1.0;
-    if (decoupled) {
-        penalty = 0.0;
-        keep    = 1.0 - lr * c.decay;
-    }
+    var c:      B.Adam  = terms(s, method, lr, scale);
     val first:  *Tensor = slots[0][0];
     val second: *Tensor = slots[0][1];
-    val root:   f64     = F.sqrt_f64(1.0 - S.pow_f64(c.beta2, step));
-    val alpha:  f64     = lr * root / (1.0 - S.pow_f64(c.beta1, step));
-    if (o.status != nil) {
-        var params: B.Adam = B.Adam{scale: scale, penalty: penalty, keep: keep, beta1: c.beta1, beta2: c.beta2, step: alpha,
-            epsilon: c.epsilon * root, round: s.param.value.store.buffer.dtype};
-        ret K.adam(value, first, second, g, flag, ?params);
-    }
+    if (o.status != nil) { ret K.adam(value, first, second, g, flag, ?c); }
 
-    val d: *Tensor = effective(s, g, value, penalty, scale);
+    val d: *Tensor = effective(s, g, value, c.penalty, scale);
     if (d == nil)                                                                                                 { ret 0; }
     if (!copy(first, d, 1.0 - c.beta1, c.beta1) || !run(B.Pointwise.mul{}, second, d, d, 1.0 - c.beta2, c.beta2)) { ret 0; }
-
-    # bias correction folds into the step size and the stabilizer
-    ret K.adaptive(value, first, second, c.epsilon * root, -alpha, keep);
+    ret K.adaptive(value, first, second, c.epsilon, -c.step, c.keep);
 }
 
 # fold every element of x into the flag, which becomes non-finite if any element is
@@ -619,13 +658,64 @@ fun raise_peak(o: *Optimizer, x: *Tensor) u1 {
         copy(o.peak, o.spare, 1.0, 1.0);
 }
 
+# add the squares of x in runs that do not depend on each other
+# ---
+# x:  dense tensor
+# at: partial sums taken so far, advanced past those of x
+fun square(o: *Optimizer, x: *Tensor, at: *usize) u1 {
+    val whole: usize = x.count / RUN;
+    val rest:  usize = x.count % RUN;
+
+    var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
+    c.a = B.View{buffer: x.store.buffer, offset: x.offset, step: 1};
+    c.y = B.View{buffer: o.partials.store.buffer, offset: o.partials.offset + @at};
+    if (whole != 0) {
+        c.dims[B.RANK - 1]      = whole;
+        c.a.strides[B.RANK - 1] = RUN;
+        c.y.strides[B.RANK - 1] = 1;
+        c.b                     = c.a;
+        c.inner                 = RUN;
+        if (!B.submit(?c)) { ret 0; }
+    }
+    if (rest != 0) {
+        c.dims[B.RANK - 1]      = 1;
+        c.a.strides[B.RANK - 1] = 0;
+        c.y.strides[B.RANK - 1] = 0;
+        c.a.offset              = x.offset + whole * RUN;
+        c.y.offset              = o.partials.offset + @at + whole;
+        c.b                     = c.a;
+        c.inner                 = rest;
+        if (!B.submit(?c)) { ret 0; }
+    }
+    @at = @at + whole + (rest != 0)::usize;
+    ret 1;
+}
+
+# read the root of the first partial sums added together
+# ---
+# count: partial sums taken
+# norm:  receives the root, zero for no sums
+fun total(o: *Optimizer, count: usize, norm: *f64) u1 {
+    @norm = 0.0;
+    if (count == 0) { ret 1; }
+
+    var c: B.Command = B.command(B.Kind.reduce{B.Reduction.sum{}});
+    c.a     = B.View{buffer: o.partials.store.buffer, offset: o.partials.offset, step: 1};
+    c.y     = B.View{buffer: o.norm.store.buffer, offset: o.norm.offset};
+    c.inner = count;
+    if (!B.submit(?c)) { ret 0; }
+
+    @norm = F.sqrt_f64(T.get(o.norm, 0));
+    ret sel o.memory.failure.ok;
+}
+
 # norm of all gradients together, in one pass over each
 # ---
 # unit: scalar every element is divided by before it is squared, or nil
 # norm: receives the norm in that unit, non-finite when a gradient is or a square overflows
 fun length(o: *Optimizer, unit: *Tensor, norm: *f64) u1 {
-    if (!K.fill(o.norm, 0.0)) { ret 0; }
-    var s: *State = o.first;
+    var count: usize  = 0;
+    var s:     *State = o.first;
     for (s != nil) {
         var x: *Tensor = T.gradient(s.param.value);
         if (x != nil) {
@@ -633,29 +723,26 @@ fun length(o: *Optimizer, unit: *Tensor, norm: *f64) u1 {
                 if (!run(B.Pointwise.div{}, s.work, x, unit, 1.0, 0.0)) { ret 0; }
                 x = s.work;
             }
-            var c: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
-            c.a     = B.View{buffer: x.store.buffer, offset: x.offset, step: 1};
-            c.b     = c.a;
-            c.y     = B.View{buffer: o.norm.store.buffer, offset: o.norm.offset};
-            c.inner = x.count;
-            c.beta  = 1.0;
-            if (!B.submit(?c)) { ret 0; }
+            if (!square(o, x, ?count)) { ret 0; }
         }
         s = s.next;
     }
-    @norm = F.sqrt_f64(T.get(o.norm, 0));
-    ret sel o.memory.failure.ok;
+    ret total(o, count, norm);
 }
 
-# measure the factor that brings the norm of all gradients to the clip limit
+# measure the gradients and the factor the clip limit leaves of them
 # ---
-# scale: receives one within the limit or without a clip, and a non-finite value when a gradient is non-finite
-fun measure(o: *Optimizer, scale: *f64) u1 {
+# wanted: measure the norm without a clip too
+# scale:  receives one or limit / norm, non-finite when a gradient is
+# size:   receives the norm of the scaled gradients, zero if not measured
+fun measure(o: *Optimizer, wanted: u1, scale: *f64, size: *f64) u1 {
     @scale = 1.0;
-    if (!sel o.clip.norm) { ret 1; }
+    @size  = 0.0;
+    if (!sel o.clip.norm) { ret !wanted || length(o, nil, size); }
 
     var limit: f64 = o.clip.norm;
     var norm:  f64 = 0.0;
+    var unit:  f64 = 1.0;
     if (!length(o, nil, ?norm)) { ret 0; }
 
     # squares that may have overflowed, or vanished where that decides, are taken again in units of the peak
@@ -675,6 +762,7 @@ fun measure(o: *Optimizer, scale: *f64) u1 {
         or {
             if (!length(o, o.peak, ?norm)) { ret 0; }
             limit = limit / peak;
+            unit  = peak;
         }
     }
 
@@ -685,6 +773,7 @@ fun measure(o: *Optimizer, scale: *f64) u1 {
         # a factor the kernels can apply in the precision of the gradients
         if (!sel o.memory.dtype.double) { @scale = (@scale)::f32::f64; }
     }
+    @size = norm * unit * @scale;
     ret 1;
 }
 
@@ -695,6 +784,107 @@ fun measure(o: *Optimizer, scale: *f64) u1 {
 pub fun current(s: *State) *Tensor {
     if (s.master != nil && s.version == s.param.value.store.version) { ret s.master; }
     ret s.param.value;
+}
+
+# version of all slots of one parameter together, which every write from outside the optimizer raises
+fun versions(s: *State) u64 {
+    var sum: u64   = 0;
+    var i:   usize = 0;
+    for (i < MAX_SLOTS) {
+        if (s.slots[i] != nil) { sum = sum + s.slots[i].store.version; }
+        i = i + 1;
+    }
+    ret sum;
+}
+
+# whether the moments of one parameter stay within what they average: Adam in full precision, without an L2 penalty and
+# with betas that leave room for rounding
+fun steady(o: *Optimizer, s: *State) u1 {
+    var method: Method;
+    settings(o, s, 0.0, ?method);
+    if (s.master != nil || !(sel method.adam || sel method.adamw)) { ret 0; }
+
+    val c: B.Adam = terms(s, method, 0.0, 1.0);
+    ret c.penalty == 0.0 && 1.0 - c.beta1 >= LEAST_SHARE && 1.0 - c.beta2 >= LEAST_SHARE;
+}
+
+# whether an accepted update left the value and moments of one parameter, which are then finite
+fun familiar(o: *Optimizer, s: *State) u1 {
+    ret steady(o, s) && s.version == s.param.value.store.version && s.left == versions(s);
+}
+
+# find out whether any update of this step may be proven, and forget the bound where moments were written from outside
+fun promising(o: *Optimizer) u1 {
+    var any: u1     = 0;
+    var s:   *State = o.first;
+    for (s != nil) {
+        if (steady(o, s) && s.left != versions(s))              { o.bound = 0.0; }
+        if (T.gradient(s.param.value) != nil && familiar(o, s)) { any = 1; }
+        s = s.next;
+    }
+    ret any;
+}
+
+# the larger of two numbers, or one that is not a number if there is one
+fun larger(a: f64, b: f64) f64 {
+    if (a != a || a >= b) { ret a; }
+    ret b;
+}
+
+# bound on every moment after this step, measuring the moments where it is not known from the step before
+# ---
+# size:  norm of the scaled gradients
+# bound: receives the bound, non-finite when a moment or size is
+fun raise_bound(o: *Optimizer, size: f64, bound: *f64) u1 {
+    @bound = o.bound;
+    if (@bound == 0.0) {
+        @bound = 1.0;
+        var i: usize = 0;
+        for (i < MAX_SLOTS) {
+            var count: usize  = 0;
+            var norm:  f64    = 0.0;
+            var s:     *State = o.first;
+            for (s != nil) {
+                if (steady(o, s) && !square(o, s.slots[i], ?count)) { ret 0; }
+                s = s.next;
+            }
+            if (!total(o, count, ?norm)) { ret 0; }
+
+            # the second slot averages squares
+            if (i == 1) { norm = F.sqrt_f64(norm); }
+            @bound = larger(@bound, norm);
+            i      = i + 1;
+        }
+    }
+    @bound = larger(@bound, size);
+    ret 1;
+}
+
+# room a proof leaves below the largest number of the optimizer's precision
+fun room(o: *Optimizer) f64 {
+    if (sel o.memory.dtype.double) { ret DOUBLE_ROOM; }
+    ret SINGLE_ROOM;
+}
+
+# whether one update cannot leave a non-finite number, so that it needs no trial
+#
+# a steady moment averages its last value and a gradient or its square, so with top = 2 * bound it stays within top or
+# top * top, rounding included. the weight shrinks or stays and then moves by at most
+# step * top / epsilon, which is too little to carry a finite number past the largest one
+# ---
+# lr:    scheduled rate of the optimizer
+# scale: factor the clip limit leaves
+# bound: at least every moment, root of a second moment and scaled gradient
+fun proven(o: *Optimizer, s: *State, lr: f64, scale: f64, bound: f64) u1 {
+    if (bound == 0.0 || !familiar(o, s)) { ret 0; }
+
+    var method: Method;
+    val rate:   f64    = settings(o, s, lr, ?method);
+    val c:      B.Adam = terms(s, method, rate, scale);
+    val top:    f64    = 2.0 * bound;
+    val most:   f64    = room(o);
+    ret c.keep >= -1.0 && c.keep <= 1.0 && top * top < most && c.step < most && c.step * top < most && c.epsilon > 1.0 / most &&
+        c.step * top / c.epsilon < most;
 }
 
 fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
@@ -728,6 +918,19 @@ fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
         ret copy(s.rounded, s.candidate, 1.0, 0.0) && check(o, s.rounded);
     }
     ret check(o, s.candidate);
+}
+
+# clear what the trials of a step raise
+fun reset(o: *Optimizer) u1 {
+    if (o.status != nil) { ret K.fill(o.status, 0.0); }
+    ret K.fill(o.flag, 0.0) && K.fill(o.zero, 0.0);
+}
+
+# read whether every trial of a step was finite
+fun settle(o: *Optimizer, clean: *u1) u1 {
+    if (o.status != nil) { @clean = T.get(o.status, 0) == 0.0; }
+    or                   { @clean = finite(T.get(o.flag, 0)); }
+    ret sel o.memory.failure.ok;
 }
 
 # apply updates to parameters that received gradients, or change nothing
@@ -804,32 +1007,30 @@ fun attempt(o: *Optimizer) Update {
 
     val lr: f64 = rate(o);
     if (!finite(lr) || !(lr >= 0.0)) { ret Update.failed{}; }
-    var scale: f64 = 1.0;
-    if (!measure(o, ?scale)) { ret Update.failed{}; }
-    if (!finite(scale))      { ret Update.skipped{}; }
+    # one read of the gradients gives the clip factor and what the proofs need
+    val hopeful: u1  = promising(o);
+    var scale:   f64 = 1.0;
+    var size:    f64 = 0.0;
+    var bound:   f64 = 0.0;
+    if (!measure(o, hopeful, ?scale, ?size))      { ret Update.failed{}; }
+    if (!finite(scale))                           { ret Update.skipped{}; }
+    if (hopeful && !raise_bound(o, size, ?bound)) { ret Update.failed{}; }
 
-    # every proposal is computed and checked on the device before anything changes
-    if (o.status != nil) {
-        if (!K.fill(o.status, 0.0)) { ret Update.failed{}; }
-    }
-    or {
-        if (!K.fill(o.flag, 0.0) || !K.fill(o.zero, 0.0)) { ret Update.failed{}; }
-    }
-
-    var s: *State = o.first;
+    # every update that may leave a non-finite number is tried on the device before anything changes
+    var tried: u1     = 0;
+    var s:     *State = o.first;
     for (s != nil) {
-        if (T.gradient(s.param.value) != nil && !propose(o, s, lr, scale)) { ret Update.failed{}; }
+        if (T.gradient(s.param.value) != nil && !proven(o, s, lr, scale, bound)) {
+            if (!tried && !reset(o))       { ret Update.failed{}; }
+            if (!propose(o, s, lr, scale)) { ret Update.failed{}; }
+            tried = 1;
+        }
         s = s.next;
     }
-    if (o.status != nil) {
-        val status: f64 = T.get(o.status, 0);
-        if (!sel o.memory.failure.ok) { ret Update.failed{}; }
-        if (status != 0.0)            { ret Update.skipped{}; }
-    }
-    or {
-        val flag: f64 = T.get(o.flag, 0);
-        if (!sel o.memory.failure.ok) { ret Update.failed{}; }
-        if (!finite(flag))            { ret Update.skipped{}; }
+    if (tried) {
+        var clean: u1;
+        if (!settle(o, ?clean)) { ret Update.failed{}; }
+        if (!clean)             { ret Update.skipped{}; }
     }
 
     s = o.first;
@@ -847,10 +1048,16 @@ fun attempt(o: *Optimizer) Update {
             s.steps         = s.steps + 1;
             x.store.version = x.store.version + 1;
             s.version       = x.store.version;
+            s.left          = FOREIGN;
+            if (steady(o, s)) { s.left = versions(s); }
         }
         s = s.next;
     }
     o.steps = o.steps + 1;
+
+    # a bound without room is measured again, since moments shrink once the gradients do
+    o.bound = 0.0;
+    if (bound * bound < room(o)) { o.bound = bound; }
     ret Update.applied{};
 }
 
@@ -1489,7 +1696,7 @@ fun tensors_near(x: *Tensor, y: *Tensor, n: usize, tol: f64) u1 {
 }
 
 #[testing]
-fun check_fused_dtype(dtype: B.DType, want_cmds: usize, ptol: f64, stol: f64) i32 {
+fun check_fused_dtype(dtype: B.DType, cmds: [3]usize, adams: [3]usize, ptol: f64, stol: f64) i32 {
     var spy:   AdamSpy;
     var fused: B.Device = cpu.HOST;
     fused.context  = ?spy;
@@ -1535,14 +1742,14 @@ fun check_fused_dtype(dtype: B.DType, want_cmds: usize, ptol: f64, stol: f64) i3
     po.clip = Clip.norm{1.0};
 
     var s: usize = 0;
-    for (s < 2) {
+    for (s < 3) {
         val ga: f64 = 0.75 - (s::f64) * 1.125;
         val gb: f64 = -0.5 + (s::f64) * 1.375;
         zero_grad(?fm);
         zero_grad(?pm);
         if (!seed(fa, ga) || !seed(fb, gb) || !seed(pa, ga) || !seed(pb, gb)) { ret 4; }
         spy = AdamSpy{};
-        if (!step(?fo) || spy.cmds != want_cmds || spy.adam != 4 || !step(?po)) { ret 5; }
+        if (!step(?fo) || spy.cmds != cmds[s] || spy.adam != adams[s] || !step(?po)) { ret 5; }
         s = s + 1;
     }
     if (!tensors_near(fa.value, pa.value, 4, ptol) || !tensors_near(fb.value, pb.value, 4, ptol)) { ret 6; }
@@ -1553,10 +1760,15 @@ fun check_fused_dtype(dtype: B.DType, want_cmds: usize, ptol: f64, stol: f64) i3
 }
 
 test fused_adam_matches_unfused_and_rolls_back {
-    if (check_fused_dtype(B.DType.double{}, 8, 1.0e-12, 1.0e-12) != 0) { ret 1; }
-    if (check_fused_dtype(B.DType.single{}, 8, 1.0e-5, 1.0e-5) != 0)   { ret 2; }
-    if (check_fused_dtype(B.DType.half{}, 10, 1.0e-2, 1.0e-5) != 0)    { ret 3; }
-    if (check_fused_dtype(B.DType.bfloat{}, 10, 2.0e-2, 1.0e-5) != 0)  { ret 4; }
+    # full precision tries the first update, measures the moments in the second and only the gradients from then on
+    val proven: [3]usize = [3]usize{8, 11, 5};
+    val once:   [3]usize = [3]usize{4, 2, 2};
+    val narrow: [3]usize = [3]usize{10, 10, 10};
+    val twice:  [3]usize = [3]usize{4, 4, 4};
+    if (check_fused_dtype(B.DType.double{}, proven, once, 1.0e-12, 1.0e-12) != 0) { ret 1; }
+    if (check_fused_dtype(B.DType.single{}, proven, once, 1.0e-5, 1.0e-5) != 0)   { ret 2; }
+    if (check_fused_dtype(B.DType.half{}, narrow, twice, 1.0e-2, 1.0e-5) != 0)    { ret 3; }
+    if (check_fused_dtype(B.DType.bfloat{}, narrow, twice, 2.0e-2, 1.0e-5) != 0)  { ret 4; }
 
     var fm:    Model;
     var pm:    Model;
@@ -1614,6 +1826,104 @@ test fused_adam_matches_unfused_and_rolls_back {
     if (!seed(fa, 1.0) || !seed(fb, 1.0) || !seed(pa, 1.0) || !seed(pb, 1.0) || !step(?fo) || !step(?po)) { ret 15; }
     if (!tensors_near(current(fo.first), current(po.first), 1, 1.0e-5))                                   { ret 16; }
     if (current(fo.first) != fo.first.master || current(fo.first.next) != fo.first.next.master)           { ret 17; }
+}
+
+# updates one step submits for a single parameter: one if it is proven, two if it is tried first, zero if it is refused
+#[testing]
+fun adams(o: *Optimizer, spy: *AdamSpy, p: *Parameter, g: f64) usize {
+    zero_grad(o.model);
+    if (!seed(p, g)) { ret 0; }
+    @spy = AdamSpy{};
+    if (!step(o)) { ret 0; }
+    ret spy.adam;
+}
+
+test clip_measures_long_gradients {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    var dims: [1]usize   = [1]usize{2 * RUN + 5};
+    val p:    *Parameter = nn.parameter(?m, "p", ?dims[0], 1);
+    val q:    *Parameter = nn.parameter(?m, "q", nil, 0);
+    if (q == nil) { ret 2; }
+
+    var o: Optimizer;
+    if (!init(?o, ?m, sgd(), 1.0)) { ret 3; }
+    fin { dnit(?o); }
+    o.clip = Clip.norm{1.0};
+    val first: f64 = T.get(p.value, 0);
+    val last:  f64 = T.get(p.value, 2 * RUN + 4);
+    if (!seed(p, 2.0) || !seed(q, 3.0) || !step(?o)) { ret 4; }
+
+    val norm: f64 = F.sqrt_f64(4.0 * (2 * RUN + 5)::f64 + 9.0);
+    if (F.abs_f64(first - T.get(p.value, 0) - 2.0 / norm) > TOLERANCE)          { ret 5; }
+    if (F.abs_f64(last - T.get(p.value, 2 * RUN + 4) - 2.0 / norm) > TOLERANCE) { ret 6; }
+}
+
+test only_proven_updates_skip_the_trial {
+    var spy: AdamSpy;
+    var d:   B.Device = cpu.HOST;
+    d.context  = ?spy;
+    d.dispatch = spy_adam_dispatch;
+    d.memory   = B.Memory{};
+    d.users    = 0;
+
+    var m: Model;
+    if (!nn.init(?m, 1) || !nn.place(?m, ?d, B.DType.single{})) { ret 1; }
+    fin { nn.dnit(?m); }
+    var dims: [1]usize   = [1]usize{RUN + 3};
+    val p:    *Parameter = nn.parameter(?m, "p", ?dims[0], 1);
+    if (p == nil) { ret 2; }
+
+    var o: Optimizer;
+    if (!init(?o, ?m, adamw(ADAMW_DECAY), 0.01)) { ret 3; }
+    fin { dnit(?o); }
+    if (adams(?o, ?spy, p, 0.5) != 2 || adams(?o, ?spy, p, 0.5) != 1 || adams(?o, ?spy, p, -2.0) != 1) { ret 4; }
+
+    # a value or a moment written from outside
+    T.write(p.value, 0, 3.0);
+    if (adams(?o, ?spy, p, 0.5) != 2 || adams(?o, ?spy, p, 0.5) != 1) { ret 5; }
+    T.write(o.first.slots[1], RUN, 3.0);
+    if (adams(?o, ?spy, p, 0.5) != 2 || adams(?o, ?spy, p, 0.5) != 1) { ret 6; }
+
+    # moments no update can use leave everything as it was
+    val kept: f64 = T.get(p.value, RUN + 2);
+    T.write(o.first.slots[1], RUN + 2, -3.0);
+    if (adams(?o, ?spy, p, 0.5) != 0 || adams(?o, ?spy, p, 0.5) != 0 || T.get(p.value, RUN + 2) != kept) { ret 7; }
+    T.write(o.first.slots[1], RUN + 2, QUIET_NAN);
+    if (adams(?o, ?spy, p, 0.5) != 0 || T.get(p.value, RUN + 2) != kept) { ret 8; }
+    T.write(o.first.slots[1], RUN + 2, 0.0);
+    if (adams(?o, ?spy, p, 0.5) != 2 || adams(?o, ?spy, p, 0.5) != 1) { ret 9; }
+
+    # squares without room, and squares that overflow
+    if (adams(?o, ?spy, p, 1.0e14) != 2) { ret 10; }
+    val moved: f64 = T.get(p.value, 0);
+    if (adams(?o, ?spy, p, 1.0e30) != 0 || T.get(p.value, 0) != moved || !finite(T.get(o.first.slots[1], 0))) { ret 11; }
+
+    # rules outside the proof
+    var other: Optimizer;
+    if (!init(?other, ?m, adam(), 0.01)) { ret 12; }
+    fin { dnit(?other); }
+    if (adams(?other, ?spy, p, 0.5) != 2 || adams(?other, ?spy, p, 0.5) != 1) { ret 13; }
+
+    var rule: Adam = Adam{beta1: ADAM_BETA1, beta2: ADAM_BETA2, epsilon: ADAM_EPSILON, decay: ADAMW_DECAY};
+    if (!assign(?other, p, Group{method: Method.adam{rule}, factor: 1.0}))    { ret 14; }
+    if (adams(?other, ?spy, p, 0.5) != 2 || adams(?other, ?spy, p, 0.5) != 2) { ret 15; }
+    rule = Adam{beta1: ADAM_BETA1, beta2: 1.0 - LEAST_SHARE / 2.0, epsilon: ADAM_EPSILON};
+    if (!assign(?other, p, Group{method: Method.adam{rule}, factor: 1.0}))    { ret 16; }
+    if (adams(?other, ?spy, p, 0.5) != 2 || adams(?other, ?spy, p, 0.5) != 2) { ret 17; }
+
+    # going back to an ordinary rule tries the moments once more
+    if (!assign(?other, p, Group{method: adam(), factor: 1.0}))               { ret 21; }
+    if (adams(?other, ?spy, p, 0.5) != 2 || adams(?other, ?spy, p, 0.5) != 1) { ret 22; }
+
+    rule = Adam{beta1: ADAM_BETA1, beta2: ADAM_BETA2, epsilon: 1.0e-37};
+    if (!assign(?other, p, Group{method: Method.adam{rule}, factor: 1.0}) || adams(?other, ?spy, p, 0.5) != 2) { ret 18; }
+    if (!assign(?other, p, Group{method: adam(), factor: 1.0}) || adams(?other, ?spy, p, 0.5) != 1)            { ret 19; }
+
+    # a decay that turns a weight over and enlarges it
+    o.method = adamw(300.0);
+    if (adams(?o, ?spy, p, 0.5) != 2 || adams(?o, ?spy, p, 0.5) != 2) { ret 20; }
 }
 
 test tiny_clip_zero_gradients_and_bad_lr {

@@ -216,8 +216,10 @@ pub rec Optimizer {
     zero:     *Tensor;
     peak:     *Tensor;
     norm:     *Tensor;
+    partials: *Tensor;
     spare:    *Tensor;
     status:   *Tensor;
+    bound:    f64;
 }
 ```
 
@@ -239,8 +241,10 @@ optimizer state tied to a fixed parameter registry
 | `zero` | `*Tensor` | scalar zero used to propagate non-finite values into flag |
 | `peak` | `*Tensor` | largest gradient magnitude or the clip limit, whichever is larger, where the norm is measured in units of it |
 | `norm` | `*Tensor` | sum of the squares of all gradients |
+| `partials` | `*Tensor` | sums of the squares of up to RUN elements each, before they are added into norm |
 | `spare` | `*Tensor` | scalar the peak is computed through |
 | `status` | `*Tensor` | int32 scalar flag raised by fused Adam/AdamW overflow checks, nil when unfused |
+| `bound` | `f64` | at least one and at least every moment and the root of every second moment, up to rounding. zero while unknown |
 
 ### Group
 
@@ -265,6 +269,7 @@ pub rec State {
     param:     *Parameter;
     master:    *Tensor;
     version:   u64;
+    left:      u64;
     rounded:   *Tensor;
     slots:     [MAX_SLOTS]*Tensor;
     steps:     u64;
@@ -283,7 +288,8 @@ per-parameter state and its views of the shared scratch buffers
 | :--- | :--- | :--- |
 | `param` | `*Parameter` | borrowed trainable parameter |
 | `master` | `*Tensor` | full precision weight for 16-bit parameters, otherwise nil |
-| `version` | `u64` | parameter value version represented by master |
+| `version` | `u64` | parameter value version the last accepted update left, which master represents. FOREIGN before one |
+| `left` | `u64` | sum of the versions of the slots that the last accepted update left, FOREIGN before one |
 | `rounded` | `*Tensor` | shared scratch for checking the proposed value in model precision |
 | `slots` | `[MAX_SLOTS]*Tensor` | method state shaped like the parameter, nil past the method's slot count |
 | `steps` | `u64` | updates applied to this parameter |
