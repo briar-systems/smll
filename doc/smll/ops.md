@@ -35,6 +35,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`div`](#div) | divide the left operand by the right with broadcasting |
 | [`affine`](#affine) | scale and shift a tensor, x * scale + shift, reading and writing it once where the device has the command |
 | [`write_affine`](#write_affine) | write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own |
+| [`rotate`](#rotate) | turn pairs of elements by angles, as rotary position embeddings do |
 | [`spreads`](#spreads) | whether a tensor broadcasts to the shape of another |
 | [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
@@ -382,6 +383,25 @@ write x * scale + shift + beta * y over y without recording a gradient, for reve
 | `shift` | terms of the same shape as scale |
 | `beta` | factor of the previous values, zero to overwrite them unread |
 | **returns** | one on success, zero with the error on the tape of y |
+
+### rotate
+
+```mach
+pub fun rotate(t: *Tape, x: *Tensor, cosine: *Tensor, sine: *Tensor) *Tensor
+```
+
+turn pairs of elements by angles, as rotary position embeddings do
+
+element i of the first half of the last axis and element i of the second are one pair (a, b), which becomes
+(a cos - b sin, b cos + a sin) for the angle i of the tables
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the result and any saved gradients |
+| `x` | input tensor whose last axis is even, of a rank below T.MAX_RANK |
+| `cosine` | cosines of the angles without a gradient, half as long as x along the last axis and broadcasting to its others |
+| `sine` | sines of the same shape, without a gradient |
+| **returns** | dense tensor shaped like x or nil on failure |
 
 ### spreads
 
