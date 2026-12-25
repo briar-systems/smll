@@ -23,8 +23,11 @@ use smll.backend.cpu.sliding;
 use smll.backend.cpu.softmax;
 use A: std.allocator;
 use std.allocator.page;
+#[testing]
+use T: std.allocator.testing;
 use F: std.math.float;
 use std.memory;
+use std.sync.atomic;
 use std.sync.thread;
 use std.system.os;
 use std.types.error.err;
@@ -66,10 +69,60 @@ val BLOCKS_PER_THREAD: usize = 2;
 # taps threads of a convolution share
 val SUMS: usize = 4194304;
 
-# packing space of HOST, one copy per thread so independent default tapes may run on different threads
-#[thread]
+# reusable buffers no command of HOST uses, nil where there is none
+val SPARES: usize = 16;
+
 #[align(LINE)]
-var HOST_SCRATCH: [gemm.SCRATCH]u8;
+var spare: [SPARES]*u8;
+
+fun alloc_scratch(a: *A.Allocator) *u8 {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret nil; }
+        target = ?page_alloc;
+    }
+
+    val fresh: res[ptr, A.Error] = A.allocate_raw(target, gemm.SCRATCH, LINE);
+    if (sel fresh.err) { ret nil; }
+    ret fresh.ok;
+}
+
+fun free_scratch(a: *A.Allocator, data: *u8) {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret; }
+        target = ?page_alloc;
+    }
+
+    A.deallocate_raw(target, data, gemm.SCRATCH, LINE);
+}
+
+# take a spare buffer out of table, or allocate a fresh one when every entry is empty
+fun take_scratch(table: *[SPARES]*u8, a: *A.Allocator) *u8 {
+    var i: usize = 0;
+    for (i < SPARES) {
+        val got: usize = atomic.exchange_word((?table[0][i])::*usize, 0);
+        if (got != 0) { ret got::*u8; }
+        i = i + 1;
+    }
+    ret alloc_scratch(a);
+}
+
+# return data to the first empty entry in table, or free it when every entry is full
+fun give_scratch(table: *[SPARES]*u8, a: *A.Allocator, data: *u8) {
+    if (data == nil) { ret; }
+    var i: usize = 0;
+    for (i < SPARES) {
+        var empty: usize = 0;
+        if (atomic.cas_word((?table[0][i])::*usize, ?empty, data::usize)) { ret; }
+        i = i + 1;
+    }
+    free_scratch(a, data);
+}
 
 # state of a device opened through a driver
 # ---
@@ -941,9 +994,9 @@ fun slid(context: ptr, index: usize, thread: usize) {
 }
 
 # reduce windows over an image on the calling thread, or a large one on every worker
-fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution) {
+fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution, host_scratch: *u8) {
     if (x == nil) {
-        sliding.evaluate(c, maximum, back, k, 0, 1, ?HOST_SCRATCH[0]);
+        sliding.evaluate(c, maximum, back, k, 0, 1, host_scratch);
         ret;
     }
 
@@ -1022,9 +1075,9 @@ fun split(x: *Context, c: *B.Command) {
     pool.execute(?x.workers, ?job);
 }
 
-# what a convolution borrows from an opened device, or from HOST where the context is nil
-fun resources(x: *Context) conv.Resources {
-    if (x == nil) { ret conv.Resources{scratch: ?HOST_SCRATCH[0]}; }
+# what a convolution borrows from an opened device, or from a leased HOST scratch slot where the context is nil
+fun resources(x: *Context, host_scratch: *u8) conv.Resources {
+    if (x == nil) { ret conv.Resources{scratch: host_scratch}; }
     ret conv.Resources{workers: ?x.workers, scratch: x.scratch, sums: x.sums, room: x.room};
 }
 
@@ -1032,32 +1085,39 @@ fun resources(x: *Context) conv.Resources {
 # ---
 # context: nil to run on the calling thread, or the state of an opened device
 # c:       validated command
-# ret:     one on completion, zero for a missing scalar rule
+# ret:     one on completion, zero for a missing scalar rule or failed HOST scratch allocation
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
+
+    var rows:  B.Command;
+    var whole: *B.Command = c;
+    val tiled: u1         = !sel c.kind.convolve && !sel c.kind.pool;
+    if (tiled && batched(c, ?rows)) { whole = ?rows; }
+
+    var scratch: *u8 = nil;
+    if (context == nil && (!tiled || packable(whole))) {
+        scratch = take_scratch(?spare, nil);
+        if (scratch == nil) { ret 0; }
+    }
+    fin { give_scratch(?spare, nil, scratch); }
 
     if (sel c.kind.convolve) {
         var cv:   B.Convolve = c.kind.convolve;
         val back: u1         = sel cv.target.image;
         if (!sel cv.target.filter && sliding.covers(c, 0, back, ?cv.shape)) {
-            slide(context, c, 0, back, ?cv.shape);
+            slide(context, c, 0, back, ?cv.shape, scratch);
         }
         or {
-            var r: conv.Resources = resources(context);
+            var r: conv.Resources = resources(context, scratch);
             conv.run(c, ?cv, ?r);
         }
     }
     or (sel c.kind.pool) {
         var pl: B.Pool = c.kind.pool;
-        slide(context, c, 1, sel pl.target.image, ?pl.shape);
+        slide(context, c, 1, sel pl.target.image, ?pl.shape, scratch);
     }
-    or {
-        var rows:  B.Command;
-        var whole: *B.Command = c;
-        if (batched(c, ?rows)) { whole = ?rows; }
-        if (context == nil)    { serial(whole, ?HOST_SCRATCH[0]); }
-        or                     { split(context, whole); }
-    }
+    or (context == nil) { serial(whole, scratch); }
+    or                  { split(context, whole); }
     ret 1;
 }
 
@@ -4619,4 +4679,98 @@ test byte_storage_capabilities {
         if (B.supports(?HOST, ?queries[k]) != want[k]) { ret 1 + k::i32; }
         k = k + 1;
     }
+}
+
+test host_scratch__failure_and_overflow {
+    var t:     T.Testing;
+    val began: err[A.Error] = T.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val a:     *A.Allocator = T.allocator_of(?t);
+    var table: [SPARES]*u8;
+
+    T.fail_at_ordinal(?t, T.attempt_count(?t) + 1);
+    if (take_scratch(?table, a) != nil) { ret 2; }
+
+    val p: *u8 = take_scratch(?table, a);
+    if (p == nil || (p::usize & (LINE - 1)) != 0) { ret 3; }
+    give_scratch(?table, a, p);
+    if (table[0] != p || take_scratch(?table, a) != p || table[0] != nil) { ret 4; }
+
+    # a full table frees the extra buffer instead of leaking it
+    var i: usize = 0;
+    for (i < SPARES) {
+        table[i] = p;
+        i        = i + 1;
+    }
+    give_scratch(?table, a, p);
+    if (!T.clean(?t)) { ret 5; }
+}
+
+test host_scratch__pointwise_skips_allocation {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val n: usize    = 128;
+    var a: B.Buffer = filled(?alloc, B.DType.single{}, n, 1);
+    var b: B.Buffer = filled(?alloc, B.DType.single{}, n, 2);
+    var y: B.Buffer = filled(?alloc, B.DType.single{}, n, 0);
+    fin {
+        release(nil, ?a);
+        release(nil, ?b);
+        release(nil, ?y);
+    }
+
+    var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.add{}});
+    c.dims = [B.RANK]usize{1, 1, 1, n};
+    c.a    = B.View{buffer: ?a, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.b    = B.View{buffer: ?b, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.y    = B.View{buffer: ?y, strides: [B.RANK]usize{0, 0, 0, 1}};
+    if (!run(nil, ?c)) { ret 2; }
+
+    var i: usize = 0;
+    for (i < SPARES) {
+        if (spare[i] != nil) { ret 3; }
+        i = i + 1;
+    }
+}
+
+test host_scratch__concurrent_products {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val m:  usize    = 64;
+    val k:  usize    = 64;
+    val n:  usize    = 64;
+    var pa: B.Buffer = filled(?alloc, B.DType.single{}, m * k, 11);
+    var pb: B.Buffer = filled(?alloc, B.DType.single{}, k * n, 12);
+    var y0: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    var y1: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    fin {
+        release(nil, ?pa);
+        release(nil, ?pb);
+        release(nil, ?y0);
+        release(nil, ?y1);
+    }
+    var c0: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
+    c0.dims  = [B.RANK]usize{1, 1, m, n};
+    c0.inner = k;
+    c0.a     = B.View{buffer: ?pa, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
+    c0.b     = B.View{buffer: ?pb, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c0.y     = B.View{buffer: ?y0, strides: [B.RANK]usize{0, 0, n, 1}};
+    var c1: B.Command = c0;
+    c1.y.buffer = ?y1;
+
+    var j0: HostRaceJob      = HostRaceJob{cmd: c0, runs: 80};
+    var j1: HostRaceJob      = HostRaceJob{cmd: c1, runs: 80};
+    var t0: thread.Thread;
+    val s0: thread.Operation = thread.spawn_with(host_race_entry, (?j0)::*u8, ?t0);
+    if (sel s0.err) { ret 77; }
+    host_race_entry((?j1)::*u8);
+    thread.join(?t0);
+
+    if (!j0.ok || !j1.ok || !memory.raw_equal(y0.mapped, y1.mapped, y0.bytes)) { ret 2; }
 }
