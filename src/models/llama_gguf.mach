@@ -3,12 +3,15 @@
 use B: smll.backend;
 use smll.format.gguf;
 use smll.models.llama;
+use smll.models.rope;
 use smll.nn;
 use smll.optim;
 use smll.quant;
 use T: smll.tensor;
+use std.memory;
 use std.types.error.err;
 use std.types.size.usize;
+use std.types.string.str_len;
 
 #[testing]
 use smll.backend.cpu;
@@ -19,11 +22,10 @@ use std.allocator.page;
 #[testing]
 use F: std.math.float;
 #[testing]
-use std.memory;
-#[testing]
 use std.types.result.res;
-#[testing]
-use std.types.string.str_len;
+
+# longest metadata name with its architecture
+val KEY_BYTES: usize = 64;
 
 fun finite_f64(v: f64) u1 {
     ret (v:~u64 & 0x7ff0000000000000) != 0x7ff0000000000000;
@@ -78,8 +80,20 @@ fun block_tensor_name(buf: *u8, cap: usize, layer: usize, suffix: *u8) u1 {
     ret 1;
 }
 
-fun gguf_opt_u32(f: *gguf.File, key: *u8, found: *u1, out: *u32) err[gguf.Error] {
-    val kv: *gguf.Kv = gguf.kv_find(f, key);
+# the metadata entry of an architecture, such as llama.block_count, or nil when the file lacks it
+fun setting(f: *gguf.File, arch: *u8, key: *u8) *gguf.Kv {
+    var name: [KEY_BYTES]u8;
+    val lead: usize = str_len(arch);
+    val rest: usize = str_len(key);
+    if (lead + rest + 2 > KEY_BYTES) { ret nil; }
+    memory.copy[u8](?name[0], arch, lead);
+    name[lead] = '.';
+    memory.copy[u8](?name[lead + 1], key, rest);
+    ret gguf.kv_find(f, ?name[0]);
+}
+
+fun gguf_opt_u32(f: *gguf.File, arch: *u8, key: *u8, found: *u1, out: *u32) err[gguf.Error] {
+    val kv: *gguf.Kv = setting(f, arch, key);
     if (kv == nil) {
         @found = 0;
         ret err[gguf.Error].ok{};
@@ -90,17 +104,17 @@ fun gguf_opt_u32(f: *gguf.File, key: *u8, found: *u1, out: *u32) err[gguf.Error]
     ret err[gguf.Error].ok{};
 }
 
-fun gguf_opt_u32_eq(f: *gguf.File, key: *u8, expected: usize) err[gguf.Error] {
+fun gguf_opt_u32_eq(f: *gguf.File, arch: *u8, key: *u8, expected: usize) err[gguf.Error] {
     var found: u1              = 0;
     var v:     u32             = 0;
-    val e:     err[gguf.Error] = gguf_opt_u32(f, key, ?found, ?v);
+    val e:     err[gguf.Error] = gguf_opt_u32(f, arch, key, ?found, ?v);
     if (sel e.err)                        { ret e; }
     if (found && v::u64 != expected::u64) { ret err[gguf.Error].err{gguf.Error.format{}}; }
     ret err[gguf.Error].ok{};
 }
 
-fun gguf_opt_f32(f: *gguf.File, key: *u8, found: *u1, out: *f64) err[gguf.Error] {
-    val kv: *gguf.Kv = gguf.kv_find(f, key);
+fun gguf_opt_f32(f: *gguf.File, arch: *u8, key: *u8, found: *u1, out: *f64) err[gguf.Error] {
+    val kv: *gguf.Kv = setting(f, arch, key);
     if (kv == nil) {
         @found = 0;
         ret err[gguf.Error].ok{};
@@ -113,16 +127,84 @@ fun gguf_opt_f32(f: *gguf.File, key: *u8, found: *u1, out: *f64) err[gguf.Error]
     ret err[gguf.Error].ok{};
 }
 
-fun gguf_req_usize(f: *gguf.File, key: *u8, out: *usize) err[gguf.Error] {
-    var v: u32 = 0;
-    if (!gguf.kv_u32(f, key, ?v))    { ret err[gguf.Error].err{gguf.Error.format{}}; }
+fun gguf_req_usize(f: *gguf.File, arch: *u8, key: *u8, out: *usize) err[gguf.Error] {
+    var v:     u32             = 0;
+    var found: u1              = 0;
+    val e:     err[gguf.Error] = gguf_opt_u32(f, arch, key, ?found, ?v);
+    if (sel e.err)                   { ret e; }
+    if (!found)                      { ret err[gguf.Error].err{gguf.Error.format{}}; }
     if (v::u64 > (~(0::usize))::u64) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
     @out = v::usize;
     ret err[gguf.Error].ok{};
 }
 
-# read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts,
-# sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on failure.
+val UNREAD_COUNT: usize             = 6;
+val UNREAD:       [UNREAD_COUNT]*u8 = [UNREAD_COUNT]*u8{
+    "rope.scaling.attn_factor", "rope.scaling.yarn_attn_factor", "rope.scaling.yarn_ext_factor",
+    "rope.scaling.yarn_beta_fast", "rope.scaling.yarn_beta_slow", "rope.scaling.yarn_log_multiplier"
+};
+
+# read how the rotary frequencies are stretched
+fun stretch(f: *gguf.File, arch: *u8, depth: usize, out: *rope.Scaling) err[gguf.Error] {
+    val bad: err[gguf.Error] = err[gguf.Error].err{gguf.Error.format{}};
+    @out = rope.Scaling.none{};
+
+    var stated: u1              = 0;
+    var factor: f64             = 1.0;
+    val ef:     err[gguf.Error] = gguf_opt_f32(f, arch, "rope.scaling.factor", ?stated, ?factor);
+    if (sel ef.err) { ret ef; }
+
+    # settings the published converters leave out, for which a value other than the default would change the angles
+    var i: usize = 0;
+    for (i < UNREAD_COUNT) {
+        if (setting(f, arch, UNREAD[i]) != nil) { ret bad; }
+        i = i + 1;
+    }
+
+    val kind: *gguf.Kv = setting(f, arch, "rope.scaling.type");
+    if (kind != nil && kind.value_type != gguf.STRING) { ret bad; }
+    if (kind == nil || gguf.str_equals(kind.str_val, "none")) {
+        if (factor != 1.0) { ret bad; }
+
+        # Llama 3.1 and later state no kind and list a divisor for each frequency
+        val list: *gguf.TensorInfo = gguf.tensor_find(f, FACTORS);
+        if (list == nil)                                        { ret err[gguf.Error].ok{}; }
+        if (list.n_dims != 1 || list.ne[0] != (depth / 2)::u64) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+        @out = rope.Scaling.listed{};
+        ret err[gguf.Error].ok{};
+    }
+    if (!stated || gguf.tensor_find(f, FACTORS) != nil) { ret bad; }
+
+    if (gguf.str_equals(kind.str_val, "linear")) { @out = rope.Scaling.linear{factor}; }
+    or (gguf.str_equals(kind.str_val, "yarn")) {
+        var original: usize           = 0;
+        val eo:       err[gguf.Error] = gguf_req_usize(f, arch, "rope.scaling.original_context_length", ?original);
+        if (sel eo.err) { ret eo; }
+        @out = rope.Scaling.yarn{rope.yarn(factor, original)};
+    }
+    or                     { ret bad; }
+    if (!rope.valid(@out)) { ret bad; }
+    ret err[gguf.Error].ok{};
+}
+
+# tensor holding a divisor for each rotary frequency
+val FACTORS: *u8 = "rope_freqs.weight";
+
+# the architectures this loader reads, whose names lead their metadata
+val ARCHITECTURES: [3]*u8 = [3]*u8{"llama", "qwen2", "qwen3"};
+
+fun known(arch: gguf.Str) *u8 {
+    var i: usize = 0;
+    for (i < 3) {
+        if (gguf.str_equals(arch, ARCHITECTURES[i])) { ret ARCHITECTURES[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# read the dimensions from an opened GGUF v3 file of a Llama, Mistral, Qwen2 or Qwen3 model, rejecting other
+# architectures, sliding-window attention, MoE, and rotary scaling other than linear, YaRN and the factors of Llama 3.
+# Leaves @out unchanged on failure.
 # ---
 # f:   opened GGUF v3 file
 # out: receives the dimensions
@@ -131,35 +213,46 @@ pub fun read_gguf(f: *gguf.File, out: *llama.Config) err[gguf.Error] {
     if (f == nil || out == nil || sel f.source.none) { ret err[gguf.Error].err{gguf.Error.io{}}; }
 
     var arch: gguf.Str;
-    if (!gguf.kv_str(f, "general.architecture", ?arch) || !gguf.str_equals(arch, "llama")) {
-        ret err[gguf.Error].err{gguf.Error.format{}};
-    }
+    if (!gguf.kv_str(f, "general.architecture", ?arch)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    val a: *u8 = known(arch);
+    if (a == nil) { ret err[gguf.Error].err{gguf.Error.format{}}; }
 
     var c:  llama.Config    = llama.Config{};
-    val ew: err[gguf.Error] = gguf_req_usize(f, "llama.embedding_length", ?c.width);
+    val ew: err[gguf.Error] = gguf_req_usize(f, a, "embedding_length", ?c.width);
     if (sel ew.err) { ret ew; }
-    val el: err[gguf.Error] = gguf_req_usize(f, "llama.block_count", ?c.layers);
+    val el: err[gguf.Error] = gguf_req_usize(f, a, "block_count", ?c.layers);
     if (sel el.err) { ret el; }
-    val eh: err[gguf.Error] = gguf_req_usize(f, "llama.attention.head_count", ?c.heads);
+    val eh: err[gguf.Error] = gguf_req_usize(f, a, "attention.head_count", ?c.heads);
     if (sel eh.err) { ret eh; }
-    val ef: err[gguf.Error] = gguf_req_usize(f, "llama.feed_forward_length", ?c.hidden);
+    val ef: err[gguf.Error] = gguf_req_usize(f, a, "feed_forward_length", ?c.hidden);
     if (sel ef.err) { ret ef; }
 
-    var eps_f32: f32 = 0.0;
-    if (!gguf.kv_f32(f, "llama.attention.layer_norm_rms_epsilon", ?eps_f32)) {
-        ret err[gguf.Error].err{gguf.Error.format{}};
-    }
-    c.epsilon = eps_f32::f64;
-    if (!finite_f64(c.epsilon)) { ret err[gguf.Error].err{gguf.Error.nonfinite{}}; }
+    var has_eps: u1              = 0;
+    val eep:     err[gguf.Error] = gguf_opt_f32(f, a, "attention.layer_norm_rms_epsilon", ?has_eps, ?c.epsilon);
+    if (sel eep.err) { ret eep; }
+    if (!has_eps)    { ret err[gguf.Error].err{gguf.Error.format{}}; }
 
-    if (c.width == 0 || c.heads == 0 || c.width % c.heads != 0) {
+    # a head is as deep as the file says, or an equal share of the width
+    var has_depth: u1              = 0;
+    var own_depth: u32             = 0;
+    val edp:       err[gguf.Error] = gguf_opt_u32(f, a, "attention.key_length", ?has_depth, ?own_depth);
+    if (sel edp.err) { ret edp; }
+    if (c.width == 0 || c.heads == 0 || (has_depth && own_depth == 0) || (!has_depth && c.width % c.heads != 0)) {
         ret err[gguf.Error].err{gguf.Error.shape{}};
     }
-    val depth: usize = c.width / c.heads;
+    if (has_depth && own_depth::usize * c.heads != c.width) { c.depth = own_depth::usize; }
+    val depth: usize = llama.head_depth(c);
+
+    # the biases show in the tensors alone
+    if (gguf.tensor_find(f, "blk.0.attn_q.bias") != nil) {
+        c.bias = llama.Bias.inputs{};
+        if (gguf.tensor_find(f, "blk.0.attn_output.bias") != nil) { c.bias = llama.Bias.every{}; }
+    }
+    c.normed = gguf.str_equals(arch, "qwen3");
 
     var has_kv: u1              = 0;
     var kv_cnt: u32             = 0;
-    val ekv:    err[gguf.Error] = gguf_opt_u32(f, "llama.attention.head_count_kv", ?has_kv, ?kv_cnt);
+    val ekv:    err[gguf.Error] = gguf_opt_u32(f, a, "attention.head_count_kv", ?has_kv, ?kv_cnt);
     if (sel ekv.err) { ret ekv; }
     if (has_kv) {
         if (kv_cnt::u64 > (~(0::usize))::u64) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
@@ -169,42 +262,28 @@ pub fun read_gguf(f: *gguf.File, out: *llama.Config) err[gguf.Error] {
 
     var has_freq: u1              = 0;
     var freq:     f64             = 0.0;
-    val efr:      err[gguf.Error] = gguf_opt_f32(f, "llama.rope.freq_base", ?has_freq, ?freq);
+    val efr:      err[gguf.Error] = gguf_opt_f32(f, a, "rope.freq_base", ?has_freq, ?freq);
     if (sel efr.err) { ret efr; }
     if (has_freq)    { c.theta = freq; }
     or               { c.theta = 10000.0; }
 
-    val ekl: err[gguf.Error] = gguf_opt_u32_eq(f, "llama.attention.key_length", depth);
-    if (sel ekl.err) { ret ekl; }
-    val evl: err[gguf.Error] = gguf_opt_u32_eq(f, "llama.attention.value_length", depth);
+    val evl: err[gguf.Error] = gguf_opt_u32_eq(f, a, "attention.value_length", depth);
     if (sel evl.err) { ret evl; }
-    val erd: err[gguf.Error] = gguf_opt_u32_eq(f, "llama.rope.dimension_count", depth);
+    val erd: err[gguf.Error] = gguf_opt_u32_eq(f, a, "rope.dimension_count", depth);
     if (sel erd.err) { ret erd; }
 
-    val rscale_type: *gguf.Kv = gguf.kv_find(f, "llama.rope.scaling.type");
-    if (rscale_type != nil && (rscale_type.value_type != gguf.STRING || !gguf.str_equals(rscale_type.str_val, "none"))) {
-        ret err[gguf.Error].err{gguf.Error.format{}};
-    }
+    val esc: err[gguf.Error] = stretch(f, a, depth, ?c.scaling);
+    if (sel esc.err) { ret esc; }
 
-    var has_factor: u1              = 0;
-    var factor:     f64             = 0.0;
-    val esc:        err[gguf.Error] = gguf_opt_f32(f, "llama.rope.scaling.factor", ?has_factor, ?factor);
-    if (sel esc.err)                 { ret esc; }
-    if (has_factor && factor != 1.0) { ret err[gguf.Error].err{gguf.Error.format{}}; }
-
-    val esw: err[gguf.Error] = gguf_opt_u32_eq(f, "llama.attention.sliding_window", 0);
+    val esw: err[gguf.Error] = gguf_opt_u32_eq(f, a, "attention.sliding_window", 0);
     if (sel esw.err) { ret esw; }
-    val eex: err[gguf.Error] = gguf_opt_u32_eq(f, "llama.expert_count", 0);
+    val eex: err[gguf.Error] = gguf_opt_u32_eq(f, a, "expert_count", 0);
     if (sel eex.err) { ret eex; }
 
     var has_vocab:  u1              = 0;
     var file_vocab: u32             = 0;
-    val evs:        err[gguf.Error] = gguf_opt_u32(f, "llama.vocab_size", ?has_vocab, ?file_vocab);
+    val evs:        err[gguf.Error] = gguf_opt_u32(f, a, "vocab_size", ?has_vocab, ?file_vocab);
     if (sel evs.err) { ret evs; }
-
-    if (gguf.tensor_find(f, "rope_freqs.weight") != nil) {
-        ret err[gguf.Error].err{gguf.Error.format{}};
-    }
 
     val emb: *gguf.TensorInfo = gguf.tensor_find(f, "token_embd.weight");
     if (emb == nil) { ret err[gguf.Error].err{gguf.Error.format{}}; }
@@ -227,6 +306,21 @@ pub fun read_gguf(f: *gguf.File, out: *llama.Config) err[gguf.Error] {
     if (!llama.valid(c))                                { ret err[gguf.Error].err{gguf.Error.shape{}}; }
     @out = c;
     ret err[gguf.Error].ok{};
+}
+
+# projections of a block with a bias, in the order of BIAS_NAMES
+fun bias_count(c: llama.Config) usize {
+    if (sel c.bias.none)   { ret 0; }
+    if (sel c.bias.inputs) { ret 3; }
+    ret 4;
+}
+
+# tensors a file with these dimensions holds, zero when their number overflows
+fun tensor_total(c: llama.Config) usize {
+    val base:  usize = 2 + c.untied::usize + (sel c.scaling.listed)::usize;
+    val block: usize = 9 + bias_count(c) + 2 * c.normed::usize;
+    if (c.layers > (~(0::usize) - base) / block) { ret 0; }
+    ret base + block * c.layers;
 }
 
 rec GgufSlotCtx {
@@ -261,6 +355,8 @@ fun llama_pointers_ready(l: *llama.Llama, packed_count: *usize) u1 {
             !proj_ready(?b.down, packed_count)) {
             ret 0;
         }
+        val norms: u1 = b.q_norm != nil && b.q_norm.weight != nil && b.k_norm != nil && b.k_norm.weight != nil;
+        if (l.config.normed && !norms) { ret 0; }
         i = i + 1;
     }
     ret 1;
@@ -279,7 +375,7 @@ fun visit_gguf_slot(ctx: *GgufSlotCtx, name: *u8, param: *nn.Parameter, rope_dep
     }
 
     if (rope_depth > 0) {
-        if (param.value.rank != 2 || rope_depth % 2 != 0 || param.value.dims[0] % rope_depth != 0) {
+        if (param.value.rank > 2 || rope_depth % 2 != 0 || param.value.dims[0] % rope_depth != 0) {
             ret err[gguf.Error].err{gguf.Error.shape{}};
         }
     }
@@ -304,6 +400,28 @@ val PROJ_NAMES: [7]*u8 = [7]*u8{
     "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
     "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"
 };
+
+val BIAS_NAMES: [4]*u8 = [4]*u8{"attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"};
+val EACH_NAMES: [2]*u8 = [2]*u8{"attn_q_norm.weight", "attn_k_norm.weight"};
+
+# the biases and the norms of queries and keys, for a model that has them
+fun visit_gguf_options(ctx: *GgufSlotCtx, buf: *u8, layer: usize, l: *llama.Llama, rope_depth: usize) err[gguf.Error] {
+    val b:      *llama.Block     = ?l.blocks[layer];
+    var biases: [4]*nn.Parameter = [4]*nn.Parameter{b.q.bias, b.k.bias, b.v.bias, b.o.bias};
+    var i:      usize            = 0;
+    for (i < bias_count(l.config)) {
+        var turned: usize = 0;
+        if (i < 2) { turned = rope_depth; }
+        val e: err[gguf.Error] = visit_gguf_block_slot(ctx, buf, layer, BIAS_NAMES[i], biases[i], turned);
+        if (sel e.err) { ret e; }
+        i = i + 1;
+    }
+    if (!l.config.normed) { ret err[gguf.Error].ok{}; }
+
+    val e: err[gguf.Error] = visit_gguf_block_slot(ctx, buf, layer, EACH_NAMES[0], b.q_norm.weight, 0);
+    if (sel e.err) { ret e; }
+    ret visit_gguf_block_slot(ctx, buf, layer, EACH_NAMES[1], b.k_norm.weight, 0);
+}
 
 fun visit_gguf_proj_slot(
     ctx: *GgufSlotCtx,
@@ -337,7 +455,7 @@ fun visit_gguf_proj_slot(
     ret gguf.validate_tensor_as(ctx.f, info, ?dims[0], 2, B.DType.single{});
 }
 
-fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[gguf.Error] {
+fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, rope_depth: usize) err[gguf.Error] {
     val ee: err[gguf.Error] = visit_gguf_slot(ctx, "token_embd.weight", l.embed.table, 0);
     if (sel ee.err) { ret ee; }
     val en: err[gguf.Error] = visit_gguf_slot(ctx, "output_norm.weight", l.norm.weight, 0);
@@ -348,6 +466,8 @@ fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[g
     }
 
     val width:    usize = l.config.width;
+    val depth:    usize = llama.head_depth(l.config);
+    val wide:     usize = depth * l.config.heads;
     val narrow:   usize = depth * l.config.shared;
     val hidden:   usize = l.config.hidden;
     var name_buf: [64]u8;
@@ -356,13 +476,13 @@ fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[g
         val b:  *llama.Block    = ?l.blocks[i];
         val e0: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, NORM_NAMES[0], b.input_norm.weight, 0);
         if (sel e0.err) { ret e0; }
-        val e1: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[0], ?b.q, width, width, depth);
+        val e1: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[0], ?b.q, wide, width, rope_depth);
         if (sel e1.err) { ret e1; }
-        val e2: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[1], ?b.k, narrow, width, depth);
+        val e2: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[1], ?b.k, narrow, width, rope_depth);
         if (sel e2.err) { ret e2; }
         val e3: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[2], ?b.v, narrow, width, 0);
         if (sel e3.err) { ret e3; }
-        val e4: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[3], ?b.o, width, width, 0);
+        val e4: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[3], ?b.o, width, wide, 0);
         if (sel e4.err) { ret e4; }
         val e5: err[gguf.Error] = visit_gguf_block_slot(ctx, ?name_buf[0], i, NORM_NAMES[1], b.post_norm.weight, 0);
         if (sel e5.err) { ret e5; }
@@ -372,6 +492,8 @@ fun visit_all_gguf_slots(ctx: *GgufSlotCtx, l: *llama.Llama, depth: usize) err[g
         if (sel e7.err) { ret e7; }
         val e8: err[gguf.Error] = visit_gguf_proj_slot(ctx, ?name_buf[0], i, PROJ_NAMES[6], ?b.down, width, hidden, 0);
         if (sel e8.err) { ret e8; }
+        val e9: err[gguf.Error] = visit_gguf_options(ctx, ?name_buf[0], i, l, rope_depth);
+        if (sel e9.err) { ret e9; }
         i = i + 1;
     }
     ret err[gguf.Error].ok{};
@@ -453,6 +575,18 @@ fun validate_pack_formats(f: *gguf.File, device: *B.Device, c: *llama.Config) er
             if (sel e0.err) { ret e0; }
             j = j + 1;
         }
+        j = 0;
+        for (j < bias_count(@c)) {
+            val eb: err[gguf.Error] = check_block_tensor_loadable(f, ?name_buf[0], i, BIAS_NAMES[j]);
+            if (sel eb.err) { ret eb; }
+            j = j + 1;
+        }
+        j = 0;
+        for (c.normed && j < 2) {
+            val eq: err[gguf.Error] = check_block_tensor_loadable(f, ?name_buf[0], i, EACH_NAMES[j]);
+            if (sel eq.err) { ret eq; }
+            j = j + 1;
+        }
         val e1: err[gguf.Error] = layer_formats(f, device, i, ?fmts);
         if (sel e1.err) { ret e1; }
         i = i + 1;
@@ -495,14 +629,9 @@ pub fun build_packed_gguf(m: *nn.Model, f: *gguf.File, out: **llama.Llama) err[g
     val re: err[gguf.Error] = read_gguf(f, ?c);
     if (sel re.err) { ret re; }
 
-    val base_params: usize = 2 + c.untied::usize;
-    val max_usize:   usize = ~(0::usize);
-    if (c.layers > (max_usize - base_params) / 9) {
-        ret err[gguf.Error].err{gguf.Error.overflow{}};
-    }
-    if (f.tensor_count != base_params + 9 * c.layers) {
-        ret err[gguf.Error].err{gguf.Error.shape{}};
-    }
+    val total: usize = tensor_total(c);
+    if (total == 0)              { ret err[gguf.Error].err{gguf.Error.overflow{}}; }
+    if (f.tensor_count != total) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
 
     val ve: err[gguf.Error] = validate_pack_formats(f, m.memory.device, ?c);
     if (sel ve.err) { ret ve; }
@@ -511,6 +640,29 @@ pub fun build_packed_gguf(m: *nn.Model, f: *gguf.File, out: **llama.Llama) err[g
     val l:    *llama.Llama = llama.build_packed_with(m, c, gguf_layer_formats, ?pctx);
     if (l == nil) { ret map_tape_error(m.memory.failure); }
     @out = l;
+    ret err[gguf.Error].ok{};
+}
+
+# the positive divisors of the rotary frequencies, on a scratch tape
+fun read_factors(f: *gguf.File, scratch: *T.Tape, pairs: usize, out: **f64) err[gguf.Error] {
+    val values: *f64      = T.reserve[f64](scratch, pairs);
+    val x:      *T.Tensor = T.zeros(scratch, ?pairs, 1, 0);
+    if (values == nil || x == nil) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+
+    val info: *gguf.TensorInfo = gguf.tensor_find(f, FACTORS);
+    if (info == nil) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+    val good: err[gguf.Error] = gguf.validate_tensor(f, info, x);
+    if (sel good.err) { ret good; }
+    val read: err[gguf.Error] = gguf.transfer_tensor(f, info, x);
+    if (sel read.err)                  { ret read; }
+    if (!T.download(x, values, pairs)) { ret err[gguf.Error].err{gguf.Error.io{}}; }
+
+    var i: usize = 0;
+    for (i < pairs) {
+        if (!(values[i] > 0.0)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
+        i = i + 1;
+    }
+    @out = values;
     ret err[gguf.Error].ok{};
 }
 
@@ -541,32 +693,50 @@ pub fun load_gguf(m: *nn.Model, l: *llama.Llama, f: *gguf.File) err[gguf.Error] 
         file_cfg.layers != l.config.layers || file_cfg.heads != l.config.heads ||
         file_cfg.shared != l.config.shared || file_cfg.hidden != l.config.hidden ||
         file_cfg.untied != l.config.untied || llama.head_depth(file_cfg) != llama.head_depth(l.config) ||
-        l.config.normed || !sel l.config.bias.none || !sel l.config.scaling.none) {
+        file_cfg.normed != l.config.normed || bias_count(file_cfg) != bias_count(l.config) ||
+        !rope.alike(file_cfg.scaling, l.config.scaling)) {
         ret err[gguf.Error].err{gguf.Error.shape{}};
     }
     var packed_projs: usize = 0;
     if (!llama_pointers_ready(l, ?packed_projs)) { ret err[gguf.Error].err{gguf.Error.format{}}; }
 
-    val base_params: usize = 2 + l.config.untied::usize;
-    val max_usize:   usize = ~(0::usize);
-    if (l.config.layers > (max_usize - base_params) / 9) {
-        ret err[gguf.Error].err{gguf.Error.overflow{}};
-    }
-    val expected_tensors: usize = base_params + 9 * l.config.layers;
-    if (packed_projs > expected_tensors) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
-    val expected_params: usize = expected_tensors - packed_projs;
-    if (m.count != expected_params || f.tensor_count != expected_tensors) {
-        ret err[gguf.Error].err{gguf.Error.shape{}};
+    val total: usize = tensor_total(l.config);
+    if (total == 0)           { ret err[gguf.Error].err{gguf.Error.overflow{}}; }
+    if (packed_projs > total) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+    val listed: usize = (sel l.config.scaling.listed)::usize;
+    if (m.count != total - packed_projs - listed || f.tensor_count != total) { ret err[gguf.Error].err{gguf.Error.shape{}}; }
+
+    # the converter interleaves the rotary rows of the llama architecture alone
+    var depth: usize = 0;
+    var arch:  gguf.Str;
+    if (gguf.kv_str(f, "general.architecture", ?arch) && gguf.str_equals(arch, ARCHITECTURES[0])) { depth = llama.head_depth(l.config); }
+
+    var scratch: T.Tape;
+    if (!T.init(?scratch, 0)) { ret err[gguf.Error].err{gguf.Error.allocation{}}; }
+    fin { T.dnit(?scratch); }
+    val pairs:   usize = llama.head_depth(l.config) / 2;
+    var factors: *f64  = nil;
+    if (listed != 0) {
+        val ef: err[gguf.Error] = read_factors(f, ?scratch, pairs, ?factors);
+        if (sel ef.err) { ret ef; }
     }
 
-    val depth: usize           = llama.head_depth(l.config);
-    var ctx:   GgufSlotCtx     = GgufSlotCtx{m: m, f: f, transfer: 0};
-    val p1:    err[gguf.Error] = visit_all_gguf_slots(?ctx, l, depth);
+    var ctx: GgufSlotCtx     = GgufSlotCtx{m: m, f: f, transfer: 0};
+    val p1:  err[gguf.Error] = visit_all_gguf_slots(?ctx, l, depth);
     if (sel p1.err) { ret p1; }
 
     ctx.transfer = 1;
     val p2: err[gguf.Error] = visit_all_gguf_slots(?ctx, l, depth);
     if (sel p2.err) { ret p2; }
+
+    if (listed != 0) {
+        rope.rates(l.rates, pairs, l.config.theta, l.config.scaling);
+        var i: usize = 0;
+        for (i < pairs) {
+            l.rates[i] = l.rates[i] / factors[i];
+            i          = i + 1;
+        }
+    }
 
     nn.loaded(m);
     optim.zero_grad(m);
@@ -756,7 +926,8 @@ fun encode_and_decode(src: *f32, n: usize, dt: u32, enc: *u8, dst: *B.Buffer) {
 fun write_t(b: *gguf.Buf, x: *T.Tensor, dt: u32, hd: usize, interleave: u1, f32b: *f32, enc: *u8) u1 {
     if (interleave) {
         val rows: usize = x.dims[0];
-        val cols: usize = x.dims[1];
+        var cols: usize = 1;
+        if (x.rank == 2) { cols = x.dims[1]; }
         val half: usize = hd / 2;
         var h:    usize = 0;
         for (h < rows / hd) {
@@ -1238,6 +1409,198 @@ fun check_parity(a: *A.Allocator, untied: u1, md: u32, omit_v: u1, omit_f: u1) i
     ret 0;
 }
 
+# write a dense model as the published converters lay its architecture out
+# ---
+# a:       allocator
+# l:       model
+# arch:    architecture named in the file
+# factors: a divisor for each rotary frequency when the model lists them
+# out:     receives the file
+# ret:     one on success
+#[testing]
+fun write_model(a: *A.Allocator, l: *llama.Llama, arch: *u8, factors: *T.Tensor, out: *gguf.Buf) u1 {
+    if (!gguf.buf_init(out, a, 65536) || !gguf.buf_header(out, 0, 0)) { ret 0; }
+    val c:     *llama.Config = ?l.config;
+    val depth: usize         = llama.head_depth(@c);
+
+    # every key is written under llama., whose length the other architectures share
+    val first: usize = out.len;
+    gguf.buf_kv_u32(out, "llama.embedding_length", c.width::u32);
+    gguf.buf_kv_u32(out, "llama.block_count", c.layers::u32);
+    gguf.buf_kv_u32(out, "llama.attention.head_count", c.heads::u32);
+    gguf.buf_kv_u32(out, "llama.attention.head_count_kv", c.shared::u32);
+    gguf.buf_kv_u32(out, "llama.attention.key_length", depth::u32);
+    gguf.buf_kv_u32(out, "llama.feed_forward_length", c.hidden::u32);
+    gguf.buf_kv_f32(out, "llama.attention.layer_norm_rms_epsilon", c.epsilon::f32);
+    gguf.buf_kv_f32(out, "llama.rope.freq_base", c.theta::f32);
+    var keys: u64 = 9;
+    if (sel c.scaling.linear) {
+        gguf.buf_kv_str(out, "llama.rope.scaling.type", "linear");
+        gguf.buf_kv_f32(out, "llama.rope.scaling.factor", c.scaling.linear::f32);
+        keys = keys + 2;
+    }
+    if (sel c.scaling.yarn) {
+        gguf.buf_kv_str(out, "llama.rope.scaling.type", "yarn");
+        gguf.buf_kv_f32(out, "llama.rope.scaling.factor", c.scaling.yarn.factor::f32);
+        gguf.buf_kv_u32(out, "llama.rope.scaling.original_context_length", c.scaling.yarn.original::u32);
+        keys = keys + 3;
+    }
+    var at: usize = first;
+    for (at + 6 <= out.len) {
+        if (memory.equal[u8](?out.data[at], "llama.", 6)) { memory.copy[u8](?out.data[at], arch, 5); }
+        at = at + 1;
+    }
+    gguf.buf_kv_str(out, "general.architecture", arch);
+
+    # descriptors, then the same tensors in the same order
+    var off:   usize = 0;
+    var count: u64   = 0;
+    var pass:  usize = 0;
+    var base:  usize = 0;
+    var plain: [4096]f32;
+    var coded: [16384]u8;
+    for (pass < 2) {
+        var ends:  [3]*T.Tensor = [3]*T.Tensor{l.embed.table.value, l.norm.weight.value, factors};
+        var named: [3]*u8       = [3]*u8{"token_embd.weight", "output_norm.weight", FACTORS};
+        var i:     usize        = 0;
+        for (i < 3) {
+            if (ends[i] != nil && pass == 0) { emit_tinfo(out, named[i], ends[i], gguf.F32, ?off, ?count); }
+            or (ends[i] != nil)              { write_t(out, ends[i], gguf.F32, depth, 0, ?plain[0], ?coded[0]); }
+            i = i + 1;
+        }
+
+        i = 0;
+        for (i < c.layers) {
+            val b:      *llama.Block         = ?l.blocks[i];
+            var norms:  [4]*nn.RmsNorm       = [4]*nn.RmsNorm{b.input_norm, b.post_norm, b.q_norm, b.k_norm};
+            var titles: [4]*u8               = [4]*u8{NORM_NAMES[0], NORM_NAMES[1], EACH_NAMES[0], EACH_NAMES[1]};
+            var ps:     [7]*llama.Projection = [7]*llama.Projection{?b.q, ?b.k, ?b.v, ?b.o, ?b.gate, ?b.up, ?b.down};
+            var k:      usize                = 0;
+            for (k < 15) {
+                var x:    *T.Tensor = nil;
+                var name: *u8       = nil;
+                var turn: u1        = 0;
+                if (k < 7) {
+                    x    = ps[k].weight.value;
+                    name = PROJ_NAMES[k];
+                    turn = k < 2;
+                }
+                or (k < 11 && ps[k - 7].bias != nil) {
+                    x    = ps[k - 7].bias.value;
+                    name = BIAS_NAMES[k - 7];
+                    turn = k < 9;
+                }
+                or (k >= 11 && norms[k - 11] != nil) {
+                    x    = norms[k - 11].weight.value;
+                    name = titles[k - 11];
+                }
+                k = k + 1;
+                if (x == nil) { cnt; }
+
+                var full: [64]u8;
+                block_tensor_name(?full[0], 64, i, name);
+                if (pass == 0) { emit_tinfo(out, ?full[0], x, gguf.F32, ?off, ?count); }
+                or             { write_t(out, x, gguf.F32, depth, turn && arch[0] == 'l', ?plain[0], ?coded[0]); }
+            }
+            i = i + 1;
+        }
+        if (pass == 0) { gguf.buf_pad(out, GGUF_ALIGN); }
+        pass = pass + 1;
+    }
+    put_u64(?out.data[8], count);
+    put_u64(?out.data[16], keys);
+    ret 1;
+}
+
+# load a model of an architecture dense and packed, and compare its scores with the model the file was written from
+#[testing]
+fun follows_source(a: *A.Allocator, cfg: llama.Config, arch: *u8) i32 {
+    var m: nn.Model;
+    if (!nn.init(?m, 61)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val source: *llama.Llama = llama.build(?m, cfg);
+    if (source == nil) { ret 2; }
+
+    # biases and norms are uniform until drawn
+    var p: *nn.Parameter = m.first;
+    for (p != nil) {
+        if (p.value.rank == 1 && !nn.uniform(?m, p.value, 0.5)) { ret 3; }
+        p = p.next;
+    }
+
+    val pairs:   usize     = llama.head_depth(cfg) / 2;
+    var factors: *T.Tensor = nil;
+    if (sel cfg.scaling.listed) {
+        factors = T.zeros(?m.memory, ?pairs, 1, 0);
+        var i: usize = 0;
+        for (i < pairs) {
+            T.write(factors, i, 1.0 + i::f64 * 0.5);
+            source.rates[i] = source.rates[i] / (1.0 + i::f64 * 0.5);
+            i               = i + 1;
+        }
+    }
+
+    var buf: gguf.Buf;
+    if (!write_model(a, source, arch, factors, ?buf)) { ret 4; }
+    fin { gguf.buf_dnit(?buf); }
+    var f: gguf.File;
+    if (gguf.is_err(gguf.open_bytes(?f, gguf.buf_bytes(?buf)))) { ret 5; }
+    fin { gguf.dnit(?f); }
+    var c: llama.Config;
+    if (gguf.is_err(read_gguf(?f, ?c)))                                                      { ret 6; }
+    if (llama.head_depth(c) != llama.head_depth(cfg) || !rope.alike(c.scaling, cfg.scaling)) { ret 7; }
+
+    var dense: nn.Model;
+    if (!nn.init(?dense, 62) || !nn.defer(?dense)) { ret 8; }
+    fin { nn.dnit(?dense); }
+    val l: *llama.Llama = llama.build(?dense, c);
+    if (l == nil || gguf.is_err(load_gguf(?dense, l, ?f)) || dense.deferred) { ret 9; }
+    var ids:   [6]usize = [6]usize{1, 4, 2, 7, 3, 5};
+    var whole: f64      = 0.0;
+    var fed:   f64      = 0.0;
+    if (!max_diffs(source, l, ?ids[0], ?whole, ?fed) || !(whole <= 0.00001) || !(fed <= 0.00001)) { ret 10; }
+
+    # packing the file is packing the model
+    var packed: nn.Model;
+    var direct: nn.Model;
+    if (!nn.init(?packed, 63)) { ret 11; }
+    fin { nn.dnit(?packed); }
+    if (!nn.init(?direct, 64)) { ret 12; }
+    fin { nn.dnit(?direct); }
+    var o: *llama.Llama = nil;
+    if (gguf.is_err(build_packed_gguf(?direct, ?f, ?o)) || gguf.is_err(load_gguf(?direct, o, ?f))) { ret 13; }
+    val want: *llama.Llama = llama.pack(?packed, l, quant.Format.int8{});
+    if (want == nil || !max_diffs(want, o, ?ids[0], ?whole, ?fed) || !(whole <= 0.00001) || !(fed <= 0.00001)) { ret 14; }
+    ret 0;
+}
+
+test newer_architectures_follow_their_source {
+    var a:  A.Allocator;
+    val pm: err[A.Error] = page.make(?a);
+    if (sel pm.err) { ret 1; }
+
+    # the listed factors and turned biases of Llama, the input biases of Qwen2, and the deep normalized heads of Qwen3
+    var c: llama.Config = test_cfg(0);
+    c.depth   = 12;
+    c.bias    = llama.Bias.every{};
+    c.scaling = rope.Scaling.listed{};
+    val first: i32 = follows_source(?a, c, "llama");
+    if (first != 0) { ret 10 + first; }
+
+    c         = test_cfg(0);
+    c.bias    = llama.Bias.inputs{};
+    c.scaling = rope.Scaling.yarn{rope.yarn(4.0, 64)};
+    val second: i32 = follows_source(?a, c, "qwen2");
+    if (second != 0) { ret 30 + second; }
+
+    c         = test_cfg(0);
+    c.depth   = 12;
+    c.normed  = 1;
+    c.scaling = rope.Scaling.linear{2.0};
+    val third: i32 = follows_source(?a, c, "qwen3");
+    if (third != 0) { ret 50 + third; }
+}
+
 test tiny_tied_and_untied_gguf_parity {
     var a:  A.Allocator;
     val pm: err[A.Error] = page.make(?a);
@@ -1418,7 +1781,8 @@ test failed_load_preserves_unloaded_and_refuses_invalid {
     # nil args + invalid read_gguf / load_gguf matrix
     if (!gguf.is_err(read_gguf(nil, ?vc)) || !gguf.is_err(read_gguf(?vf, nil)) ||
         !gguf.is_err(load_gguf(nil, vl, ?vf)) || !gguf.is_err(load_gguf(?vm, nil, ?vf)) || !gguf.is_err(load_gguf(?vm, vl, nil))) { ret 20; }
-    var ri: usize = 0;
+    var plain: llama.Config = tc;
+    var ri:    usize        = 0;
     for (ri < 23) {
         var o: SynthOpts = sdef(gguf.F32);
         if (ri == 0) { o.arch = "qwen2"; }
@@ -1439,16 +1803,19 @@ test failed_load_preserves_unloaded_and_refuses_invalid {
             o.has_freq = 1;
             o.freq_ovr = (0x7f800000u32):~f32;
         }
-        or (ri == 6)                    { o.key_len = 16; }
-        or (ri == 7)                    { o.val_len = 16; }
-        or (ri == 8)                    { o.rope_dim = 4; }
-        or (ri == 9)                    { o.rscale_type = "linear"; }
-        or (ri == 10)                   { o.rscale_fac = 2.0; }
-        or (ri == 11)                   { o.sw = 4; }
-        or (ri == 12)                   { o.experts = 8; }
-        or (ri == 13)                   { o.extra = "rope_freqs.weight"; }
-        or                              { o.bad_kv = (ri - 13)::u32; }
-        if (!check_rej(?a, rt, o, nil)) { ret 21 + ri::i32; }
+        or (ri == 6)  { o.key_len = 16; }
+        or (ri == 7)  { o.val_len = 16; }
+        or (ri == 8)  { o.rope_dim = 4; }
+        or (ri == 9)  { o.rscale_type = "linear"; }
+        or (ri == 10) { o.rscale_fac = 2.0; }
+        or (ri == 11) { o.sw = 4; }
+        or (ri == 12) { o.experts = 8; }
+        or (ri == 13) { o.extra = "rope_freqs.weight"; }
+        or            { o.bad_kv = (ri - 13)::u32; }
+        # a depth of its own is read, and then does not fit the tensors
+        var onto: *llama.Config = nil;
+        if (ri == 6)                     { onto = ?plain; }
+        if (!check_rej(?a, rt, o, onto)) { ret 21 + ri::i32; }
         ri = ri + 1;
     }
     var o: SynthOpts;

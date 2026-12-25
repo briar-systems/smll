@@ -15,8 +15,10 @@ Source: [`src/models/rope.mach`](../../../src/models/rope.mach)
 | Functions | |
 | :--- | :--- |
 | [`valid`](#valid) | whether a stretch has settings in range |
+| [`alike`](#alike) | whether two stretches are of one kind |
 | [`gain`](#gain) | scale of the cosines and sines that rotate queries and keys |
 | [`rates`](#rates) | angle that each pair of features turns by from one position to the next |
+| [`yarn`](#yarn-1) | YaRN with the settings and the gain its authors published |
 | [`read`](#read) | read theta and the stretch from a Hugging Face config.json, which holds them in rope_theta and rope_scaling or together in rope_parameters |
 
 ---
@@ -73,6 +75,7 @@ pub tag Scaling: u8 {
     linear: f64;
     llama3: Llama3;
     yarn:   Yarn;
+    listed;
 }
 ```
 
@@ -84,6 +87,7 @@ how the frequencies differ from the plain powers of theta
 | `linear` | `f64` | all are divided by one factor |
 | `llama3` | `Llama3` | slow ones are divided, judged by their own turns |
 | `yarn` | `Yarn` | slow ones are divided, judged by their index, and the rotated features are scaled |
+| `listed` |  | each is divided by a factor of its own that the weights file holds, which its loader applies |
 
 ## Functions
 
@@ -99,6 +103,20 @@ whether a stretch has settings in range
 | :--- | :--- |
 | `s` | stretch |
 | **returns** | one when factors are finite and at least one, bounds are ordered and positive, and the original context is not empty |
+
+### alike
+
+```mach
+pub fun alike(a: Scaling, b: Scaling) u1
+```
+
+whether two stretches are of one kind. their settings may differ, as files keep them in different precisions
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first stretch |
+| `b` | second stretch |
+| **returns** | one when both have the same case |
 
 ### gain
 
@@ -126,7 +144,21 @@ angle that each pair of features turns by from one position to the next
 | `out` | receives pairs values, from the fastest to the slowest |
 | `pairs` | half the depth of a head |
 | `theta` | base of the frequencies, above one |
-| `s` | stretch valid accepts |
+| `s` | stretch valid accepts. a listed one leaves the plain frequencies for the loader to divide |
+
+### yarn
+
+```mach
+pub fun yarn(factor: f64, original: usize) Yarn
+```
+
+YaRN with the settings and the gain its authors published
+
+| Parameter | |
+| :--- | :--- |
+| `factor` | how far the context is stretched |
+| `original` | positions of the context before stretching |
+| **returns** | settings, for valid to check |
 
 ### read
 

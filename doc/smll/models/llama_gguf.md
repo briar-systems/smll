@@ -10,7 +10,7 @@ Uses types from [`smll.format.gguf`](../format/gguf.md), [`smll.models.llama`](l
 
 | Functions | |
 | :--- | :--- |
-| [`read_gguf`](#read_gguf) | read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts, sliding-window attention, MoE, and rotary scaling |
+| [`read_gguf`](#read_gguf) | read the dimensions from an opened GGUF v3 file of a Llama, Mistral, Qwen2 or Qwen3 model, rejecting other architectures, sliding-window attention, MoE, and rotary scaling other than linear, YaRN and the factors of Llama 3 |
 | [`build_packed_gguf`](#build_packed_gguf) | register a deferred packed Llama matching an opened GGUF v3 file, picking each projection's format from its tensor type via gguf.packed_format and falling back to int8 for int4_min projections when the target device does not support q4_min |
 | [`load_gguf`](#load_gguf) | validate and load all Llama weights from an opened GGUF v3 file into a dense model from llama.build or a packed model from llama.build_packed, llama.build_packed_with, or llama_gguf.build_packed_gguf, unpermuting GGUF interleaved rotary rows in attn_q and attn_k |
 
@@ -24,8 +24,9 @@ Uses types from [`smll.format.gguf`](../format/gguf.md), [`smll.models.llama`](l
 pub fun read_gguf(f: *smll.format.gguf.File, out: *smll.models.llama.Config) err[smll.format.gguf.Error]
 ```
 
-read the dimensions from an opened GGUF v3 Llama file, rejecting unsupported architectures, head layouts,
-sliding-window attention, MoE, and rotary scaling. Leaves @out unchanged on failure.
+read the dimensions from an opened GGUF v3 file of a Llama, Mistral, Qwen2 or Qwen3 model, rejecting other
+architectures, sliding-window attention, MoE, and rotary scaling other than linear, YaRN and the factors of Llama 3.
+Leaves @out unchanged on failure.
 
 | Parameter | |
 | :--- | :--- |

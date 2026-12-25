@@ -39,7 +39,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.format.payload`](payload
 | [`validate_tensor_as`](#validate_tensor_as) | validate tensor shape, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability without a destination tensor |
 | [`validate_tensor`](#validate_tensor) | validate tensor shape, density, dtype support (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K), finiteness, and destination representability pre-write |
 | [`transfer_tensor`](#transfer_tensor) | stream tensor data into x after validate_tensor |
-| [`transfer_tensor_rope_unpermute`](#transfer_tensor_rope_unpermute) | stream 2D tensor data into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor |
+| [`transfer_tensor_rope_unpermute`](#transfer_tensor_rope_unpermute) | stream the rows of a matrix, or the values of a vector, into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor |
 | [`pack_tensor`](#pack_tensor) | stream a 2D GGUF tensor directly into an allocated quant.Matrix, unpermuting interleaved RoPE rows when head_dim > 0 |
 
 ---
@@ -399,7 +399,7 @@ stream tensor data into x after validate_tensor
 pub fun transfer_tensor_rope_unpermute(f: *File, info: *TensorInfo, x: *smll.tensor.Tensor, head_dim: usize) err[Error]
 ```
 
-stream 2D tensor data into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor
+stream the rows of a matrix, or the values of a vector, into x with GGUF-interleaved -> HF split-half RoPE row unpermutation after validate_tensor
 
 ### pack_tensor
 
