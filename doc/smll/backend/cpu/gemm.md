@@ -27,6 +27,7 @@ Uses types from [`smll.backend`](../../backend.md).
 | [`Product`](#product) | `rec` | one product y = alpha * a b + beta * y of an m by k matrix and a k by n matrix, addressed in elements |
 | [`Region`](#region) | `rec` | rows and columns of the output one call computes |
 | [`Kernel`](#kernel) | `rec` | register tiles of one to TILE_VECTORS vectors of columns, their contraction block and the kernels that fill them |
+| [`Unit`](#unit) | `rec` | smallest block of a product worth computing apart |
 
 | Functions | |
 | :--- | :--- |
@@ -38,6 +39,8 @@ Uses types from [`smll.backend`](../../backend.md).
 | [`blank`](#blank) | zero strands of a micro-panel that no operand fills |
 | [`tile_width`](#tile_width) | columns of the tile that starts at column j of count: full tiles, then the fewest whole vectors that hold the rest |
 | [`settle_row`](#settle_row) | write one row of sums over a contraction block into the output |
+| [`direct`](#direct) | whether a product is computed straight from its operands, with either of them taken for the rows |
+| [`unit`](#unit-1) | the block that threads may share a product in, whole register tiles where its operands are packed |
 | [`dot`](#dot) | sum of a[d] * b[d] over n contiguous elements, in an order fixed by n alone |
 | [`hold`](#hold) | a product with 16-bit outputs as one that sums a region of them in binary32, starting from what they hold |
 | [`round`](#round) | round the held sums of a region into the 16-bit outputs of a product, once its contraction is complete |
@@ -154,6 +157,22 @@ register tiles of one to TILE_VECTORS vectors of columns, their contraction bloc
 | `lanes` | `usize` | columns one vector holds |
 | `depth` | `usize` | contraction block |
 | `tiles` | `[TILE_VECTORS]fun(*T, *T, usize, *T)` | by vectors less one, computes rows by that many vectors of sums over depth from a left and a right micro-panel into a dense tile |
+
+### Unit
+
+```mach
+pub rec Unit {
+    rows: usize;
+    cols: usize;
+}
+```
+
+smallest block of a product worth computing apart
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `rows` | `usize` | rows of the left operand |
+| `cols` | `usize` | columns of the right operand |
 
 ## Functions
 
@@ -290,6 +309,35 @@ write one row of sums over a contraction block into the output
 | `alpha` | scale of the sums |
 | `beta` | scale of the previous output, zero to overwrite without reading |
 | `first` | whether this is the first block of the contraction. later ones add to what the first left |
+
+### direct
+
+```mach
+pub fun direct(p: *Product) u1
+```
+
+whether a product is computed straight from its operands, with either of them taken for the rows. it runs at the speed of
+memory from a few elements on, where a packed one first has to earn its packing back
+
+| Parameter | |
+| :--- | :--- |
+| `p` | product |
+| **returns** | one for a product nothing is packed for |
+
+### unit
+
+```mach
+pub fun unit(p: *Product) Unit
+```
+
+the block that threads may share a product in, whole register tiles where its operands are packed
+
+rows that add up in the output are cut in strips far wider than a cache line, which threads would otherwise pass around
+
+| Parameter | |
+| :--- | :--- |
+| `p` | product |
+| **returns** | extents that every block but the last is a multiple of |
 
 ### dot
 
