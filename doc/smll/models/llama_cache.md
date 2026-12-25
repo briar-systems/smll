@@ -6,7 +6,7 @@ keys and values of past conversations in host memory, for sessions that take tur
 
 Source: [`src/models/llama_cache.mach`](../../../src/models/llama_cache.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md), [`smll.models.prefix`](prefix.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -35,16 +35,14 @@ pub rec Store {
     limit:  usize;
     used:   usize;
     blocks: usize;
-    root:   *Node;
-    oldest: *Node;
-    newest: *Node;
+    tree:   smll.models.prefix.Tree;
     stage:  *u8;
 }
 ```
 
 blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with
 
-it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another. every use counts for a whole path from its last block up to its first, so a parent is always newer than its children and the oldest block has none
+it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -55,9 +53,7 @@ it belongs to one model and precision and to one thread. when weights of the mod
 | `limit` | `usize` | most bytes of all blocks |
 | `used` | `usize` | bytes of all blocks |
 | `blocks` | `usize` | number of blocks |
-| `root` | `*Node` | first of the blocks that start a conversation |
-| `oldest` | `*Node` | block unused for longest |
-| `newest` | `*Node` | block used last |
+| `tree` | `smll.models.prefix.Tree` | the blocks, each with its keys and values after it in memory, as llama.save writes them |
 | `stage` | `*u8` | room for the blocks of one transfer, not counted in used |
 
 ## Functions

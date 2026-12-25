@@ -2,6 +2,9 @@
 
 use B: smll.backend;
 use smll.models.llama;
+use smll.models.prefix;
+use smll.models.prefix.BLOCK;
+use smll.models.prefix.Node;
 use T: smll.tensor;
 use A: std.allocator;
 use std.memory;
@@ -15,29 +18,11 @@ use std.allocator.page;
 #[testing]
 use std.types.error.err;
 
-val BLOCK: usize = 16;  # tokens of a block
-val STAGE: usize = 8;   # blocks that move at once
-
-# one block of a conversation. its keys and values follow it in memory, as llama.save writes them
-# ---
-# parent: block before it, nil at the start of a conversation
-# first:  first of the blocks that continue it
-# next:   another block that continues the same parent
-# older:  block used just before it
-# newer:  block used just after it
-# ids:    its tokens
-rec Node {
-    parent: *Node;
-    first:  *Node;
-    next:   *Node;
-    older:  *Node;
-    newer:  *Node;
-    ids:    [BLOCK]usize;
-}
+val STAGE: usize = 8;  # blocks that move at once
 
 # blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with
 #
-# it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another. every use counts for a whole path from its last block up to its first, so a parent is always newer than its children and the oldest block has none
+# it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another
 # ---
 # alloc:  allocator of the blocks and the stage
 # model:  model of the sessions it serves
@@ -46,9 +31,7 @@ rec Node {
 # limit:  most bytes of all blocks
 # used:   bytes of all blocks
 # blocks: number of blocks
-# root:   first of the blocks that start a conversation
-# oldest: block unused for longest
-# newest: block used last
+# tree:   the blocks, each with its keys and values after it in memory, as llama.save writes them
 # stage:  room for the blocks of one transfer, not counted in used
 pub rec Store {
     alloc:  *A.Allocator;
@@ -58,9 +41,7 @@ pub rec Store {
     limit:  usize;
     used:   usize;
     blocks: usize;
-    root:   *Node;
-    oldest: *Node;
-    newest: *Node;
+    tree:   prefix.Tree;
     stage:  *u8;
 }
 
@@ -77,66 +58,9 @@ fun serves(c: *Store, s: *llama.Session) u1 {
     ret 0;
 }
 
-# follow a sequence through the tree
-# ---
-# ids:    sequence
-# count:  its tokens
-# blocks: receives how many of its whole blocks are stored
-# ret:    last of those, or nil
-fun find(c: *Store, ids: *usize, count: usize, blocks: *usize) *Node {
-    var last: *Node = nil;
-    var n:    *Node = c.root;
-    @blocks = 0;
-    for (n != nil && (@blocks + 1) * BLOCK <= count) {
-        var i: usize = 0;
-        for (i < BLOCK && n.ids[i] == ids[@blocks * BLOCK + i]) { i = i + 1; }
-        if (i == BLOCK) {
-            last    = n;
-            n       = n.first;
-            @blocks = @blocks + 1;
-        }
-        or { n = n.next; }
-    }
-    ret last;
-}
-
-fun unlink(c: *Store, n: *Node) {
-    if (n.older != nil) { n.older.newer = n.newer; }
-    or                  { c.oldest = n.newer; }
-    if (n.newer != nil) { n.newer.older = n.older; }
-    or                  { c.newest = n.older; }
-}
-
-# place a block just before another in the order of use, or last
-fun link(c: *Store, n: *Node, newer: *Node) {
-    n.newer = newer;
-    n.older = c.newest;
-    if (newer != nil) {
-        n.older     = newer.older;
-        newer.older = n;
-    }
-    or                  { c.newest = n; }
-    if (n.older != nil) { n.older.newer = n; }
-    or                  { c.oldest = n; }
-}
-
-# make the path down to a block the newest, its first block last
-fun touch(c: *Store, last: *Node) {
-    var n: *Node = last;
-    for (n != nil) {
-        unlink(c, n);
-        link(c, n, nil);
-        n = n.parent;
-    }
-}
-
 fun drop(c: *Store) {
-    val n:  *Node  = c.oldest;
-    var at: **Node = ?c.root;
-    if (n.parent != nil) { at = ?n.parent.first; }
-    for (@at != n) { at = ?(@at).next; }
-    @at = n.next;
-    unlink(c, n);
+    val n: *Node = prefix.idle(?c.tree);
+    prefix.remove(?c.tree, n);
     c.used   = c.used - places(c) * $size_of(Node);
     c.blocks = c.blocks - 1;
     A.deallocate[Node](c.alloc, n, places(c));
@@ -180,7 +104,7 @@ pub fun init(c: *Store, a: *A.Allocator, s: *llama.Session, limit: usize) u1 {
 # ---
 # c: initialized store
 pub fun dnit(c: *Store) {
-    for (c.oldest != nil) { drop(c); }
+    for (c.tree.oldest != nil) { drop(c); }
     if (c.stage != nil) { A.deallocate[u8](c.alloc, c.stage, STAGE * c.size); }
     @c = Store{};
 }
@@ -193,7 +117,7 @@ pub fun dnit(c: *Store) {
 # ret:   tokens from the start of the sequence that lie in stored blocks
 pub fun lookup(c: *Store, ids: *usize, count: usize) usize {
     var blocks: usize;
-    find(c, ids, count, ?blocks);
+    prefix.find(?c.tree, ids, count, ?blocks);
     ret blocks * BLOCK;
 }
 
@@ -211,8 +135,8 @@ pub fun restore(c: *Store, s: *llama.Session, ids: *usize, count: usize) u1 {
     var most: usize = count;
     if (most > s.capacity) { most = s.capacity; }
     var blocks: usize = 0;
-    val last:   *Node = find(c, ids, most, ?blocks);
-    touch(c, last);
+    val last:   *Node = prefix.find(?c.tree, ids, most, ?blocks);
+    prefix.touch(?c.tree, last);
 
     var shared: usize = 0;
     for (shared < s.seen && shared < most && s.ids[shared] == ids[shared]) { shared = shared + 1; }
@@ -250,8 +174,8 @@ pub fun save(c: *Store, s: *llama.Session) u1 {
     var whole: usize = s.seen / BLOCK;
     if (whole > c.limit / bytes) { whole = c.limit / bytes; }
     var at:   usize = 0;
-    var last: *Node = find(c, s.ids, s.seen, ?at);
-    touch(c, last);
+    var last: *Node = prefix.find(?c.tree, s.ids, s.seen, ?at);
+    prefix.touch(?c.tree, last);
 
     for (at < whole) {
         var some: usize = whole - at;
@@ -268,14 +192,9 @@ pub fun save(c: *Store, s: *llama.Session) u1 {
                 T.fail(?s.work, T.Error.allocation{});
                 ret 0;
             }
-            val n:  *Node  = made.ok;
-            var to: **Node = ?c.root;
-            if (last != nil) { to = ?last.first; }
-            @n  = Node{parent: last, next: @to};
-            @to = n;
-            memory.raw_copy(?n.ids[0], ?ids[i * BLOCK], BLOCK * $size_of(usize));
+            val n: *Node = made.ok;
+            prefix.insert(?c.tree, n, last, ?ids[i * BLOCK]);
             copy(c, n, i, some, 0);
-            link(c, n, last);
             c.used   = c.used + bytes;
             c.blocks = c.blocks + 1;
             last     = n;

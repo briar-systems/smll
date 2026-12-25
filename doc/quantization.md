@@ -49,7 +49,7 @@ if (y == nil) { ret 4; }
 
 `small` owns the packed matrix, so keep it alive for as long as you multiply by it, and do not reset it. It must be on the device that computes, and `x` and the bias must be on the same one. The dense weight may be on another device. Once `quant.pack` returns, nothing refers to the dense weight, and its model can be released. Copy the bias first if you release the model that owns it.
 
-`x` is `[..., inputs]` on an inference tape and may be binary16, bfloat16 or binary32, or binary64 on the host. Vulkan runs the 16-bit ones at full speed. The host has fast kernels only for binary32, so use that there. A training tape is refused, because no gradient passes through a packed matrix.
+`x` is `[..., inputs]` on an inference tape and may be binary16, bfloat16 or binary32, or binary64 on the host. On a tape with `autocast` set, `x` is rounded to that precision first and the result stays in it, as for a dense product. Vulkan runs the 16-bit ones at full speed. The host has fast kernels only for binary32, so use that there. A training tape is refused, because no gradient passes through a packed matrix.
 
 ## Pack a Llama model
 
