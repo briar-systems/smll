@@ -19,7 +19,9 @@ low nibbles of its bytes in order and the second HALF the high nibbles of the sa
 int4_min / q4_min shares Q4_WORDS (20 bytes per 32 weights) and the same nibble plane order as int4, with unsigned
 4-bit codes (0..15). word 0 packs scale in the low 16 bits ((word \<\< BFLOAT_SHIFT):~f32) and min in the high 16 bits
 ((word \& BFLOAT_MASK):~f32), both bfloat16 rounded to nearest-even; scale may be negative or zero (for example
-Q4_K sub-blocks with sc == 0). each weight decodes as scale * code + min. an equal-weight block uses scale = 1.0,
+Q4_K sub-blocks with sc == 0). each weight decodes as scale * code + min. quant.pack starts from the bfloat16-rounded
+range header and tries error-minimizing least-squares refits from tighter lo- and hi-anchored scales, keeping whichever
+rounded header gives the lowest squared error. an equal-weight block uses scale = 1.0,
 all codes 0, and min = bfloat(w). trailing padded codes of a partial last block mean nothing and no kernel may read
 them; activations beyond inner must be zeroed or omitted
 
