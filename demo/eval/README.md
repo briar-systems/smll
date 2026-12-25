@@ -25,7 +25,7 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 - `-s`, `--stride <n>` — sliding window advance (default `256`; capped to `context - 1` so every target token `1..total-1` has left context).
 - `-n`, `--decode <n>` — number of greedy single-token decode steps to time (default `16`).
 - `-r`, `--runs <n>` — timed repetitions for prefill and decode after one untimed warm-up; the best run is reported (default `3`).
-- `-w`, `--narrow` — multiply in the 16 bits of the weights, for the perplexity and the times. Needs `--dtype half` or `bfloat` and takes no `--pack`. `products` in the report names the precision.
+- `-w`, `--narrow` — multiply in the 16 bits of the weights, for the perplexity and the times. Needs `--dtype half` or `bfloat`. With `--pack` the packed weights stay as they are, and what they multiply is rounded. `products` in the report names the precision.
 - `-q`, `--pack <int8|int4|int4-min>` — pack the projections of every block, and report how far the logits moved from the dense model's.
 - `--json` — emit a single JSON object to stdout.
 
