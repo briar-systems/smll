@@ -6,9 +6,10 @@ use S: math.scalar;
 use posix_threads.backend;
 use B: smll.backend;
 use smll.backend.cpu;
+use P: smll.backend.profile;
+use smll.format.safetensors;
 use smll.models.resnet;
 use smll.nn;
-use smll.format.safetensors;
 use T:      smll.tensor;
 use vulkan: smll_be_vk.device;
 use A:      std.allocator;
@@ -57,6 +58,9 @@ val TOLERANCE: f64   = 0.001;
 # images timed in one pass
 val BATCH: usize = 16;
 
+val PROFILE_CAP:  usize = 8192;
+val PROFILE_ROWS: usize = 128;
+
 val LABEL_BYTES:  usize = 160;
 val FORMAT_BYTES: usize = 32;
 val PERCENT:      f64   = 100.0;
@@ -77,9 +81,11 @@ ext fun vkGetInstanceProcAddr(instance: ptr, name: *u8) ptr;
 
 val CHECK: std_args.Flag = std_args.Flag{long: "check", short: 'c', value: nil, repeat: false, negatable: false,
     help: "compare against the scores recorded from PyTorch instead of classifying images"};
+val PROFILE: std_args.Flag = std_args.Flag{long: "profile", short: 0, value: nil, repeat: false, negatable: false,
+    help: "print GPU kernel and idle breakdowns for one batch of images, as loaded and folded"};
 
-val FLAG_COUNT: usize                      = 1;
-val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?CHECK};
+val FLAG_COUNT: usize                      = 2;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?CHECK, ?PROFILE};
 
 val ROOT: std_args.Command = std_args.Command{
     name:        "resnet", aliases: Slice[str]{data: nil, size: 0}, help: "classify images with ResNet-18", usage: "",
@@ -88,7 +94,7 @@ val ROOT: std_args.Command = std_args.Command{
     operand_min: 0, operand_max: 64, passthrough: false,
 };
 
-val USAGE: *u8 = "usage: resnet [host|vulkan] [--check] [image.ppm ...]";
+val USAGE: *u8 = "usage: resnet [host|vulkan] [--check|--profile] [image.ppm ...]";
 
 # the network, the names of its classes and the buffers one image passes through
 # ---
@@ -422,6 +428,80 @@ fun check(g: *Classifier) u1 {
     ret compare(g, images);
 }
 
+fun print_profile(kind: *u8, samples: *B.Sample, seen: usize, wall_ns: u64) u1 {
+    if (seen == 0) { ret fail("profile saw no GPU work"); }
+    var recorded: usize = seen;
+    if (recorded > PROFILE_CAP) {
+        print.printlnf("resnet: profile truncated ({} of {} samples recorded)", PROFILE_CAP, seen);
+        recorded = PROFILE_CAP;
+    }
+
+    var rows: [PROFILE_ROWS]P.Row;
+    val sum:  P.Summary = P.summarize(samples, recorded, ?rows[0], PROFILE_ROWS);
+    if (sum.busy_ns == 0 || sum.busy_ns + sum.idle_ns != sum.span_ns) { ret fail("profile accounting"); }
+
+    val wall_100:   u64 = (wall_ns::f64 / 10000.0 + 0.5)::u64;
+    val busy_100:   u64 = (sum.busy_ns::f64 / 10000.0 + 0.5)::u64;
+    val idle_w_100: u64 = (sum.idle_ns::f64 / 10000.0 + 0.5)::u64;
+    val span_100:   u64 = (sum.span_ns::f64 / 10000.0 + 0.5)::u64;
+    print.printlnf("{} ({} images, {} samples, wall {}.{:02} ms, busy {}.{:02} ms, idle {}.{:02} ms, span {}.{:02} ms):",
+        kind, BATCH, seen, wall_100 / 100, wall_100 % 100, busy_100 / 100, busy_100 % 100,
+        idle_w_100 / 100, idle_w_100 % 100, span_100 / 100, span_100 % 100);
+    if (sum.omitted > 0) {
+        print.printlnf("resnet: {} distinct (label, operation) rows omitted (limit {})", sum.omitted, PROFILE_ROWS);
+    }
+    print.printlnf("{:<10} {:<16} {:>6} {:>11} {:>11} {:>8}", "label", "operation", "count", "us", "gap us", "share");
+    var r: usize = 0;
+    for (r < sum.count) {
+        val row:     *P.Row = ?rows[r];
+        val us_100:  u64    = (row.busy_ns::f64 / 10.0 + 0.5)::u64;
+        val gap_100: u64    = (row.gap_ns::f64 / 10.0 + 0.5)::u64;
+        val pct_10:  u64    = (row.busy_ns::f64 * 1000.0 / sum.span_ns::f64 + 0.5)::u64;
+        print.printlnf("{:<10} {:<16} {:>6} {:>8}.{:02} {:>8}.{:02} {:>5}.{}%",
+            row.label, row.name, row.count, us_100 / 100, us_100 % 100, gap_100 / 100, gap_100 % 100, pct_10 / 10, pct_10 % 10);
+        r = r + 1;
+    }
+    val idle_100:    u64 = (sum.idle_ns::f64 / 10.0 + 0.5)::u64;
+    val idle_pct_10: u64 = (sum.idle_ns::f64 * 1000.0 / sum.span_ns::f64 + 0.5)::u64;
+    print.printlnf("{:<10} {:<16} {:>6} {:>8}.{:02} {:>11} {:>5}.{}%",
+        "idle", "-", sum.gaps, idle_100 / 100, idle_100 % 100, "-", idle_pct_10 / 10, idle_pct_10 % 10);
+    ret 1;
+}
+
+fun profile_one(g: *Classifier, d: *B.Device, samples: *B.Sample, kind: *u8) u1 {
+    if (!score(g, BATCH) || !B.sync(d)) { ret fail("warmup forward pass"); }
+
+    val start: time.InstantClock = time.instant();
+    if (sel start.err)                             { ret 0; }
+    if (!B.profile_start(d, samples, PROFILE_CAP)) { ret fail("profile_start"); }
+    val ok_fwd: u1                = score(g, BATCH);
+    var seen:   usize             = 0;
+    val ok_stp: u1                = B.profile_stop(d, ?seen);
+    val stop:   time.InstantClock = time.instant();
+    if (sel stop.err) { ret 0; }
+    if (!ok_fwd)      { ret fail("forward pass"); }
+    if (!ok_stp)      { ret fail("profile_stop"); }
+
+    val wall_ns: u64 = duration.duration_nsec(time.instant_sub(stop.ok, start.ok))::u64;
+    ret print_profile(kind, samples, seen, wall_ns);
+}
+
+fun profile(g: *Classifier, d: *B.Device) u1 {
+    if (d.profiler.start == nil || d.profiler.stop == nil) {
+        print.eprintln("resnet: device does not support timestamp profiling");
+        ret 0;
+    }
+
+    val buf: res[*B.Sample, A.Error] = A.allocate[B.Sample](g.alloc, PROFILE_CAP);
+    if (sel buf.err) { ret fail("profile buffer"); }
+    fin { A.deallocate[B.Sample](g.alloc, buf.ok, PROFILE_CAP); }
+
+    pattern(0, g.pixels);
+    if (!profile_one(g, d, buf.ok, "as loaded")) { ret 0; }
+    if (!resnet.fold(g.net))                     { ret fail("folding"); }
+    ret profile_one(g, d, buf.ok, "folded");
+}
+
 fun run(g: *Classifier, d: *B.Device, line: *std_args.Parsed) u1 {
     if (!nn.init(?g.model, SEED)) { ret fail("model"); }
     fin { nn.dnit(?g.model); }
@@ -457,8 +537,13 @@ fun run(g: *Classifier, d: *B.Device, line: *std_args.Parsed) u1 {
     fin { A.deallocate[f64](g.alloc, scores.ok, CLASSES); }
     g.scores = scores.ok;
 
-    if (std_args.given(line, ?CHECK)) { ret check(g); }
-    if (!resnet.fold(g.net))          { ret fail("folding"); }
+    if (std_args.given(line, ?CHECK) && std_args.given(line, ?PROFILE)) {
+        print.eprintln("resnet: --profile cannot be combined with --check");
+        ret 0;
+    }
+    if (std_args.given(line, ?CHECK))   { ret check(g); }
+    if (std_args.given(line, ?PROFILE)) { ret profile(g, d); }
+    if (!resnet.fold(g.net))            { ret fail("folding"); }
 
     # the first operand may name the device, and every other one is an image
     var i:    usize = 0;

@@ -9,6 +9,7 @@ mach build demo/resnet --profile release
 magick photo.jpg photo.ppm
 mach run demo/resnet --profile release -- vulkan photo.ppm
 mach run demo/resnet --profile release -- vulkan --check
+mach run demo/resnet --profile release -- vulkan --profile
 ```
 
 The first argument is `host` or `vulkan`, and every other one is an image. For each it prints the five likeliest classes:
@@ -28,7 +29,7 @@ Images are binary PPM files, which any image tool writes, so the program needs n
 
 ## Checking against PyTorch
 
-`--check` builds three synthetic images, the same ones `reference.py` gave PyTorch, and fails unless the five likeliest classes of each are PyTorch's in PyTorch's order with scores within 0.001. The inputs are identical to the last bit, so this compares the networks alone. It does this twice, for the network as it was loaded and with every batch normalization folded into the convolution before it by `resnet.fold`, which is how the demo classifies images. The largest score difference on either device is 0.000003. After each comparison it times a batch of 16 images.
+`--check` builds three synthetic images, the same ones `reference.py` gave PyTorch, and fails unless the five likeliest classes of each are PyTorch's in PyTorch's order with scores within 0.001. The inputs are identical to the last bit, so this compares the networks alone. It does this twice, for the network as it was loaded and with every batch normalization folded into the convolution before it by `resnet.fold`, which is how the demo classifies images. The largest score difference on either device is 0.000003. After each comparison it times a batch of 16 images. `--profile` prints where the GPU time of such a batch goes, by stage and operation, for both forms of the network.
 
 | | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- |
