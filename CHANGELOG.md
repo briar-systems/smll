@@ -9,6 +9,24 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
+### Added
+
+- `models.llama_batch` generates several sequences at once, each at its own length, from one pool of keys and values. Sequences that begin alike share what they have in common. On an RTX 2080 SUPER, SmolLM2-360M in `half` draws 201 tokens a second over 4 sequences and 409 over 16, where one alone draws 77 ([#154](https://github.com/briar-systems/smll/issues/154)).
+- `llama.states`, `llama.mix`, `llama.angles` and `llama.score` are the parts of a pass, for callers that keep keys and values their own way through `llama.Memory` ([#154](https://github.com/briar-systems/smll/issues/154)).
+- `nn.masked_attention`, and `models.prefix`, a tree of sequences that share their beginnings ([#154](https://github.com/briar-systems/smll/issues/154)).
+- `demo/eval --together n` measures several sequences at once ([#154](https://github.com/briar-systems/smll/issues/154)).
+- `demo/resnet --profile` prints where a batch spends its time, and `models.resnet` labels its stages.
+- `demo/vulkan` checks the large, split and `int4_min` products of packed weights.
+
+### Changed
+
+- Training convolutions on the CPU takes less time. A step of a small convolutional network takes 7.3 ms instead of 9.3 on a Ryzen 7 5800X3D ([#212](https://github.com/briar-systems/smll/issues/212)).
+- Elementwise operations in `single` and `double`, maxima, and sums and scatters in `double` use AVX2 on an x86-64 CPU that has it, with results equal to the bit. Those in `double` run 1.2 to 1.8 times as fast ([#133](https://github.com/briar-systems/smll/issues/133)).
+- `quant.linear` follows `autocast`, and `demo/eval` takes `--narrow` together with `--pack` ([#213](https://github.com/briar-systems/smll/pull/213)).
+- **Breaking:** `llama_cache.Store` keeps its blocks in `tree`, in place of `root`, `oldest` and `newest` ([#154](https://github.com/briar-systems/smll/issues/154)).
+
 ## [0.11.0] - 2026-12-25
 
 ### Added
