@@ -387,20 +387,19 @@ write x * scale + shift + beta * y over y without recording a gradient, for reve
 ### rotate
 
 ```mach
-pub fun rotate(t: *Tape, x: *Tensor, cosine: *Tensor, sine: *Tensor) *Tensor
+pub fun rotate(t: *Tape, x: *Tensor, turns: *Tensor) *Tensor
 ```
 
 turn pairs of elements by angles, as rotary position embeddings do
 
 element i of the first half of the last axis and element i of the second are one pair (a, b), which becomes
-(a cos - b sin, b cos + a sin) for the angle i of the tables
+(a cos - b sin, b cos + a sin) for angle i, where turns holds cosines in its first half and sines in its second
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape owning the result and any saved gradients |
 | `x` | input tensor whose last axis is even, of a rank below T.MAX_RANK |
-| `cosine` | cosines of the angles without a gradient, half as long as x along the last axis and broadcasting to its others |
-| `sine` | sines of the same shape, without a gradient |
+| `turns` | cosines then sines along the last axis, without a gradient, matching the last axis of x and broadcasting to its others |
 | **returns** | dense tensor shaped like x or nil on failure |
 
 ### spreads

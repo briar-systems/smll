@@ -56,8 +56,7 @@ pub rec Batch {
     kept:      smll.tensor.Tape;
     work:      smll.tensor.Tape;
     pool:      smll.nn.cache.Cache;
-    cosine:    *smll.tensor.Tensor;
-    sine:      *smll.tensor.Tensor;
+    turns:     *smll.tensor.Tensor;
     sequences: *Sequence;
     most:      usize;
     capacity:  usize;
@@ -79,8 +78,7 @@ the state of several generations
 | `kept` | `smll.tensor.Tape` | tape owning the pool and the tables, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `pool` | `smll.nn.cache.Cache` | rotated keys and values of every block of the model, 16 positions for each block of the pool |
-| `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the device |
-| `sine` | `*smll.tensor.Tensor` | cached rotary sines on the device |
+| `turns` | `*smll.tensor.Tensor` | cached rotary cosines and sines on the device |
 | `sequences` | `*Sequence` | what each sequence holds |
 | `most` | `usize` | number of sequences |
 | `capacity` | `usize` | positions one sequence can hold |

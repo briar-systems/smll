@@ -205,8 +205,7 @@ pub rec Llama {
 # kept:     tape owning the keys, values and kept token ids, never reset
 # work:     tape of one pass, reset before each
 # held:     rotated keys and values of every block
-# cosine:   cached rotary cosines on the session device
-# sine:     cached rotary sines on the session device
+# turns:    cached rotary cosines and sines on the session device
 # ids:      token ids held at positions 0..seen
 # capacity: positions the session can hold
 # seen:     positions fed so far
@@ -215,8 +214,7 @@ pub rec Session {
     kept:     T.Tape;
     work:     T.Tape;
     held:     cache.Cache;
-    cosine:   *T.Tensor;
-    sine:     *T.Tensor;
+    turns:    *T.Tensor;
     ids:      *usize;
     capacity: usize;
     seen:     usize;
@@ -239,15 +237,13 @@ pub rec Memory {
 # block:  block this record is for
 # memory: keys and values of earlier tokens, nil for a pass over whole sequences
 # index:  number of the block
-# cosine: cosines of the pass's rotary angles, nil for the block to build its own on the tape it runs on
-# sine:   sines of the same angles
+# turns:  cosines then sines of the pass's rotary angles, nil for the block to build its own on the tape it runs on
 rec Pass {
     model:  *Llama;
     block:  *Block;
     memory: *Memory;
     index:  usize;
-    cosine: *T.Tensor;
-    sine:   *T.Tensor;
+    turns:  *T.Tensor;
 }
 
 # the memory of a session's pass
@@ -697,30 +693,27 @@ fun project(t: *T.Tape, p: *Projection, x: *T.Tensor) *T.Tensor {
     ret nn.adapt(t, p.adapter, x, y);
 }
 
-# cosines and sines of the rotary angles of consecutive positions, each shaped [count, 1, depth / 2] to turn every head
-# alike
+# cosines then sines of the rotary angles of consecutive positions, shaped [count, 1, depth] to turn every head alike
 # ---
-# t:       tape owning the results
+# t:       tape owning the result
 # scratch: tape for what is computed on the host, which may be t
 # l:       model
 # first:   first position
 # count:   positive number of positions
-# cosine:  receives the cosines
-# sine:    receives the sines
-# ret:     one on success, zero with the failure on t
-pub fun angles(t: *T.Tape, scratch: *T.Tape, l: *Llama, first: usize, count: usize, cosine: **T.Tensor, sine: **T.Tensor) u1 {
+# ret:     angle table shaped [count, 1, depth] or nil with the failure on t
+pub fun angles(t: *T.Tape, scratch: *T.Tape, l: *Llama, first: usize, count: usize) *T.Tensor {
     val depth: usize = head_depth(l.config);
     val half:  usize = depth / 2;
     val gain:  f64   = rope.gain(l.config.scaling);
     if (count > MAX_ANGLE_PAIRS / depth) {
         T.fail(t, T.Error.shape{});
-        ret 0;
+        ret nil;
     }
-    val total:  usize = count * half;
-    val values: *f64  = T.reserve[f64](scratch, 2 * total);
+    val total:  usize = count * depth;
+    val values: *f64  = T.reserve[f64](scratch, total);
     if (values == nil) {
         T.fail(t, scratch.failure);
-        ret 0;
+        ret nil;
     }
 
     var p: usize = 0;
@@ -728,18 +721,16 @@ pub fun angles(t: *T.Tape, scratch: *T.Tape, l: *Llama, first: usize, count: usi
         var j: usize = 0;
         for (j < half) {
             val angle: f64   = (first + p)::f64 * l.rates[j];
-            val at:    usize = p * half + j;
-            values[at]         = gain * S.cos_f64(angle);
-            values[total + at] = gain * S.sin_f64(angle);
-            j                  = j + 1;
+            val at:    usize = p * depth + j;
+            values[at]        = gain * S.cos_f64(angle);
+            values[at + half] = gain * S.sin_f64(angle);
+            j                 = j + 1;
         }
         p = p + 1;
     }
 
-    var dims: [3]usize = [3]usize{count, 1, half};
-    @cosine = T.from(t, ?dims[0], 3, values, total, 0);
-    @sine   = T.from(t, ?dims[0], 3, ?values[total], total, 0);
-    ret @cosine != nil && @sine != nil;
+    var dims: [3]usize = [3]usize{count, 1, depth};
+    ret T.from(t, ?dims[0], 3, values, total, 0);
 }
 
 # set a profiling phase label only outside training; during training, autograd.checkpoint replays block inside backward,
@@ -797,7 +788,7 @@ fun recall(t: *T.Tape, context: ptr, index: usize, q: *T.Tensor, keys: *T.Tensor
 
 # attention of one block over h, shaped [batch, fresh, width]: every row against each key it may see, in the pass or in
 # its memory
-fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
+fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, turns: *T.Tensor) *T.Tensor {
     if (h == nil) { ret nil; }
 
     val c:     *Config = ?p.model.config;
@@ -816,8 +807,8 @@ fun attend(t: *T.Tape, p: *Pass, h: *T.Tensor, cosine: *T.Tensor, sine: *T.Tenso
         k0 = nn.rescale(t, b.k_norm, k0);
     }
     phase(t, "rope");
-    val q:    *T.Tensor = ops.rotate(t, q0, cosine, sine);
-    val keys: *T.Tensor = ops.rotate(t, k0, cosine, sine);
+    val q:    *T.Tensor = ops.rotate(t, q0, turns);
+    val keys: *T.Tensor = ops.rotate(t, k0, turns);
     if (q == nil || keys == nil || values == nil) { ret nil; }
 
     var mixed: *T.Tensor = nil;
@@ -833,13 +824,15 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
     val b: *Block = p.block;
     if (x == nil) { ret nil; }
 
-    var cosine: *T.Tensor = p.cosine;
-    var sine:   *T.Tensor = p.sine;
-    if (cosine == nil && !angles(t, t, p.model, 0, x.dims[1], ?cosine, ?sine)) { ret nil; }
+    var turns: *T.Tensor = p.turns;
+    if (turns == nil) {
+        turns = angles(t, t, p.model, 0, x.dims[1]);
+        if (turns == nil) { ret nil; }
+    }
 
     phase(t, "norm");
     val normed: *T.Tensor = nn.rescale(t, b.input_norm, x);
-    val mixed:  *T.Tensor = attend(t, p, normed, cosine, sine);
+    val mixed:  *T.Tensor = attend(t, p, normed, turns);
     phase(t, "norm");
     val y: *T.Tensor = ops.add(t, x, mixed);
     val h: *T.Tensor = nn.rescale(t, b.post_norm, y);
@@ -849,22 +842,24 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
 
 # every block applied to embeddings x, shaped [batch, fresh, width]
 # ---
-# cosine: cosines of the rotary angles, nil for whole sequences, which start at the first position
-# sine:   sines of the same angles
-fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, m: *Memory, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
+# turns: cosines then sines of the rotary angles, nil for whole sequences, which start at the first position
+fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, m: *Memory, turns: *T.Tensor) *T.Tensor {
     if (x == nil) { ret nil; }
 
     # a checkpointed block runs on tapes of its own, so it builds its angles there
     val frugal: u1    = l.frugal && t.training;
     val passes: *Pass = T.reserve[Pass](t, l.config.layers);
-    if (passes == nil)                                                              { ret nil; }
-    if (cosine == nil && !frugal && !angles(t, t, l, 0, x.dims[1], ?cosine, ?sine)) { ret nil; }
+    if (passes == nil) { ret nil; }
+    if (turns == nil && !frugal) {
+        turns = angles(t, t, l, 0, x.dims[1]);
+        if (turns == nil) { ret nil; }
+    }
 
     val start: T.Mark    = T.mark(t);
     var y:     *T.Tensor = x;
     var i:     usize     = 0;
     for (i < l.config.layers) {
-        passes[i] = Pass{model: l, block: ?l.blocks[i], memory: m, index: i, cosine: cosine, sine: sine};
+        passes[i] = Pass{model: l, block: ?l.blocks[i], memory: m, index: i, turns: turns};
         if (frugal)   { y = autograd.checkpoint(t, block, ?passes[i], y); }
         or            { y = block(t, ?passes[i], y); }
         if (y == nil) { ret nil; }
@@ -878,20 +873,19 @@ fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, m: *Memory, cosine: *T.Tensor, s
 
 # what the blocks make of tokens that continue sequences held in a memory
 # ---
-# t:      inference tape of the pass
-# l:      model
-# ids:    int32 vector of tokens in any order the memory knows, from T.indices
-# m:      keys and values of the tokens before them
-# cosine: cosines of the rotary angle of each token's position, shaped as by angles
-# sine:   sines of the same angles
-# ret:    states shaped [1, tokens, width] for score, or nil on failure
-pub fun states(t: *T.Tape, l: *Llama, ids: *T.Tensor, m: *Memory, cosine: *T.Tensor, sine: *T.Tensor) *T.Tensor {
-    if (cosine == nil || sine == nil || !T.valid(t, ids)) { ret nil; }
+# t:     inference tape of the pass
+# l:     model
+# ids:   int32 vector of tokens in any order the memory knows, from T.indices
+# m:     keys and values of the tokens before them
+# turns: cosines then sines of the rotary angle of each token's position, shaped as by angles
+# ret:   states shaped [1, tokens, width] for score, or nil on failure
+pub fun states(t: *T.Tape, l: *Llama, ids: *T.Tensor, m: *Memory, turns: *T.Tensor) *T.Tensor {
+    if (turns == nil || !T.valid(t, ids)) { ret nil; }
 
     phase(t, "embed");
     var dims: [3]usize  = [3]usize{1, ids.dims[0], l.config.width};
     val x:    *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, ids), ?dims[0], 3);
-    ret blocks(t, l, x, m, cosine, sine);
+    ret blocks(t, l, x, m, turns);
 }
 
 # scores of the token after each of some states
@@ -928,7 +922,7 @@ pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor
     var dims: [3]usize = [3]usize{batch, tokens.dims[0] / batch, l.config.width};
     phase(t, "embed");
     val emb: *T.Tensor = T.reshape(t, nn.lookup(t, l.embed, tokens), ?dims[0], 3);
-    val out: *T.Tensor = blocks(t, l, emb, nil, nil, nil);
+    val out: *T.Tensor = blocks(t, l, emb, nil, nil);
     phase(t, "head");
     ret head(t, l, out);
 }
@@ -967,7 +961,8 @@ pub fun open(s: *Session, l: *Llama, dtype: B.DType, capacity: usize) u1 {
 fun stores(s: *Session) u1 {
     val c: *Config = ?s.model.config;
     # keep only device tables after the first reset of the work tape
-    if (!angles(?s.kept, ?s.work, s.model, 0, s.capacity, ?s.cosine, ?s.sine)) { ret 0; }
+    s.turns = angles(?s.kept, ?s.work, s.model, 0, s.capacity);
+    if (s.turns == nil) { ret 0; }
     s.ids = T.reserve[usize](?s.kept, s.capacity);
     ret s.ids != nil && cache.reserve(?s.kept, ?s.held, c.layers, s.capacity, head_depth(@c) * c.shared);
 }
@@ -1010,11 +1005,10 @@ fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 
         }
         var step: usize = count - at;
         if (step > chunk) { step = chunk; }
-        var reach:  Reach     = Reach{session: s, first: at};
-        var m:      Memory    = Memory{context: ?reach, attend: recall};
-        val cosine: *T.Tensor = T.slice(t, T.bind(t, s.cosine), 0, at, step);
-        val sine:   *T.Tensor = T.slice(t, T.bind(t, s.sine), 0, at, step);
-        val y:      *T.Tensor = states(t, l, T.indices(t, ?ids[at], step), ?m, cosine, sine);
+        var reach: Reach     = Reach{session: s, first: at};
+        var m:     Memory    = Memory{context: ?reach, attend: recall};
+        val turns: *T.Tensor = T.slice(t, T.bind(t, s.turns), 0, at, step);
+        val y:     *T.Tensor = states(t, l, T.indices(t, ?ids[at], step), ?m, turns);
         if (y == nil) { ret 0; }
         if (at + step == count) {
             val last: *T.Tensor = score(t, l, T.slice(t, y, 1, step - 1, 1));
