@@ -9,6 +9,23 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
+### Added
+
+- `Batch.decode` of `models.llama_batch` takes a hook, `DecodeAttention`, that attends straight over the pool of blocks, so a step no longer copies the keys and values. `smll_be_vk.paged` in smll-be-vulkan 0.13.0 has one. With it SmolLM2-360M in `half` on an RTX 2080 SUPER draws 963 tokens a second over 32 sequences and 726 over 16, against 622 and 518 without ([#154](https://github.com/briar-systems/smll/issues/154)).
+- `Operation.rotate` and `kernel.rotate` turn pairs of elements in one command. A backend that does not claim it gets the three products as before ([#216](https://github.com/briar-systems/smll/issues/216)).
+
+### Changed
+
+- **Breaking:** `ops.rotate` takes one table with the cosines and then the sines along its last axis. `llama.angles` returns that table, `llama.states` takes it, and `Session.turns` and `Batch.turns` take the place of `cosine` and `sine` ([#216](https://github.com/briar-systems/smll/issues/216)).
+- Commands on `cpu.HOST` allocate room for a copy only when they need it ([#221](https://github.com/briar-systems/smll/issues/221)).
+- `demo/eval` and `demo/vulkan` use and check `smll_be_vk.paged` ([#154](https://github.com/briar-systems/smll/issues/154)).
+
+### Fixed
+
+- The conformance checks allow a convolution with filters of one element the rounding of a matrix product, so `demo/vulkan` passes on a Radeon 8060S again ([#229](https://github.com/briar-systems/smll/issues/229)).
+
 ## [0.12.0] - 2026-12-25
 
 ### Added
