@@ -105,6 +105,8 @@ pub rec Operand {
 # sharing: which buffers the operands take. operands that share one have one precision
 # alpha:   result scale
 # beta:    previous output scale
+# saved:   whether sdpa writes lse or sdpa_grad reads precomputed lse
+# grads:   bitmask of sdpa_grad outputs written (1 dQ, 2 dK, 4 dV, zero means all)
 pub rec Case {
     name:    *u8;
     kind:    B.Kind;
@@ -118,6 +120,8 @@ pub rec Case {
     sharing: Sharing;
     alpha:   f64;
     beta:    f64;
+    saved:   u1;
+    grads:   u8;
 }
 
 # storage of the operands of a command
@@ -325,7 +329,8 @@ fun first_extents(c: *Case, d: [B.RANK]usize) [AXES]usize {
         if (sel cv.target.image) { ret widened(B.output_dims(?cv.shape), 1); }
         ret widened(B.image_dims(?cv.shape), 1);
     }
-    if (sel c.kind.sdpa) { ret [AXES]usize{d[0], d[1], d[2], c.kind.sdpa.depth, 1}; }
+    if (sel c.kind.sdpa)      { ret [AXES]usize{d[0], d[1], d[2], c.kind.sdpa.depth, 1}; }
+    if (sel c.kind.sdpa_grad) { ret [AXES]usize{d[0], d[1], d[2], c.kind.sdpa_grad.sdpa.depth, 1}; }
     if (sel c.kind.pool) {
         var p: B.Pool = c.kind.pool;
         ret widened(B.image_dims(?p.shape), 1);
@@ -339,9 +344,13 @@ fun second_extents(c: *Case, d: [B.RANK]usize) [AXES]usize {
         if (words != 0) { ret [AXES]usize{1, 1, 1, d[3], words}; }
         ret [AXES]usize{d[0], d[1], 1, d[3], c.inner};
     }
-    if (sel c.kind.affine)  { ret widened(d, 2); }
-    if (sel c.kind.rotate)  { ret widened(d, 2); }
-    if (sel c.kind.sdpa)    { ret [AXES]usize{d[0], d[1] / c.kind.sdpa.group, c.inner, c.kind.sdpa.depth, 1}; }
+    if (sel c.kind.affine) { ret widened(d, 2); }
+    if (sel c.kind.rotate) { ret widened(d, 2); }
+    if (sel c.kind.sdpa)   { ret [AXES]usize{d[0], d[1] / c.kind.sdpa.group, c.inner, c.kind.sdpa.depth, 1}; }
+    if (sel c.kind.sdpa_grad) {
+        val sp: B.Sdpa = c.kind.sdpa_grad.sdpa;
+        ret [AXES]usize{d[0], d[1] / sp.group, c.inner, sp.depth, 1};
+    }
     if (sel c.kind.norm)    { ret [AXES]usize{1, 1, 1, 1, c.inner}; }
     if (sel c.kind.entropy) { ret widened(d, 1); }
     if (rowwise(?c.kind))   { ret widened(d, c.inner); }
@@ -405,7 +414,10 @@ val FIRST: usize = 1;
 val OTHER: usize = 2;
 val BIAS:  usize = 3;
 val EXTRA: usize = 4;
-val SLOTS: usize = 6;
+val DK:    usize = 7;
+val DV:    usize = 8;
+val LSE:   usize = 9;
+val SLOTS: usize = 10;
 
 # a command with everything it reads and writes, in memory of the host
 # ---
@@ -433,8 +445,9 @@ fun indexes(kind: *B.Kind) u1 {
 }
 
 fun written(op: B.Operation, slot: usize) u1 {
-    if (slot == Y)     { ret 1; }
-    if (slot >= EXTRA) { ret B.writes_more(op, slot - EXTRA); }
+    if (slot == Y)                              { ret 1; }
+    if (sel op.sdpa_grad)                       { ret slot == DK || slot == DV; }
+    if (slot >= EXTRA && slot < EXTRA + B.MORE) { ret B.writes_more(op, slot - EXTRA); }
     ret 0;
 }
 
@@ -477,6 +490,48 @@ fun arrange(c: *Case, p: *Precisions) Scene {
             s.laid[BIAS]   = lay(?terms, [AXES]usize{d[0], d[1], d[2], c.inner, 1}, 0);
             s.dtypes[BIAS] = B.accumulation(p.y);
         }
+        if (c.saved) {
+            var lse_op: Operand = Operand{at: 1};
+            s.used[EXTRA + 1]   = 1;
+            s.laid[EXTRA + 1]   = lay(?lse_op, [AXES]usize{d[0], d[1], d[2], 1, 1}, 0);
+            s.dtypes[EXTRA + 1] = B.accumulation(p.y);
+        }
+    }
+    if (sel c.kind.sdpa_grad) {
+        val sp:   B.Sdpa = c.kind.sdpa_grad.sdpa;
+        val kv:   usize  = d[1] / sp.group;
+        var mask: u8     = c.grads;
+        if (mask == 0) { mask = 7; }
+        s.used[Y]       = (mask & 1) != 0;
+        s.laid[Y]       = lay(?c.y, [AXES]usize{d[0], d[1], d[2], sp.depth, 1}, 0);
+        s.used[EXTRA]   = 1;
+        s.laid[EXTRA]   = lay(?c.b, [AXES]usize{d[0], kv, c.inner, d[3], 1}, 0);
+        s.dtypes[EXTRA] = p.b;
+        var plain_op: Operand;
+        s.used[EXTRA + 1]   = 1;
+        s.laid[EXTRA + 1]   = lay(?plain_op, [AXES]usize{d[0], d[1], d[2], d[3], 1}, 0);
+        s.dtypes[EXTRA + 1] = p.y;
+        s.used[EXTRA + 2]   = 1;
+        s.laid[EXTRA + 2]   = lay(?plain_op, [AXES]usize{d[0], d[1], d[2], d[3], 1}, 0);
+        s.dtypes[EXTRA + 2] = p.a;
+        s.used[DK]          = (mask & 2) != 0;
+        s.laid[DK]          = lay(?c.b, [AXES]usize{d[0], kv, c.inner, sp.depth, 1}, 0);
+        s.dtypes[DK]        = p.y;
+        s.used[DV]          = (mask & 4) != 0;
+        s.laid[DV]          = lay(?c.b, [AXES]usize{d[0], kv, c.inner, d[3], 1}, 0);
+        s.dtypes[DV]        = p.y;
+        if (c.more) {
+            var terms: Operand = Operand{at: 1, skip: 1, repeat: [AXES]u1{0, 1, 1, 0, 0}};
+            s.used[BIAS]   = 1;
+            s.laid[BIAS]   = lay(?terms, [AXES]usize{d[0], d[1], d[2], c.inner, 1}, 0);
+            s.dtypes[BIAS] = B.accumulation(p.y);
+        }
+        if (c.saved) {
+            var lse_op: Operand = Operand{at: 1};
+            s.used[LSE]   = 1;
+            s.laid[LSE]   = lay(?lse_op, [AXES]usize{d[0], d[1], d[2], 1, 1}, 0);
+            s.dtypes[LSE] = B.accumulation(p.y);
+        }
     }
     if (sel c.kind.adam) {
         s.used[EXTRA]       = 1;
@@ -516,13 +571,14 @@ fun planned(s: *Scene, i: usize, first: usize) f64 {
 fun chosen(c: *Case, s: *Scene, slot: usize, i: usize) f64 {
     if (slot == OTHER && sel c.kind.entropy) { ret (i * 5 % c.inner)::f64; }
     if (slot == OTHER && sel c.kind.indexed) { ret planned(s, i, c.b.at); }
-    if (slot == EXTRA && sel c.kind.sdpa) {
+    if (slot == EXTRA && (sel c.kind.sdpa || sel c.kind.sdpa_grad)) {
         if (c.b.value != nil) { ret c.b.value(i + slot); }
         ret whole(i + slot);
     }
-    if (slot == BIAS && sel c.kind.sdpa) { ret hiding(i + slot); }
-    if (slot == EXTRA + 1)               { ret positive(i); }
-    if (slot == Y && sel c.sharing.over) { ret chosen(c, s, FIRST, i); }
+    if (slot == EXTRA + 1 && sel c.kind.sdpa_grad)                 { ret incoming(i + slot); }
+    if (slot == BIAS && (sel c.kind.sdpa || sel c.kind.sdpa_grad)) { ret hiding(i + slot); }
+    if (slot == EXTRA + 1)                                         { ret positive(i); }
+    if (slot == Y && sel c.sharing.over)                           { ret chosen(c, s, FIRST, i); }
 
     var value: fun(usize) f64 = whole;
     if (slot == Y && c.y.value != nil)     { value = c.y.value; }
@@ -592,6 +648,18 @@ fun furnish(c: *Case, s: *Scene, alloc: *A.Allocator) u1 {
         slot = slot + 1;
     }
     if (packed_words(?c.kind, 1) != 0) { pack(c, s); }
+    if (sel c.kind.sdpa_grad) {
+        var fwd: B.Command = B.command(B.Kind.sdpa{c.kind.sdpa_grad.sdpa});
+        fwd.dims    = s.command.dims;
+        fwd.inner   = s.command.inner;
+        fwd.a       = view(?s.laid[FIRST], ?s.buffers[FIRST], 0);
+        fwd.b       = view(?s.laid[OTHER], ?s.buffers[OTHER], 0);
+        fwd.more[0] = view(?s.laid[EXTRA], ?s.buffers[EXTRA], 0);
+        fwd.y       = view(?s.laid[EXTRA + 2], ?s.buffers[EXTRA + 2], 0);
+        if (s.used[LSE])            { fwd.more[1] = view(?s.laid[LSE], ?s.buffers[LSE], 0); }
+        if (s.used[BIAS])           { fwd.bias = view(?s.laid[BIAS], ?s.buffers[BIAS], 0); }
+        if (!cpu.scalar(nil, ?fwd)) { ret 0; }
+    }
     ret 1;
 }
 
@@ -639,6 +707,12 @@ fun point(s: *Scene, buffers: *B.Buffer, sharing: Sharing) {
     s.command.bias    = views[BIAS];
     s.command.more[0] = views[EXTRA];
     s.command.more[1] = views[EXTRA + 1];
+    s.command.more[2] = views[EXTRA + 2];
+    if (sel s.command.kind.sdpa_grad) {
+        s.command.kind.sdpa_grad.dk  = views[DK];
+        s.command.kind.sdpa_grad.dv  = views[DV];
+        s.command.kind.sdpa_grad.lse = views[LSE];
+    }
 }
 
 fun represent(dtype: B.DType, value: f64) f64 {
@@ -690,7 +764,7 @@ fun compare(c: *Case, s: *Scene, slot: usize, data: ptr) Verdict {
         val want: f64 = B.load(b.dtype, b.mapped, i);
         val got:  f64 = B.load(dtype, data, i);
         var size: f64 = F.abs_f64(want);
-        if (slot == Y && c.beta != 0.0) {
+        if ((slot == Y || slot == DK || slot == DV) && c.beta != 0.0) {
             val before: f64 = F.abs_f64(c.beta * represent(dtype, chosen(c, s, slot, i)));
             if (before > size) { size = before; }
         }
@@ -698,7 +772,9 @@ fun compare(c: *Case, s: *Scene, slot: usize, data: ptr) Verdict {
         val met:  u1  = got >= represent(dtype, want - room) && got <= represent(dtype, want + room);
         if (!met && !(got != got && want != want) && got != represent(dtype, want)) {
             var output: usize = 0;
-            if (slot != Y) { output = slot - EXTRA + 1; }
+            if (slot == DK) { output = 1; }
+            or (slot == DV) { output = 2; }
+            or (slot != Y)  { output = slot - EXTRA + 1; }
             ret Verdict.mismatch{Mismatch{output: output, index: i, want: represent(dtype, want), got: got}};
         }
         i = i + 1;
@@ -830,6 +906,9 @@ fun effort(c: *Case) usize {
     }
     if (sel c.kind.sdpa) {
         ret c.dims[0] * c.dims[1] * c.dims[2] * c.inner * (c.kind.sdpa.depth + c.dims[3]);
+    }
+    if (sel c.kind.sdpa_grad) {
+        ret c.dims[0] * c.dims[1] * c.dims[2] * c.inner * (c.kind.sdpa_grad.sdpa.depth + c.dims[3]) * 2;
     }
 
     val n: usize = c.dims[0] * c.dims[1] * c.dims[2] * c.dims[3];
@@ -1040,7 +1119,44 @@ val CASES: [_]Case = [_]Case{
     Case{name: "sdpa, shallow causal GQA past half a block over views", kind: B.Kind.sdpa{B.Sdpa{scale: 0.0078125, visible: 28, depth: 57, group: 3}}, dims: [B.RANK]usize{2, 6, 67, 35}, inner: 94,
         a: Operand{at: 1, gap: 1, value: fraction}, b: Operand{at: 2, gap: 1, value: fraction}, y: Operand{at: 3, gap: 2}, alpha: 0.5, beta: 0.25},
     Case{name: "sdpa, shallow queries split over history and views", kind: B.Kind.sdpa{B.Sdpa{scale: 0.0078125, visible: 111, depth: 27, group: 2}}, dims: [B.RANK]usize{2, 4, 2, 35}, inner: 113,
-        a: Operand{at: 1, gap: 1, value: fraction}, b: Operand{at: 2, gap: 1, value: fraction}, y: Operand{at: 3, gap: 2}, alpha: 0.5, beta: 0.25}
+        a: Operand{at: 1, gap: 1, value: fraction}, b: Operand{at: 2, gap: 1, value: fraction}, y: Operand{at: 3, gap: 2}, alpha: 0.5, beta: 0.25},
+    Case{name: "sdpa, saved lse multi-head", kind: B.Kind.sdpa{B.Sdpa{scale: 0.25, visible: 11, depth: 9, group: 1}}, dims: [B.RANK]usize{2, 3, 7, 13}, inner: 11,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa, saved lse causal GQA offset views", kind: B.Kind.sdpa{B.Sdpa{scale: 0.35, visible: 4, depth: 8, group: 3}}, dims: [B.RANK]usize{2, 6, 9, 8}, inner: 15,
+        a: Operand{order: Order.swapped{}, at: 1, skip: 1, gap: 1, value: fraction}, b: Operand{at: 2, skip: 1, gap: 1, value: fraction},
+        y: Operand{at: 3, gap: 2}, saved: 1, alpha: 0.5, beta: 0.25},
+    Case{name: "sdpa, saved lse biased with hiding terms", kind: B.Kind.sdpa{B.Sdpa{scale: 0.25, visible: 9, depth: 6, group: 2}}, dims: [B.RANK]usize{2, 4, 5, 7}, inner: 9,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, more: 1, saved: 1, alpha: 1.0},
+    Case{name: "sdpa, saved lse causal prompt depth 64", kind: B.Kind.sdpa{B.Sdpa{scale: 0.0078125, visible: 61, depth: 64, group: 2}}, dims: [B.RANK]usize{1, 2, 70, 64}, inner: 130,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa, saved lse causal prompt depth 100", kind: B.Kind.sdpa{B.Sdpa{scale: 0.0078125, visible: 21, depth: 100, group: 2}}, dims: [B.RANK]usize{1, 2, 70, 71}, inner: 90,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa, saved lse deeper prompt depth 132", kind: B.Kind.sdpa{B.Sdpa{scale: 0.125, visible: 5, depth: 132, group: 1}}, dims: [B.RANK]usize{2, 2, 6, 131}, inner: 9,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+
+    Case{name: "sdpa_grad, multi-head with lse", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 11, depth: 9, group: 1}}}, dims: [B.RANK]usize{2, 3, 7, 13}, inner: 11,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, causal GQA offset over views", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.35, visible: 4, depth: 8, group: 3}}}, dims: [B.RANK]usize{2, 6, 9, 8}, inner: 15,
+        a: Operand{order: Order.swapped{}, at: 1, skip: 1, gap: 1, value: fraction}, b: Operand{at: 2, skip: 1, gap: 1, value: fraction},
+        y: Operand{at: 3, gap: 2}, saved: 1, alpha: 0.5, beta: 0.25},
+    Case{name: "sdpa_grad, biased with hiding terms", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 9, depth: 6, group: 2}}}, dims: [B.RANK]usize{2, 4, 5, 7}, inner: 9,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, more: 1, saved: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, recomputed without lse", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 5, depth: 8, group: 2}}}, dims: [B.RANK]usize{2, 4, 6, 7}, inner: 11,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, alpha: 1.0},
+    Case{name: "sdpa_grad, dQ only", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 4, depth: 8, group: 2}}}, dims: [B.RANK]usize{1, 4, 6, 8}, inner: 10,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, grads: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, dK and dV only without dQ", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 4, depth: 8, group: 2}}}, dims: [B.RANK]usize{2, 4, 6, 8}, inner: 10,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, grads: 6, alpha: 0.5, beta: 0.25},
+    Case{name: "sdpa_grad, dV only", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 7, depth: 8, group: 2}}}, dims: [B.RANK]usize{1, 4, 5, 9}, inner: 12,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, grads: 4, alpha: 1.0},
+    Case{name: "sdpa_grad, causal prompt depth 64", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.0078125, visible: 61, depth: 64, group: 2}}}, dims: [B.RANK]usize{1, 2, 70, 64}, inner: 130,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, deep causal prompt depth 100", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.0078125, visible: 21, depth: 100, group: 2}}}, dims: [B.RANK]usize{1, 2, 70, 71}, inner: 90,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, deeper than a block depth 132", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.125, visible: 5, depth: 132, group: 1}}}, dims: [B.RANK]usize{2, 2, 6, 131}, inner: 9,
+        a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0},
+    Case{name: "sdpa_grad, shallow causal GQA depth 57", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.0078125, visible: 28, depth: 57, group: 3}}}, dims: [B.RANK]usize{2, 6, 67, 35}, inner: 94,
+        a: Operand{at: 1, gap: 1, value: fraction}, b: Operand{at: 2, gap: 1, value: fraction}, saved: 1, alpha: 1.0}
 };
 
 # probabilities, each a multiple of a power of two
@@ -1525,6 +1641,100 @@ test check__finds_faulty_devices {
         var s: Suite = Suite{device: ?d, alloc: ?alloc};
         check(?s, ?c);
         if (s.passed != 0 || s.failed != $length_of(MIXES)) { ret (2 + i)::i32; }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun sdpa_mock_supports(context: ptr, q: *B.Query) u1 {
+    if (sel q.op.sdpa || sel q.op.sdpa_grad) { ret 1; }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun sdpa_mock_dispatch(context: ptr, c: *B.Command) u1 {
+    if (sel c.kind.sdpa || sel c.kind.sdpa_grad) { ret cpu.scalar(nil, c); }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+fun fault_corrupt_lse(context: ptr, c: *B.Command) u1 {
+    if (!cpu.scalar(nil, c)) { ret 0; }
+    if (sel c.kind.sdpa && c.more[1].buffer != nil) {
+        B.store(c.more[1].buffer.dtype, c.more[1].buffer.mapped, c.more[1].offset, 99.0);
+    }
+    ret 1;
+}
+
+#[testing]
+fun fault_corrupt_dk(context: ptr, c: *B.Command) u1 {
+    if (!cpu.scalar(nil, c)) { ret 0; }
+    if (sel c.kind.sdpa_grad) {
+        val dk: B.View = c.kind.sdpa_grad.dk;
+        if (dk.buffer != nil) { B.store(dk.buffer.dtype, dk.buffer.mapped, dk.offset, 99.0); }
+    }
+    ret 1;
+}
+
+#[testing]
+fun fault_corrupt_dv(context: ptr, c: *B.Command) u1 {
+    if (!cpu.scalar(nil, c)) { ret 0; }
+    if (sel c.kind.sdpa_grad) {
+        val dv: B.View = c.kind.sdpa_grad.dv;
+        if (dv.buffer != nil) { B.store(dv.buffer.dtype, dv.buffer.mapped, dv.offset, 99.0); }
+    }
+    ret 1;
+}
+
+#[testing]
+fun fault_drop_dk_beta(context: ptr, c: *B.Command) u1 {
+    var changed: B.Command = @c;
+    if (sel changed.kind.sdpa_grad) {
+        val g:    *B.SdpaGrad = ?changed.kind.sdpa_grad;
+        val dk_v: B.View      = g.dk;
+        g.dk = B.View{};
+        if (!cpu.scalar(nil, ?changed)) { ret 0; }
+        g.dk         = dk_v;
+        changed.beta = 0.0;
+        changed.y    = B.View{};
+        g.dv         = B.View{};
+        ret cpu.scalar(nil, ?changed);
+    }
+    ret cpu.scalar(nil, c);
+}
+
+test sdpa_conformance_and_fault_checks {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var d: B.Device = cpu.HOST;
+    d.supports = sdpa_mock_supports;
+    d.dispatch = sdpa_mock_dispatch;
+    var s: Suite = Suite{device: ?d, alloc: ?alloc, note: print_failure};
+    var i: usize = 0;
+    for (i < $length_of(CASES)) {
+        var c: Case = CASES[i];
+        if (sel c.kind.sdpa || sel c.kind.sdpa_grad) { check(?s, ?c); }
+        i = i + 1;
+    }
+    if (s.failed != 0 || s.passed == 0) { ret 2; }
+
+    # fault injection must catch corrupted lse, dK, dV, and dropped beta on dK
+    var lse_case: Case = Case{name: "fault lse", kind: B.Kind.sdpa{B.Sdpa{scale: 0.25, visible: 4, depth: 4, group: 1}},
+        dims: [B.RANK]usize{1, 1, 2, 4}, inner: 4, a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0};
+    var grad_case: Case = Case{name: "fault grad", kind: B.Kind.sdpa_grad{B.SdpaGrad{sdpa: B.Sdpa{scale: 0.25, visible: 4, depth: 4, group: 1}}},
+        dims: [B.RANK]usize{1, 1, 2, 4}, inner: 4, a: Operand{value: fraction}, b: Operand{value: fraction}, saved: 1, alpha: 1.0, beta: 0.5};
+
+    val faults: [4]fun(ptr, *B.Command) u1 = [4]fun(ptr, *B.Command) u1{fault_corrupt_lse, fault_corrupt_dk, fault_corrupt_dv, fault_drop_dk_beta};
+    i = 0;
+    for (i < 4) {
+        var fd: B.Device = d;
+        fd.dispatch = faults[i];
+        var fs: Suite = Suite{device: ?fd, alloc: ?alloc};
+        if (i == 0)                           { check(?fs, ?lse_case); }
+        or                                    { check(?fs, ?grad_case); }
+        if (fs.passed != 0 || fs.failed == 0) { ret (10 + i)::i32; }
         i = i + 1;
     }
 }

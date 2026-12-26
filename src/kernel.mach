@@ -5,6 +5,7 @@ use S: smll.backend.space;
 use smll.backend.space.Space;
 use T: smll.tensor;
 use smll.tensor.Tensor;
+use std.types.option.opt;
 use std.types.size.usize;
 
 #[testing]
@@ -282,40 +283,187 @@ pub fun softmax_grad(y: *Tensor, p: *Tensor, g: *Tensor, alpha: f64, beta: f64) 
     ret rows(?c, y, p, g);
 }
 
+val S_Y:        usize = 0;
+val S_Q:        usize = 1;
+val S_K:        usize = 2;
+val S_V:        usize = 3;
+val S_BIAS:     usize = 4;
+val S_LSE:      usize = 5;
+val S_DQ:       usize = 6;
+val S_DY:       usize = 7;
+val S_DK:       usize = 8;
+val S_DV:       usize = 9;
+val SDPA_SLOTS: usize = 10;
+
+rec SdpaLayout {
+    ld:      [T.MAX_RANK]usize;
+    strides: [SDPA_SLOTS][T.MAX_RANK]usize;
+    active:  [SDPA_SLOTS]u1;
+    n:       usize;
+}
+
+fun sdpa_kv_broadcast(s: *SdpaLayout, axis: usize) u1 {
+    if (s.strides[S_K][axis] != 0 || s.strides[S_V][axis] != 0) { ret 0; }
+    if (s.active[S_DK] && s.strides[S_DK][axis] != 0)           { ret 0; }
+    if (s.active[S_DV] && s.strides[S_DV][axis] != 0)           { ret 0; }
+    ret 1;
+}
+
+fun sdpa_contiguous(s: *SdpaLayout, m: usize, i: usize, d: usize) u1 {
+    var slot: usize = 0;
+    for (slot < SDPA_SLOTS) {
+        if (s.active[slot] && s.strides[slot][m] != s.strides[slot][i] * d) { ret 0; }
+        slot = slot + 1;
+    }
+    ret 1;
+}
+
+fun sdpa_q_contiguous(s: *SdpaLayout, kv: usize, g: usize, factor: usize) u1 {
+    if (s.strides[S_Y][kv] != factor * s.strides[S_Y][g])                        { ret 0; }
+    if (s.strides[S_Q][kv] != factor * s.strides[S_Q][g])                        { ret 0; }
+    if (s.active[S_LSE] && s.strides[S_LSE][kv] != factor * s.strides[S_LSE][g]) { ret 0; }
+    if (s.active[S_DQ] && s.strides[S_DQ][kv] != factor * s.strides[S_DQ][g])    { ret 0; }
+    if (s.active[S_DY] && s.strides[S_DY][kv] != factor * s.strides[S_DY][g])    { ret 0; }
+    ret 1;
+}
+
+fun compact_sdpa(s: *SdpaLayout, dims: *usize, lead_axes: usize) {
+    var raw: [T.MAX_RANK]usize;
+    var n:   usize = 0;
+    var i:   usize = 0;
+    for (i < lead_axes) {
+        if (dims[i] != 1) {
+            raw[n] = dims[i];
+            var slot: usize = 0;
+            for (slot < SDPA_SLOTS) {
+                s.strides[slot][n] = s.strides[slot][i];
+                slot               = slot + 1;
+            }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+
+    var m: usize = 0;
+    if (n >= 2) {
+        s.ld[0] = raw[0];
+        i       = 1;
+        for (i < n) {
+            val d: usize = raw[i];
+            if (sdpa_contiguous(s, m, i, d)) {
+                s.ld[m] = s.ld[m] * d;
+                var slot: usize = 0;
+                for (slot < SDPA_SLOTS) {
+                    s.strides[slot][m] = s.strides[slot][i];
+                    slot               = slot + 1;
+                }
+            }
+            or {
+                m       = m + 1;
+                s.ld[m] = d;
+                var slot: usize = 0;
+                for (slot < SDPA_SLOTS) {
+                    s.strides[slot][m] = s.strides[slot][i];
+                    slot               = slot + 1;
+                }
+            }
+            i = i + 1;
+        }
+        n = m + 1;
+    }
+    or (n == 1) { s.ld[0] = raw[0]; }
+    s.n = n;
+}
+
 # take the innermost leading axis as heads, merging a pair where one key and value head serves a group of queries
 # ret: query heads per key and value head
-fun sdpa_gqa(n: *usize, ld: *usize, ly: *usize, lq: *usize, lk: *usize, lv: *usize, lb: *usize, has_bias: u1, kh: *usize, vh: *usize, bh: *usize) usize {
-    val c: usize = @n;
+fun sdpa_gqa(s: *SdpaLayout, head_strides: *usize) usize {
+    val c: usize = s.n;
     if (c >= 2) {
         val kv: usize = c - 2;
         val g:  usize = c - 1;
-        if (lk[g] == 0 && lv[g] == 0 && ly[kv] == ld[g] * ly[g] && lq[kv] == ld[g] * lq[g]) {
-            if (!has_bias || (lb[kv] == 0 && lb[g] == 0) || lb[kv] == ld[g] * lb[g]) {
-                val group: usize = ld[g];
-                ld[kv] = ld[kv] * group;
-                ly[kv] = ly[g];
-                lq[kv] = lq[g];
-                @kh    = lk[kv];
-                @vh    = lv[kv];
-                @bh    = lb[g];
-                @n     = c - 1;
+        if (sdpa_kv_broadcast(s, g) && sdpa_q_contiguous(s, kv, g, s.ld[g])) {
+            val bs: *[T.MAX_RANK]usize = ?s.strides[S_BIAS];
+            if (!s.active[S_BIAS] || (bs[0][kv] == 0 && bs[0][g] == 0) || bs[0][kv] == s.ld[g] * bs[0][g]) {
+                val group: usize = s.ld[g];
+                s.ld[kv] = s.ld[kv] * group;
+                var slot: usize = 0;
+                for (slot < SDPA_SLOTS) {
+                    if (slot != S_K && slot != S_V && slot != S_DK && slot != S_DV) {
+                        s.strides[slot][kv] = s.strides[slot][g];
+                    }
+                    head_strides[slot] = s.strides[slot][kv];
+                    if (slot != S_K && slot != S_V && slot != S_DK && slot != S_DV) {
+                        head_strides[slot] = s.strides[slot][g];
+                    }
+                    slot = slot + 1;
+                }
+                s.n = c - 1;
                 ret group;
             }
         }
     }
     if (c >= 1) {
-        val h: usize = c - 1;
-        @kh = lk[h];
-        @vh = lv[h];
-        @bh = lb[h];
-        if (lk[h] == 0 && lv[h] == 0 && ld[h] > 1) { ret ld[h]; }
+        val h:    usize = c - 1;
+        var slot: usize = 0;
+        for (slot < SDPA_SLOTS) {
+            head_strides[slot] = s.strides[slot][h];
+            slot               = slot + 1;
+        }
+        if (sdpa_kv_broadcast(s, h) && s.ld[h] > 1) { ret s.ld[h]; }
     }
     ret 1;
 }
 
-# fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y
+fun align_exact(x: *Tensor, y: *Tensor, out: *usize, tail: usize) u1 {
+    if (x.rank != y.rank) { ret 0; }
+    var i: usize = 0;
+    for (i < y.rank - tail) {
+        if (x.dims[i] != y.dims[i]) { ret 0; }
+        out[i] = x.strides[i];
+        i      = i + 1;
+    }
+    ret 1;
+}
+
+fun sdpa_bias_ok(bias: *Tensor, y: *Tensor, rows: usize, keys: usize, out: *usize, b_row: *usize, b_col: *usize) u1 {
+    if (bias == nil)    { ret 1; }
+    if (bias.rank == 0) { ret 0; }
+    val br: usize = extent(bias, 2);
+    val bc: usize = extent(bias, 1);
+    if ((br != 1 && br != rows) || (bc != 1 && bc != keys)) { ret 0; }
+    if (br == rows && bias.rank >= 2)                       { @b_row = bias.strides[bias.rank - 2]; }
+    if (bc == keys)                                         { @b_col = bias.strides[bias.rank - 1]; }
+    ret align(bias, y, out, 2);
+}
+
+fun beside_tensor(x: *Tensor, ext: usize) u1 {
+    ret x == nil || ext == 1 || x.strides[x.rank - 1] == 1;
+}
+
+fun sdpa_fold_dims(s: *SdpaLayout, group: usize, d0: *usize, d1: *usize, outer: *usize) {
+    if (s.n == 0) {
+        @d0    = 1;
+        @d1    = 1;
+        @outer = 0;
+    }
+    or (s.n == 1) {
+        @d0    = 1;
+        @d1    = s.ld[0];
+        @outer = 0;
+    }
+    or {
+        @d0    = s.ld[s.n - 2];
+        @d1    = s.ld[s.n - 1];
+        @outer = s.n - 2;
+    }
+}
+
+# fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y, optionally writing natural
+# log-sum-exp per query row into lse without alpha or beta
 # ---
 # y:       destination view shaped [..., rows, value_depth], apart in storage from all operands and injective
+# lse:     optional destination view shaped [..., rows, 1], matching leading dims of y and apart from all operands
 # q:       queries shaped [..., rows, depth], leading axes right-aligned to y
 # k:       keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed
 # v:       values shaped [..., keys, value_depth], leading axes matching k's broadcast structure
@@ -325,7 +473,7 @@ fun sdpa_gqa(n: *usize, ld: *usize, ly: *usize, lq: *usize, lk: *usize, lv: *usi
 # alpha:   result scale
 # beta:    previous output scale, zero to overwrite
 # ret:     one on submission, zero on incompatible shapes, overlapping storage or unsupported work
-pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
+pub fun sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
     if (y == nil || q == nil || k == nil || v == nil)         { ret 0; }
     if (y.rank < 2 || q.rank < 2 || k.rank < 2 || v.rank < 2) { ret 0; }
     if (!apart(y, q) || !apart(y, k) || !apart(y, v) || (bias != nil && !apart(y, bias))) {
@@ -344,84 +492,50 @@ pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scal
     if (v.dims[v.rank - 2] != keys || v.dims[v.rank - 1] != vdepth) { ret 0; }
     if (visible == 0 || visible > keys || !(scale == scale))        { ret 0; }
 
-    var b_row:     usize = 0;
-    var b_col:     usize = 0;
-    var bq:        [T.MAX_RANK]usize;
-    var bk:        [T.MAX_RANK]usize;
-    var bv:        [T.MAX_RANK]usize;
-    var bb:        [T.MAX_RANK]usize;
+    var s: SdpaLayout;
+    s.active[S_Y] = 1;
+    s.active[S_Q] = 1;
+    s.active[S_K] = 1;
+    s.active[S_V] = 1;
     val lead_axes: usize = y.rank - 2;
-    if (!align(q, y, ?bq[0], 2) || !align(k, y, ?bk[0], 2) || !align(v, y, ?bv[0], 2)) { ret 0; }
-    if (bias != nil) {
-        if (bias.rank == 0) { ret 0; }
-        val br: usize = extent(bias, 2);
-        val bc: usize = extent(bias, 1);
-        if ((br != 1 && br != rows) || (bc != 1 && bc != keys)) { ret 0; }
-        if (br == rows && bias.rank >= 2)                       { b_row = bias.strides[bias.rank - 2]; }
-        if (bc == keys)                                         { b_col = bias.strides[bias.rank - 1]; }
-        if (!align(bias, y, ?bb[0], 2))                         { ret 0; }
-    }
-
-    # drop unit leading axes and coalesce contiguous leading runs across all operands
-    var ld: [T.MAX_RANK]usize;
-    var ly: [T.MAX_RANK]usize;
-    var lq: [T.MAX_RANK]usize;
-    var lk: [T.MAX_RANK]usize;
-    var lv: [T.MAX_RANK]usize;
-    var lb: [T.MAX_RANK]usize;
-    var n:  usize = 0;
-    var i:  usize = 0;
+    var i:         usize = 0;
     for (i < lead_axes) {
-        if (y.dims[i] != 1) {
-            ld[n] = y.dims[i];
-            ly[n] = y.strides[i];
-            lq[n] = bq[i];
-            lk[n] = bk[i];
-            lv[n] = bv[i];
-            lb[n] = bb[i];
-            n     = n + 1;
-        }
-        i = i + 1;
+        s.strides[S_Y][i] = y.strides[i];
+        i                 = i + 1;
+    }
+    if (!align(q, y, ?s.strides[S_Q][0], 2) || !align(k, y, ?s.strides[S_K][0], 2) || !align(v, y, ?s.strides[S_V][0], 2)) {
+        ret 0;
     }
 
-    var m: usize = 0;
-    if (n >= 2) {
-        i = 1;
-        for (i < n) {
-            val d: usize = ld[i];
-            if (ly[m] == ly[i] * d && lq[m] == lq[i] * d && lk[m] == lk[i] * d && lv[m] == lv[i] * d &&
-                (bias == nil || lb[m] == lb[i] * d)) {
-                ld[m] = ld[m] * d;
-                ly[m] = ly[i];
-                lq[m] = lq[i];
-                lk[m] = lk[i];
-                lv[m] = lv[i];
-                lb[m] = lb[i];
-            }
-            or {
-                m     = m + 1;
-                ld[m] = d;
-                ly[m] = ly[i];
-                lq[m] = lq[i];
-                lk[m] = lk[i];
-                lv[m] = lv[i];
-                lb[m] = lb[i];
-            }
-            i = i + 1;
+    if (lse != nil) {
+        if (!apart(lse, y) || !apart(lse, q) || !apart(lse, k) || !apart(lse, v) || (bias != nil && !apart(lse, bias))) {
+            ret 0;
         }
-        n = m + 1;
+        var ls: Space = space(lse);
+        if (!S.injective(?ls))                                                             { ret 0; }
+        if (lse.rank < 2 || lse.dims[lse.rank - 2] != rows || lse.dims[lse.rank - 1] != 1) { ret 0; }
+        if (!align_exact(lse, y, ?s.strides[S_LSE][0], 2))                                 { ret 0; }
+        s.active[S_LSE] = 1;
     }
 
-    var kh:    usize = 0;
-    var vh:    usize = 0;
-    var bh:    usize = 0;
-    val group: usize = sdpa_gqa(?n, ?ld[0], ?ly[0], ?lq[0], ?lk[0], ?lv[0], ?lb[0], bias != nil, ?kh, ?vh, ?bh);
+    var b_row: usize = 0;
+    var b_col: usize = 0;
+    if (bias != nil) {
+        if (!sdpa_bias_ok(bias, y, rows, keys, ?s.strides[S_BIAS][0], ?b_row, ?b_col)) { ret 0; }
+        s.active[S_BIAS] = 1;
+    }
+
+    compact_sdpa(?s, y.dims, lead_axes);
+
+    var head_st: [SDPA_SLOTS]usize;
+    val group:   usize = sdpa_gqa(?s, ?head_st[0]);
 
     var c: B.Command = B.command(B.Kind.sdpa{B.Sdpa{scale: scale, visible: visible, depth: depth, group: group}});
     c.y                  = operand(y);
     c.a                  = operand(q);
     c.b                  = operand(k);
     c.more[0]            = operand(v);
+    c.more[1]            = operand(lse);
     c.bias               = operand(bias);
     c.alpha              = alpha;
     c.beta               = beta;
@@ -436,45 +550,40 @@ pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scal
     c.b.strides[3]       = k.strides[k.rank - 1];
     c.more[0].strides[2] = v.strides[v.rank - 2];
     c.more[0].strides[3] = v.strides[v.rank - 1];
-    c.bias.strides[2]    = b_row;
-    c.bias.strides[3]    = b_col;
+    if (lse != nil) { c.more[1].strides[2] = lse.strides[lse.rank - 2]; }
+    c.bias.strides[2] = b_row;
+    c.bias.strides[3] = b_col;
 
     var outer: usize = 0;
-    if (n == 0) {
-        c.dims[0] = 1;
-        c.dims[1] = 1;
+    sdpa_fold_dims(?s, group, ?c.dims[0], ?c.dims[1], ?outer);
+    if (s.n == 1) {
+        c.y.strides[1]       = head_st[S_Y];
+        c.a.strides[1]       = head_st[S_Q];
+        c.b.strides[1]       = head_st[S_K];
+        c.more[0].strides[1] = head_st[S_V];
+        c.more[1].strides[1] = head_st[S_LSE];
+        c.bias.strides[1]    = head_st[S_BIAS];
     }
-    or (n == 1) {
-        c.dims[0]            = 1;
-        c.dims[1]            = ld[0];
-        c.y.strides[1]       = ly[0];
-        c.a.strides[1]       = lq[0];
-        c.b.strides[1]       = kh;
-        c.more[0].strides[1] = vh;
-        c.bias.strides[1]    = bh;
-    }
-    or {
-        val h_at: usize = n - 1;
-        val b_at: usize = n - 2;
-        outer                = n - 2;
-        c.dims[0]            = ld[b_at];
-        c.dims[1]            = ld[h_at];
-        c.y.strides[0]       = ly[b_at];
-        c.y.strides[1]       = ly[h_at];
-        c.a.strides[0]       = lq[b_at];
-        c.a.strides[1]       = lq[h_at];
-        c.b.strides[0]       = lk[b_at];
-        c.b.strides[1]       = kh;
-        c.more[0].strides[0] = lv[b_at];
-        c.more[0].strides[1] = vh;
-        c.bias.strides[0]    = lb[b_at];
-        c.bias.strides[1]    = bh;
+    or (s.n >= 2) {
+        val b_at: usize = s.n - 2;
+        c.y.strides[0]       = s.strides[S_Y][b_at];
+        c.y.strides[1]       = head_st[S_Y];
+        c.a.strides[0]       = s.strides[S_Q][b_at];
+        c.a.strides[1]       = head_st[S_Q];
+        c.b.strides[0]       = s.strides[S_K][b_at];
+        c.b.strides[1]       = head_st[S_K];
+        c.more[0].strides[0] = s.strides[S_V][b_at];
+        c.more[0].strides[1] = head_st[S_V];
+        c.more[1].strides[0] = s.strides[S_LSE][b_at];
+        c.more[1].strides[1] = head_st[S_LSE];
+        c.bias.strides[0]    = s.strides[S_BIAS][b_at];
+        c.bias.strides[1]    = head_st[S_BIAS];
     }
 
     var total: usize = 1;
     i = 0;
     for (i < outer) {
-        total = total * ld[i];
+        total = total * s.ld[i];
         i     = i + 1;
     }
 
@@ -482,6 +591,7 @@ pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scal
     val base_q: usize = c.a.offset;
     val base_k: usize = c.b.offset;
     val base_v: usize = c.more[0].offset;
+    val base_l: usize = c.more[1].offset;
     val base_b: usize = c.bias.offset;
     var index:  usize = 0;
     for (index < total) {
@@ -490,23 +600,429 @@ pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scal
         c.a.offset       = base_q;
         c.b.offset       = base_k;
         c.more[0].offset = base_v;
+        c.more[1].offset = base_l;
         c.bias.offset    = base_b;
 
         var j: usize = outer;
         for (j > 0) {
             j = j - 1;
-            val coord: usize = rest % ld[j];
-            rest             = rest / ld[j];
-            c.y.offset       = c.y.offset + coord * ly[j];
-            c.a.offset       = c.a.offset + coord * lq[j];
-            c.b.offset       = c.b.offset + coord * lk[j];
-            c.more[0].offset = c.more[0].offset + coord * lv[j];
-            c.bias.offset    = c.bias.offset + coord * lb[j];
+            val coord: usize = rest % s.ld[j];
+            rest             = rest / s.ld[j];
+            c.y.offset       = c.y.offset + coord * s.strides[S_Y][j];
+            c.a.offset       = c.a.offset + coord * s.strides[S_Q][j];
+            c.b.offset       = c.b.offset + coord * s.strides[S_K][j];
+            c.more[0].offset = c.more[0].offset + coord * s.strides[S_V][j];
+            c.more[1].offset = c.more[1].offset + coord * s.strides[S_LSE][j];
+            c.bias.offset    = c.bias.offset + coord * s.strides[S_BIAS][j];
         }
         if (!B.submit(?c)) { ret 0; }
         index = index + 1;
     }
     ret 1;
+}
+
+# fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y
+# ---
+# y:       destination view shaped [..., rows, value_depth], apart in storage from all operands and injective
+# q:       queries shaped [..., rows, depth], leading axes right-aligned to y
+# k:       keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed
+# v:       values shaped [..., keys, value_depth], leading axes matching k's broadcast structure
+# bias:    optional additive score bias broadcast over [..., rows, keys], nil for none
+# scale:   finite score scale factor applied before bias
+# visible: elements of the first query row visible along keys, at least one and at most keys
+# alpha:   result scale
+# beta:    previous output scale, zero to overwrite
+# ret:     one on submission, zero on incompatible shapes, overlapping storage or unsupported work
+pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
+    ret sdpa_saved(y, nil, q, k, v, bias, scale, visible, alpha, beta);
+}
+
+fun sdpa_grad_out_ok(out: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, bias: *Tensor, other1: *Tensor, other2: *Tensor) u1 {
+    if (out == nil)                                                                              { ret 1; }
+    if (!apart(out, q) || !apart(out, k) || !apart(out, v) || !apart(out, dy) || !apart(out, y)) { ret 0; }
+    if (lse != nil && !apart(out, lse))                                                          { ret 0; }
+    if (bias != nil && !apart(out, bias))                                                        { ret 0; }
+    if (other1 != nil && !apart(out, other1))                                                    { ret 0; }
+    if (other2 != nil && !apart(out, other2))                                                    { ret 0; }
+    var sp: Space = space(out);
+    ret S.injective(?sp);
+}
+
+# fused backward of scaled dot-product attention into optional destinations dq, dk, and dv
+# ---
+# dq:      optional query gradient destination shaped like q and y, nil to omit dQ
+# dk:      optional key gradient destination shaped like k (no batch reduction), nil to omit dK
+# dv:      optional value gradient destination shaped like v (no batch reduction), nil to omit dV
+# q:       queries shaped [..., rows, depth]
+# k:       keys shaped [..., keys, depth]
+# v:       values shaped [..., keys, value_depth]
+# dy:      incoming output gradient shaped like y
+# y:       forward attention output shaped [..., rows, value_depth]
+# lse:     optional precomputed forward natural log-sum-exp [..., rows, 1], nil to recompute
+# bias:    optional additive score bias broadcast over [..., rows, keys], nil for none
+# scale:   finite score scale factor used in forward attention
+# visible: elements of the first query row visible along keys, at least one and at most keys
+# alpha:   result scale applied once to each written output
+# beta:    previous output scale applied once to each written output, zero to overwrite
+# ret:     one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work
+pub fun sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
+    if (q == nil || k == nil || v == nil || dy == nil || y == nil)                 { ret 0; }
+    if (dq == nil && dk == nil && dv == nil)                                       { ret 0; }
+    if (y.rank < 2 || dy.rank != y.rank || q.rank < 2 || k.rank < 2 || v.rank < 2) { ret 0; }
+
+    val rows:   usize = y.dims[y.rank - 2];
+    val vdepth: usize = y.dims[y.rank - 1];
+    val depth:  usize = q.dims[q.rank - 1];
+    val keys:   usize = k.dims[k.rank - 2];
+    if (rows == 0 || vdepth == 0 || depth == 0 || keys == 0)            { ret 0; }
+    if (dy.dims[dy.rank - 2] != rows || dy.dims[dy.rank - 1] != vdepth) { ret 0; }
+    if (q.dims[q.rank - 2] != rows || k.dims[k.rank - 1] != depth)      { ret 0; }
+    if (v.dims[v.rank - 2] != keys || v.dims[v.rank - 1] != vdepth)     { ret 0; }
+    if (visible == 0 || visible > keys || !(scale == scale))            { ret 0; }
+
+    if (!sdpa_grad_out_ok(dq, q, k, v, dy, y, lse, bias, dk, dv)) { ret 0; }
+    if (!sdpa_grad_out_ok(dk, q, k, v, dy, y, lse, bias, dq, dv)) { ret 0; }
+    if (!sdpa_grad_out_ok(dv, q, k, v, dy, y, lse, bias, dq, dk)) { ret 0; }
+
+    var s: SdpaLayout;
+    s.active[S_Y]  = 1;
+    s.active[S_Q]  = 1;
+    s.active[S_K]  = 1;
+    s.active[S_V]  = 1;
+    s.active[S_DY] = 1;
+    val lead_axes: usize = y.rank - 2;
+    if (!align_exact(y, y, ?s.strides[S_Y][0], 2) || !align_exact(dy, y, ?s.strides[S_DY][0], 2)) { ret 0; }
+    if (!align(q, y, ?s.strides[S_Q][0], 2) || !align(k, y, ?s.strides[S_K][0], 2) || !align(v, y, ?s.strides[S_V][0], 2)) {
+        ret 0;
+    }
+
+    if (dq != nil) {
+        if (dq.rank != y.rank || dq.dims[dq.rank - 2] != rows || dq.dims[dq.rank - 1] != depth) { ret 0; }
+        if (!align_exact(dq, y, ?s.strides[S_DQ][0], 2))                                        { ret 0; }
+        s.active[S_DQ] = 1;
+    }
+    if (dk != nil) {
+        if (dk.rank < 2 || dk.dims[dk.rank - 2] != keys || dk.dims[dk.rank - 1] != depth) { ret 0; }
+        if (!align(dk, y, ?s.strides[S_DK][0], 2))                                        { ret 0; }
+        s.active[S_DK] = 1;
+    }
+    if (dv != nil) {
+        if (dv.rank < 2 || dv.dims[dv.rank - 2] != keys || dv.dims[dv.rank - 1] != vdepth) { ret 0; }
+        if (!align(dv, y, ?s.strides[S_DV][0], 2))                                         { ret 0; }
+        s.active[S_DV] = 1;
+    }
+    if (lse != nil) {
+        if (lse.rank != y.rank || lse.dims[lse.rank - 2] != rows || lse.dims[lse.rank - 1] != 1) { ret 0; }
+        if (!align_exact(lse, y, ?s.strides[S_LSE][0], 2))                                       { ret 0; }
+        s.active[S_LSE] = 1;
+    }
+
+    var b_row: usize = 0;
+    var b_col: usize = 0;
+    if (bias != nil) {
+        if (!sdpa_bias_ok(bias, y, rows, keys, ?s.strides[S_BIAS][0], ?b_row, ?b_col)) { ret 0; }
+        s.active[S_BIAS] = 1;
+    }
+
+    compact_sdpa(?s, y.dims, lead_axes);
+
+    var head_st: [SDPA_SLOTS]usize;
+    val group:   usize = sdpa_gqa(?s, ?head_st[0]);
+
+    var d0:    usize = 0;
+    var d1:    usize = 0;
+    var outer: usize = 0;
+    sdpa_fold_dims(?s, group, ?d0, ?d1, ?outer);
+
+    # destinations must remain injective over outer, batch, and their own head axes
+    var j: usize = 0;
+    for (j < outer) {
+        if (dq != nil && s.strides[S_DQ][j] == 0) { ret 0; }
+        if (dk != nil && s.strides[S_DK][j] == 0) { ret 0; }
+        if (dv != nil && s.strides[S_DV][j] == 0) { ret 0; }
+        j = j + 1;
+    }
+    if (d0 > 1) {
+        val b_at: usize = s.n - 2;
+        if (dq != nil && s.strides[S_DQ][b_at] == 0) { ret 0; }
+        if (dk != nil && s.strides[S_DK][b_at] == 0) { ret 0; }
+        if (dv != nil && s.strides[S_DV][b_at] == 0) { ret 0; }
+    }
+    if (d1 > 1 && dq != nil && head_st[S_DQ] == 0)         { ret 0; }
+    if (d1 / group > 1 && dk != nil && head_st[S_DK] == 0) { ret 0; }
+    if (d1 / group > 1 && dv != nil && head_st[S_DV] == 0) { ret 0; }
+
+    var g: B.SdpaGrad = B.SdpaGrad{sdpa: B.Sdpa{scale: scale, visible: visible, depth: depth, group: group}};
+    g.dk  = operand(dk);
+    g.dv  = operand(dv);
+    g.lse = operand(lse);
+    if (dk != nil) {
+        g.dk.strides[2] = dk.strides[dk.rank - 2];
+        g.dk.strides[3] = dk.strides[dk.rank - 1];
+    }
+    if (dv != nil) {
+        g.dv.strides[2] = dv.strides[dv.rank - 2];
+        g.dv.strides[3] = dv.strides[dv.rank - 1];
+    }
+    if (lse != nil) { g.lse.strides[2] = lse.strides[lse.rank - 2]; }
+
+    if (s.n == 1) {
+        if (dk != nil)  { g.dk.strides[1] = head_st[S_DK]; }
+        if (dv != nil)  { g.dv.strides[1] = head_st[S_DV]; }
+        if (lse != nil) { g.lse.strides[1] = head_st[S_LSE]; }
+    }
+    or (s.n >= 2) {
+        val b_at: usize = s.n - 2;
+        if (dk != nil) {
+            g.dk.strides[0] = s.strides[S_DK][b_at];
+            g.dk.strides[1] = head_st[S_DK];
+        }
+        if (dv != nil) {
+            g.dv.strides[0] = s.strides[S_DV][b_at];
+            g.dv.strides[1] = head_st[S_DV];
+        }
+        if (lse != nil) {
+            g.lse.strides[0] = s.strides[S_LSE][b_at];
+            g.lse.strides[1] = head_st[S_LSE];
+        }
+    }
+
+    var c: B.Command = B.command(B.Kind.sdpa_grad{g});
+    c.y       = operand(dq);
+    c.a       = operand(q);
+    c.b       = operand(k);
+    c.more[0] = operand(v);
+    c.more[1] = operand(dy);
+    c.more[2] = operand(y);
+    c.bias    = operand(bias);
+    c.alpha   = alpha;
+    c.beta    = beta;
+    c.inner   = keys;
+    c.dims[0] = d0;
+    c.dims[1] = d1;
+    c.dims[2] = rows;
+    c.dims[3] = vdepth;
+    if (dq != nil) {
+        c.y.strides[2] = dq.strides[dq.rank - 2];
+        c.y.strides[3] = dq.strides[dq.rank - 1];
+    }
+    c.a.strides[2]       = q.strides[q.rank - 2];
+    c.a.strides[3]       = q.strides[q.rank - 1];
+    c.b.strides[2]       = k.strides[k.rank - 2];
+    c.b.strides[3]       = k.strides[k.rank - 1];
+    c.more[0].strides[2] = v.strides[v.rank - 2];
+    c.more[0].strides[3] = v.strides[v.rank - 1];
+    c.more[1].strides[2] = dy.strides[dy.rank - 2];
+    c.more[1].strides[3] = dy.strides[dy.rank - 1];
+    c.more[2].strides[2] = y.strides[y.rank - 2];
+    c.more[2].strides[3] = y.strides[y.rank - 1];
+    c.bias.strides[2]    = b_row;
+    c.bias.strides[3]    = b_col;
+
+    if (s.n == 1) {
+        if (dq != nil) { c.y.strides[1] = head_st[S_DQ]; }
+        c.a.strides[1]       = head_st[S_Q];
+        c.b.strides[1]       = head_st[S_K];
+        c.more[0].strides[1] = head_st[S_V];
+        c.more[1].strides[1] = head_st[S_DY];
+        c.more[2].strides[1] = head_st[S_Y];
+        c.bias.strides[1]    = head_st[S_BIAS];
+    }
+    or (s.n >= 2) {
+        val b_at: usize = s.n - 2;
+        if (dq != nil) {
+            c.y.strides[0] = s.strides[S_DQ][b_at];
+            c.y.strides[1] = head_st[S_DQ];
+        }
+        c.a.strides[0]       = s.strides[S_Q][b_at];
+        c.a.strides[1]       = head_st[S_Q];
+        c.b.strides[0]       = s.strides[S_K][b_at];
+        c.b.strides[1]       = head_st[S_K];
+        c.more[0].strides[0] = s.strides[S_V][b_at];
+        c.more[0].strides[1] = head_st[S_V];
+        c.more[1].strides[0] = s.strides[S_DY][b_at];
+        c.more[1].strides[1] = head_st[S_DY];
+        c.more[2].strides[0] = s.strides[S_Y][b_at];
+        c.more[2].strides[1] = head_st[S_Y];
+        c.bias.strides[0]    = s.strides[S_BIAS][b_at];
+        c.bias.strides[1]    = head_st[S_BIAS];
+    }
+
+    var total: usize = 1;
+    var i:     usize = 0;
+    for (i < outer) {
+        total = total * s.ld[i];
+        i     = i + 1;
+    }
+
+    val base_dq:  usize = c.y.offset;
+    val base_dk:  usize = g.dk.offset;
+    val base_dv:  usize = g.dv.offset;
+    val base_q:   usize = c.a.offset;
+    val base_k:   usize = c.b.offset;
+    val base_v:   usize = c.more[0].offset;
+    val base_dy:  usize = c.more[1].offset;
+    val base_y:   usize = c.more[2].offset;
+    val base_lse: usize = g.lse.offset;
+    val base_b:   usize = c.bias.offset;
+    var index:    usize = 0;
+    for (index < total) {
+        var rest: usize = index;
+        c.y.offset       = base_dq;
+        g.dk.offset      = base_dk;
+        g.dv.offset      = base_dv;
+        c.a.offset       = base_q;
+        c.b.offset       = base_k;
+        c.more[0].offset = base_v;
+        c.more[1].offset = base_dy;
+        c.more[2].offset = base_y;
+        g.lse.offset     = base_lse;
+        c.bias.offset    = base_b;
+
+        var k_idx: usize = outer;
+        for (k_idx > 0) {
+            k_idx = k_idx - 1;
+            val coord: usize = rest % s.ld[k_idx];
+            rest = rest / s.ld[k_idx];
+            if (dq != nil)  { c.y.offset = c.y.offset + coord * s.strides[S_DQ][k_idx]; }
+            if (dk != nil)  { g.dk.offset = g.dk.offset + coord * s.strides[S_DK][k_idx]; }
+            if (dv != nil)  { g.dv.offset = g.dv.offset + coord * s.strides[S_DV][k_idx]; }
+            if (lse != nil) { g.lse.offset = g.lse.offset + coord * s.strides[S_LSE][k_idx]; }
+            c.a.offset       = c.a.offset + coord * s.strides[S_Q][k_idx];
+            c.b.offset       = c.b.offset + coord * s.strides[S_K][k_idx];
+            c.more[0].offset = c.more[0].offset + coord * s.strides[S_V][k_idx];
+            c.more[1].offset = c.more[1].offset + coord * s.strides[S_DY][k_idx];
+            c.more[2].offset = c.more[2].offset + coord * s.strides[S_Y][k_idx];
+            c.bias.offset    = c.bias.offset + coord * s.strides[S_BIAS][k_idx];
+        }
+        c.kind = B.Kind.sdpa_grad{g};
+        if (!B.submit(?c)) { ret 0; }
+        index = index + 1;
+    }
+    ret 1;
+}
+
+# whether d supports fused sdpa_grad for the dense attention layout implied by y_dims and inputs, without allocating
+# ---
+# d:       destination device
+# q:       queries tensor
+# k:       keys tensor
+# v:       values tensor
+# bias:    optional score bias, nil for none
+# y_dims:  output shape of length y_rank
+# y_rank:  output rank, at least 2
+# y_dtype: forward output and incoming gradient precision
+# dq_dt:   dQ destination precision, none if omitted
+# dk_dt:   dK destination precision, none if omitted
+# dv_dt:   dV destination precision, none if omitted
+# lse_dt:  lse precision, none if omitted
+# scale:   finite score scale
+# visible: elements of the first query row visible along keys
+# ret:     one when d claims the folded sdpa_grad command, zero otherwise
+pub fun sdpa_grad_supported(d: *B.Device, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, y_dims: *usize, y_rank: usize, y_dtype: B.DType, dq_dt: opt[B.DType], dk_dt: opt[B.DType], dv_dt: opt[B.DType], lse_dt: opt[B.DType], scale: f64, visible: usize) u1 {
+    if (d == nil || q == nil || k == nil || v == nil || y_dims == nil || y_rank < 2) { ret 0; }
+    if (!sel dq_dt.some && !sel dk_dt.some && !sel dv_dt.some)                       { ret 0; }
+    val rows:   usize = y_dims[y_rank - 2];
+    val vdepth: usize = y_dims[y_rank - 1];
+    val depth:  usize = q.dims[q.rank - 1];
+    val keys:   usize = k.dims[k.rank - 2];
+    if (rows == 0 || vdepth == 0 || depth == 0 || keys == 0)        { ret 0; }
+    if (q.rank < 2 || k.rank < 2 || v.rank < 2)                     { ret 0; }
+    if (q.dims[q.rank - 2] != rows || k.dims[k.rank - 1] != depth)  { ret 0; }
+    if (v.dims[v.rank - 2] != keys || v.dims[v.rank - 1] != vdepth) { ret 0; }
+    if (visible == 0 || visible > keys || !(scale == scale))        { ret 0; }
+
+    val lead_axes: usize = y_rank - 2;
+    var y_proxy:   Tensor;
+    y_proxy.rank = y_rank;
+    y_proxy.dims = y_dims;
+
+    var s: SdpaLayout;
+    s.active[S_Y]   = 1;
+    s.active[S_Q]   = 1;
+    s.active[S_K]   = 1;
+    s.active[S_V]   = 1;
+    s.active[S_DY]  = 1;
+    s.active[S_DQ]  = sel dq_dt.some;
+    s.active[S_DK]  = sel dk_dt.some;
+    s.active[S_DV]  = sel dv_dt.some;
+    s.active[S_LSE] = sel lse_dt.some;
+
+    if (!align(q, ?y_proxy, ?s.strides[S_Q][0], 2) || !align(k, ?y_proxy, ?s.strides[S_K][0], 2) ||
+        !align(v, ?y_proxy, ?s.strides[S_V][0], 2)) {
+        ret 0;
+    }
+
+    var b_row: usize = 0;
+    var b_col: usize = 0;
+    if (bias != nil) {
+        if (!sdpa_bias_ok(bias, ?y_proxy, rows, keys, ?s.strides[S_BIAS][0], ?b_row, ?b_col)) { ret 0; }
+        s.active[S_BIAS] = 1;
+    }
+
+    # assign synthetic dense strides to y, dy, dq, lse and KV-grad tensors matching k/v broadcast
+    var y_st:     usize = rows * vdepth;
+    var dq_st:    usize = rows * depth;
+    var lse_st:   usize = rows;
+    var dk_st:    usize = keys * depth;
+    var dv_st:    usize = keys * vdepth;
+    var kv_bcast: usize = T.MAX_RANK;
+    var idx:      usize = lead_axes;
+    for (idx > 0) {
+        idx = idx - 1;
+        if (y_dims[idx] != 1) {
+            if (extent(k, y_rank - idx) == 1 && extent(v, y_rank - idx) == 1) { kv_bcast = idx; }
+            brk;
+        }
+    }
+
+    idx = lead_axes;
+    for (idx > 0) {
+        idx = idx - 1;
+        val dim: usize = y_dims[idx];
+        s.strides[S_Y][idx]   = y_st;
+        s.strides[S_DY][idx]  = y_st;
+        s.strides[S_DQ][idx]  = dq_st;
+        s.strides[S_LSE][idx] = lse_st;
+        y_st                  = y_st * dim;
+        dq_st                 = dq_st * dim;
+        lse_st                = lse_st * dim;
+        if (idx == kv_bcast) {
+            s.strides[S_DK][idx] = 0;
+            s.strides[S_DV][idx] = 0;
+        }
+        or {
+            s.strides[S_DK][idx] = dk_st;
+            s.strides[S_DV][idx] = dv_st;
+            dk_st                = dk_st * dim;
+            dv_st                = dv_st * dim;
+        }
+    }
+
+    compact_sdpa(?s, y_dims, lead_axes);
+
+    var head_st: [SDPA_SLOTS]usize;
+    val group:   usize = sdpa_gqa(?s, ?head_st[0]);
+    var d0:      usize = 0;
+    var d1:      usize = 0;
+    var outer:   usize = 0;
+    sdpa_fold_dims(?s, group, ?d0, ?d1, ?outer);
+
+    val ydt:   opt[B.DType] = opt[B.DType].some{y_dtype};
+    val dense: u1           = beside_tensor(q, depth) && beside_tensor(k, depth) && beside_tensor(v, vdepth);
+    var asked: B.Query      = B.Query{
+        op:   B.Operation.sdpa_grad{},
+        y:    dq_dt,
+        a:    opt[B.DType].some{q.store.buffer.dtype},
+        b:    opt[B.DType].some{k.store.buffer.dtype},
+        more: [B.MORE]opt[B.DType]{opt[B.DType].some{v.store.buffer.dtype}, ydt, ydt},
+        sdpa: B.Attention{
+            batch: d0, heads: d1, group: group, rows: rows, keys: keys, depth: depth, width: vdepth,
+            dense: dense, apart: 1, dk: dk_dt, dv: dv_dt, lse: lse_dt
+        }
+    };
+    if (bias != nil) { asked.bias = opt[B.DType].some{bias.store.buffer.dtype}; }
+    ret B.supports(d, ?asked);
 }
 
 # blend an adaptive optimizer direction into a weight or velocity
@@ -1443,13 +1959,13 @@ rec SdpaSpy {
 
 #[testing]
 fun sdpa_spy_supports(context: ptr, q: *B.Query) u1 {
-    ret sel q.op.sdpa || sel q.op.fill;
+    ret sel q.op.sdpa || sel q.op.sdpa_grad || sel q.op.fill;
 }
 
 #[testing]
 fun sdpa_spy_dispatch(context: ptr, c: *B.Command) u1 {
     val s: *SdpaSpy = context;
-    if (sel c.kind.sdpa) {
+    if (sel c.kind.sdpa || sel c.kind.sdpa_grad) {
         s.dispatches = s.dispatches + 1;
         s.last       = @c;
     }
@@ -1515,5 +2031,99 @@ test sdpa_refusals_and_gqa_dispatch {
     if (spy.last.dims[0] != 2 || spy.last.dims[1] != 12 || spy.last.dims[2] != 5 || spy.last.dims[3] != 8 ||
         spy.last.b.strides[0] != 0 || p.group != 3) {
         ret 16;
+    }
+
+    # sdpa_saved accepts matching lse [2, 4, 3, 5, 1] and refuses aliased or bad-shape lse
+    var ldims:    [5]usize = [5]usize{2, 4, 3, 5, 1};
+    var bad_ld:   [5]usize = [5]usize{2, 4, 3, 5, 2};
+    val lse:      *Tensor  = T.zeros(?t, ?ldims[0], 5, 0);
+    val bad_lse:  *Tensor  = T.zeros(?t, ?bad_ld[0], 5, 0);
+    val lse_view: *Tensor  = T.slice(?t, y, 4, 0, 1);
+    if (lse == nil || bad_lse == nil || lse_view == nil)                                 { ret 17; }
+    if (sdpa_saved(y, lse_view, q, k, v, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 2) { ret 18; }
+    if (sdpa_saved(y, bad_lse, q, k, v, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 2)  { ret 19; }
+    if (!sdpa_saved(y, lse, q, k, v, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 3)     { ret 20; }
+    if (spy.last.more[1].buffer != lse.store.buffer || spy.last.more[1].strides[1] != 5) { ret 21; }
+
+    # sdpa_grad covers GQA, MQA, partial subsets, non-coalesced outer loops, and sdpa_grad_supported
+    val dy:  *Tensor = T.zeros(?t, ?qdims[0], 5, 0);
+    val dq:  *Tensor = T.zeros(?t, ?qdims[0], 5, 0);
+    val dk:  *Tensor = T.zeros(?t, ?kdims[0], 5, 0);
+    val dv:  *Tensor = T.zeros(?t, ?kdims[0], 5, 0);
+    val dkb: *Tensor = T.zeros(?t, ?kdims_b[0], 5, 0);
+    if (dy == nil || dq == nil || dk == nil || dv == nil || dkb == nil) { ret 22; }
+
+    # nil subset or aliased destinations or batch-broadcast dk are refused
+    if (sdpa_grad(nil, nil, nil, q, k, v, dy, y, lse, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 3) { ret 23; }
+    if (sdpa_grad(dq, dk, dk, q, k, v, dy, y, lse, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 3)    { ret 24; }
+    if (sdpa_grad(dq, y, dv, q, k, v, dy, y, lse, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 3)     { ret 25; }
+    if (sdpa_grad(dq, dkb, dv, q, kb, vb, dy, y, lse, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 3) { ret 26; }
+
+    # contiguous [2, 4, 3] folds into [1, 24, 5, 8], group = 3
+    if (!sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 4) { ret 27; }
+    if (!sel spy.last.kind.sdpa_grad)                                                               { ret 28; }
+    val sg: B.SdpaGrad = spy.last.kind.sdpa_grad;
+    if (spy.last.dims[0] != 1 || spy.last.dims[1] != 24 || sg.sdpa.group != 3 ||
+        sg.dk.buffer == nil || sg.dv.buffer == nil || sg.lse.buffer == nil) {
+        ret 29;
+    }
+
+    # partial subset with dq == nil succeeds
+    if (!sdpa_grad(nil, dk, nil, q, k, v, dy, y, nil, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 5) { ret 30; }
+    if (!sel spy.last.kind.sdpa_grad)                                                                 { ret 31; }
+    val sg2: B.SdpaGrad = spy.last.kind.sdpa_grad;
+    if (spy.last.y.buffer != nil || sg2.dk.buffer == nil || sg2.lse.buffer != nil) { ret 31; }
+
+    # 4-D MQA [2, 3, 5, 8] with k/v [2, 1, 7, 8] merges (batch=2, heads=3) via 2-axis fold into [1, 6, 5, 8], group = 3
+    var qmqa_d: [4]usize = [4]usize{2, 3, 5, 8};
+    var kmqa_d: [4]usize = [4]usize{2, 1, 7, 8};
+    val qm:     *Tensor  = T.zeros(?t, ?qmqa_d[0], 4, 0);
+    val ym:     *Tensor  = T.zeros(?t, ?qmqa_d[0], 4, 0);
+    val dym:    *Tensor  = T.zeros(?t, ?qmqa_d[0], 4, 0);
+    val dqm:    *Tensor  = T.zeros(?t, ?qmqa_d[0], 4, 0);
+    val km:     *Tensor  = T.zeros(?t, ?kmqa_d[0], 4, 0);
+    val vm:     *Tensor  = T.zeros(?t, ?kmqa_d[0], 4, 0);
+    val dkm:    *Tensor  = T.zeros(?t, ?kmqa_d[0], 4, 0);
+    val dvm:    *Tensor  = T.zeros(?t, ?kmqa_d[0], 4, 0);
+    if (!sdpa_grad(dqm, dkm, dvm, qm, km, vm, dym, ym, nil, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 6) { ret 32; }
+    if (!sel spy.last.kind.sdpa_grad)                                                                       { ret 33; }
+    val sg3: B.SdpaGrad = spy.last.kind.sdpa_grad;
+    if (spy.last.dims[0] != 1 || spy.last.dims[1] != 6 || sg3.sdpa.group != 3 || sg3.dk.strides[1] != 56) { ret 33; }
+
+    # 1-axis MQA [1, 3, 5, 8] with k/v [1, 1, 7, 8] folds to group = 3 with dk.strides[1] == 0
+    var qmqa1_d: [4]usize = [4]usize{1, 3, 5, 8};
+    var kmqa1_d: [4]usize = [4]usize{1, 1, 7, 8};
+    val qm1:     *Tensor  = T.zeros(?t, ?qmqa1_d[0], 4, 0);
+    val ym1:     *Tensor  = T.zeros(?t, ?qmqa1_d[0], 4, 0);
+    val dym1:    *Tensor  = T.zeros(?t, ?qmqa1_d[0], 4, 0);
+    val dqm1:    *Tensor  = T.zeros(?t, ?qmqa1_d[0], 4, 0);
+    val km1:     *Tensor  = T.zeros(?t, ?kmqa1_d[0], 4, 0);
+    val vm1:     *Tensor  = T.zeros(?t, ?kmqa1_d[0], 4, 0);
+    val dkm1:    *Tensor  = T.zeros(?t, ?kmqa1_d[0], 4, 0);
+    val dvm1:    *Tensor  = T.zeros(?t, ?kmqa1_d[0], 4, 0);
+    if (!sdpa_grad(dqm1, dkm1, dvm1, qm1, km1, vm1, dym1, ym1, nil, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 7) { ret 36; }
+    if (!sel spy.last.kind.sdpa_grad)                                                                               { ret 37; }
+    val sg4: B.SdpaGrad = spy.last.kind.sdpa_grad;
+    if (sg4.sdpa.group != 3 || sg4.dk.strides[1] != 0) { ret 37; }
+
+    # 6-D with non-contiguous outer axis [2, 2, 4, 3, 5, 8] submits outer loop (2 dispatches)
+    var q6d:  [6]usize     = [6]usize{2, 2, 4, 3, 5, 8};
+    var k6d:  [6]usize     = [6]usize{2, 2, 4, 1, 7, 8};
+    val q6:   *Tensor      = T.zeros(?t, ?q6d[0], 6, 0);
+    val y6:   *Tensor      = T.zeros(?t, ?q6d[0], 6, 0);
+    val dy6:  *Tensor      = T.zeros(?t, ?q6d[0], 6, 0);
+    val dq6:  *Tensor      = T.zeros(?t, ?q6d[0], 6, 0);
+    val k6:   *Tensor      = T.zeros(?t, ?k6d[0], 6, 0);
+    val v6:   *Tensor      = T.zeros(?t, ?k6d[0], 6, 0);
+    val dk6:  *Tensor      = T.zeros(?t, ?k6d[0], 6, 0);
+    val dv6:  *Tensor      = T.zeros(?t, ?k6d[0], 6, 0);
+    val dt_s: opt[B.DType] = opt[B.DType].some{B.DType.single{}};
+    if (!sdpa_grad_supported(?dev, q6, k6, v6, nil, ?q6d[0], 6, B.DType.single{}, dt_s, dt_s, dt_s, dt_s, 0.25, 3)) {
+        ret 34;
+    }
+    val k6t:  *Tensor = T.transpose(?t, k6, 0, 1);
+    val dk6t: *Tensor = T.transpose(?t, dk6, 0, 1);
+    if (!sdpa_grad(dq6, dk6t, dv6, q6, k6t, v6, dy6, y6, nil, nil, 0.25, 3, 1.0, 0.0) || spy.dispatches != 9) {
+        ret 35;
     }
 }
