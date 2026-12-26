@@ -25,7 +25,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`sdpa`](#sdpa) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
-| [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
+| [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes, summed over those that y does not have |
 | [`convolve`](#convolve) | one of the three convolution commands, y = alpha * op(a, b) + beta * y |
 | [`biased_convolve`](#biased_convolve) | a convolution command that adds a term to every channel it writes, y = alpha * (op(a, b) + bias) + beta * y |
 | [`pool_max`](#pool_max) | y = alpha * greatest pixel of every window + beta * y |
@@ -262,7 +262,7 @@ reduce the axes where x is longer than y. y is right-aligned to x with extent on
 pub fun contract(y: *Tensor, a: *Tensor, b: *Tensor, alpha: f64, beta: f64) u1
 ```
 
-batched matrix product y = alpha * a b + beta * y over broadcast leading axes
+batched matrix product y = alpha * a b + beta * y over broadcast leading axes, summed over those that y does not have
 
 | Parameter | |
 | :--- | :--- |
@@ -271,7 +271,7 @@ batched matrix product y = alpha * a b + beta * y over broadcast leading axes
 | `b` | right operand shaped [..., k, n] |
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
-| **returns** | one on submission, zero on incompatible shapes |
+| **returns** | one on submission, zero on incompatible shapes, or where the axes to sum over do not run on into k in a and b |
 
 ### convolve
 
