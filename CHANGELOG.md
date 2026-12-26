@@ -9,6 +9,22 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-26
+
+A training step of SmolLM2-135M with `demo/finetune` at 4 sequences of 128 tokens takes 200 ms instead of 280 on an RTX 2080 SUPER, and 203 instead of 232 with `--keep`.
+
+### Added
+
+- `tensor.scratch` gives the training tape that a tape owns for work inside a pass. Its buffers serve the next use, and `reset`, `place` and `dnit` of the owner reach it ([#249](https://github.com/briar-systems/smll/issues/249)).
+- `kernel.contract` sums over batch axes that the destination does not have, where they run on into the inner axis of both operands, and writes a destination stored by columns ([#248](https://github.com/briar-systems/smll/issues/248)).
+
+### Changed
+
+- The gradient of a weight that a batch shares is one product that writes into the gradient. It was a product for each sequence, added up or copied afterwards ([#248](https://github.com/briar-systems/smll/issues/248)).
+- Checkpointed blocks share one scratch tape, so a step that repeats allocates nothing and waits for the device once instead of about 60 times. `Tape.allocations` and `Tape.memory` count the scratch tapes too ([#249](https://github.com/briar-systems/smll/issues/249)).
+- Buffers that only a forward pass uses stay with the tape for the next step. They were released in the backward pass and allocated again ([#249](https://github.com/briar-systems/smll/issues/249)).
+- `llama` computes its rotary angles once a pass with `frugal` too, instead of twice for every block ([#249](https://github.com/briar-systems/smll/issues/249)).
+
 ## [0.14.1] - 2026-12-26
 
 ### Fixed
