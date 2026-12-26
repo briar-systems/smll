@@ -2051,6 +2051,11 @@ fun sdpa_visible(keys: usize, first: usize) usize {
     ret keys;
 }
 
+fun sdpa_cast_grad_type(t: *Tape, x: *Tensor, target: B.DType) B.DType {
+    if (B.same(x.store.buffer.dtype, target)) { ret O.gradient_type(t, x); }
+    ret target;
+}
+
 fun sdpa_grad_types(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, dq_dt: *opt[B.DType], dk_dt: *opt[B.DType], dv_dt: *opt[B.DType]) {
     @dq_dt = opt[B.DType].none{};
     @dk_dt = opt[B.DType].none{};
@@ -2096,7 +2101,8 @@ fun try_sdpa_grad(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, y
     val keys:  usize = k.dims[k.rank - 2];
     val vis:   usize = sdpa_visible(keys, first);
     val scale: f64   = tempering(k);
-    if (!K.sdpa_grad_supported(t.device, q, k, v, bias, y.dims, y.rank, y.store.buffer.dtype, dq_dt, dk_dt, dv_dt, lse_dt, scale, vis)) {
+    if (!K.sdpa_grad_supported(t.device, q, k, v, bias, y.dims, y.rank, q.store.buffer.dtype, k.store.buffer.dtype,
+        v.store.buffer.dtype, y.store.buffer.dtype, dq_dt, dk_dt, dv_dt, lse_dt, scale, vis)) {
         ret 0;
     }
 
@@ -2268,30 +2274,84 @@ fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first:
     var v_in_scores: u1    = 0;
     if (!sdpa_shape(t, q, k, v, bias, ?dims[0], ?rank, ?v_in_scores)) { ret nil; }
 
-    val keys:    usize = k.dims[k.rank - 2];
-    val vis:     usize = sdpa_visible(keys, first);
-    val scale:   f64   = tempering(k);
-    val tracked: u1    = t.training && (T.tracked(q) || T.tracked(k) || T.tracked(v) || (bias != nil && T.tracked(bias)));
-
+    val keys:     usize   = k.dims[k.rank - 2];
+    val vis:      usize   = sdpa_visible(keys, first);
+    val scale:    f64     = tempering(k);
+    val tracked:  u1      = t.training && (T.tracked(q) || T.tracked(k) || T.tracked(v) || (bias != nil && T.tracked(bias)));
     val lse_type: B.DType = B.accumulation(t.dtype);
-    var dq_dt:    opt[B.DType];
-    var dk_dt:    opt[B.DType];
-    var dv_dt:    opt[B.DType];
-    var lse_dt:   opt[B.DType];
-    var use_lse:  u1      = 0;
-    if (tracked) {
-        if (bias != nil && T.tracked(bias)) { ret nil; }
-        sdpa_grad_types(t, q, k, v, ?dq_dt, ?dk_dt, ?dv_dt);
-        lse_dt  = opt[B.DType].some{lse_type};
-        use_lse = K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, t.dtype, dq_dt, dk_dt, dv_dt, lse_dt, scale, vis);
-        if (!use_lse && !K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, t.dtype, dq_dt, dk_dt, dv_dt, opt[B.DType].none{}, scale, vis)) {
+    if (tracked && bias != nil && T.tracked(bias)) { ret nil; }
+
+    var q_dt:    B.DType = q.store.buffer.dtype;
+    var k_dt:    B.DType = k.store.buffer.dtype;
+    var v_dt:    B.DType = v.store.buffer.dtype;
+    var y_dt:    B.DType = t.dtype;
+    var dq_dt:   opt[B.DType];
+    var dk_dt:   opt[B.DType];
+    var dv_dt:   opt[B.DType];
+    var use_lse: u1      = 0;
+    var cast_ok: u1      = 0;
+    if (!t.consumed && sel t.dtype.single && !sel t.autocast.native && dims[rank - 2] >= 32) {
+        val pd: B.DType = T.product_dtype(t);
+        if (tracked) {
+            if (T.tracked(q)) { dq_dt = opt[B.DType].some{sdpa_cast_grad_type(t, q, pd)}; }
+            if (T.tracked(k)) { dk_dt = opt[B.DType].some{sdpa_cast_grad_type(t, k, pd)}; }
+            if (T.tracked(v)) { dv_dt = opt[B.DType].some{sdpa_cast_grad_type(t, v, pd)}; }
+            val lse_dt: opt[B.DType] = opt[B.DType].some{lse_type};
+            use_lse = K.sdpa_supported(t.device, q, k, v, bias, ?dims[0], rank, pd, pd, pd, pd, lse_dt, scale, vis) &&
+                K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, pd, pd, pd, pd, dq_dt, dk_dt, dv_dt, lse_dt, scale, vis);
+            if (use_lse) {
+                cast_ok = 1;
+            }
+            or {
+                val no_lse: opt[B.DType] = opt[B.DType].none{};
+                cast_ok = K.sdpa_supported(t.device, q, k, v, bias, ?dims[0], rank, pd, pd, pd, pd, no_lse, scale, vis) &&
+                    K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, pd, pd, pd, pd, dq_dt, dk_dt, dv_dt, no_lse, scale, vis);
+            }
+        }
+        or {
+            cast_ok = K.sdpa_supported(t.device, q, k, v, bias, ?dims[0], rank, pd, pd, pd, pd, opt[B.DType].none{}, scale, vis);
+        }
+        if (cast_ok) {
+            q_dt = pd;
+            k_dt = pd;
+            v_dt = pd;
+            y_dt = pd;
+        }
+    }
+
+    if (!cast_ok) {
+        if (tracked) {
+            sdpa_grad_types(t, q, k, v, ?dq_dt, ?dk_dt, ?dv_dt);
+            val lse_dt: opt[B.DType] = opt[B.DType].some{lse_type};
+            use_lse = K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, q_dt, k_dt, v_dt, y_dt, dq_dt, dk_dt, dv_dt, lse_dt, scale, vis);
+            if (!use_lse && !K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, q_dt, k_dt, v_dt, y_dt, dq_dt, dk_dt, dv_dt, opt[B.DType].none{}, scale, vis)) {
+                ret nil;
+            }
+        }
+        or (!K.sdpa_supported(t.device, q, k, v, bias, ?dims[0], rank, q_dt, k_dt, v_dt, y_dt, opt[B.DType].none{}, scale, vis)) {
             ret nil;
         }
     }
 
-    val mark: T.Mark  = T.mark(t);
-    var y:    *Tensor = T.blank(t, ?dims[0], rank, tracked);
-    if (y == nil) { ret nil; }
+    val q_orig: *Tensor = q;
+    val k_orig: *Tensor = k;
+    val v_orig: *Tensor = v;
+    val mark:   T.Mark  = T.mark(t);
+    if (cast_ok) {
+        q = O.operand(t, q_orig);
+        k = O.operand(t, k_orig);
+        v = O.operand(t, v_orig);
+        if (q == nil || k == nil || v == nil) {
+            T.rewind(t, mark, nil, 0);
+            ret nil;
+        }
+    }
+
+    var y: *Tensor = T.blank_as(t, ?dims[0], rank, tracked, y_dt);
+    if (y == nil) {
+        T.rewind(t, mark, nil, 0);
+        ret nil;
+    }
 
     var lse:        *Tensor = nil;
     var dispatched: u1      = 0;
@@ -2312,9 +2372,21 @@ fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first:
         if (!dispatched) {
             T.rewind(t, mark, nil, 0);
             lse = nil;
-            if (K.sdpa_grad_supported(t.device, q, k, v, bias, ?dims[0], rank, t.dtype, dq_dt, dk_dt, dv_dt, opt[B.DType].none{}, scale, vis)) {
-                y = T.blank(t, ?dims[0], rank, tracked);
-                if (y == nil) { ret nil; }
+            if (K.sdpa_grad_supported(t.device, q_orig, k_orig, v_orig, bias, ?dims[0], rank, q_dt, k_dt, v_dt, y_dt, dq_dt, dk_dt, dv_dt, opt[B.DType].none{}, scale, vis)) {
+                if (cast_ok) {
+                    q = O.operand(t, q_orig);
+                    k = O.operand(t, k_orig);
+                    v = O.operand(t, v_orig);
+                    if (q == nil || k == nil || v == nil) {
+                        T.rewind(t, mark, nil, 0);
+                        ret nil;
+                    }
+                }
+                y = T.blank_as(t, ?dims[0], rank, tracked, y_dt);
+                if (y == nil) {
+                    T.rewind(t, mark, nil, 0);
+                    ret nil;
+                }
                 dispatched = K.sdpa(y, q, k, v, bias, scale, vis, 1.0, 0.0);
             }
         }
@@ -6496,4 +6568,120 @@ test sdpa_grad_partial_aliased_broadcast_and_leasing {
     if (!close_tensor(T.gradient(vbf), T.gradient(vbb), 0.0001, 0.0001))                    { ret 54; }
     T.reclaim(?tb);
     T.reclaim(?tf);
+}
+
+#[testing]
+fun is_half_dt(o: opt[B.DType]) u1 {
+    if (!sel o.some) { ret 0; }
+    ret sel o.some.half;
+}
+
+#[testing]
+fun opt_half_or_none(o: opt[B.DType]) u1 {
+    if (!sel o.some) { ret 1; }
+    ret sel o.some.half;
+}
+
+#[testing]
+fun opt_single_or_none(o: opt[B.DType]) u1 {
+    if (!sel o.some) { ret 1; }
+    ret sel o.some.single;
+}
+
+#[testing]
+fun with_sdpa_half_only(context: ptr, q: *B.Query) u1 {
+    if (sel q.op.sdpa) {
+        ret is_half_dt(q.y) && is_half_dt(q.a) && is_half_dt(q.b) &&
+            is_half_dt(q.more[0]) && opt_single_or_none(q.more[1]);
+    }
+    if (sel q.op.sdpa_grad) {
+        ret opt_half_or_none(q.y) && is_half_dt(q.a) && is_half_dt(q.b) &&
+            is_half_dt(q.more[0]) && is_half_dt(q.more[1]) && is_half_dt(q.more[2]) &&
+            opt_half_or_none(q.sdpa.dk) && opt_half_or_none(q.sdpa.dv) &&
+            opt_single_or_none(q.sdpa.lse);
+    }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun dispatch_sdpa_lse_check(context: ptr, c: *B.Command) u1 {
+    if (sel c.kind.sdpa) {
+        if (c.more[1].buffer != nil && !sel c.more[1].buffer.dtype.single) { ret 0; }
+        val spy: *SdpaSpy = context;
+        spy.dispatches = spy.dispatches + 1;
+        ret cpu.scalar(nil, c);
+    }
+    if (sel c.kind.sdpa_grad) {
+        if (c.kind.sdpa_grad.lse.buffer == nil || !sel c.kind.sdpa_grad.lse.buffer.dtype.single) { ret 0; }
+        val spy: *SdpaSpy = context;
+        spy.grad_dispatches = spy.grad_dispatches + 1;
+        ret cpu.scalar(nil, c);
+    }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+test sdpa_autocast_half_narrows_and_keeps_single_lse {
+    var spy:      SdpaSpy;
+    var half_dev: B.Device = cpu.HOST;
+    half_dev.context  = ?spy;
+    half_dev.supports = with_sdpa_half_only;
+    half_dev.dispatch = dispatch_sdpa_lse_check;
+
+    var tf: Tape;
+    var tb: Tape;
+    if (!T.init(?tf, 1) || !T.place(?tf, ?half_dev) || !T.init(?tb, 1)) { ret 1; }
+    fin {
+        T.dnit(?tb);
+        T.dnit(?tf);
+    }
+    tf.dtype    = B.DType.single{};
+    tf.autocast = T.Autocast.half{};
+    tb.dtype    = B.DType.single{};
+
+    # rows >= 32 narrows single Q/K/V to half for fused sdpa and sdpa_grad while lse stays single
+    var qd:  [4]usize = [4]usize{1, 2, 32, 4};
+    var kvd: [4]usize = [4]usize{1, 1, 32, 4};
+    var qvs: [256]f64;
+    var kvs: [128]f64;
+    var vvs: [128]f64;
+    var i:   usize    = 0;
+    for (i < 256) {
+        qvs[i] = ((i * 7 + 1) % 13)::f64 * 0.03125 - 0.1875;
+        i      = i + 1;
+    }
+    i = 0;
+    for (i < 128) {
+        kvs[i] = ((i * 5 + 3) % 11)::f64 * 0.03125 - 0.15625;
+        vvs[i] = ((i * 11 + 2) % 9)::f64 * 0.03125 - 0.125;
+        i      = i + 1;
+    }
+
+    val qf: *Tensor = T.from(?tf, ?qd[0], 4, ?qvs[0], 256, 1);
+    val kf: *Tensor = T.from(?tf, ?kvd[0], 4, ?kvs[0], 128, 1);
+    val vf: *Tensor = T.from(?tf, ?kvd[0], 4, ?vvs[0], 128, 1);
+    val qb: *Tensor = T.from(?tb, ?qd[0], 4, ?qvs[0], 256, 1);
+    val kb: *Tensor = T.from(?tb, ?kvd[0], 4, ?kvs[0], 128, 1);
+    val vb: *Tensor = T.from(?tb, ?kvd[0], 4, ?vvs[0], 128, 1);
+
+    val yf: *Tensor = causal_attention(?tf, qf, kf, vf);
+    val yb: *Tensor = causal_attention(?tb, qb, kb, vb);
+    if (yf == nil || !sel yf.store.buffer.dtype.half || spy.dispatches != 1) { ret 2; }
+    if (!close_tensor(yf, yb, 0.005, 0.005))                                 { ret 3; }
+
+    if (!autograd.backward(?tf, O.sum(?tf, yf)) || !autograd.backward(?tb, O.sum(?tb, yb))) { ret 4; }
+    if (spy.grad_dispatches != 1)                                                           { ret 5; }
+    val gqf: *Tensor = T.gradient(qf);
+    if (gqf == nil || !sel gqf.store.buffer.dtype.single)          { ret 6; }
+    if (!close_tensor(T.gradient(qf), T.gradient(qb), 0.01, 0.01)) { ret 7; }
+    if (!close_tensor(T.gradient(kf), T.gradient(kb), 0.01, 0.01)) { ret 8; }
+    if (!close_tensor(T.gradient(vf), T.gradient(vb), 0.01, 0.01)) { ret 9; }
+
+    # decode rows < 32 skips autocast narrowing and falls back cleanly without dispatching half
+    T.reset(?tf);
+    var dqd: [4]usize = [4]usize{1, 2, 4, 4};
+    val dqf: *Tensor  = T.from(?tf, ?dqd[0], 4, ?qvs[0], 32, 1);
+    val dkf: *Tensor  = T.from(?tf, ?kvd[0], 4, ?kvs[0], 128, 1);
+    val dvf: *Tensor  = T.from(?tf, ?kvd[0], 4, ?vvs[0], 128, 1);
+    val dyf: *Tensor  = attention(?tf, dqf, dkf, dvf);
+    if (dyf == nil || !sel dyf.store.buffer.dtype.single || spy.dispatches != 1) { ret 10; }
 }
