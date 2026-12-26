@@ -14,6 +14,8 @@ use S: math.scalar;
 #[testing]
 use smll.backend.cpu;
 #[testing]
+use A: std.allocator;
+#[testing]
 use F: std.math.float;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
@@ -170,17 +172,15 @@ rec Segment {
     narrow:   u1;
 }
 
-# a training tape on t's device and precision for one run of a segment
-fun scratch(s: *Tape, t: *Tape) u1 {
-    if (!T.init(s, 1)) { ret 0; }
-    if (!T.place(s, t.device)) {
-        T.dnit(s);
-        ret 0;
-    }
+# obtain and clear the enclosing tape's reusable scratch tape for one segment
+fun scratch(t: *Tape) *Tape {
+    val s: *Tape = T.scratch(t);
+    if (s == nil) { ret nil; }
+    T.reset(s);
     s.dtype    = t.dtype;
     s.autocast = t.autocast;
     s.narrow   = t.narrow;
-    ret 1;
+    ret s;
 }
 
 # a fresh leaf on s holding x's values, tracked when x is
@@ -219,25 +219,25 @@ fun checkpoint_pull(n: *Node) {
         ret;
     }
 
-    var s: Tape;
-    if (!scratch(?s, t)) {
+    val s: *Tape = scratch(t);
+    if (s == nil) {
         T.fail(t, T.Error.allocation{});
         ret;
     }
-    fin { T.dnit(?s); }
+    fin { T.reset(s); }
 
     s.autocast = seg.autocast;
     s.narrow   = seg.narrow;
-    val input: *Tensor = enter(?s, n.left);
+    val input: *Tensor = enter(s, n.left);
     if (input == nil) {
         T.fail(t, s.failure);
         ret;
     }
-    val start:  T.Mark  = T.mark(?s);
-    var output: *Tensor = seg.f(?s, seg.context, input);
+    val start:  T.Mark  = T.mark(s);
+    var output: *Tensor = seg.f(s, seg.context, input);
 
     # the segment's tape is out of reach, so only its own rules read what it made
-    if (output != nil && !T.rewind(?s, start, ?output, 1)) { output = nil; }
+    if (output != nil && !T.rewind(s, start, ?output, 1)) { output = nil; }
     var same_shape: u1    = output != nil && T.tracked(output) && output.rank == n.output.rank;
     var i:          usize = 0;
     for (same_shape && i < output.rank) {
@@ -251,14 +251,14 @@ fun checkpoint_pull(n: *Node) {
     }
 
     s.loss_scale = t.loss_scale;
-    val seed: *Tensor = enter(?s, T.gradient(n.output));
-    if (seed == nil || !sweep(?s, output, seed, 0)) {
+    val seed: *Tensor = enter(s, T.gradient(n.output));
+    if (seed == nil || !sweep(s, output, seed, 0)) {
         T.fail(t, s.failure);
         ret;
     }
 
     # a later reverse rule may still fail, so keep contributions on the enclosing tape
-    if (!T.replay_bindings(t, ?s, replay)) {
+    if (!T.replay_bindings(t, s, replay)) {
         T.fail(t, s.failure);
         ret;
     }
@@ -270,10 +270,10 @@ fun checkpoint_pull(n: *Node) {
 
 # evaluate f without keeping its intermediates, recomputing them during backward to save memory
 #
-# each run uses a temporary tape. t keeps the input, result and parameter bindings so backward
-# rejects stale weights before recomputation. f must be deterministic as dropout streams and
-# running statistics would advance twice. a graph-recording backward pass such as hessian_vector
-# rejects the node with a configuration error
+# segments on one pass share a scratch tape so spares survive without waiting on the device between them.
+# t keeps the input, result and parameter bindings so backward rejects stale weights before recomputation. f must be
+# deterministic as dropout streams and running statistics would advance twice. a graph-recording backward pass such
+# as hessian_vector rejects the node with a configuration error
 # ---
 # t:       training or inference tape owning the input and the result
 # f:       function building the result from its tape, context and input
@@ -285,19 +285,19 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
     if (f == nil)           { ret T.fail(t, T.Error.configuration{}); }
     if (!t.training)        { ret f(t, context, input); }
 
-    var s: Tape;
-    if (!scratch(?s, t)) { ret T.fail(t, T.Error.allocation{}); }
-    fin { T.dnit(?s); }
+    val s: *Tape = scratch(t);
+    if (s == nil) { ret T.fail(t, T.Error.allocation{}); }
+    fin { T.reset(s); }
 
-    val entered: *Tensor = enter(?s, input);
+    val entered: *Tensor = enter(s, input);
     if (entered == nil) { ret T.fail(t, s.failure); }
-    val output: *Tensor = f(?s, context, entered);
+    val output: *Tensor = f(s, context, entered);
     if (output == nil) {
         if (sel s.failure.ok) { ret T.fail(t, T.Error.configuration{}); }
         ret T.fail(t, s.failure);
     }
 
-    if (!T.inherit_bindings(t, ?s)) { ret nil; }
+    if (!T.inherit_bindings(t, s)) { ret nil; }
 
     val y: *Tensor = leave(t, output, T.tracked(output));
     if (y == nil || !T.tracked(y)) { ret y; }
@@ -2403,4 +2403,197 @@ test backward_sums_shared_weights_in_one_product {
         }
         at = at + 1;
     }
+}
+
+#[testing]
+rec CheckpointSpy {
+    orig:     B.Device;
+    allocs:   usize;
+    releases: usize;
+    syncs:    usize;
+}
+
+#[testing]
+fun spy_chk_allocate(context: ptr, owner: *A.Allocator, b: *B.Buffer) u1 {
+    val s: *CheckpointSpy = context;
+    if (!s.orig.allocate(s.orig.context, owner, b)) { ret 0; }
+    s.allocs = s.allocs + 1;
+    ret 1;
+}
+
+#[testing]
+fun spy_chk_release(context: ptr, b: *B.Buffer) {
+    val s: *CheckpointSpy = context;
+    s.releases = s.releases + 1;
+    s.orig.release(s.orig.context, b);
+}
+
+#[testing]
+fun spy_chk_sync(context: ptr) u1 {
+    val s: *CheckpointSpy = context;
+    s.syncs = s.syncs + 1;
+    if (s.orig.synchronize == nil) { ret 1; }
+    ret s.orig.synchronize(s.orig.context);
+}
+
+#[testing]
+fun spy_chk_supports(context: ptr, q: *B.Query) u1 {
+    val s: *CheckpointSpy = context;
+    ret s.orig.supports(s.orig.context, q);
+}
+
+#[testing]
+fun spy_chk_transfer(context: ptr, b: *B.Buffer, off: usize, host: ptr, size: usize, up: u1) u1 {
+    val s: *CheckpointSpy = context;
+    ret s.orig.transfer(s.orig.context, b, off, host, size, up);
+}
+
+#[testing]
+fun spy_chk_dispatch(context: ptr, c: *B.Command) u1 {
+    val s: *CheckpointSpy = context;
+    ret s.orig.dispatch(s.orig.context, c);
+}
+
+#[testing]
+fun nested_segment(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val b: *Block = context;
+    ret checkpoint(t, block, b, x);
+}
+
+test checkpoint_reuses_scratch_across_blocks_and_steps {
+    var spy: CheckpointSpy = CheckpointSpy{orig: cpu.HOST};
+    var dev: B.Device      = cpu.HOST;
+    dev.context     = ?spy;
+    dev.allocate    = spy_chk_allocate;
+    dev.release     = spy_chk_release;
+    dev.synchronize = spy_chk_sync;
+    dev.supports    = spy_chk_supports;
+    dev.transfer    = spy_chk_transfer;
+    dev.dispatch    = spy_chk_dispatch;
+    dev.memory      = B.Memory{};
+
+    var leaves: Tape;
+    if (!T.init(?leaves, 1) || !T.place(?leaves, ?dev)) {
+        T.dnit(?leaves);
+        ret 1;
+    }
+    fin { T.dnit(?leaves); }
+
+    var square: [2]usize = [2]usize{3, 3};
+    var input:  [2]usize = [2]usize{2, 3};
+    var b0:     Block    = Block{weight: leaf(?leaves, ?square[0], 2, 0.2), bias: leaf(?leaves, ?square[1], 1, 1.4)};
+    var b1:     Block    = Block{weight: leaf(?leaves, ?square[0], 2, -0.3), bias: leaf(?leaves, ?square[1], 1, 0.5)};
+    val x:      *Tensor  = leaf(?leaves, ?input[0], 2, 2.1);
+    if (x == nil || b0.weight == nil || b1.weight == nil) { ret 2; }
+
+    # uncheckpointed reference over two blocks using its own leaves
+    var want: [18]f64;
+    {
+        var rl: Tape;
+        var rt: Tape;
+        if (!T.init(?rl, 1) || !T.init(?rt, 1)) {
+            T.dnit(?rt);
+            T.dnit(?rl);
+            ret 3;
+        }
+        fin {
+            T.dnit(?rt);
+            T.dnit(?rl);
+        }
+        var rb0: Block   = Block{weight: leaf(?rl, ?square[0], 2, 0.2), bias: leaf(?rl, ?square[1], 1, 1.4)};
+        var rb1: Block   = Block{weight: leaf(?rl, ?square[0], 2, -0.3), bias: leaf(?rl, ?square[1], 1, 0.5)};
+        val rx:  *Tensor = leaf(?rl, ?input[0], 2, 2.1);
+        val r0:  *Tensor = block(?rt, ?rb0, T.bind(?rt, rx));
+        val r1:  *Tensor = block(?rt, ?rb1, r0);
+        if (r1 == nil || !backward(?rt, O.sum(?rt, O.mul(?rt, r1, r1)))) { ret 4; }
+        var k: usize = 0;
+        for (k < 9) {
+            want[k]     = grad(rb0.weight, k);
+            want[9 + k] = grad(rb1.weight, k);
+            k           = k + 1;
+        }
+    }
+
+    var t: Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) {
+        T.dnit(?t);
+        ret 6;
+    }
+
+    # step 1 runs a nested checkpoint followed by a plain checkpoint across two blocks with zero syncs
+    val base_releases: usize   = spy.releases;
+    val base_syncs:    usize   = spy.syncs;
+    val s0:            *Tensor = checkpoint(?t, nested_segment, ?b0, T.bind(?t, x));
+    val s1:            *Tensor = checkpoint(?t, block, ?b1, s0);
+    if (s1 == nil || !backward(?t, O.sum(?t, O.mul(?t, s1, s1)))) {
+        T.dnit(?t);
+        ret 7;
+    }
+    if (spy.syncs != base_syncs || t.allocations == 0) {
+        T.dnit(?t);
+        ret 8;
+    }
+    var k: usize = 0;
+    for (k < 9) {
+        if (F.abs_f64(grad(b0.weight, k) - want[k]) > GRAD_TOLERANCE) {
+            T.dnit(?t);
+            ret 9;
+        }
+        if (F.abs_f64(grad(b1.weight, k) - want[9 + k]) > GRAD_TOLERANCE) {
+            T.dnit(?t);
+            ret 10;
+        }
+        k = k + 1;
+    }
+
+    # step 2 allocates, releases, and waits for nothing while accumulating identical gradients
+    val step1_allocs:   usize = spy.allocs;
+    val step1_t_allocs: usize = t.allocations;
+    val syncs_before_2: usize = spy.syncs;
+    T.reset(?t);
+    if (spy.releases != base_releases || spy.syncs != syncs_before_2) {
+        T.dnit(?t);
+        ret 11;
+    }
+    if (t.memory.live != 0 || t.memory.reserved != dev.memory.reserved - leaves.memory.reserved || t.memory.peak_live == 0 || t.memory.peak_reserved < t.memory.reserved) {
+        T.dnit(?t);
+        ret 19;
+    }
+    val p0: *Tensor = checkpoint(?t, nested_segment, ?b0, T.bind(?t, x));
+    val p1: *Tensor = checkpoint(?t, block, ?b1, p0);
+    if (p1 == nil || !backward(?t, O.sum(?t, O.mul(?t, p1, p1)))) {
+        T.dnit(?t);
+        ret 12;
+    }
+    if (spy.allocs != step1_allocs || spy.releases != base_releases || spy.syncs != syncs_before_2 || t.allocations != step1_t_allocs) {
+        T.dnit(?t);
+        ret 13;
+    }
+    k = 0;
+    for (k < 9) {
+        if (F.abs_f64(grad(b0.weight, k) - 2.0 * want[k]) > GRAD_TOLERANCE) {
+            T.dnit(?t);
+            ret 14;
+        }
+        if (F.abs_f64(grad(b1.weight, k) - 2.0 * want[9 + k]) > GRAD_TOLERANCE) {
+            T.dnit(?t);
+            ret 15;
+        }
+        k = k + 1;
+    }
+
+    # moving to another device drains the scratch hierarchy cleanly, and dnit releases the rest
+    var dev2: B.Device = cpu.HOST;
+    dev2.memory = B.Memory{};
+    T.reset(?t);
+    if (!T.place(?t, ?dev2)) {
+        T.dnit(?t);
+        ret 16;
+    }
+    if (dev.memory.live != leaves.memory.live || dev.memory.reserved != leaves.memory.reserved || t.memory.live != 0 || t.memory.reserved != 0) {
+        T.dnit(?t);
+        ret 17;
+    }
+    T.dnit(?t);
+    if (dev2.memory.live != 0 || dev2.memory.reserved != 0) { ret 18; }
 }

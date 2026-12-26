@@ -57,10 +57,10 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
 
 evaluate f without keeping its intermediates, recomputing them during backward to save memory
 
-each run uses a temporary tape. t keeps the input, result and parameter bindings so backward
-rejects stale weights before recomputation. f must be deterministic as dropout streams and
-running statistics would advance twice. a graph-recording backward pass such as hessian_vector
-rejects the node with a configuration error
+segments on one pass share a scratch tape so spares survive without waiting on the device between them.
+t keeps the input, result and parameter bindings so backward rejects stale weights before recomputation. f must be
+deterministic as dropout streams and running statistics would advance twice. a graph-recording backward pass such
+as hessian_vector rejects the node with a configuration error
 
 | Parameter | |
 | :--- | :--- |

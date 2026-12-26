@@ -33,6 +33,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`drop`](#drop) | hand the storage of one tensor back to its tape for reuse |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
+| [`scratch`](#scratch) | obtain the reusable training scratch tape owned by t, creating it on first use |
 | [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
 | [`rewind`](#rewind) | give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse |
 | [`fail`](#fail) | retain the first error when an operation fails |
@@ -173,6 +174,9 @@ pub rec Tape {
     memory:      smll.backend.Memory;
     autocast:    Autocast;
     narrow:      u1;
+    cycle:       u64;
+    scratch:     *Tape;
+    parent:      *Tape;
 }
 ```
 
@@ -211,6 +215,9 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `memory` | `smll.backend.Memory` | device buffer usage including spares |
 | `autocast` | `Autocast` | forward product precision, preserved across reset |
 | `narrow` | `u1` | whether elementwise operations stay in the autocast product precision, cleared by reset |
+| `cycle` | `u64` | spare-aging generation incremented only on outer reset, preserved across checkpoint segments |
+| `scratch` | `*Tape` | reusable training scratch tape owned on keep, nil until first use |
+| `parent` | `*Tape` | enclosing tape when this tape is a scratch sub-tape, nil otherwise |
 
 ### Storage
 
@@ -516,6 +523,19 @@ reported on the next read or sync instead
 | Parameter | |
 | :--- | :--- |
 | `t` | initialized tape whose values are no longer needed |
+
+### scratch
+
+```mach
+pub fun scratch(t: *Tape) *Tape
+```
+
+obtain the reusable training scratch tape owned by t, creating it on first use
+
+| Parameter | |
+| :--- | :--- |
+| `t` | enclosing tape |
+| **returns** | scratch tape placed on t's device, or nil on allocation or placement failure |
 
 ### mark
 
