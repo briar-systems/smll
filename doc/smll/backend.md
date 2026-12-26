@@ -33,6 +33,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Binding`](#binding) | `rec` | one whole-buffer binding at byte offset zero for a custom kernel |
 | [`Kernel`](#kernel) | `rec` | backend-compiled custom compute kernel owned by its caller |
 | [`Custom`](#custom) | `rec` | payload for dispatching a backend-defined custom compute kernel |
+| [`Rotate`](#rotate) | `rec` | rotation direction for paired rotary turns |
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
@@ -168,6 +169,7 @@ pub tag Operation: u8 {
     conv_image;
     conv_filter;
     affine;
+    rotate;
     softmax;
     softmax_grad;
     pool_max;
@@ -223,6 +225,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `conv_image` |  | gradient of the image, or transposed convolution, from an output in a and filters in b |
 | `conv_filter` |  | gradient of the filters from an image in a and an output in b |
 | `affine` |  | a * b + b', where b' is the element b.step after b, so one operand holds a scale and a shift |
+| `rotate` |  | paired rotary turn of (a, a') by (b, b'), where the second element of each pair is step elements after the first |
 | `softmax` |  | probabilities of a row of scores, see Softmax |
 | `softmax_grad` |  | a * (b - sum of a * b along the row), the gradient of scores with probabilities a from a gradient b |
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
@@ -295,7 +298,7 @@ strided addressing of one operand over the output coordinates
 | `buffer` | `*Buffer` | borrowed allocation |
 | `offset` | `usize` | first physical element |
 | `strides` | `[RANK]usize` | element distance per output axis, zero to broadcast |
-| `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations, and from scale to shift in the second operand of affine |
+| `step` | `usize` | element distance along the inner axis of products, reductions and indexed operations, from scale to shift in the second operand of affine, and from the first element of a pair to the second in rotate |
 
 ### Window
 
@@ -768,12 +771,27 @@ queued work). a grid or param_len exceeding device limits makes dispatch return 
 | `params` | `ptr` | raw parameter bytes, nil only when param_len is zero |
 | `param_len` | `usize` | byte length of params, must equal kernel.param_len |
 
+### Rotate
+
+```mach
+pub rec Rotate {
+    inverse: u1;
+}
+```
+
+rotation direction for paired rotary turns
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `inverse` | `u1` | zero for forward rotation (a cos - b sin, b cos + a sin), one for inverse |
+
 ### Kind
 
 ```mach
 pub tag Kind: u8 {
     pointwise: Pointwise;
     affine;
+    rotate:   Rotate;
     adaptive: Adaptive;
     unary:    fun(f64) f64;
     binary:   fun(f64, f64) f64;
@@ -798,6 +816,7 @@ structured command family holding every operation-specific payload by value
 | :--- | :--- | :--- |
 | `pointwise` | `Pointwise` | elementwise operations without extra payload (zero-initializes to fill) |
 | `affine` |  | a * b + b', where b' is b.step elements after b |
+| `rotate` | `Rotate` | paired rotary turn of (a, a + a.step) by (b, b + b.step) into (y, y + y.step) |
 | `adaptive` | `Adaptive` | a / (sqrt(b) + epsilon) |
 | `unary` | `fun(f64) f64` | caller-provided scalar map of a, host backends only |
 | `binary` | `fun(f64, f64) f64` | caller-provided scalar zip of a and b, host backends only |
@@ -858,7 +877,13 @@ the strides of every view of a convolution or pooling command walk that operand'
 Convolution lists them, those of the bias the axes of y, and dims are the extents of the operand it writes. y shares
 no element with a, b or the bias
 
-every operation-specific payload lives inside kind across its 17 families (Custom pointers are transient to dispatch);
+for rotate, dims spans pair coordinates [d0, d1, d2, half]; a.step, b.step and y.step lead to the second element of
+each pair. each coordinate reads u = a[pa], v = a[pa + a.step], cos = b[pb], sin = b[pb + b.step] and writes
+y[py] = alpha * (u * cos - way * v * sin) + beta * y[py] and
+y[py + y.step] = alpha * (v * cos + way * u * sin) + beta * y[py + y.step], with way = +1 when inverse is zero and -1
+otherwise. y writes each element at most once across both halves and may alias a only with identical layout (in place)
+
+every operation-specific payload lives inside kind across its 18 families (Custom pointers are transient to dispatch);
 adam ignores alpha, beta, b and bias
 
 | Field | Type | |
@@ -1083,7 +1108,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine and adam |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate and adam |
 
 ### extra_outputs
 

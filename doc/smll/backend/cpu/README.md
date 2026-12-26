@@ -25,6 +25,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | [`norm`](norm.md) | rows normalized to a root mean square of one, or to a mean of zero and a variance of one, in vector lanes |
 | [`packed`](packed.md) | packing weights, and products of dense activation rows with packed ones, decoding each block where it is used |
 | [`pool`](pool.md) | persistent worker threads that share one job at a time with the thread that submits it |
+| [`rotate`](rotate.md) | paired rotary turns of (u, v) by (cos, sin), in vector lanes over any strides |
 | [`rule`](rule.md) | scalar rules of the elementwise operations in binary64, the one definition the reference path and the typed rows share |
 | [`sliding`](sliding.md) | maxima and sums over windows that slide over every channel of an image, and their gradients, in vector lanes |
 | [`softmax`](softmax.md) | rows of probabilities, their gradient and the sparse cross-entropy built on them, in vector lanes |
