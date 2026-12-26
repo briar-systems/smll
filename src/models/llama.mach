@@ -5,6 +5,7 @@ use json.lib.json;
 use S: math.scalar;
 use smll.autograd;
 use B:   smll.backend;
+use K:   smll.kernel;
 use cfg: smll.models.config;
 use smll.models.rope;
 use smll.nn;
@@ -1078,22 +1079,30 @@ fun row_bytes(s: *Session) usize {
     ret head_depth(@c) * c.shared * B.size(s.kept.dtype);
 }
 
-# copy the keys and values of a range of positions between the session and host memory
-fun move_rows(s: *Session, first: usize, count: usize, host: *u8, upload: u1) u1 {
-    val row:  usize = row_bytes(s);
-    val each: usize = count * row;
+# the keys or the values of a block, where which counts the keys and then the values of every block in turn
+fun kept_rows(s: *Session, which: usize) *T.Tensor {
+    if (which % 2 == 1) { ret s.held.values[which / 2]; }
+    ret s.held.keys[which / 2];
+}
+
+# pack the keys and values of a range of positions into one tensor on the session's work tape
+fun gathered(s: *Session, first: usize, count: usize) *T.Tensor {
+    val t:     *T.Tape   = ?s.work;
+    val width: usize     = row_bytes(s) / B.size(s.kept.dtype);
+    var each:  usize     = count * width;
+    var dims:  [2]usize  = [2]usize{2 * s.model.config.layers, each};
+    val y:     *T.Tensor = T.blank_as(t, ?dims[0], 2, 0, s.kept.dtype);
+
+    var next: usize = 1;
     var i:    usize = 0;
-    for (i < 2 * s.model.config.layers) {
-        var x: *T.Tensor = s.held.keys[i / 2];
-        if (i % 2 == 1) { x = s.held.values[i / 2]; }
-        if (upload)     { x.store.version = x.store.version + 1; }
-        if (!B.transfer(x.store.buffer, first * row, ?host[i * each], each, upload)) {
-            T.fail(?s.work, T.Error.backend{});
-            ret 0;
-        }
+    for (i < dims[0]) {
+        val from: *T.Tensor = T.strided(t, T.bind(t, kept_rows(s, i)), ?each, ?next, 1, first * width);
+        val to:   *T.Tensor = T.strided(t, y, ?each, ?next, 1, i * each);
+        if (from == nil || to == nil)                                  { ret nil; }
+        if (!K.pointwise(B.Pointwise.copy{}, to, from, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
         i = i + 1;
     }
-    ret 1;
+    ret y;
 }
 
 # host bytes that save fills and restore reads for a number of positions
@@ -1122,7 +1131,15 @@ pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, siz
         T.fail(?s.work, T.Error.bounds{});
         ret 0;
     }
-    if (!move_rows(s, first, count, out, 0)) { ret 0; }
+
+    # a download waits for the device, so the whole range takes one
+    T.reset(?s.work);
+    val packed: *T.Tensor = gathered(s, first, count);
+    if (packed == nil) { ret 0; }
+    if (!B.transfer(packed.store.buffer, 0, out, state_bytes(s, count), 0)) {
+        T.fail(?s.work, T.Error.backend{});
+        ret 0;
+    }
 
     var i: usize = 0;
     for (i < count) {
@@ -1157,7 +1174,20 @@ pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr,
     }
 
     s.seen = first;
-    if (!move_rows(s, first, count, data, 1)) { ret 0; }
+    val row:  usize = row_bytes(s);
+    val each: usize = count * row;
+    val rows: *u8   = data;
+    i = 0;
+    for (i < 2 * s.model.config.layers) {
+        val x: *T.Tensor = kept_rows(s, i);
+        x.store.version = x.store.version + 1;
+        if (!B.transfer(x.store.buffer, first * row, ?rows[i * each], each, 1)) {
+            T.fail(?s.work, T.Error.backend{});
+            ret 0;
+        }
+        i = i + 1;
+    }
+
     i = 0;
     for (i < count) {
         s.ids[first + i] = ids[i];
@@ -2293,4 +2323,41 @@ test frugal_shares_angles_across_blocks {
 
     if (made[0] == 0 || made[1] != made[0])                 { ret 10; }
     if (!(F.abs_f64(loss[0] - loss[1]) <= CHECK_TOLERANCE)) { ret 11; }
+}
+
+#[testing]
+fun count_downloads(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val downloads: *usize = context;
+    if (!upload) { @downloads = @downloads + 1; }
+    ret cpu.HOST.transfer(nil, b, offset, host, size, upload);
+}
+
+test save_downloads_once {
+    var downloads: usize;
+    var dev:       B.Device = B.Device{
+        context:  ?downloads,
+        supports: host_supports,
+        allocate: host_allocate,
+        release:  host_release,
+        transfer: count_downloads,
+        dispatch: host_dispatch,
+    };
+
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?dev, B.DType.single{})) { ret 2; }
+    val l: *Llama = build(?m, tiny());
+    if (l == nil) { ret 3; }
+    var s: Session;
+    if (!open(?s, l, B.DType.single{}, 4)) { ret 4; }
+    fin { close(?s); }
+
+    var ids:    [4]usize = [4]usize{2, 7, 12, 17};
+    var scores: [23]f64;
+    var bytes:  [1024]u8;
+    val size:   usize    = state_bytes(?s, 4);
+    if (size > 1024 || !feed(?s, ?ids[0], 4, ?scores[0])) { ret 5; }
+    downloads = 0;
+    if (!save(?s, 0, 4, ?ids[0], ?bytes[0], size) || downloads != 1) { ret 6; }
 }
