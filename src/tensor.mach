@@ -114,6 +114,9 @@ pub tag Autocast: u8 {
 # memory:      device buffer usage including spares
 # autocast:    forward product precision, preserved across reset
 # narrow:      whether elementwise operations stay in the autocast product precision, cleared by reset
+# cycle:       spare-aging generation incremented only on outer reset, preserved across checkpoint segments
+# scratch:     reusable training scratch tape owned on keep, nil until first use
+# parent:      enclosing tape when this tape is a scratch sub-tape, nil otherwise
 pub rec Tape {
     pool:        arena.Arena;
     alloc:       A.Allocator;
@@ -143,6 +146,9 @@ pub rec Tape {
     memory:      B.Memory;
     autocast:    Autocast;
     narrow:      u1;
+    cycle:       u64;
+    scratch:     *Tape;
+    parent:      *Tape;
 }
 
 # select the output precision for a matrix product
@@ -277,7 +283,7 @@ rec Binding {
 # ---
 # buffer: owned device allocation metadata
 # next:   previous spare slot in the same bucket
-# pass:   pass of the owning tape that last handed the slot out
+# pass:   cycle of the owning tape that last handed the slot out
 rec Slot {
     buffer: B.Buffer;
     next:   *Slot;
@@ -292,7 +298,7 @@ rec Slot {
 # ret:      one on success, zero on allocation failure
 pub fun init_with(t: *Tape, backing: *A.Allocator, training: u1) u1 {
     # generation zero marks a discarded gradient whose storage can be reused
-    @t = Tape{training: training, device: ?cpu.HOST, pass: 1, loss_scale: 1.0};
+    @t = Tape{training: training, device: ?cpu.HOST, pass: 1, cycle: 1, loss_scale: 1.0};
     val opened: err[A.Error] = arena.init(?t.pool, backing, INITIAL_CAPACITY);
     if (sel opened.err) { ret 0; }
 
@@ -347,7 +353,7 @@ pub fun place(t: *Tape, d: *B.Device) u1 {
     # spares belong to the previous device, which may close once the tape detaches
     if (d == t.device) { ret 1; }
     if (!B.attach(d))  { ret 0; }
-    if (!drain(t, 1, 0)) {
+    if (!drain(t, 1, 0) || (t.scratch != nil && !place(t.scratch, d))) {
         B.detach(d);
         ret 0;
     }
@@ -378,14 +384,23 @@ fun charge_atomic(m: *B.Memory, bytes: usize, fresh: u1) {
 }
 
 fun activate(t: *Tape, b: *B.Buffer, fresh: u1) {
-    charge(?t.memory, b.bytes, fresh);
+    var cur: *Tape = t;
+    for (cur != nil) {
+        if (fresh) { cur.allocations = cur.allocations + 1; }
+        charge(?cur.memory, b.bytes, fresh);
+        cur = cur.parent;
+    }
     if (t.device == ?cpu.HOST) { charge_atomic(?t.device.memory, b.bytes, fresh); }
     or                         { charge(?t.device.memory, b.bytes, fresh); }
 }
 
 fun discard(t: *Tape, slot: *Slot) {
-    val b: *B.Buffer = ?slot.buffer;
-    t.memory.reserved = t.memory.reserved - b.bytes;
+    val b:   *B.Buffer = ?slot.buffer;
+    var cur: *Tape     = t;
+    for (cur != nil) {
+        cur.memory.reserved = cur.memory.reserved - b.bytes;
+        cur                 = cur.parent;
+    }
     if (b.device == ?cpu.HOST) { atomic.fetch_sub_word(?b.device.memory.reserved, b.bytes); }
     or                         { b.device.memory.reserved = b.device.memory.reserved - b.bytes; }
     b.device.release(b.device.context, b);
@@ -421,7 +436,7 @@ fun drain(t: *Tape, every: u1, force: u1) u1 {
     for (i < SPARE_BUCKETS && !stale) {
         var slot: *Slot = t.spares[i];
         for (slot != nil) {
-            if (every || slot.pass != t.pass) {
+            if (every || slot.pass != t.cycle) {
                 stale = 1;
                 brk;
             }
@@ -440,7 +455,7 @@ fun drain(t: *Tape, every: u1, force: u1) u1 {
         var link: **Slot = ?t.spares[i];
         for (@link != nil) {
             val slot: *Slot = @link;
-            if (every || slot.pass != t.pass) {
+            if (every || slot.pass != t.cycle) {
                 @link = slot.next;
                 discard(t, slot);
             }
@@ -451,10 +466,29 @@ fun drain(t: *Tape, every: u1, force: u1) u1 {
     ret ok;
 }
 
+# release every spare of a tape and of the scratch tapes under it
+fun evict_tree(t: *Tape) u1 {
+    if (t == nil) { ret 1; }
+    var ok: u1 = drain(t, 1, 0);
+    if (t.scratch != nil && !evict_tree(t.scratch)) { ok = 0; }
+    ret ok;
+}
+
+# release every spare of the outermost tape around t and of all its scratch tapes
+fun evict_all(t: *Tape) u1 {
+    var root: *Tape = t;
+    for (root.parent != nil) { root = root.parent; }
+    ret evict_tree(root);
+}
+
 # keep a slot as a spare when the device can clear it for reuse, and release it otherwise
 fun shelve(t: *Tape, slot: *Slot) {
-    val b: *B.Buffer = ?slot.buffer;
-    t.memory.live = t.memory.live - b.bytes;
+    val b:   *B.Buffer = ?slot.buffer;
+    var cur: *Tape     = t;
+    for (cur != nil) {
+        cur.memory.live = cur.memory.live - b.bytes;
+        cur             = cur.parent;
+    }
     if (b.device == ?cpu.HOST) { atomic.fetch_sub_word(?b.device.memory.live, b.bytes); }
     or                         { b.device.memory.live = b.device.memory.live - b.bytes; }
     var q: B.Query = B.Query{op: B.Operation.fill{}, y: opt[B.DType].some{b.dtype}};
@@ -643,7 +677,7 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *Slot {
     var slot: *Slot = take(t, dtype, bytes);
     if (slot != nil) {
         val b: *B.Buffer = ?slot.buffer;
-        slot.pass = t.pass;
+        slot.pass = t.cycle;
         activate(t, b, 0);
         if (zeroed && !clear(b)) {
             shelve(t, slot);
@@ -660,17 +694,16 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *Slot {
     }
     # a tape that resets asks for whole classes, so a pass whose shapes drift still finds its buffers
     slot  = r.ok;
-    @slot = Slot{buffer: B.Buffer{device: t.device, dtype: dtype, bytes: bytes}, pass: t.pass};
+    @slot = Slot{buffer: B.Buffer{device: t.device, dtype: dtype, bytes: bytes}, pass: t.cycle};
     val b: *B.Buffer = ?slot.buffer;
     if (t.reusing) { b.bytes = capacity(dtype, bytes); }
     # a device out of memory gets back the spares this pass has not taken, which a pass of other sizes never would
-    if (!t.device.allocate(t.device.context, ?t.keep, b) && (!drain(t, 1, 0) || !t.device.allocate(t.device.context, ?t.keep, b))) {
+    if (!t.device.allocate(t.device.context, ?t.keep, b) && (!evict_all(t) || !t.device.allocate(t.device.context, ?t.keep, b))) {
         A.deallocate[Slot](?t.keep, slot, 1);
         fail(t, Error.allocation{});
         ret nil;
     }
 
-    t.allocations = t.allocations + 1;
     activate(t, b, 1);
     ret slot;
 }
@@ -679,6 +712,11 @@ fun acquire(t: *Tape, dtype: B.DType, bytes: usize, zeroed: u1) *Slot {
 # ---
 # t: initialized tape
 pub fun dnit(t: *Tape) {
+    if (t.scratch != nil) {
+        dnit(t.scratch);
+        A.deallocate[Tape](?t.keep, t.scratch, 1);
+        t.scratch = nil;
+    }
     recycle(t);
     drain(t, 1, 1);
     B.detach(t.device);
@@ -694,7 +732,13 @@ pub fun dnit(t: *Tape) {
 # ---
 # t: initialized tape whose values are no longer needed
 pub fun reset(t: *Tape) {
-    val ok: u1 = drain(t, 0, 0);
+    # a scratch tape keeps its spares until the tape around it starts another pass
+    var ok: u1 = 1;
+    if (t.parent == nil || t.cycle != t.parent.cycle) {
+        ok = drain(t, 0, 0);
+        if (t.parent == nil) { t.cycle = t.cycle + 1; }
+        or                   { t.cycle = t.parent.cycle; }
+    }
     recycle(t);
     arena.reset(?t.pool);
     t.reusing    = 1;
@@ -708,7 +752,40 @@ pub fun reset(t: *Tape) {
     t.graph      = 0;
     t.narrow     = 0;
     t.pass       = t.pass + 1;
+    if (t.scratch != nil) {
+        reset(t.scratch);
+        if (ok && !sel t.scratch.failure.ok) {
+            fail(t, t.scratch.failure);
+            t.scratch.failure = Error.ok{};
+        }
+    }
     if (!ok) { fail(t, Error.backend{}); }
+}
+
+# obtain the reusable training scratch tape owned by t, creating it on first use
+# ---
+# t:   enclosing tape
+# ret: scratch tape placed on t's device, or nil on allocation or placement failure
+pub fun scratch(t: *Tape) *Tape {
+    if (t.scratch != nil) { ret t.scratch; }
+
+    val made: res[*Tape, A.Error] = A.zallocate[Tape](?t.keep, 1);
+    if (sel made.err) { ret nil; }
+    val s: *Tape = made.ok;
+    if (!init_with(s, ?t.pool.backing, 1)) {
+        A.deallocate[Tape](?t.keep, s, 1);
+        ret nil;
+    }
+    if (!place(s, t.device)) {
+        dnit(s);
+        A.deallocate[Tape](?t.keep, s, 1);
+        ret nil;
+    }
+    s.parent  = t;
+    s.cycle   = t.cycle;
+    s.reusing = 1;
+    t.scratch = s;
+    ret s;
 }
 
 # a point in a pass, taken by mark, that rewind returns the tape's storage to
