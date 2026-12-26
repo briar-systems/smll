@@ -216,29 +216,27 @@ and size before asking the device for a new one. a spare left unused for a whole
 
 ```mach
 pub rec Storage {
-    buffer:                *smll.backend.Buffer;
-    slot:                  *Slot;
-    grad:                  *Tensor;
-    pass:                  u64;
-    exclusive:             u1;
-    tracked:               u1;
-    root:                  *Tensor;
-    version:               u64;
-    tracking:              u64;
-    owner:                 *Tensor;
-    unloaded:              u1;
-    maker:                 *Node;
-    next:                  *Storage;
-    number:                u64;
-    reader:                *Node;
-    beside:                *Storage;
-    given:                 u1;
-    released:              u1;
-    severed:               *Storage;
-    source:                *Storage;
-    narrow:                *Tensor;
-    narrow_version:        u64;
-    narrow_source_version: u64;
+    buffer:    *smll.backend.Buffer;
+    slot:      *Slot;
+    grad:      *Tensor;
+    pass:      u64;
+    exclusive: u1;
+    tracked:   u1;
+    root:      *Tensor;
+    version:   u64;
+    tracking:  u64;
+    owner:     *Tensor;
+    unloaded:  u1;
+    maker:     *Node;
+    next:      *Storage;
+    number:    u64;
+    reader:    *Node;
+    beside:    *Storage;
+    given:     u1;
+    released:  u1;
+    severed:   *Storage;
+    narrow:    *Tensor;
+    narrowed:  u64;
 }
 ```
 
@@ -265,10 +263,8 @@ physical elements shared by all views of an allocation
 | `given` | `u1` | whether a rewind gave the values up, so that they go once the reader has run |
 | `released` | `u1` | whether the values are gone, their buffer being back with the tape |
 | `severed` | `*Storage` | storage records that share the buffer without its gradient, and are released with it |
-| `source` | `*Storage` | persistent storage behind a bound local copy, nil for owned storage |
-| `narrow` | `*Tensor` | cached autocast copy of root on the owning tape, nil when none is cached |
-| `narrow_version` | `u64` | version of this storage when narrow was created |
-| `narrow_source_version` | `u64` | version of source when narrow was created |
+| `narrow` | `*Tensor` | root in the autocast precision, kept for the products that read it, nil when none is kept |
+| `narrowed` | `u64` | writes of the buffer when narrow was made |
 
 ### Tensor
 
