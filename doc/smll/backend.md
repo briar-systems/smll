@@ -11,6 +11,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`DType`](#dtype) | `tag` | representation of tensor elements in device storage |
 | [`Operation`](#operation) | `tag` | operations understood by the device dispatcher |
 | [`Query`](#query) | `rec` | precision of every operand slot one exact command carries, absent where the command has no such operand |
+| [`Attention`](#attention) | `rec` | what one attention asks of a device besides precisions |
 | [`Buffer`](#buffer) | `rec` | storage shared by every view and parameter binding |
 | [`View`](#view) | `rec` | strided addressing of one operand over the output coordinates |
 | [`Window`](#window) | `rec` | offsets between successive copies of a sliding window, in elements |
@@ -69,7 +70,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`operation_name`](#operation_name) | static lowercase name of an operation |
 | [`command`](#command-1) | a command for one structured kind with unit scale that overwrites its output |
 | [`same`](#same) | whether two element types are one |
-| [`query`](#query-1) | exact operand-precision query describing one command |
+| [`query`](#query-1) | exact query describing one command |
 | [`supports`](#supports) | whether a device runs one exact command described by a query |
 | [`convolves`](#convolves) | whether a device runs all three convolution commands with outputs of a precision |
 | [`pools`](#pools) | whether a device runs both pooling commands with outputs of precision y and inputs of precision a |
@@ -249,6 +250,7 @@ pub rec Query {
     b:    opt[DType];
     bias: opt[DType];
     more: [MORE]opt[DType];
+    sdpa: Attention;
 }
 ```
 
@@ -263,6 +265,38 @@ a slot left out (none) means the command carries no buffer there, not that the c
 | `b` | `opt[DType]` | second input precision |
 | `bias` | `opt[DType]` | bias precision |
 | `more` | `[MORE]opt[DType]` | extra view precisions beyond y, a and b (see extra_views) |
+| `sdpa` | `Attention` | extents and layout of an attention, all zero for every other operation |
+
+### Attention
+
+```mach
+pub rec Attention {
+    batch: usize;
+    heads: usize;
+    group: usize;
+    rows:  usize;
+    keys:  usize;
+    depth: usize;
+    width: usize;
+    dense: u1;
+    apart: u1;
+}
+```
+
+what one attention asks of a device besides precisions. a fused kernel suits only some extents, and a device refuses
+those that separate commands run sooner
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `batch` | `usize` | independent sequences |
+| `heads` | `usize` | query heads of each |
+| `group` | `usize` | query heads per key/value head |
+| `rows` | `usize` | query rows |
+| `keys` | `usize` | keys and values of one head |
+| `depth` | `usize` | elements of one query or key |
+| `width` | `usize` | elements of one value |
+| `dense` | `u1` | the last axis of every operand lies side by side |
+| `apart` | `u1` | no operand shares a buffer with the output |
 
 ### Buffer
 
@@ -1394,12 +1428,12 @@ whether two element types are one
 pub fun query(c: *Command) Query
 ```
 
-exact operand-precision query describing one command
+exact query describing one command
 
 | Parameter | |
 | :--- | :--- |
 | `c` | command to inspect, nil for a zeroed query |
-| **returns** | query carrying every non-nil buffer slot's precision |
+| **returns** | query carrying every non-nil buffer slot's precision, and the extents of an attention |
 
 ### supports
 
@@ -1412,7 +1446,7 @@ whether a device runs one exact command described by a query
 | Parameter | |
 | :--- | :--- |
 | `d` | live device |
-| `q` | exact operand-precision query, validated before asking the backend |
+| `q` | exact query, validated before asking the backend |
 | **returns** | one when the query is valid and the device accepts it, zero otherwise |
 
 ### convolves
