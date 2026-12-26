@@ -1,0 +1,465 @@
+# scaled dot-product attention (sdpa) on the CPU in vector lanes over any strides
+#
+# each query coordinate (b, h, r) belongs to one thread and runs in binary32, or in binary64 for a binary64 output,
+# without fused multiply-add contraction so every lane and tail rounds alike. keys up to SCORE_SPAN stay in stack
+# workspace so scores and weights are computed once per key; longer histories stream across chunks. the scalar
+# reference evaluates arbitrary depths and mixed precisions wider than the working type
+
+use S: math.scalar;
+use B: smll.backend;
+use smll.backend.cpu.exponential;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use std.types.size.usize;
+
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+val SCORE_SPAN: usize = 1024;
+val DEPTH_SPAN: usize = 256;
+
+fun read(v: *B.View, index: usize) f64 {
+    ret B.load(v.buffer.dtype, v.buffer.mapped, index);
+}
+
+fun put(c: *B.Command, index: usize, value: f64) {
+    var out: f64 = c.alpha * value;
+    if (c.beta != 0.0) { out = out + c.beta * read(?c.y, index); }
+    B.store(c.y.buffer.dtype, c.y.buffer.mapped, index, out);
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+fun fits_all(c: *B.Command, s: *B.Sdpa) u1 {
+    if (s.depth > DEPTH_SPAN || c.dims[3] > DEPTH_SPAN) { ret 0; }
+    if (!stage.fits(c, ?c.a) || !stage.fits(c, ?c.b) || !stage.fits(c, ?c.more[0])) {
+        ret 0;
+    }
+    if (c.bias.buffer != nil && !stage.fits(c, ?c.bias)) { ret 0; }
+    ret B.real(c.y.buffer.dtype);
+}
+
+# read one contiguous or strided vector of n elements into a padded scratch row, or point straight into native memory
+#[inline("always")]
+fun row_ptr[T, V](v: *B.View, at: usize, stride: usize, n: usize, buf: *T) *T {
+    if (stage.native[T](v.buffer.dtype) && stride == 1) {
+        val data: *T = v.buffer.mapped;
+        ret ?data[at];
+    }
+    stage.gather[T](v, at, stride, n, buf);
+    stage.pad[T, V](buf, n, 0.0);
+    ret buf;
+}
+
+# dot product of two staged/native vectors in the working precision without FMA contraction
+#[inline("always")]
+fun dot[T, V, L](a: *T, b: *T, n: usize) T {
+    var acc: T     = 0.0;
+    var i:   usize = 0;
+    if (n >= $length_of(L)) {
+        var v: V = vector.each[T, V](0.0);
+        for (i + $length_of(L) <= n) {
+            v = v + a[i, $length_of(L)]::V * b[i, $length_of(L)]::V;
+            i = i + $length_of(L);
+        }
+        acc = vector.total[T, V, L](v)::T;
+    }
+    for (i < n) {
+        acc = acc + a[i] * b[i];
+        i   = i + 1;
+    }
+    ret acc;
+}
+
+# add w * v[0..n] into acc[0..n]
+#[inline("always")]
+fun axpy[T, V, L](w: T, v: *T, acc: *T, n: usize) {
+    val wv: V     = vector.each[T, V](w);
+    var i:  usize = 0;
+    for (i + $length_of(L) <= n) {
+        acc[i, $length_of(V)] = (acc[i, $length_of(V)]::V + wv * v[i, $length_of(V)]::V)::L;
+        i                     = i + $length_of(L);
+    }
+    for (i < n) {
+        acc[i] = acc[i] + w * v[i];
+        i      = i + 1;
+    }
+}
+
+# finish and store y[0..n] = (alpha / mass) * acc[0..n] + beta * prior_y
+#[inline("always")]
+fun store_row[T, V, L](c: *B.Command, y_off: usize, n: usize, factor: T, acc: *T, space: *T) {
+    var i: usize = 0;
+    for (i < n) {
+        acc[i] = factor * acc[i];
+        i      = i + 1;
+    }
+    val y_col: usize = c.y.strides[3];
+    if (y_col == 1) {
+        stage.pad[T, V](acc, n, 0.0);
+        stage.settle[T, V, L](c, y_off, n, acc, space);
+        ret;
+    }
+    if (c.beta != 0.0) {
+        stage.gather[T](?c.y, y_off, y_col, n, space);
+        val beta: T = c.beta::T;
+        i = 0;
+        for (i < n) {
+            acc[i] = acc[i] + beta * space[i];
+            i      = i + 1;
+        }
+    }
+    stage.spread[T](?c.y, y_off, y_col, n, acc);
+}
+
+#[inline("always")]
+fun eval_row_cached[T, V, U, L](
+    c: *B.Command,
+    s: *B.Sdpa,
+    q: *T,
+    k_row: usize,
+    v_row: usize,
+    bias_off: usize,
+    vis: usize,
+    y_off: usize) {
+    val depth:    usize = s.depth;
+    val v_depth:  usize = c.dims[3];
+    val k_col:    usize = c.b.strides[3];
+    val k_step:   usize = c.b.strides[2];
+    val v_col:    usize = c.more[0].strides[3];
+    val v_step:   usize = c.more[0].strides[2];
+    val scale:    T     = s.scale::T;
+    val has_bias: u1    = c.bias.buffer != nil;
+    val bias_col: usize = c.bias.strides[3];
+    val native_k: u1    = stage.native[T](c.b.buffer.dtype) && k_col == 1;
+    val native_v: u1    = stage.native[T](c.more[0].buffer.dtype) && v_col == 1;
+    val native_b: u1    = has_bias && stage.native[T](c.bias.buffer.dtype) && bias_col == 1;
+    val k_raw:    *T    = c.b.buffer.mapped;
+    val v_raw:    *T    = c.more[0].buffer.mapped;
+    var b_raw:    *T    = nil;
+    if (has_bias) { b_raw = c.bias.buffer.mapped; }
+
+    var scores: [SCORE_SPAN + 8]T;
+    var bias:   [SCORE_SPAN + 8]T;
+    var kbuf:   [DEPTH_SPAN + 8]T;
+    var vbuf:   [DEPTH_SPAN + 8]T;
+    var acc:    [DEPTH_SPAN + 8]T;
+
+    var bptr: *T = ?bias[0];
+    if (has_bias) {
+        if (native_b) { bptr = ?b_raw[bias_off]; }
+        or {
+            stage.gather[T](?c.bias, bias_off, bias_col, vis, ?bias[0]);
+        }
+    }
+
+    var peak: T     = NEG_INFINITY::T;
+    var k:    usize = 0;
+    for (k < vis) {
+        var kp: *T = ?kbuf[0];
+        if (native_k) { kp = ?k_raw[k_row + k * k_step]; }
+        or            { stage.gather[T](?c.b, k_row + k * k_step, k_col, depth, ?kbuf[0]); }
+
+        var z: T = dot[T, V, L](q, kp, depth) * scale;
+        if (has_bias) { z = z + bptr[k]; }
+        scores[k] = z;
+        if (z > peak) { peak = z; }
+        k = k + 1;
+    }
+
+    stage.pad[T, V](?scores[0], vis, NEG_INFINITY::T);
+    val top:  V     = vector.each[T, V](peak);
+    var vsum: V     = vector.each[T, V](0.0);
+    var i:    usize = 0;
+    for (i < vis) {
+        val e: V = exponential.flushed[T, V, U](scores[i, $length_of(V)]::V - top);
+        vsum                     = vsum + e;
+        scores[i, $length_of(V)] = e::L;
+        i                        = i + $length_of(V);
+    }
+    var sum: f64 = vector.total[T, V, L](vsum);
+
+    i = 0;
+    for (i < v_depth + 8) {
+        acc[i] = 0.0;
+        i      = i + 1;
+    }
+
+    k = 0;
+    for (k < vis) {
+        val w:  T  = scores[k];
+        var vp: *T = ?vbuf[0];
+        if (native_v) { vp = ?v_raw[v_row + k * v_step]; }
+        or {
+            stage.gather[T](?c.more[0], v_row + k * v_step, v_col, v_depth, ?vbuf[0]);
+            stage.pad[T, V](?vbuf[0], v_depth, 0.0);
+        }
+        axpy[T, V, L](w, vp, ?acc[0], v_depth);
+        k = k + 1;
+    }
+    store_row[T, V, L](c, y_off, v_depth, (c.alpha / sum)::T, ?acc[0], ?vbuf[0]);
+}
+
+#[inline("always")]
+fun eval_row_streamed[T, V, U, L](
+    c: *B.Command,
+    s: *B.Sdpa,
+    q: *T,
+    k_row: usize,
+    v_row: usize,
+    bias_off: usize,
+    vis: usize,
+    y_off: usize) {
+    val depth:    usize = s.depth;
+    val v_depth:  usize = c.dims[3];
+    val k_col:    usize = c.b.strides[3];
+    val k_step:   usize = c.b.strides[2];
+    val v_col:    usize = c.more[0].strides[3];
+    val v_step:   usize = c.more[0].strides[2];
+    val scale:    T     = s.scale::T;
+    val has_bias: u1    = c.bias.buffer != nil;
+    val bias_col: usize = c.bias.strides[3];
+
+    var scores: [SCORE_SPAN + 8]T;
+    var bias:   [SCORE_SPAN + 8]T;
+    var kbuf:   [DEPTH_SPAN + 8]T;
+    var vbuf:   [DEPTH_SPAN + 8]T;
+    var acc:    [DEPTH_SPAN + 8]T;
+
+    var peak: T     = NEG_INFINITY::T;
+    var from: usize = 0;
+    for (from < vis) {
+        val n: usize = least(vis - from, SCORE_SPAN);
+        if (has_bias) { stage.gather[T](?c.bias, bias_off + from * bias_col, bias_col, n, ?bias[0]); }
+        var j: usize = 0;
+        for (j < n) {
+            val k:  usize = from + j;
+            val kp: *T    = row_ptr[T, V](?c.b, k_row + k * k_step, k_col, depth, ?kbuf[0]);
+            var z:  T     = dot[T, V, L](q, kp, depth) * scale;
+            if (has_bias) { z = z + bias[j]; }
+            if (z > peak) { peak = z; }
+            j = j + 1;
+        }
+        from = from + n;
+    }
+
+    var sum: f64   = 0.0;
+    var i:   usize = 0;
+    for (i < v_depth + 8) {
+        acc[i] = 0.0;
+        i      = i + 1;
+    }
+
+    val top: V = vector.each[T, V](peak);
+    from = 0;
+    for (from < vis) {
+        val n: usize = least(vis - from, SCORE_SPAN);
+        if (has_bias) { stage.gather[T](?c.bias, bias_off + from * bias_col, bias_col, n, ?bias[0]); }
+        var j: usize = 0;
+        for (j < n) {
+            val k:  usize = from + j;
+            val kp: *T    = row_ptr[T, V](?c.b, k_row + k * k_step, k_col, depth, ?kbuf[0]);
+            var z:  T     = dot[T, V, L](q, kp, depth) * scale;
+            if (has_bias) { z = z + bias[j]; }
+            scores[j] = z;
+            j         = j + 1;
+        }
+        stage.pad[T, V](?scores[0], n, NEG_INFINITY::T);
+
+        var vsum: V = vector.each[T, V](0.0);
+        i = 0;
+        for (i < n) {
+            val e: V = exponential.flushed[T, V, U](scores[i, $length_of(V)]::V - top);
+            vsum                     = vsum + e;
+            scores[i, $length_of(V)] = e::L;
+            i                        = i + $length_of(V);
+        }
+        sum = sum + vector.total[T, V, L](vsum);
+
+        j = 0;
+        for (j < n) {
+            val k:  usize = from + j;
+            val vp: *T    = row_ptr[T, V](?c.more[0], v_row + k * v_step, v_col, v_depth, ?vbuf[0]);
+            axpy[T, V, L](scores[j], vp, ?acc[0], v_depth);
+            j = j + 1;
+        }
+        from = from + n;
+    }
+
+    store_row[T, V, L](c, y_off, v_depth, (c.alpha / sum)::T, ?acc[0], ?vbuf[0]);
+}
+
+#[inline("always")]
+fun run_rows[T, V, U, L](c: *B.Command, s: *B.Sdpa, first_row: usize, last_row: usize) {
+    val heads:  usize = c.dims[1];
+    val rows:   usize = c.dims[2];
+    val depth:  usize = s.depth;
+    val q_col:  usize = c.a.strides[3];
+    val native: u1    = stage.native[T](c.a.buffer.dtype) && q_col == 1;
+    val q_raw:  *T    = c.a.buffer.mapped;
+    var qbuf:   [DEPTH_SPAN + 8]T;
+
+    var idx: usize = first_row;
+    for (idx < last_row) {
+        val r:  usize = idx % rows;
+        val h:  usize = (idx / rows) % heads;
+        val b:  usize = idx / (heads * rows);
+        val kh: usize = h / s.group;
+
+        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+        val k_row:    usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val v_row:    usize = c.more[0].offset + b * c.more[0].strides[0] + kh * c.more[0].strides[1];
+        var bias_off: usize = 0;
+        if (c.bias.buffer != nil) {
+            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+        }
+        val y_off: usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
+        val vis:   usize = least(s.visible + r, c.inner);
+
+        var qp: *T = ?qbuf[0];
+        if (native) { qp = ?q_raw[q_off]; }
+        or {
+            stage.gather[T](?c.a, q_off, q_col, depth, ?qbuf[0]);
+            stage.pad[T, V](?qbuf[0], depth, 0.0);
+        }
+
+        if (vis <= SCORE_SPAN) { eval_row_cached[T, V, U, L](c, s, qp, k_row, v_row, bias_off, vis, y_off); }
+        or                     { eval_row_streamed[T, V, U, L](c, s, qp, k_row, v_row, bias_off, vis, y_off); }
+        idx = idx + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command, s: *B.Sdpa, first_row: usize, last_row: usize) {
+        run_rows[f32, f32x8, u32x8, [8]f32](c, s, first_row, last_row);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command, s: *B.Sdpa, first_row: usize, last_row: usize) {
+        run_rows[f64, f64x4, u64x4, [4]f64](c, s, first_row, last_row);
+    }
+}
+
+fun dot_scalar(c: *B.Command, s: *B.Sdpa, q_off: usize, k_off: usize, bias_off: usize, key: usize) f64 {
+    var dot_v: f64   = 0.0;
+    var d:     usize = 0;
+    for (d < s.depth) {
+        dot_v = dot_v + read(?c.a, q_off + d * c.a.strides[3]) * read(?c.b, k_off + d * c.b.strides[3]);
+        d     = d + 1;
+    }
+
+    var z: f64 = dot_v * s.scale;
+    if (c.bias.buffer != nil) { z = z + read(?c.bias, bias_off + key * c.bias.strides[3]); }
+    ret z;
+}
+
+fun reference_streamed(c: *B.Command, s: *B.Sdpa, q_off: usize, k_row: usize, v_row: usize, bias_off: usize, vis: usize, y_off: usize) {
+    var peak: f64   = NEG_INFINITY;
+    var k:    usize = 0;
+    for (k < vis) {
+        val z: f64 = dot_scalar(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+        if (z > peak) { peak = z; }
+        k = k + 1;
+    }
+
+    var sum: f64 = 0.0;
+    k = 0;
+    for (k < vis) {
+        val z: f64 = dot_scalar(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+        sum = sum + S.exp_f64(z - peak);
+        k   = k + 1;
+    }
+
+    val v_depth: usize = c.dims[3];
+    val v_key:   usize = c.more[0].strides[2];
+    val v_col:   usize = c.more[0].strides[3];
+    val y_col:   usize = c.y.strides[3];
+    var acc:     [DEPTH_SPAN]f64;
+    var base:    usize = 0;
+    for (base < v_depth) {
+        val span: usize = least(v_depth - base, DEPTH_SPAN);
+        var j:    usize = 0;
+        for (j < span) {
+            acc[j] = 0.0;
+            j      = j + 1;
+        }
+        k = 0;
+        for (k < vis) {
+            val z:  f64   = dot_scalar(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+            val w:  f64   = S.exp_f64(z - peak);
+            val vk: usize = v_row + k * v_key + base * v_col;
+            j = 0;
+            for (j < span) {
+                acc[j] = acc[j] + w * read(?c.more[0], vk + j * v_col);
+                j      = j + 1;
+            }
+            k = k + 1;
+        }
+        j = 0;
+        for (j < span) {
+            put(c, y_off + (base + j) * y_col, acc[j] / sum);
+            j = j + 1;
+        }
+        base = base + span;
+    }
+}
+
+# exact scalar binary64 evaluation of flattened query rows [first_row, last_row)
+fun scalar_range(c: *B.Command, s: *B.Sdpa, first_row: usize, last_row: usize) {
+    val heads: usize = c.dims[1];
+    val rows:  usize = c.dims[2];
+    var idx:   usize = first_row;
+    for (idx < last_row) {
+        val r:  usize = idx % rows;
+        val h:  usize = (idx / rows) % heads;
+        val b:  usize = idx / (heads * rows);
+        val kh: usize = h / s.group;
+
+        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+        val k_row:    usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val v_row:    usize = c.more[0].offset + b * c.more[0].strides[0] + kh * c.more[0].strides[1];
+        var bias_off: usize = 0;
+        if (c.bias.buffer != nil) {
+            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+        }
+        val y_off: usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
+        val vis:   usize = least(s.visible + r, c.inner);
+
+        reference_streamed(c, s, q_off, k_row, v_row, bias_off, vis, y_off);
+        idx = idx + 1;
+    }
+}
+
+# exact scalar binary64 evaluation of all query rows for backend conformance reference
+# ---
+# c: validated sdpa command
+# s: sdpa payload parameters
+pub fun scalar(c: *B.Command, s: *B.Sdpa) {
+    scalar_range(c, s, 0, c.dims[0] * c.dims[1] * c.dims[2]);
+}
+
+# evaluate flattened query rows [first_row, last_row) of an sdpa command
+# ---
+# c:         validated sdpa command
+# s:         sdpa payload parameters
+# first_row: first flattened (batch, head, row) index
+# last_row:  exclusive upper flattened (batch, head, row) index
+pub fun evaluate(c: *B.Command, s: *B.Sdpa, first_row: usize, last_row: usize) {
+    if (!fits_all(c, s)) {
+        scalar_range(c, s, first_row, last_row);
+        ret;
+    }
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c, s, first_row, last_row); }
+            or          { wide_single(c, s, first_row, last_row); }
+            ret;
+        }
+    }
+    if (double) { run_rows[f64, f64x4, u64x4, [4]f64](c, s, first_row, last_row); }
+    or          { run_rows[f32, f32x8, u32x8, [8]f32](c, s, first_row, last_row); }
+}
