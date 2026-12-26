@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-26
+
+### Fixed
+
+- Attention that needs a gradient runs as separate commands again. With the one command of 0.14.0 its backward pass computed the scores a second time and took about three times as long on a GPU, 10.8 ms of a training step of SmolLM2-135M instead of 3.5 on an RTX 2080 SUPER ([#150](https://github.com/briar-systems/smll/issues/150)).
+
 ## [0.14.0] - 2026-12-26
 
 SMLL needs Mach 8.24.10 or newer in the 8 series.
