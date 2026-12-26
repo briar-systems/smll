@@ -9,6 +9,19 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
+### Added
+
+- `Operation.sdpa_grad` and `kernel.sdpa_grad` compute the gradients of an attention in one command, for any of its queries, keys and values. `kernel.sdpa_saved` also writes the log-sum-exp of each query row, which the gradient reads instead of computing the scores again ([#150](https://github.com/briar-systems/smll/issues/150)).
+- `kernel.sdpa_supported` and `kernel.sdpa_grad_supported` say whether a device takes an attention, before anything is allocated ([#150](https://github.com/briar-systems/smll/issues/150)).
+
+### Changed
+
+- Attention that needs a gradient runs as one command each way on a device that takes both. With smll-be-vulkan 0.16.0 on an RTX 2080 SUPER, a training step of SmolLM2-135M over one sequence of 512 tokens takes 169 ms instead of 182 in `single` and about 99 instead of 125 under `autocast` to `half`, and with checkpointing about 222 instead of 265 and 128 instead of 164. Over four sequences of 128 tokens in `single` it takes the same time as before ([#150](https://github.com/briar-systems/smll/issues/150)).
+- Under `autocast`, one attention command over 32 or more query rows takes its queries, keys and values in the narrow precision and returns a result in it ([#150](https://github.com/briar-systems/smll/issues/150)).
+- `llama.save` packs its range on the device and downloads it once, so `llama_cache.save` waits once for each group of blocks. Saving 1024 tokens of SmolLM2-135M in `single` takes 31 ms instead of 46 on the same GPU ([#256](https://github.com/briar-systems/smll/issues/256)).
+
 ## [0.15.0] - 2026-12-26
 
 A training step of SmolLM2-135M with `demo/finetune` at 4 sequences of 128 tokens takes 200 ms instead of 280 on an RTX 2080 SUPER, and 203 instead of 232 with `--keep`.
