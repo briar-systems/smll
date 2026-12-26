@@ -8,9 +8,12 @@ use B: smll.backend;
 use std.types.size.usize;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+val NAN:          f64 = (0x7ff8000000000000u64):~f64;
 
-# value columns summed in one pass over the keys
-val SPAN: usize = 256;
+# value columns summed in one pass over the keys, and key/feature tile for backward accumulation
+val SPAN:   usize = 256;
+val K_SPAN: usize = 8;
+val D_SPAN: usize = 64;
 
 fun read(v: *B.View, index: usize) f64 {
     ret B.load(v.buffer.dtype, v.buffer.mapped, index);
@@ -20,6 +23,12 @@ fun put(c: *B.Command, index: usize, value: f64) {
     var out: f64 = c.alpha * value;
     if (c.beta != 0.0) { out = out + c.beta * read(?c.y, index); }
     B.store(c.y.buffer.dtype, c.y.buffer.mapped, index, out);
+}
+
+fun put_view(v: *B.View, index: usize, value: f64, alpha: f64, beta: f64) {
+    var out: f64 = alpha * value;
+    if (beta != 0.0) { out = out + beta * read(v, index); }
+    B.store(v.buffer.dtype, v.buffer.mapped, index, out);
 }
 
 fun least(a: usize, b: usize) usize {
@@ -41,8 +50,8 @@ fun score(c: *B.Command, s: *B.Sdpa, q_off: usize, k_off: usize, bias_off: usize
     ret z;
 }
 
-# write the output row of one query over the first vis keys
-fun attend(c: *B.Command, s: *B.Sdpa, q_off: usize, k_row: usize, v_row: usize, bias_off: usize, vis: usize, y_off: usize) {
+# write the output row (and optional natural log-sum-exp without alpha or beta) of one query over the first vis keys
+fun attend(c: *B.Command, s: *B.Sdpa, q_off: usize, k_row: usize, v_row: usize, bias_off: usize, vis: usize, y_off: usize, lse_off: usize) {
     var peak: f64   = NEG_INFINITY;
     var k:    usize = 0;
     for (k < vis) {
@@ -57,6 +66,12 @@ fun attend(c: *B.Command, s: *B.Sdpa, q_off: usize, k_row: usize, v_row: usize, 
         val z: f64 = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
         sum = sum + S.exp_f64(z - peak);
         k   = k + 1;
+    }
+
+    if (c.more[1].buffer != nil) {
+        var lse: f64 = NAN;
+        if (peak != NEG_INFINITY && sum > 0.0) { lse = peak + S.ln_f64(sum); }
+        B.store(c.more[1].buffer.dtype, c.more[1].buffer.mapped, lse_off, lse);
     }
 
     val v_depth: usize = c.dims[3];
@@ -115,10 +130,311 @@ pub fun scalar(c: *B.Command, s: *B.Sdpa) {
         if (c.bias.buffer != nil) {
             bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
         }
-        val y_off: usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
-        val vis:   usize = least(s.visible + r, c.inner);
+        val y_off:   usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
+        var lse_off: usize = 0;
+        if (c.more[1].buffer != nil) {
+            lse_off = c.more[1].offset + b * c.more[1].strides[0] + h * c.more[1].strides[1] + r * c.more[1].strides[2];
+        }
+        val vis: usize = least(s.visible + r, c.inner);
 
-        attend(c, s, q_off, k_row, v_row, bias_off, vis, y_off);
+        attend(c, s, q_off, k_row, v_row, bias_off, vis, y_off, lse_off);
         idx = idx + 1;
     }
+}
+
+# natural log-sum-exp of one query row loaded from precomputed lse
+fun row_lse(g: *B.SdpaGrad, b: usize, h: usize, r: usize) f64 {
+    val lse_off: usize = g.lse.offset + b * g.lse.strides[0] + h * g.lse.strides[1] + r * g.lse.strides[2];
+    ret read(?g.lse, lse_off);
+}
+
+# row-wise contraction of incoming dY and forward Y (= sum_k dP_rk * P_rk)
+fun row_dot(c: *B.Command, dy_off: usize, y_off: usize, v_depth: usize) f64 {
+    val dy_col: usize = c.more[1].strides[3];
+    val y_col:  usize = c.more[2].strides[3];
+    var total:  f64   = 0.0;
+    var j:      usize = 0;
+    for (j < v_depth) {
+        total = total + read(?c.more[1], dy_off + j * dy_col) * read(?c.more[2], y_off + j * y_col);
+        j     = j + 1;
+    }
+    ret total;
+}
+
+fun prob_from_lse(z: f64, lse: f64) f64 {
+    if (lse != lse)        { ret NAN; }
+    if (z == NEG_INFINITY) { ret 0.0; }
+    ret S.exp_f64(z - lse);
+}
+
+# contraction of dY[r,:] with V[k,:]
+fun dp_value(c: *B.Command, dy_off: usize, v_row: usize, k: usize, v_depth: usize) f64 {
+    val dy_col: usize = c.more[1].strides[3];
+    val vk:     usize = v_row + k * c.more[0].strides[2];
+    val v_col:  usize = c.more[0].strides[3];
+    var total:  f64   = 0.0;
+    var j:      usize = 0;
+    for (j < v_depth) {
+        total = total + read(?c.more[1], dy_off + j * dy_col) * read(?c.more[0], vk + j * v_col);
+        j     = j + 1;
+    }
+    ret total;
+}
+
+fun grad_dq(c: *B.Command, g: *B.SdpaGrad) {
+    val s:       *B.Sdpa = ?g.sdpa;
+    val heads:   usize   = c.dims[1];
+    val rows:    usize   = c.dims[2];
+    val v_depth: usize   = c.dims[3];
+    val depth:   usize   = s.depth;
+    val count:   usize   = c.dims[0] * heads * rows;
+    val k_key:   usize   = c.b.strides[2];
+    val k_col:   usize   = c.b.strides[3];
+    val dq_col:  usize   = c.y.strides[3];
+
+    var acc: [SPAN]f64;
+    var idx: usize = 0;
+    for (idx < count) {
+        val r:  usize = idx % rows;
+        val h:  usize = (idx / rows) % heads;
+        val b:  usize = idx / (heads * rows);
+        val kh: usize = h / s.group;
+
+        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+        val k_row:    usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val v_row:    usize = c.more[0].offset + b * c.more[0].strides[0] + kh * c.more[0].strides[1];
+        val dy_off:   usize = c.more[1].offset + b * c.more[1].strides[0] + h * c.more[1].strides[1] + r * c.more[1].strides[2];
+        val y_off:    usize = c.more[2].offset + b * c.more[2].strides[0] + h * c.more[2].strides[1] + r * c.more[2].strides[2];
+        val dq_off:   usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
+        var bias_off: usize = 0;
+        if (c.bias.buffer != nil) {
+            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+        }
+
+        val vis:   usize = least(s.visible + r, c.inner);
+        val lse:   f64   = row_lse(g, b, h, r);
+        val dot_r: f64   = row_dot(c, dy_off, y_off, v_depth);
+
+        var base: usize = 0;
+        for (base < depth) {
+            val span: usize = least(depth - base, SPAN);
+            var j:    usize = 0;
+            for (j < span) {
+                acc[j] = 0.0;
+                j      = j + 1;
+            }
+            var k: usize = 0;
+            for (k < vis) {
+                val z:  f64   = score(c, s, q_off, k_row + k * k_key, bias_off, k);
+                val p:  f64   = prob_from_lse(z, lse);
+                val dp: f64   = dp_value(c, dy_off, v_row, k, v_depth);
+                val dz: f64   = s.scale * p * (dp - dot_r);
+                val kk: usize = k_row + k * k_key + base * k_col;
+                j = 0;
+                for (j < span) {
+                    acc[j] = acc[j] + dz * read(?c.b, kk + j * k_col);
+                    j      = j + 1;
+                }
+                k = k + 1;
+            }
+            j = 0;
+            for (j < span) {
+                put(c, dq_off + (base + j) * dq_col, acc[j]);
+                j = j + 1;
+            }
+            base = base + span;
+        }
+        idx = idx + 1;
+    }
+}
+
+fun first_visible_row(visible: usize, k_base: usize) usize {
+    if (k_base < visible) { ret 0; }
+    ret k_base - visible + 1;
+}
+
+fun grad_dk(c: *B.Command, g: *B.SdpaGrad) {
+    val s:       *B.Sdpa = ?g.sdpa;
+    val kv:      usize   = c.dims[1] / s.group;
+    val rows:    usize   = c.dims[2];
+    val keys:    usize   = c.inner;
+    val v_depth: usize   = c.dims[3];
+    val depth:   usize   = s.depth;
+    val q_col:   usize   = c.a.strides[3];
+    val dk_key:  usize   = g.dk.strides[2];
+    val dk_col:  usize   = g.dk.strides[3];
+
+    var acc:   [K_SPAN * D_SPAN]f64;
+    var pair:  usize = 0;
+    val total: usize = c.dims[0] * kv;
+    for (pair < total) {
+        val kh:    usize = pair % kv;
+        val b:     usize = pair / kv;
+        val k_row: usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val v_row: usize = c.more[0].offset + b * c.more[0].strides[0] + kh * c.more[0].strides[1];
+        val dk_h:  usize = g.dk.offset + b * g.dk.strides[0] + kh * g.dk.strides[1];
+
+        var k_base: usize = 0;
+        for (k_base < keys) {
+            val k_span:  usize = least(keys - k_base, K_SPAN);
+            val r_start: usize = first_visible_row(s.visible, k_base);
+
+            var d_base: usize = 0;
+            for (d_base < depth) {
+                val d_span: usize = least(depth - d_base, D_SPAN);
+                var i:      usize = 0;
+                for (i < k_span * d_span) {
+                    acc[i] = 0.0;
+                    i      = i + 1;
+                }
+
+                var gh: usize = 0;
+                for (gh < s.group) {
+                    val h: usize = kh * s.group + gh;
+                    var r: usize = r_start;
+                    for (r < rows) {
+                        val vis:      usize = least(s.visible + r, keys);
+                        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+                        val dy_off:   usize = c.more[1].offset + b * c.more[1].strides[0] + h * c.more[1].strides[1] + r * c.more[1].strides[2];
+                        val y_off:    usize = c.more[2].offset + b * c.more[2].strides[0] + h * c.more[2].strides[1] + r * c.more[2].strides[2];
+                        var bias_off: usize = 0;
+                        if (c.bias.buffer != nil) {
+                            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+                        }
+
+                        val lse:   f64   = row_lse(g, b, h, r);
+                        val dot_r: f64   = row_dot(c, dy_off, y_off, v_depth);
+                        var ki:    usize = 0;
+                        for (ki < k_span) {
+                            val k: usize = k_base + ki;
+                            if (k < vis) {
+                                val z:  f64   = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+                                val p:  f64   = prob_from_lse(z, lse);
+                                val dp: f64   = dp_value(c, dy_off, v_row, k, v_depth);
+                                val dz: f64   = s.scale * p * (dp - dot_r);
+                                val qd: usize = q_off + d_base * q_col;
+                                var dj: usize = 0;
+                                for (dj < d_span) {
+                                    acc[ki * d_span + dj] = acc[ki * d_span + dj] + dz * read(?c.a, qd + dj * q_col);
+                                    dj                    = dj + 1;
+                                }
+                            }
+                            ki = ki + 1;
+                        }
+                        r = r + 1;
+                    }
+                    gh = gh + 1;
+                }
+
+                var ki: usize = 0;
+                for (ki < k_span) {
+                    val row_out: usize = dk_h + (k_base + ki) * dk_key + d_base * dk_col;
+                    var dj:      usize = 0;
+                    for (dj < d_span) {
+                        put_view(?g.dk, row_out + dj * dk_col, acc[ki * d_span + dj], c.alpha, c.beta);
+                        dj = dj + 1;
+                    }
+                    ki = ki + 1;
+                }
+                d_base = d_base + d_span;
+            }
+            k_base = k_base + k_span;
+        }
+        pair = pair + 1;
+    }
+}
+
+fun grad_dv(c: *B.Command, g: *B.SdpaGrad) {
+    val s:       *B.Sdpa = ?g.sdpa;
+    val kv:      usize   = c.dims[1] / s.group;
+    val rows:    usize   = c.dims[2];
+    val keys:    usize   = c.inner;
+    val v_depth: usize   = c.dims[3];
+    val dy_col:  usize   = c.more[1].strides[3];
+    val dv_key:  usize   = g.dv.strides[2];
+    val dv_col:  usize   = g.dv.strides[3];
+
+    var acc:   [K_SPAN * D_SPAN]f64;
+    var pair:  usize = 0;
+    val total: usize = c.dims[0] * kv;
+    for (pair < total) {
+        val kh:    usize = pair % kv;
+        val b:     usize = pair / kv;
+        val k_row: usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val dv_h:  usize = g.dv.offset + b * g.dv.strides[0] + kh * g.dv.strides[1];
+
+        var k_base: usize = 0;
+        for (k_base < keys) {
+            val k_span:  usize = least(keys - k_base, K_SPAN);
+            val r_start: usize = first_visible_row(s.visible, k_base);
+
+            var v_base: usize = 0;
+            for (v_base < v_depth) {
+                val v_span: usize = least(v_depth - v_base, D_SPAN);
+                var i:      usize = 0;
+                for (i < k_span * v_span) {
+                    acc[i] = 0.0;
+                    i      = i + 1;
+                }
+
+                var gh: usize = 0;
+                for (gh < s.group) {
+                    val h: usize = kh * s.group + gh;
+                    var r: usize = r_start;
+                    for (r < rows) {
+                        val vis:      usize = least(s.visible + r, keys);
+                        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+                        val dy_off:   usize = c.more[1].offset + b * c.more[1].strides[0] + h * c.more[1].strides[1] + r * c.more[1].strides[2];
+                        var bias_off: usize = 0;
+                        if (c.bias.buffer != nil) {
+                            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+                        }
+
+                        val lse: f64   = row_lse(g, b, h, r);
+                        var ki:  usize = 0;
+                        for (ki < k_span) {
+                            val k: usize = k_base + ki;
+                            if (k < vis) {
+                                val z:   f64   = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+                                val p:   f64   = prob_from_lse(z, lse);
+                                val dyv: usize = dy_off + v_base * dy_col;
+                                var vj:  usize = 0;
+                                for (vj < v_span) {
+                                    acc[ki * v_span + vj] = acc[ki * v_span + vj] + p * read(?c.more[1], dyv + vj * dy_col);
+                                    vj                    = vj + 1;
+                                }
+                            }
+                            ki = ki + 1;
+                        }
+                        r = r + 1;
+                    }
+                    gh = gh + 1;
+                }
+
+                var ki: usize = 0;
+                for (ki < k_span) {
+                    val row_out: usize = dv_h + (k_base + ki) * dv_key + v_base * dv_col;
+                    var vj:      usize = 0;
+                    for (vj < v_span) {
+                        put_view(?g.dv, row_out + vj * dv_col, acc[ki * v_span + vj], c.alpha, c.beta);
+                        vj = vj + 1;
+                    }
+                    ki = ki + 1;
+                }
+                v_base = v_base + v_span;
+            }
+            k_base = k_base + k_span;
+        }
+        pair = pair + 1;
+    }
+}
+
+# evaluate a fused attention backward command in binary64
+# ---
+# c: validated sdpa_grad command over host-mapped storage
+# g: its payload
+pub fun grad_scalar(c: *B.Command, g: *B.SdpaGrad) {
+    if (c.y.buffer != nil)  { grad_dq(c, g); }
+    if (g.dk.buffer != nil) { grad_dk(c, g); }
+    if (g.dv.buffer != nil) { grad_dv(c, g); }
 }

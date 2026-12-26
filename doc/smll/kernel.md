@@ -22,7 +22,11 @@ Uses types from [`smll.backend`](backend.md).
 | [`rotate`](#rotate) | y = alpha * rot(x, turns, inverse) + beta * y over pairs split along the last axis |
 | [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
+| [`sdpa_saved`](#sdpa_saved) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y, optionally writing natural log-sum-exp per query row into lse without alpha or beta |
 | [`sdpa`](#sdpa) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y |
+| [`sdpa_grad`](#sdpa_grad) | fused backward of scaled dot-product attention into optional destinations dq, dk, and dv |
+| [`sdpa_supported`](#sdpa_supported) | whether y's device supports fused forward sdpa for the exact command described by these tensor layouts |
+| [`sdpa_grad_supported`](#sdpa_grad_supported) | whether the device supports fused sdpa_grad for the exact command described by these tensor layouts |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes, summed over those that y does not have |
@@ -200,6 +204,29 @@ y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient 
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
 
+### sdpa_saved
+
+```mach
+pub fun sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1
+```
+
+fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y, optionally writing natural
+log-sum-exp per query row into lse without alpha or beta
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view shaped [..., rows, value_depth], apart in storage from all operands and injective |
+| `lse` | optional destination view shaped [..., rows, 1], matching leading dims of y and apart from all operands |
+| `q` | queries shaped [..., rows, depth], leading axes right-aligned to y |
+| `k` | keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed |
+| `v` | values shaped [..., keys, value_depth], leading axes matching k's broadcast structure |
+| `bias` | optional additive score bias broadcast over [..., rows, keys], nil for none |
+| `scale` | finite score scale factor applied before bias |
+| `visible` | elements of the first query row visible along keys, at least one and at most keys |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
 ### sdpa
 
 ```mach
@@ -220,6 +247,88 @@ fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
+### sdpa_grad
+
+```mach
+pub fun sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1
+```
+
+fused backward of scaled dot-product attention into optional destinations dq, dk, and dv
+
+| Parameter | |
+| :--- | :--- |
+| `dq` | optional query gradient destination shaped like q and y, nil to omit dQ |
+| `dk` | optional key gradient destination shaped like k (no batch reduction), nil to omit dK |
+| `dv` | optional value gradient destination shaped like v (no batch reduction), nil to omit dV |
+| `q` | queries shaped [..., rows, depth] |
+| `k` | keys shaped [..., keys, depth] |
+| `v` | values shaped [..., keys, value_depth] |
+| `dy` | incoming output gradient shaped like y |
+| `y` | forward attention output shaped [..., rows, value_depth] |
+| `lse` | precomputed forward natural log-sum-exp [..., rows, 1] |
+| `bias` | optional additive score bias broadcast over [..., rows, keys], nil for none |
+| `scale` | finite score scale factor used in forward attention |
+| `visible` | elements of the first query row visible along keys, at least one and at most keys |
+| `alpha` | result scale applied once to each written output |
+| `beta` | previous output scale applied once to each written output, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work |
+
+### sdpa_supported
+
+```mach
+pub fun sdpa_supported(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize) u1
+```
+
+whether y's device supports fused forward sdpa for the exact command described by these tensor layouts
+
+| Parameter | |
+| :--- | :--- |
+| `y` | output tensor or stack descriptor |
+| `lse` | optional forward lse tensor or stack descriptor, nil when omitted |
+| `q` | queries tensor or stack descriptor |
+| `k` | keys tensor or stack descriptor |
+| `v` | values tensor or stack descriptor |
+| `bias` | optional score bias tensor, nil for none |
+| `scale` | finite score scale |
+| `visible` | elements of the first query row visible along keys |
+| **returns** | one when the device claims the built sdpa command, zero otherwise |
+
+### sdpa_grad_supported
+
+```mach
+pub fun sdpa_grad_supported(
+    dq: *Tensor,
+    dk: *Tensor,
+    dv: *Tensor,
+    q: *Tensor,
+    k: *Tensor,
+    v: *Tensor,
+    dy: *Tensor,
+    y: *Tensor,
+    lse: *Tensor,
+    bias: *Tensor,
+    scale: f64,
+    visible: usize) u1
+```
+
+whether the device supports fused sdpa_grad for the exact command described by these tensor layouts
+
+| Parameter | |
+| :--- | :--- |
+| `dq` | optional dQ destination tensor or stack descriptor, nil if omitted |
+| `dk` | optional dK destination tensor or stack descriptor, nil if omitted |
+| `dv` | optional dV destination tensor or stack descriptor, nil if omitted |
+| `q` | queries tensor or stack descriptor |
+| `k` | keys tensor or stack descriptor |
+| `v` | values tensor or stack descriptor |
+| `dy` | incoming output gradient tensor or stack descriptor |
+| `y` | forward output tensor or stack descriptor |
+| `lse` | forward lse tensor or stack descriptor |
+| `bias` | optional score bias tensor, nil for none |
+| `scale` | finite score scale |
+| `visible` | elements of the first query row visible along keys |
+| **returns** | one when the device claims the built sdpa_grad command, zero otherwise |
 
 ### adaptive
 

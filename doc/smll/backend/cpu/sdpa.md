@@ -14,6 +14,7 @@ Uses types from [`smll.backend`](../../backend.md).
 | Functions | |
 | :--- | :--- |
 | [`scalar`](#scalar) | evaluate an attention command |
+| [`grad_scalar`](#grad_scalar) | evaluate a fused attention backward command in binary64 |
 
 ---
 
@@ -31,4 +32,17 @@ evaluate an attention command
 | :--- | :--- |
 | `c` | validated sdpa command over host-mapped storage |
 | `s` | its payload |
+
+### grad_scalar
+
+```mach
+pub fun grad_scalar(c: *smll.backend.Command, g: *smll.backend.SdpaGrad)
+```
+
+evaluate a fused attention backward command in binary64
+
+| Parameter | |
+| :--- | :--- |
+| `c` | validated sdpa_grad command over host-mapped storage |
+| `g` | its payload |
 

@@ -35,7 +35,8 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Kernel`](#kernel) | `rec` | backend-compiled custom compute kernel owned by its caller |
 | [`Custom`](#custom) | `rec` | payload for dispatching a backend-defined custom compute kernel |
 | [`Rotate`](#rotate) | `rec` | rotation direction for paired rotary turns |
-| [`Sdpa`](#sdpa) | `rec` | scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth], read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys], and output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1 |
+| [`Sdpa`](#sdpa) | `rec` | scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth], read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys], output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1, and optional natural log-sum-exp output more[1] [batch, heads, rows, 1] written without alpha or beta |
+| [`SdpaGrad`](#sdpagrad) | `rec` | gradients of scaled dot-product attention into optional destinations dQ (y), dK (dk), and dV (dv) |
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
@@ -181,6 +182,7 @@ pub tag Operation: u8 {
     pool_max_grad;
     adam;
     sdpa;
+    sdpa_grad;
     custom;
 }
 ```
@@ -237,7 +239,8 @@ operations understood by the device dispatcher. a and b address elements at each
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 | `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
-| `sdpa` |  | scaled dot-product attention over queries a, keys b, values more[0], and optional score bias |
+| `sdpa` |  | scaled dot-product attention over queries a, keys b, values more[0], optional score bias, and optional lse more[1] |
+| `sdpa_grad` |  | gradients of scaled dot-product attention into optional dQ (y), dK (kind.sdpa_grad.dk), and dV (kind.sdpa_grad.dv) |
 | `custom` |  | backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters |
 
 ### Query
@@ -280,6 +283,9 @@ pub rec Attention {
     width: usize;
     dense: u1;
     apart: u1;
+    dk:    opt[DType];
+    dv:    opt[DType];
+    lse:   opt[DType];
 }
 ```
 
@@ -296,7 +302,10 @@ those that separate commands run sooner
 | `depth` | `usize` | elements of one query or key |
 | `width` | `usize` | elements of one value |
 | `dense` | `u1` | the last axis of every operand lies side by side |
-| `apart` | `u1` | no operand shares a buffer with the output |
+| `apart` | `u1` | no operand shares a buffer with any written output |
+| `dk` | `opt[DType]` | optional gradient of keys precision (sdpa_grad only) |
+| `dv` | `opt[DType]` | optional gradient of values precision (sdpa_grad only) |
+| `lse` | `opt[DType]` | natural log-sum-exp precision (required for sdpa_grad) |
 
 ### Buffer
 
@@ -840,11 +849,13 @@ pub rec Sdpa {
 
 scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth],
 read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys],
-and output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1
+output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1, and optional natural log-sum-exp
+output more[1] [batch, heads, rows, 1] written without alpha or beta
 
 each query head h in 0..heads reads key/value head h / group, where kv = heads / group. row r in 0..rows sees
-min(visible + r, inner) keys; a visible prefix of all negative infinity produces NaN, and every view walks its own four
-axes via strides[0..3] with zero strides to broadcast on inputs. y shares no element with a, b, more[0] or bias
+min(visible + r, inner) keys; a visible prefix of all negative infinity produces NaN in y and more[1], and every view
+walks its own four axes via strides[0..3] with zero strides to broadcast on inputs. written outputs share no element
+with any input or with each other
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -852,6 +863,32 @@ axes via strides[0..3] with zero strides to broadcast on inputs. y shares no ele
 | `visible` | `usize` | elements of the first query row that are visible, at least one and at most inner |
 | `depth` | `usize` | positive query/key contraction extent (inner extent of a and b) |
 | `group` | `usize` | positive query heads per key/value head, dividing dims[1] |
+
+### SdpaGrad
+
+```mach
+pub rec SdpaGrad {
+    sdpa: Sdpa;
+    dk:   View;
+    dv:   View;
+    lse:  View;
+}
+```
+
+gradients of scaled dot-product attention into optional destinations dQ (y), dK (dk), and dV (dv)
+
+command dims are [batch, heads, rows, value_depth] and inner = keys >= 1. a holds Q, b holds K, more[0] holds V,
+more[1] holds incoming output gradient dY [batch, heads, rows, value_depth], more[2] holds forward attention output
+Y [batch, heads, rows, value_depth], bias is an optional read-only score bias broadcast over [batch, heads, rows, keys],
+and lse is the precomputed natural log-sum-exp [batch, heads, rows, 1] from forward sdpa. at least one of
+y, dk, or dv must name a buffer, and alpha and beta apply once per written output element
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `sdpa` | `Sdpa` | forward attention extents, scale, visibility, and GQA ratio |
+| `dk` | `View` | optional destination [batch, kv, keys, depth], nil to omit dK |
+| `dv` | `View` | optional destination [batch, kv, keys, value_depth], nil to omit dV |
+| `lse` | `View` | precomputed forward natural log-sum-exp [batch, heads, rows, 1] |
 
 ### Kind
 
@@ -870,12 +907,13 @@ pub tag Kind: u8 {
     entropy:  Entropy;
     softmax:  Softmax;
     softmax_grad;
-    windows:  Window;
-    convolve: Convolve;
-    pool:     Pool;
-    adam:     Adam;
-    sdpa:     Sdpa;
-    custom:   Custom;
+    windows:   Window;
+    convolve:  Convolve;
+    pool:      Pool;
+    adam:      Adam;
+    sdpa:      Sdpa;
+    sdpa_grad: SdpaGrad;
+    custom:    Custom;
 }
 ```
 
@@ -900,7 +938,8 @@ structured command family holding every operation-specific payload by value
 | `convolve` | `Convolve` | convolution output, image gradient or filter gradient |
 | `pool` | `Pool` | max pooling output or image gradient |
 | `adam` | `Adam` | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
-| `sdpa` | `Sdpa` | scaled dot-product attention with queries a, keys b, read-only values more[0] and optional bias |
+| `sdpa` | `Sdpa` | scaled dot-product attention with queries a, keys b, read-only values more[0], optional bias, and optional lse more[1] |
+| `sdpa_grad` | `SdpaGrad` | gradients of scaled dot-product attention over a (Q), b (K), more[0] (V), more[1] (dY), more[2] (Y) |
 | `custom` | `Custom` | backend-defined compute kernel dispatch carrying transient bindings and parameter pointers |
 
 ### Command
@@ -953,7 +992,7 @@ y[py] = alpha * (u * cos - way * v * sin) + beta * y[py] and
 y[py + y.step] = alpha * (v * cos + way * u * sin) + beta * y[py + y.step], with way = +1 when inverse is zero and -1
 otherwise. y writes each element at most once across both halves and may alias a only with identical layout (in place)
 
-every operation-specific payload lives inside kind across its 18 families (Custom pointers are transient to dispatch);
+every operation-specific payload lives inside kind across its 19 families (Custom pointers are transient to dispatch);
 adam ignores alpha, beta, b and bias
 
 | Field | Type | |
@@ -963,9 +1002,9 @@ adam ignores alpha, beta, b and bias
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
-| `more` | `[MORE]View` | extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and remaining slots are nil |
+| `more` | `[MORE]View` | extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and optional more[1] is natural log-sum-exp [batch, heads, rows, 1] written without alpha or beta. for sdpa_grad, more[0] is V, more[1] is dY and more[2] is Y (all read-only) |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad and sdpa; for indexed.scatter, inner holds the segment-plan length |
+| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad, sdpa and sdpa_grad; for indexed.scatter, inner holds the segment-plan length |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 
@@ -1178,7 +1217,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam and sdpa |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam, sdpa and sdpa_grad |
 
 ### extra_views
 

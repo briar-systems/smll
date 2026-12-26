@@ -127,6 +127,8 @@ pub rec Case {
     sharing: Sharing;
     alpha:   f64;
     beta:    f64;
+    saved:   u1;
+    grads:   u8;
 }
 ```
 
@@ -146,6 +148,8 @@ one command to check, in every mix of precisions unless it is large
 | `sharing` | `Sharing` | which buffers the operands take. operands that share one have one precision |
 | `alpha` | `f64` | result scale |
 | `beta` | `f64` | previous output scale |
+| `saved` | `u1` | whether sdpa writes lse |
+| `grads` | `u8` | bitmask of sdpa_grad outputs written (1 dQ, 2 dK, 4 dV, zero means all) |
 
 ### Precisions
 
