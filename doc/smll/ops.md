@@ -37,6 +37,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`write_affine`](#write_affine) | write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own |
 | [`rotate`](#rotate) | turn pairs of elements by angles, as rotary position embeddings do |
 | [`spreads`](#spreads) | whether a tensor broadcasts to the shape of another |
+| [`full_view`](#full_view) | whether x spans every element of its root storage exactly once, allowing axis permutation |
 | [`operand`](#operand) | prepare an operand for a forward matrix product or convolution, caching the narrow copy per tape and storage |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
 | [`sum`](#sum) | sum all elements |
@@ -415,6 +416,19 @@ whether a tensor broadcasts to the shape of another
 | `x` | tensor to stretch |
 | `y` | tensor with the shape to reach |
 | **returns** | one when every axis of x has the extent of y there or one, and y has no fewer axes |
+
+### full_view
+
+```mach
+pub fun full_view(x: *Tensor) u1
+```
+
+whether x spans every element of its root storage exactly once, allowing axis permutation
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor |
+| **returns** | one when x covers its root storage with no slice or broadcast |
 
 ### operand
 

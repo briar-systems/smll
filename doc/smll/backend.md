@@ -305,7 +305,7 @@ those that separate commands run sooner
 | `apart` | `u1` | no operand shares a buffer with any written output |
 | `dk` | `opt[DType]` | optional gradient of keys precision (sdpa_grad only) |
 | `dv` | `opt[DType]` | optional gradient of values precision (sdpa_grad only) |
-| `lse` | `opt[DType]` | optional natural log-sum-exp precision (sdpa_grad only) |
+| `lse` | `opt[DType]` | natural log-sum-exp precision (required for sdpa_grad) |
 
 ### Buffer
 
@@ -880,7 +880,7 @@ gradients of scaled dot-product attention into optional destinations dQ (y), dK 
 command dims are [batch, heads, rows, value_depth] and inner = keys >= 1. a holds Q, b holds K, more[0] holds V,
 more[1] holds incoming output gradient dY [batch, heads, rows, value_depth], more[2] holds forward attention output
 Y [batch, heads, rows, value_depth], bias is an optional read-only score bias broadcast over [batch, heads, rows, keys],
-and lse is an optional precomputed natural log-sum-exp [batch, heads, rows, 1] from forward sdpa. at least one of
+and lse is the precomputed natural log-sum-exp [batch, heads, rows, 1] from forward sdpa. at least one of
 y, dk, or dv must name a buffer, and alpha and beta apply once per written output element
 
 | Field | Type | |
@@ -888,7 +888,7 @@ y, dk, or dv must name a buffer, and alpha and beta apply once per written outpu
 | `sdpa` | `Sdpa` | forward attention extents, scale, visibility, and GQA ratio |
 | `dk` | `View` | optional destination [batch, kv, keys, depth], nil to omit dK |
 | `dv` | `View` | optional destination [batch, kv, keys, value_depth], nil to omit dV |
-| `lse` | `View` | optional forward natural log-sum-exp [batch, heads, rows, 1], nil to recompute from Q and K |
+| `lse` | `View` | precomputed forward natural log-sum-exp [batch, heads, rows, 1] |
 
 ### Kind
 
