@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](../backend.md).
 | Functions | |
 | :--- | :--- |
 | [`coalesce`](#coalesce) | drop unit axes, then merge neighbours that every operand walks contiguously, leaving the kept axes alone |
+| [`absorb`](#absorb) | move the axes that only the operands have into the inner axis, from the last to the first, where both operands run on |
 | [`injective`](#injective) | a destination must address each element once |
 | [`emit`](#emit) | emit the trailing four axes per command, looping over any leading axes |
 
@@ -71,6 +72,18 @@ drop unit axes, then merge neighbours that every operand walks contiguously, lea
 | Parameter | |
 | :--- | :--- |
 | `s` | logical space to compact in place |
+
+### absorb
+
+```mach
+pub fun absorb(s: *Space)
+```
+
+move the axes that only the operands have into the inner axis, from the last to the first, where both operands run on
+
+| Parameter | |
+| :--- | :--- |
+| `s` | product space in which such axes have a destination stride of zero, before it is compacted |
 
 ### injective
 
