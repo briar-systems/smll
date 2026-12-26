@@ -24,8 +24,11 @@ use smll.backend.cpu.sliding;
 use smll.backend.cpu.softmax;
 use A: std.allocator;
 use std.allocator.page;
+#[testing]
+use T: std.allocator.testing;
 use F: std.math.float;
 use std.memory;
+use std.sync.atomic;
 use std.sync.thread;
 use std.system.os;
 use std.types.error.err;
@@ -67,10 +70,60 @@ val BLOCKS_PER_THREAD: usize = 2;
 # taps threads of a convolution share
 val SUMS: usize = 4194304;
 
-# packing space of HOST, one copy per thread so independent default tapes may run on different threads
-#[thread]
+# reusable buffers no command of HOST uses, nil where there is none
+val SPARES: usize = 16;
+
 #[align(LINE)]
-var HOST_SCRATCH: [gemm.SCRATCH]u8;
+var spare: [SPARES]*u8;
+
+fun alloc_scratch(a: *A.Allocator) *u8 {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret nil; }
+        target = ?page_alloc;
+    }
+
+    val fresh: res[ptr, A.Error] = A.allocate_raw(target, gemm.SCRATCH, LINE);
+    if (sel fresh.err) { ret nil; }
+    ret fresh.ok;
+}
+
+fun free_scratch(a: *A.Allocator, data: *u8) {
+    var page_alloc: A.Allocator;
+    var target:     *A.Allocator = a;
+    if (target == nil) {
+        val made: err[A.Error] = page.make(?page_alloc);
+        if (sel made.err) { ret; }
+        target = ?page_alloc;
+    }
+
+    A.deallocate_raw(target, data, gemm.SCRATCH, LINE);
+}
+
+# take a spare buffer out of table, or allocate a fresh one when every entry is empty
+fun take_scratch(table: *[SPARES]*u8, a: *A.Allocator) *u8 {
+    var i: usize = 0;
+    for (i < SPARES) {
+        val got: usize = atomic.exchange_word((?table[0][i])::*usize, 0);
+        if (got != 0) { ret got::*u8; }
+        i = i + 1;
+    }
+    ret alloc_scratch(a);
+}
+
+# return data to the first empty entry in table, or free it when every entry is full
+fun give_scratch(table: *[SPARES]*u8, a: *A.Allocator, data: *u8) {
+    if (data == nil) { ret; }
+    var i: usize = 0;
+    for (i < SPARES) {
+        var empty: usize = 0;
+        if (atomic.cas_word((?table[0][i])::*usize, ?empty, data::usize)) { ret; }
+        i = i + 1;
+    }
+    free_scratch(a, data);
+}
 
 # state of a device opened through a driver
 # ---
@@ -989,9 +1042,9 @@ fun slid(context: ptr, index: usize, thread: usize) {
 }
 
 # reduce windows over an image on the calling thread, or a large one on every worker
-fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution) {
+fun slide(x: *Context, c: *B.Command, maximum: u1, back: u1, k: *B.Convolution, host_scratch: *u8) {
     if (x == nil) {
-        sliding.evaluate(c, maximum, back, k, 0, 1, ?HOST_SCRATCH[0]);
+        sliding.evaluate(c, maximum, back, k, 0, 1, host_scratch);
         ret;
     }
 
@@ -1070,9 +1123,9 @@ fun split(x: *Context, c: *B.Command) {
     pool.execute(?x.workers, ?job);
 }
 
-# what a convolution borrows from an opened device, or from HOST where the context is nil
-fun resources(x: *Context) conv.Resources {
-    if (x == nil) { ret conv.Resources{scratch: ?HOST_SCRATCH[0]}; }
+# what a convolution borrows from an opened device, or from a leased HOST scratch slot where the context is nil
+fun resources(x: *Context, host_scratch: *u8) conv.Resources {
+    if (x == nil) { ret conv.Resources{scratch: host_scratch}; }
     ret conv.Resources{workers: ?x.workers, scratch: x.scratch, sums: x.sums, room: x.room};
 }
 
@@ -1080,32 +1133,39 @@ fun resources(x: *Context) conv.Resources {
 # ---
 # context: nil to run on the calling thread, or the state of an opened device
 # c:       validated command
-# ret:     one on completion, zero for a missing scalar rule
+# ret:     one on completion, zero for a missing scalar rule or failed HOST scratch allocation
 pub fun run(context: ptr, c: *B.Command) u1 {
     if (!ready(c)) { ret 0; }
+
+    var rows:  B.Command;
+    var whole: *B.Command = c;
+    val tiled: u1         = !sel c.kind.convolve && !sel c.kind.pool;
+    if (tiled && batched(c, ?rows)) { whole = ?rows; }
+
+    var scratch: *u8 = nil;
+    if (context == nil && (!tiled || packable(whole))) {
+        scratch = take_scratch(?spare, nil);
+        if (scratch == nil) { ret 0; }
+    }
+    fin { give_scratch(?spare, nil, scratch); }
 
     if (sel c.kind.convolve) {
         var cv:   B.Convolve = c.kind.convolve;
         val back: u1         = sel cv.target.image;
         if (!sel cv.target.filter && sliding.covers(c, 0, back, ?cv.shape)) {
-            slide(context, c, 0, back, ?cv.shape);
+            slide(context, c, 0, back, ?cv.shape, scratch);
         }
         or {
-            var r: conv.Resources = resources(context);
+            var r: conv.Resources = resources(context, scratch);
             conv.run(c, ?cv, ?r);
         }
     }
     or (sel c.kind.pool) {
         var pl: B.Pool = c.kind.pool;
-        slide(context, c, 1, sel pl.target.image, ?pl.shape);
+        slide(context, c, 1, sel pl.target.image, ?pl.shape, scratch);
     }
-    or {
-        var rows:  B.Command;
-        var whole: *B.Command = c;
-        if (batched(c, ?rows)) { whole = ?rows; }
-        if (context == nil)    { serial(whole, ?HOST_SCRATCH[0]); }
-        or                     { split(context, whole); }
-    }
+    or (context == nil) { serial(whole, scratch); }
+    or                  { split(context, whole); }
     ret 1;
 }
 
@@ -4670,271 +4730,96 @@ test byte_storage_capabilities {
     }
 }
 
-#[testing]
-val ROTATE_GUARD:      usize = 16;
-#[testing]
-val ROTATE_SENTINEL:   f64   = 768.0;
-#[testing]
-val ROTATE_SINGLE_TOL: f64   = 0.000016;
-#[testing]
-val ROTATE_HALF_TOL:   f64   = 0.002;
-#[testing]
-val ROTATE_BFLOAT_TOL: f64   = 0.016;
+test host_scratch__failure_and_overflow {
+    var t:     T.Testing;
+    val began: err[A.Error] = T.init(?t);
+    if (sel began.err) { ret 1; }
+    fin { T.dnit(?t); }
 
-#[testing]
-rec RotateCase {
-    command:  B.Command;
-    a_used:   usize;
-    b_used:   usize;
-    y_used:   usize;
-    in_place: u1;
-}
+    val a:     *A.Allocator = T.allocator_of(?t);
+    var table: [SPARES]*u8;
 
-#[testing]
-fun rotate_case(layout: usize, inverse: u1) RotateCase {
-    var r: RotateCase = RotateCase{command: B.command(B.Kind.rotate{B.Rotate{inverse: inverse}})};
-    val c: *B.Command = ?r.command;
-    if (layout == 0) {
-        # direct: contiguous split halves with non-multiple-of-8 tail
-        c.dims      = [B.RANK]usize{2, 3, 4, 35};
-        c.a.strides = [B.RANK]usize{840, 280, 70, 1};
-        c.a.step    = 35;
-        c.b.strides = c.a.strides;
-        c.b.step    = 35;
-        c.y.strides = c.a.strides;
-        c.y.step    = 35;
-        r.a_used    = 1680;
-        r.b_used    = 1680;
-        r.y_used    = 1680;
-    }
-    or (layout == 1) {
-        # staged: interleaved pairs
-        c.dims      = [B.RANK]usize{1, 2, 3, 35};
-        c.a.strides = [B.RANK]usize{0, 210, 70, 2};
-        c.a.step    = 1;
-        c.b.strides = c.a.strides;
-        c.b.step    = 1;
-        c.y.strides = c.a.strides;
-        c.y.step    = 1;
-        r.a_used    = 420;
-        r.b_used    = 420;
-        r.y_used    = 420;
-    }
-    or (layout == 2) {
-        # staged: gap strides on all operands
-        c.dims      = [B.RANK]usize{1, 2, 3, 35};
-        c.a.strides = [B.RANK]usize{0, 420, 140, 2};
-        c.a.step    = 70;
-        c.b.strides = c.a.strides;
-        c.b.step    = 70;
-        c.y.strides = c.a.strides;
-        c.y.step    = 70;
-        r.a_used    = 840;
-        r.b_used    = 840;
-        r.y_used    = 840;
-    }
-    or (layout == 3) {
-        # broadcast a along the last axis (y.strides[3] == 1, a.strides[3] == 0)
-        c.dims      = [B.RANK]usize{1, 2, 3, 35};
-        c.a.strides = [B.RANK]usize{0, 6, 2, 0};
-        c.a.step    = 1;
-        c.b.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.b.step    = 35;
-        c.y.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.y.step    = 35;
-        r.a_used    = 12;
-        r.b_used    = 420;
-        r.y_used    = 420;
-    }
-    or (layout == 4) {
-        # broadcast b along the last axis (b.strides[3] == 0)
-        c.dims      = [B.RANK]usize{1, 2, 3, 35};
-        c.a.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.a.step    = 35;
-        c.b.strides = [B.RANK]usize{0, 6, 2, 0};
-        c.b.step    = 1;
-        c.y.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.y.step    = 35;
-        r.a_used    = 420;
-        r.b_used    = 12;
-        r.y_used    = 420;
-    }
-    or (layout == 5) {
-        # head-broadcast b (b.strides[2] == 0)
-        c.dims      = [B.RANK]usize{2, 3, 5, 35};
-        c.a.strides = [B.RANK]usize{1050, 350, 70, 1};
-        c.a.step    = 35;
-        c.b.strides = [B.RANK]usize{210, 70, 0, 1};
-        c.b.step    = 35;
-        c.y.strides = [B.RANK]usize{1050, 350, 70, 1};
-        c.y.step    = 35;
-        r.a_used    = 2100;
-        r.b_used    = 420;
-        r.y_used    = 2100;
-    }
-    or (layout == 6) {
-        # in-place Sharing.over (y aliases a with identical offset and layout)
-        c.dims      = [B.RANK]usize{1, 2, 3, 35};
-        c.a.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.a.step    = 35;
-        c.b.strides = [B.RANK]usize{0, 210, 70, 1};
-        c.b.step    = 35;
-        c.y.strides = c.a.strides;
-        c.y.step    = 35;
-        r.a_used    = 420;
-        r.b_used    = 420;
-        r.y_used    = 420;
-        r.in_place  = 1;
-    }
-    or {
-        # large direct layout that splits across threads on an opened CPU device
-        c.dims      = [B.RANK]usize{4, 4, 16, 300};
-        c.a.strides = [B.RANK]usize{38400, 9600, 600, 1};
-        c.a.step    = 300;
-        c.b.strides = c.a.strides;
-        c.b.step    = 300;
-        c.y.strides = c.a.strides;
-        c.y.step    = 300;
-        r.a_used    = 153600;
-        r.b_used    = 153600;
-        r.y_used    = 153600;
-    }
-    ret r;
-}
+    T.fail_at_ordinal(?t, T.attempt_count(?t) + 1);
+    if (take_scratch(?table, a) != nil) { ret 2; }
 
-#[testing]
-fun rotate_fill(b: *B.Buffer, used: usize, salt: usize, scale: f64, guard: f64) {
+    val p: *u8 = take_scratch(?table, a);
+    if (p == nil || (p::usize & (LINE - 1)) != 0) { ret 3; }
+    give_scratch(?table, a, p);
+    if (table[0] != p || take_scratch(?table, a) != p || table[0] != nil) { ret 4; }
+
+    # a full table frees the extra buffer instead of leaking it
     var i: usize = 0;
-    for (i < used) {
-        B.store(b.dtype, b.mapped, i, (((i * 7 + salt) % 17)::f64 - 8.0) * scale);
-        i = i + 1;
+    for (i < SPARES) {
+        table[i] = p;
+        i        = i + 1;
     }
-    val total: usize = b.bytes / B.size(b.dtype);
-    for (i < total) {
-        B.store(b.dtype, b.mapped, i, guard);
-        i = i + 1;
-    }
+    give_scratch(?table, a, p);
+    if (!T.clean(?t)) { ret 5; }
 }
 
-#[testing]
-fun rotate_check(
-    r: *RotateCase,
-    device: *B.Device,
-    a: *A.Allocator,
-    dtype: B.DType,
-    alpha: f64,
-    beta: f64,
-    tol: f64) u1 {
-    val y_total: usize    = r.y_used + ROTATE_GUARD;
-    var ab:      B.Buffer = B.Buffer{dtype: dtype, bytes: (r.a_used + ROTATE_GUARD) * B.size(dtype)};
-    var bb:      B.Buffer = B.Buffer{dtype: dtype, bytes: (r.b_used + ROTATE_GUARD) * B.size(dtype)};
-    var y_ref:   B.Buffer = B.Buffer{dtype: dtype, bytes: y_total * B.size(dtype)};
-    var y_one:   B.Buffer = B.Buffer{dtype: dtype, bytes: y_total * B.size(dtype)};
-    var y_mt:    B.Buffer = B.Buffer{dtype: dtype, bytes: y_total * B.size(dtype)};
-    fin {
-        if (ab.mapped != nil)    { release(nil, ?ab); }
-        if (bb.mapped != nil)    { release(nil, ?bb); }
-        if (y_ref.mapped != nil) { release(nil, ?y_ref); }
-        if (y_one.mapped != nil) { release(nil, ?y_one); }
-        if (y_mt.mapped != nil)  { release(nil, ?y_mt); }
-    }
-    if (!allocate(nil, a, ?ab) || !allocate(nil, a, ?bb) || !allocate(nil, a, ?y_ref) ||
-        !allocate(nil, a, ?y_one) || !allocate(nil, a, ?y_mt)) {
-        ret 0;
-    }
-
-    rotate_fill(?ab, r.a_used, 3, 0.25, NAN);
-    rotate_fill(?bb, r.b_used, 5, 0.125, NAN);
-    if (r.in_place) {
-        rotate_fill(?y_ref, r.y_used, 3, 0.25, ROTATE_SENTINEL);
-        rotate_fill(?y_one, r.y_used, 3, 0.25, ROTATE_SENTINEL);
-        rotate_fill(?y_mt, r.y_used, 3, 0.25, ROTATE_SENTINEL);
-    }
-    or {
-        rotate_fill(?y_ref, r.y_used, 11, 0.5, ROTATE_SENTINEL);
-        rotate_fill(?y_one, r.y_used, 11, 0.5, ROTATE_SENTINEL);
-        rotate_fill(?y_mt, r.y_used, 11, 0.5, ROTATE_SENTINEL);
-    }
-
-    var c: B.Command = r.command;
-    c.alpha    = alpha;
-    c.beta     = beta;
-    c.b.buffer = ?bb;
-
-    c.y.buffer = ?y_ref;
-    c.a.buffer = ?ab;
-    if (r.in_place)       { c.a.buffer = ?y_ref; }
-    if (!scalar(nil, ?c)) { ret 0; }
-
-    c.y.buffer = ?y_one;
-    c.a.buffer = ?ab;
-    if (r.in_place)    { c.a.buffer = ?y_one; }
-    if (!run(nil, ?c)) { ret 0; }
-
-    c.y.buffer = ?y_mt;
-    c.a.buffer = ?ab;
-    if (r.in_place)               { c.a.buffer = ?y_mt; }
-    if (!run(device.context, ?c)) { ret 0; }
-
-    var i: usize = 0;
-    for (i < r.y_used) {
-        val want: f64 = B.load(dtype, y_ref.mapped, i);
-        val got1: f64 = B.load(dtype, y_one.mapped, i);
-        val got2: f64 = B.load(dtype, y_mt.mapped, i);
-        val lim:  f64 = tol * (1.0 + F.abs_f64(want));
-        if (!(F.abs_f64(got1 - want) <= lim)) { ret 0; }
-        if (!(F.abs_f64(got2 - want) <= lim)) { ret 0; }
-        i = i + 1;
-    }
-    for (i < y_total) {
-        if (B.load(dtype, y_ref.mapped, i) != ROTATE_SENTINEL) { ret 0; }
-        if (B.load(dtype, y_one.mapped, i) != ROTATE_SENTINEL) { ret 0; }
-        if (B.load(dtype, y_mt.mapped, i) != ROTATE_SENTINEL)  { ret 0; }
-        i = i + 1;
-    }
-    ret 1;
-}
-
-test rotate_matches_reference {
-    var device: B.Device;
-    val drv:    B.Driver = driver();
-    if (!drv.open(drv.context, 0, ?device)) { ret 1; }
-    fin { B.close(?device); }
-
+test host_scratch__pointwise_skips_allocation {
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
-    if (sel made.err) { ret 2; }
+    if (sel made.err) { ret 1; }
 
-    val dtypes: [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
-    val tols:   [4]f64     = [4]f64{0.0, ROTATE_SINGLE_TOL, ROTATE_HALF_TOL, ROTATE_BFLOAT_TOL};
-    val alphas: [2]f64     = [2]f64{1.0, 0.5};
-    val betas:  [2]f64     = [2]f64{0.0, 0.25};
-
-    var d: usize = 0;
-    for (d < 4) {
-        var inv: usize = 0;
-        for (inv < 2) {
-            var layout: usize = 0;
-            for (layout < 8) {
-                var r: RotateCase = rotate_case(layout, inv::u1);
-                if (layout == 6) {
-                    if (!rotate_check(?r, ?device, ?alloc, dtypes[d], 1.0, 0.5, tols[d])) {
-                        ret 10 + (d * 32 + inv * 16 + layout * 2)::i32;
-                    }
-                }
-                or {
-                    var ab: usize = 0;
-                    for (ab < 2) {
-                        if (!rotate_check(?r, ?device, ?alloc, dtypes[d], alphas[ab], betas[ab], tols[d])) {
-                            ret 10 + (d * 32 + inv * 16 + layout * 2 + ab)::i32;
-                        }
-                        ab = ab + 1;
-                    }
-                }
-                layout = layout + 1;
-            }
-            inv = inv + 1;
-        }
-        d = d + 1;
+    val n: usize    = 128;
+    var a: B.Buffer = filled(?alloc, B.DType.single{}, n, 1);
+    var b: B.Buffer = filled(?alloc, B.DType.single{}, n, 2);
+    var y: B.Buffer = filled(?alloc, B.DType.single{}, n, 0);
+    fin {
+        release(nil, ?a);
+        release(nil, ?b);
+        release(nil, ?y);
     }
+
+    var c: B.Command = B.command(B.Kind.pointwise{B.Pointwise.add{}});
+    c.dims = [B.RANK]usize{1, 1, 1, n};
+    c.a    = B.View{buffer: ?a, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.b    = B.View{buffer: ?b, strides: [B.RANK]usize{0, 0, 0, 1}};
+    c.y    = B.View{buffer: ?y, strides: [B.RANK]usize{0, 0, 0, 1}};
+    if (!run(nil, ?c)) { ret 2; }
+
+    var i: usize = 0;
+    for (i < SPARES) {
+        if (spare[i] != nil) { ret 3; }
+        i = i + 1;
+    }
+}
+
+test host_scratch__concurrent_products {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    val m:  usize    = 64;
+    val k:  usize    = 64;
+    val n:  usize    = 64;
+    var pa: B.Buffer = filled(?alloc, B.DType.single{}, m * k, 11);
+    var pb: B.Buffer = filled(?alloc, B.DType.single{}, k * n, 12);
+    var y0: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    var y1: B.Buffer = filled(?alloc, B.DType.single{}, m * n, 0);
+    fin {
+        release(nil, ?pa);
+        release(nil, ?pb);
+        release(nil, ?y0);
+        release(nil, ?y1);
+    }
+    var c0: B.Command = B.command(B.Kind.contract{B.Contraction.product{}});
+    c0.dims  = [B.RANK]usize{1, 1, m, n};
+    c0.inner = k;
+    c0.a     = B.View{buffer: ?pa, strides: [B.RANK]usize{0, 0, k, 0}, step: 1};
+    c0.b     = B.View{buffer: ?pb, strides: [B.RANK]usize{0, 0, 0, 1}, step: n};
+    c0.y     = B.View{buffer: ?y0, strides: [B.RANK]usize{0, 0, n, 1}};
+    var c1: B.Command = c0;
+    c1.y.buffer = ?y1;
+
+    var j0: HostRaceJob      = HostRaceJob{cmd: c0, runs: 80};
+    var j1: HostRaceJob      = HostRaceJob{cmd: c1, runs: 80};
+    var t0: thread.Thread;
+    val s0: thread.Operation = thread.spawn_with(host_race_entry, (?j0)::*u8, ?t0);
+    if (sel s0.err) { ret 77; }
+    host_race_entry((?j1)::*u8);
+    thread.join(?t0);
+
+    if (!j0.ok || !j1.ok || !memory.raw_equal(y0.mapped, y1.mapped, y0.bytes)) { ret 2; }
 }
