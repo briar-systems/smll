@@ -34,6 +34,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Kernel`](#kernel) | `rec` | backend-compiled custom compute kernel owned by its caller |
 | [`Custom`](#custom) | `rec` | payload for dispatching a backend-defined custom compute kernel |
 | [`Rotate`](#rotate) | `rec` | rotation direction for paired rotary turns |
+| [`Sdpa`](#sdpa) | `rec` | scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth], read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys], and output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1 |
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
@@ -50,6 +51,8 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`convolution`](#convolution-1) | identify the commands that relate an image, a filter bank and an output |
 | [`pooling`](#pooling) | identify the commands that take the greatest pixel of windows, and its gradient |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
+| [`extra_views`](#extra_views) | number of extra views in Command.more used by an operation (inputs or outputs) |
+| [`writes_more`](#writes_more) | whether extra view slot in Command.more is written by an operation |
 | [`extra_outputs`](#extra_outputs) | number of extra output views in Command.more used by an operation |
 | [`wrote`](#wrote) | note that the values of an allocation may change |
 | [`image_dims`](#image_dims) | shape of the image a convolution relates |
@@ -176,6 +179,7 @@ pub tag Operation: u8 {
     pool_max;
     pool_max_grad;
     adam;
+    sdpa;
     custom;
 }
 ```
@@ -232,6 +236,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 | `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `sdpa` |  | scaled dot-product attention over queries a, keys b, values more[0], and optional score bias |
 | `custom` |  | backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters |
 
 ### Query
@@ -257,7 +262,7 @@ a slot left out (none) means the command carries no buffer there, not that the c
 | `a` | `opt[DType]` | first input precision |
 | `b` | `opt[DType]` | second input precision |
 | `bias` | `opt[DType]` | bias precision |
-| `more` | `[MORE]opt[DType]` | extra output precisions beyond y (see extra_outputs) |
+| `more` | `[MORE]opt[DType]` | extra view precisions beyond y, a and b (see extra_views) |
 
 ### Buffer
 
@@ -788,6 +793,32 @@ rotation direction for paired rotary turns
 | :--- | :--- | :--- |
 | `inverse` | `u1` | zero for forward rotation (a cos - b sin, b cos + a sin), one for inverse |
 
+### Sdpa
+
+```mach
+pub rec Sdpa {
+    scale:   f64;
+    visible: usize;
+    depth:   usize;
+    group:   usize;
+}
+```
+
+scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth],
+read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys],
+and output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1
+
+each query head h in 0..heads reads key/value head h / group, where kv = heads / group. row r in 0..rows sees
+min(visible + r, inner) keys; a visible prefix of all negative infinity produces NaN, and every view walks its own four
+axes via strides[0..3] with zero strides to broadcast on inputs. y shares no element with a, b, more[0] or bias
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `scale` | `f64` | factor multiplying each dot-product score before adding bias |
+| `visible` | `usize` | elements of the first query row that are visible, at least one and at most inner |
+| `depth` | `usize` | positive query/key contraction extent (inner extent of a and b) |
+| `group` | `usize` | positive query heads per key/value head, dividing dims[1] |
+
 ### Kind
 
 ```mach
@@ -809,6 +840,7 @@ pub tag Kind: u8 {
     convolve: Convolve;
     pool:     Pool;
     adam:     Adam;
+    sdpa:     Sdpa;
     custom:   Custom;
 }
 ```
@@ -834,6 +866,7 @@ structured command family holding every operation-specific payload by value
 | `convolve` | `Convolve` | convolution output, image gradient or filter gradient |
 | `pool` | `Pool` | max pooling output or image gradient |
 | `adam` | `Adam` | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `sdpa` | `Sdpa` | scaled dot-product attention with queries a, keys b, read-only values more[0] and optional bias |
 | `custom` | `Custom` | backend-defined compute kernel dispatch carrying transient bindings and parameter pointers |
 
 ### Command
@@ -896,9 +929,9 @@ adam ignores alpha, beta, b and bias
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
-| `more` | `[MORE]View` | extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched; unused slots carry no buffer |
+| `more` | `[MORE]View` | extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and remaining slots are nil |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax and softmax_grad; for indexed.scatter, inner holds the segment-plan length |
+| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad and sdpa; for indexed.scatter, inner holds the segment-plan length |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 
@@ -1111,7 +1144,34 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate and adam |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam and sdpa |
+
+### extra_views
+
+```mach
+pub fun extra_views(op: Operation) usize
+```
+
+number of extra views in Command.more used by an operation (inputs or outputs)
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| **returns** | fixed count of additional views beyond a, b and y |
+
+### writes_more
+
+```mach
+pub fun writes_more(op: Operation, slot: usize) u1
+```
+
+whether extra view slot in Command.more is written by an operation
+
+| Parameter | |
+| :--- | :--- |
+| `op` | requested operation |
+| `slot` | zero-based index in Command.more |
+| **returns** | one when the operation writes to more[slot], zero when unused or read-only |
 
 ### extra_outputs
 
@@ -1124,7 +1184,7 @@ number of extra output views in Command.more used by an operation
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | fixed count of additional views beyond y, zero for single-output operations |
+| **returns** | fixed count of additional written views beyond y, zero for single-output operations |
 
 ### wrote
 

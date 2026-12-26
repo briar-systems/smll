@@ -22,6 +22,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`rotate`](#rotate) | y = alpha * rot(x, turns, inverse) + beta * y over pairs split along the last axis |
 | [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
+| [`sdpa`](#sdpa) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes |
@@ -198,6 +199,27 @@ y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient 
 | `alpha` | result scale, which takes in the scale of the scores |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### sdpa
+
+```mach
+pub fun sdpa(y: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1
+```
+
+fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view shaped [..., rows, value_depth], apart in storage from all operands and injective |
+| `q` | queries shaped [..., rows, depth], leading axes right-aligned to y |
+| `k` | keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed |
+| `v` | values shaped [..., keys, value_depth], leading axes matching k's broadcast structure |
+| `bias` | optional additive score bias broadcast over [..., rows, keys], nil for none |
+| `scale` | finite score scale factor applied before bias |
+| `visible` | elements of the first query row visible along keys, at least one and at most keys |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
 
 ### adaptive
 

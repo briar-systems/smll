@@ -1,0 +1,124 @@
+# reference of scaled dot-product attention (sdpa) on the CPU, in binary64 over any strides and precisions
+#
+# a device's fused attention is compared with it. the CPU itself composes attention from products and rows of softmax,
+# which its kernels run faster than one query at a time
+
+use S: math.scalar;
+use B: smll.backend;
+use std.types.size.usize;
+
+val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
+
+# value columns summed in one pass over the keys
+val SPAN: usize = 256;
+
+fun read(v: *B.View, index: usize) f64 {
+    ret B.load(v.buffer.dtype, v.buffer.mapped, index);
+}
+
+fun put(c: *B.Command, index: usize, value: f64) {
+    var out: f64 = c.alpha * value;
+    if (c.beta != 0.0) { out = out + c.beta * read(?c.y, index); }
+    B.store(c.y.buffer.dtype, c.y.buffer.mapped, index, out);
+}
+
+fun least(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# score of one query against one key, scaled and biased
+fun score(c: *B.Command, s: *B.Sdpa, q_off: usize, k_off: usize, bias_off: usize, key: usize) f64 {
+    var dot_v: f64   = 0.0;
+    var d:     usize = 0;
+    for (d < s.depth) {
+        dot_v = dot_v + read(?c.a, q_off + d * c.a.strides[3]) * read(?c.b, k_off + d * c.b.strides[3]);
+        d     = d + 1;
+    }
+
+    var z: f64 = dot_v * s.scale;
+    if (c.bias.buffer != nil) { z = z + read(?c.bias, bias_off + key * c.bias.strides[3]); }
+    ret z;
+}
+
+# write the output row of one query over the first vis keys
+fun attend(c: *B.Command, s: *B.Sdpa, q_off: usize, k_row: usize, v_row: usize, bias_off: usize, vis: usize, y_off: usize) {
+    var peak: f64   = NEG_INFINITY;
+    var k:    usize = 0;
+    for (k < vis) {
+        val z: f64 = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+        if (z > peak) { peak = z; }
+        k = k + 1;
+    }
+
+    var sum: f64 = 0.0;
+    k = 0;
+    for (k < vis) {
+        val z: f64 = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+        sum = sum + S.exp_f64(z - peak);
+        k   = k + 1;
+    }
+
+    val v_depth: usize = c.dims[3];
+    val v_key:   usize = c.more[0].strides[2];
+    val v_col:   usize = c.more[0].strides[3];
+    val y_col:   usize = c.y.strides[3];
+    var acc:     [SPAN]f64;
+    var base:    usize = 0;
+    for (base < v_depth) {
+        val span: usize = least(v_depth - base, SPAN);
+        var j:    usize = 0;
+        for (j < span) {
+            acc[j] = 0.0;
+            j      = j + 1;
+        }
+        k = 0;
+        for (k < vis) {
+            val z:  f64   = score(c, s, q_off, k_row + k * c.b.strides[2], bias_off, k);
+            val w:  f64   = S.exp_f64(z - peak);
+            val vk: usize = v_row + k * v_key + base * v_col;
+            j = 0;
+            for (j < span) {
+                acc[j] = acc[j] + w * read(?c.more[0], vk + j * v_col);
+                j      = j + 1;
+            }
+            k = k + 1;
+        }
+        j = 0;
+        for (j < span) {
+            put(c, y_off + (base + j) * y_col, acc[j] / sum);
+            j = j + 1;
+        }
+        base = base + span;
+    }
+}
+
+# evaluate an attention command
+# ---
+# c: validated sdpa command over host-mapped storage
+# s: its payload
+pub fun scalar(c: *B.Command, s: *B.Sdpa) {
+    val heads: usize = c.dims[1];
+    val rows:  usize = c.dims[2];
+    val count: usize = c.dims[0] * heads * rows;
+    var idx:   usize = 0;
+    for (idx < count) {
+        val r:  usize = idx % rows;
+        val h:  usize = (idx / rows) % heads;
+        val b:  usize = idx / (heads * rows);
+        val kh: usize = h / s.group;
+
+        val q_off:    usize = c.a.offset + b * c.a.strides[0] + h * c.a.strides[1] + r * c.a.strides[2];
+        val k_row:    usize = c.b.offset + b * c.b.strides[0] + kh * c.b.strides[1];
+        val v_row:    usize = c.more[0].offset + b * c.more[0].strides[0] + kh * c.more[0].strides[1];
+        var bias_off: usize = 0;
+        if (c.bias.buffer != nil) {
+            bias_off = c.bias.offset + b * c.bias.strides[0] + h * c.bias.strides[1] + r * c.bias.strides[2];
+        }
+        val y_off: usize = c.y.offset + b * c.y.strides[0] + h * c.y.strides[1] + r * c.y.strides[2];
+        val vis:   usize = least(s.visible + r, c.inner);
+
+        attend(c, s, q_off, k_row, v_row, bias_off, vis, y_off);
+        idx = idx + 1;
+    }
+}

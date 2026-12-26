@@ -90,6 +90,7 @@ pub tag DType: u8 {
 # pool_max:      greatest pixel of every window over an image in a, see Convolution
 # pool_max_grad: gradient of the image in a from a gradient b of its greatest pixels
 # adam:          fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2]
+# sdpa:          scaled dot-product attention over queries a, keys b, values more[0], and optional score bias
 # custom:        backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters
 pub tag Operation: u8 {
     fill;
@@ -140,6 +141,7 @@ pub tag Operation: u8 {
     pool_max;
     pool_max_grad;
     adam;
+    sdpa;
     custom;
 }
 
@@ -170,18 +172,38 @@ pub fun pooling(op: Operation) u1 {
 # whether a kernel requires floating-point storage for its output
 # ---
 # op:  requested operation
-# ret: true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate and adam
+# ret: true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam and sdpa
 pub fun floating_only(op: Operation) u1 {
     ret sel op.silu || sel op.gelu || sel op.erf || sel op.gelu_erf || activation_gradient(op) ||
         sel op.rms || sel op.layer || sel op.entropy || sel op.entropy_grad || sel op.softmax || sel op.softmax_grad ||
         sel op.adaptive || sel op.q4 || sel op.q4_min || sel op.q8 ||
-        convolution(op) || pooling(op) || sel op.affine || sel op.rotate || sel op.adam;
+        convolution(op) || pooling(op) || sel op.affine || sel op.rotate || sel op.adam || sel op.sdpa;
+}
+
+# number of extra views in Command.more used by an operation (inputs or outputs)
+# ---
+# op:  requested operation
+# ret: fixed count of additional views beyond a, b and y
+pub fun extra_views(op: Operation) usize {
+    if (sel op.adam) { ret MORE; }
+    if (sel op.sdpa) { ret 1; }
+    ret 0;
+}
+
+# whether extra view slot in Command.more is written by an operation
+# ---
+# op:   requested operation
+# slot: zero-based index in Command.more
+# ret:  one when the operation writes to more[slot], zero when unused or read-only
+pub fun writes_more(op: Operation, slot: usize) u1 {
+    if (sel op.adam) { ret slot < MORE; }
+    ret 0;
 }
 
 # number of extra output views in Command.more used by an operation
 # ---
 # op:  requested operation
-# ret: fixed count of additional views beyond y, zero for single-output operations
+# ret: fixed count of additional written views beyond y, zero for single-output operations
 pub fun extra_outputs(op: Operation) usize {
     if (sel op.adam) { ret MORE; }
     ret 0;
@@ -195,7 +217,7 @@ pub fun extra_outputs(op: Operation) usize {
 # a:    first input precision
 # b:    second input precision
 # bias: bias precision
-# more: extra output precisions beyond y (see extra_outputs)
+# more: extra view precisions beyond y, a and b (see extra_views)
 pub rec Query {
     op:   Operation;
     y:    opt[DType];
@@ -607,6 +629,25 @@ pub rec Rotate {
     inverse: u1;
 }
 
+# scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth],
+# read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys],
+# and output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1
+#
+# each query head h in 0..heads reads key/value head h / group, where kv = heads / group. row r in 0..rows sees
+# min(visible + r, inner) keys; a visible prefix of all negative infinity produces NaN, and every view walks its own four
+# axes via strides[0..3] with zero strides to broadcast on inputs. y shares no element with a, b, more[0] or bias
+# ---
+# scale:   factor multiplying each dot-product score before adding bias
+# visible: elements of the first query row that are visible, at least one and at most inner
+# depth:   positive query/key contraction extent (inner extent of a and b)
+# group:   positive query heads per key/value head, dividing dims[1]
+pub rec Sdpa {
+    scale:   f64;
+    visible: usize;
+    depth:   usize;
+    group:   usize;
+}
+
 # structured command family holding every operation-specific payload by value
 # ---
 # pointwise:    elementwise operations without extra payload (zero-initializes to fill)
@@ -626,6 +667,7 @@ pub rec Rotate {
 # convolve:     convolution output, image gradient or filter gradient
 # pool:         max pooling output or image gradient
 # adam:         fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2]
+# sdpa:         scaled dot-product attention with queries a, keys b, read-only values more[0] and optional bias
 # custom:       backend-defined compute kernel dispatch carrying transient bindings and parameter pointers
 pub tag Kind: u8 {
     pointwise: Pointwise;
@@ -645,6 +687,7 @@ pub tag Kind: u8 {
     convolve: Convolve;
     pool:     Pool;
     adam:     Adam;
+    sdpa:     Sdpa;
     custom:   Custom;
 }
 
@@ -689,13 +732,13 @@ pub tag Kind: u8 {
 # b:     second input or index plan, unused by unary operations
 # y:     output, addressing each element at most once
 # bias:  terms added to the result of the operation over the output coordinates, without a buffer for none
-# more:  extra outputs fixed per operation (see extra_outputs), walked with normal strides over dims. for adam,
-#        more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never
-#        cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched;
-#        unused slots carry no buffer
+# more:  extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims
+#        unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky
+#        int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving
+#        y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and remaining slots are nil
 # dims:  output extents, leading axes padded with one
-# inner: required to be at least one for contract, reduce, norm, entropy, softmax and softmax_grad; for indexed.scatter,
-#        inner holds the segment-plan length
+# inner: required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad and sdpa; for
+#        indexed.scatter, inner holds the segment-plan length
 # alpha: scale applied to the operation result, or the value written by fill
 # beta:  scale applied to the previous output, zero to overwrite without reading
 pub rec Command {
@@ -1068,6 +1111,7 @@ pub fun operation(kind: *Kind) Operation {
     or (sel kind.convolve)     { ret convolve_op(kind.convolve.target); }
     or (sel kind.pool)         { ret pool_op(kind.pool.target); }
     or (sel kind.adam)         { ret Operation.adam{}; }
+    or (sel kind.sdpa)         { ret Operation.sdpa{}; }
     or (sel kind.custom)       { ret Operation.custom{}; }
 }
 
@@ -1121,17 +1165,24 @@ fun valid_query(q: *Query) u1 {
     if (!sel q.y.some)   { ret 0; }
     val y:      DType     = q.y.some;
     val op:     Operation = q.op;
-    val extras: usize     = extra_outputs(op);
+    val extras: usize     = extra_views(op);
     var i:      usize     = 0;
     for (i < MORE) {
         if (i >= extras && sel q.more[i].some) { ret 0; }
         i = i + 1;
     }
     if (sel q.bias.some) {
-        if (!(sel op.conv_output || sel op.conv_image) || !real(q.bias.some)) { ret 0; }
+        if (!(sel op.conv_output || sel op.conv_image || sel op.sdpa) || !real(q.bias.some)) { ret 0; }
     }
     if (sel op.fill) {
         ret !sel q.a.some && !sel q.b.some;
+    }
+    if (sel op.sdpa) {
+        if (!real(y))            { ret 0; }
+        if (!sel q.a.some)       { ret 0; }
+        if (!sel q.b.some)       { ret 0; }
+        if (!sel q.more[0].some) { ret 0; }
+        ret real(q.a.some) && real(q.b.some) && real(q.more[0].some);
     }
     if (sel op.adam) {
         if (!real(y) || sel q.b.some) { ret 0; }
@@ -1387,7 +1438,15 @@ fun copies(c: *Command, w: *Window) u1 {
 
 fun uses_inner(c: *Command) u1 {
     ret sel c.kind.contract || sel c.kind.reduce || sel c.kind.norm || sel c.kind.entropy ||
-        sel c.kind.softmax || sel c.kind.softmax_grad;
+        sel c.kind.softmax || sel c.kind.softmax_grad || sel c.kind.sdpa;
+}
+
+fun valid_sdpa(c: *Command, s: *Sdpa) u1 {
+    if (c.inner == 0 || s.depth == 0 || s.group == 0) { ret 0; }
+    if (c.dims[1] % s.group != 0)                     { ret 0; }
+    if (s.visible == 0 || s.visible > c.inner)        { ret 0; }
+    if (!(s.scale == s.scale))                        { ret 0; }
+    ret 1;
 }
 
 fun valid_bindings(d: *Device, bindings: *Binding, count: usize) u1 {
@@ -1436,15 +1495,17 @@ pub fun submit(c: *Command) u1 {
     if (c.a.buffer != nil && c.a.buffer.device != d)       { ret 0; }
     if (c.b.buffer != nil && c.b.buffer.device != d)       { ret 0; }
     if (c.bias.buffer != nil && c.bias.buffer.device != d) { ret 0; }
-    val extras: usize = extra_outputs(operation(?c.kind));
-    var i:      usize = 0;
+    val op:     Operation = operation(?c.kind);
+    val extras: usize     = extra_views(op);
+    var i:      usize     = 0;
     for (i < MORE) {
         if (c.more[i].buffer != nil && (i >= extras || c.more[i].buffer.device != d)) { ret 0; }
         i = i + 1;
     }
-    if (sel c.kind.unary && c.kind.unary == nil)   { ret 0; }
-    if (sel c.kind.binary && c.kind.binary == nil) { ret 0; }
-    if (uses_inner(c) && c.inner == 0)             { ret 0; }
+    if (sel c.kind.unary && c.kind.unary == nil)         { ret 0; }
+    if (sel c.kind.binary && c.kind.binary == nil)       { ret 0; }
+    if (uses_inner(c) && c.inner == 0)                   { ret 0; }
+    if (sel c.kind.sdpa && !valid_sdpa(c, ?c.kind.sdpa)) { ret 0; }
     var q: Query = query(c);
     if (!supports(d, ?q)) {
         if (sel c.kind.windows) {
@@ -1460,7 +1521,7 @@ pub fun submit(c: *Command) u1 {
     wrote(c.y.buffer);
     i = 0;
     for (i < extras) {
-        wrote(c.more[i].buffer);
+        if (writes_more(op, i)) { wrote(c.more[i].buffer); }
         i = i + 1;
     }
     if (!d.dispatch(d.context, c)) { ret 0; }
@@ -1589,12 +1650,13 @@ fun same_op(a: Operation, b: Operation) u1 {
     if (sel a.pool_max)      { ret sel b.pool_max; }
     if (sel a.pool_max_grad) { ret sel b.pool_max_grad; }
     if (sel a.adam)          { ret sel b.adam; }
+    if (sel a.sdpa)          { ret sel b.sdpa; }
     if (sel a.custom)        { ret sel b.custom; }
     ret 0;
 }
 
 test operation__maps_every_kind_to_expected_op {
-    var kinds: [49]Kind = [49]Kind{
+    var kinds: [50]Kind = [50]Kind{
         Kind.pointwise{Pointwise.fill{}},
         Kind.pointwise{Pointwise.copy{}},
         Kind.pointwise{Pointwise.add{}},
@@ -1643,9 +1705,10 @@ test operation__maps_every_kind_to_expected_op {
         Kind.pool{Pool{target: PoolTarget.output{}}},
         Kind.pool{Pool{target: PoolTarget.image{}}},
         Kind.adam{Adam{}},
+        Kind.sdpa{Sdpa{}},
         Kind.custom{Custom{}},
     };
-    var ops: [49]Operation = [49]Operation{
+    var ops: [50]Operation = [50]Operation{
         Operation.fill{},
         Operation.copy{},
         Operation.add{},
@@ -1694,11 +1757,12 @@ test operation__maps_every_kind_to_expected_op {
         Operation.pool_max{},
         Operation.pool_max_grad{},
         Operation.adam{},
+        Operation.sdpa{},
         Operation.custom{},
     };
 
     var i: usize = 0;
-    for (i < 49) {
+    for (i < 50) {
         val got: Operation = operation(?kinds[i]);
         if (!same_op(got, ops[i])) { ret (i + 1)::i32; }
         i = i + 1;
@@ -2546,4 +2610,81 @@ test query__rotate_requires_real_two_inputs {
         if (supports(?dev, ?bad[i]) || spy.calls != 0) { ret 10 + i::i32; }
         i = i + 1;
     }
+}
+
+test sdpa_validation_and_query_contract {
+    val none_dt: opt[DType] = opt[DType].none{};
+    val d_dt:    opt[DType] = opt[DType].some{DType.double{}};
+    val s_dt:    opt[DType] = opt[DType].some{DType.single{}};
+    val h_dt:    opt[DType] = opt[DType].some{DType.half{}};
+    val bf_dt:   opt[DType] = opt[DType].some{DType.bfloat{}};
+    val i_dt:    opt[DType] = opt[DType].some{DType.int32{}};
+
+    var spy: QuerySpy;
+    var dev: Device = Device{context: ?spy, supports: query_spy_supports, dispatch: query_spy_dispatch};
+
+    # valid_query accepts sdpa over any real precisions with or without bias
+    var good: [5]Query = [5]Query{
+        Query{op: Operation.sdpa{}, y: d_dt, a: d_dt, b: d_dt, more: [MORE]opt[DType]{d_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt, more: [MORE]opt[DType]{s_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: h_dt, a: h_dt, b: h_dt, more: [MORE]opt[DType]{h_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: bf_dt, a: s_dt, b: bf_dt, bias: s_dt, more: [MORE]opt[DType]{h_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: h_dt, b: h_dt, bias: h_dt, more: [MORE]opt[DType]{bf_dt, none_dt, none_dt}},
+    };
+    var i: usize = 0;
+    for (i < 5) {
+        spy.calls = 0;
+        if (!supports(?dev, ?good[i]) || spy.calls != 1) { ret 1 + i::i32; }
+        i = i + 1;
+    }
+
+    # valid_query rejects missing more[0], int32 operands/bias, and unexpected more[1]/more[2]
+    var bad_q: [8]Query = [8]Query{
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt},
+        Query{op: Operation.sdpa{}, y: i_dt, a: s_dt, b: s_dt, more: [MORE]opt[DType]{s_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: i_dt, b: s_dt, more: [MORE]opt[DType]{s_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: i_dt, more: [MORE]opt[DType]{s_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt, more: [MORE]opt[DType]{i_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt, bias: i_dt, more: [MORE]opt[DType]{s_dt, none_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt, more: [MORE]opt[DType]{s_dt, s_dt, none_dt}},
+        Query{op: Operation.sdpa{}, y: s_dt, a: s_dt, b: s_dt, more: [MORE]opt[DType]{s_dt, none_dt, i_dt}},
+    };
+    i = 0;
+    for (i < 8) {
+        spy.calls = 0;
+        if (supports(?dev, ?bad_q[i]) || spy.calls != 0) { ret 10 + i::i32; }
+        i = i + 1;
+    }
+
+    # submit validates sdpa extents/group/visible/scale and leaves read-only V write count unchanged
+    var by:  Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: 64};
+    var bq:  Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: 64};
+    var bk:  Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: 64};
+    var bv:  Buffer = Buffer{device: ?dev, dtype: DType.single{}, bytes: 64};
+    val nan: f64    = (0x7ff8000000000000u64):~f64;
+
+    var base: Command = command(Kind.sdpa{Sdpa{scale: 0.5, visible: 2, depth: 4, group: 2}});
+    base.dims    = [RANK]usize{1, 4, 2, 4};
+    base.inner   = 4;
+    base.y       = View{buffer: ?by, strides: [RANK]usize{32, 8, 4, 1}};
+    base.a       = View{buffer: ?bq, strides: [RANK]usize{32, 8, 4, 1}};
+    base.b       = View{buffer: ?bk, strides: [RANK]usize{32, 16, 4, 1}};
+    base.more[0] = View{buffer: ?bv, strides: [RANK]usize{32, 16, 4, 1}};
+
+    var bad_c: [7]Command = [7]Command{base, base, base, base, base, base, base};
+    bad_c[0].inner = 0;
+    bad_c[1].kind  = Kind.sdpa{Sdpa{scale: 0.5, visible: 2, depth: 0, group: 2}};
+    bad_c[2].kind  = Kind.sdpa{Sdpa{scale: 0.5, visible: 2, depth: 4, group: 0}};
+    bad_c[3].kind  = Kind.sdpa{Sdpa{scale: 0.5, visible: 2, depth: 4, group: 3}};
+    bad_c[4].kind  = Kind.sdpa{Sdpa{scale: 0.5, visible: 0, depth: 4, group: 2}};
+    bad_c[5].kind  = Kind.sdpa{Sdpa{scale: 0.5, visible: 5, depth: 4, group: 2}};
+    bad_c[6].kind  = Kind.sdpa{Sdpa{scale: nan, visible: 2, depth: 4, group: 2}};
+    i              = 0;
+    for (i < 7) {
+        if (submit(?bad_c[i]) || spy.dispatches != 0) { ret 20 + i::i32; }
+        i = i + 1;
+    }
+
+    if (!submit(?base) || spy.dispatches != 1) { ret 30; }
+    if (by.writes != 1 || bv.writes != 0)      { ret 31; }
 }
