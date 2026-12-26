@@ -9,6 +9,22 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
+SMLL needs Mach 8.24.10 or newer in the 8 series.
+
+### Added
+
+- `Operation.sdpa` and `kernel.sdpa` compute attention in one command, with query heads that share keys and values, a causal offset and an optional bias. Attention in `nn` hands the command to a device that takes it and uses separate products and softmax everywhere else, with the same results as before. `smll-be-vulkan` 0.14.0 takes it for the shapes where it is faster ([#150](https://github.com/briar-systems/smll/issues/150)).
+- `Query.sdpa` describes the extents and layout of an attention, so a backend can decline a shape ([#240](https://github.com/briar-systems/smll/issues/240)).
+- `Tape.narrow` keeps results in the precision of `autocast` while it is set ([#237](https://github.com/briar-systems/smll/issues/237)).
+
+### Changed
+
+- Products under `autocast` share one narrow copy of an operand until its buffer is written, and the feed-forward block of `llama` stays in the narrow precision ([#237](https://github.com/briar-systems/smll/issues/237)).
+- Sums and maxima over many neighbouring columns read the rows in order on the CPU. On one core of a Ryzen 7 5800X3D a sum of 64 rows by 512 runs about 3 times as fast and 256 by 1024 4.5 times ([#235](https://github.com/briar-systems/smll/issues/235)).
+- Sums, blends and scatters in `single` use AVX2 on an x86-64 CPU that has it, with results equal to the bit. Scatters run up to 1.38 times as fast ([#226](https://github.com/briar-systems/smll/issues/226)).
+
 ## [0.13.0] - 2026-12-25
 
 ### Added
