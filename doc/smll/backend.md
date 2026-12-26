@@ -51,6 +51,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`pooling`](#pooling) | identify the commands that take the greatest pixel of windows, and its gradient |
 | [`floating_only`](#floating_only) | whether a kernel requires floating-point storage for its output |
 | [`extra_outputs`](#extra_outputs) | number of extra output views in Command.more used by an operation |
+| [`wrote`](#wrote) | note that the values of an allocation may change |
 | [`image_dims`](#image_dims) | shape of the image a convolution relates |
 | [`filter_dims`](#filter_dims) | shape of the filter bank a convolution relates |
 | [`output_dims`](#output_dims) | shape of the output a convolution relates |
@@ -267,6 +268,7 @@ pub rec Buffer {
     bytes:  usize;
     handle: ptr;
     mapped: ptr;
+    writes: u64;
 }
 ```
 
@@ -279,6 +281,7 @@ storage shared by every view and parameter binding
 | `bytes` | `usize` | size of the logical allocation in bytes |
 | `handle` | `ptr` | opaque backend allocation |
 | `mapped` | `ptr` | optional coherent host mapping, nil when only transfer reaches the values |
+| `writes` | `u64` | number of times the values may have changed, whichever view or binding they changed through |
 
 ### View
 
@@ -1122,6 +1125,19 @@ number of extra output views in Command.more used by an operation
 | :--- | :--- |
 | `op` | requested operation |
 | **returns** | fixed count of additional views beyond y, zero for single-output operations |
+
+### wrote
+
+```mach
+pub fun wrote(buffer: *Buffer)
+```
+
+note that the values of an allocation may change. submit and transfer do so themselves, so only code that
+stores through the host mapping calls it
+
+| Parameter | |
+| :--- | :--- |
+| `buffer` | allocation about to be written, nil for none |
 
 ### image_dims
 
