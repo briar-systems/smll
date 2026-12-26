@@ -14,6 +14,8 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`Decode`](#decode) | `rec` | inputs to one custom paged-KV decode attention call |
+| [`DecodeAttention`](#decodeattention) | `rec` | optional custom paged-KV decode attention plugged into a Batch |
 | [`Turn`](#turn) | `rec` | the tokens one sequence is to hold after a feed |
 | [`Batch`](#batch) | `rec` | the state of several generations |
 
@@ -27,6 +29,50 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 ---
 
 ## Types
+
+### Decode
+
+```mach
+pub rec Decode {
+    queries: *smll.tensor.Tensor;
+    keys:    *smll.tensor.Tensor;
+    values:  *smll.tensor.Tensor;
+    table:   *smll.tensor.Tensor;
+    lengths: *smll.tensor.Tensor;
+    longest: usize;
+    shared:  usize;
+}
+```
+
+inputs to one custom paged-KV decode attention call
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `queries` | `*smll.tensor.Tensor` | queries shaped [1, batch, heads, depth] |
+| `keys` | `*smll.tensor.Tensor` | layer key pool shaped [blocks * 16, shared * depth] |
+| `values` | `*smll.tensor.Tensor` | layer value pool shaped [blocks * 16, shared * depth] |
+| `table` | `*smll.tensor.Tensor` | int32 block indices shaped [batch * ceil(longest / 16)] |
+| `lengths` | `*smll.tensor.Tensor` | int32 sequence position counts shaped [batch] |
+| `longest` | `usize` | largest position count across the batch |
+| `shared` | `usize` | number of shared key and value heads |
+
+### DecodeAttention
+
+```mach
+pub rec DecodeAttention {
+    context: ptr;
+    accepts: fun(ptr, *smll.backend.Device, smll.backend.DType, usize, usize, usize) u1;
+    attend:  fun(*smll.tensor.Tape, ptr, *Decode) *smll.tensor.Tensor;
+}
+```
+
+optional custom paged-KV decode attention plugged into a Batch
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `context` | `ptr` | opaque state passed to accepts and attend |
+| `accepts` | `fun(ptr, *smll.backend.Device, smll.backend.DType, usize, usize, usize) u1` | optional predicate checking (context, device, dtype, heads, shared, depth), nil to accept all |
+| `attend` | `fun(*smll.tensor.Tape, ptr, *Decode) *smll.tensor.Tensor` | computes [1, batch, heads * depth] for one Decode request. anything a kernel cannot handle belongs in accepts; after that, returning nil must set a failure on the tape with T.fail (otherwise Batch sets T.Error.backend) |
 
 ### Turn
 
@@ -56,8 +102,7 @@ pub rec Batch {
     kept:      smll.tensor.Tape;
     work:      smll.tensor.Tape;
     pool:      smll.nn.cache.Cache;
-    cosine:    *smll.tensor.Tensor;
-    sine:      *smll.tensor.Tensor;
+    turns:     *smll.tensor.Tensor;
     sequences: *Sequence;
     most:      usize;
     capacity:  usize;
@@ -68,6 +113,7 @@ pub rec Batch {
     free:      *usize;
     spare:     usize;
     scores:    *f64;
+    decode:    DecodeAttention;
 }
 ```
 
@@ -79,8 +125,7 @@ the state of several generations
 | `kept` | `smll.tensor.Tape` | tape owning the pool and the tables, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `pool` | `smll.nn.cache.Cache` | rotated keys and values of every block of the model, 16 positions for each block of the pool |
-| `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the device |
-| `sine` | `*smll.tensor.Tensor` | cached rotary sines on the device |
+| `turns` | `*smll.tensor.Tensor` | cached rotary cosines and sines on the device |
 | `sequences` | `*Sequence` | what each sequence holds |
 | `most` | `usize` | number of sequences |
 | `capacity` | `usize` | positions one sequence can hold |
@@ -91,6 +136,7 @@ the state of several generations
 | `free` | `*usize` | blocks that hold nothing |
 | `spare` | `usize` | number of those |
 | `scores` | `*f64` | room for the scores of every sequence |
+| `decode` | `DecodeAttention` | optional custom paged-KV decode attention hook; when unset or declined, falls back to read + llama.mix |
 
 ## Functions
 

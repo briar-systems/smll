@@ -1,0 +1,287 @@
+# paired rotary turns of (u, v) by (cos, sin), in vector lanes over any strides
+#
+# each pair computes (u * cos - way * v * sin, v * cos + way * u * sin) in binary32, or in binary64 for a binary64
+# output, without fused multiply-add contraction. every lane and scalar tail element therefore rounds alike, and neither
+# the thread split nor the processor shows in a result. 16-bit storage is widened a stage at a time and its outputs are
+# rounded once. inputs are loaded before storing either half so in-place rotation (y == a) is safe
+
+use B: smll.backend;
+use smll.backend.cpu.stage;
+use smll.backend.cpu.vector;
+use std.types.size.usize;
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    use std.memory;
+}
+
+# elements per half that pass through the working precision at a time
+val STAGE: usize = 256;
+
+# one half of an operand row as elements of the working precision
+# ---
+# at: first element
+# by: zero where one element serves the whole row, otherwise one
+rec Row[T] {
+    at: *T;
+    by: usize;
+}
+
+# space for what a row cannot read or write in place
+rec Space[T] {
+    u:   [STAGE]T;
+    v:   [STAGE]T;
+    cos: [STAGE]T;
+    sin: [STAGE]T;
+    lo:  [STAGE]T;
+    hi:  [STAGE]T;
+}
+
+# whether a command is evaluated here, which takes operands no wider than the precision it is computed in
+# ---
+# c:   validated rotate command
+# ret: one when evaluate accepts the command
+pub fun covers(c: *B.Command) u1 {
+    ret B.real(c.y.buffer.dtype) && stage.fits(c, ?c.a) && stage.fits(c, ?c.b);
+}
+
+# some elements of one half in the working precision, in place where contiguous and otherwise in a stage
+#[inline("always")]
+fun row[T](v: *B.View, at: usize, by: usize, n: usize, space: *T) Row[T] {
+    val data: *T = v.buffer.mapped;
+    if (stage.native[T](v.buffer.dtype) && by <= 1) { ret Row[T]{at: ?data[at], by: by}; }
+    if (by == 0) {
+        stage.gather[T](v, at, 1, 1, space);
+        ret Row[T]{at: space};
+    }
+    stage.gather[T](v, at, by, n, space);
+    ret Row[T]{at: space, by: 1};
+}
+
+#[inline("always")]
+fun lanes[T, V](r: Row[T], i: usize, each: V) V {
+    if (r.by == 0) { ret each; }
+    ret r.at[i, $length_of(V)]::V;
+}
+
+# n pairs side by side; all inputs are read before either output half is written
+#[inline("always")]
+fun compute[T, V, L](u: Row[T], v: Row[T], cos: Row[T], sin: Row[T], inverse: u1, alpha: T, beta: T, lo: *T, hi: *T, n: usize) {
+    var i: usize = 0;
+    if (n >= $length_of(L)) {
+        val u0:   V = vector.each[T, V](u.at[0]);
+        val v0:   V = vector.each[T, V](v.at[0]);
+        val cos0: V = vector.each[T, V](cos.at[0]);
+        val sin0: V = vector.each[T, V](sin.at[0]);
+        for (i + $length_of(L) <= n) {
+            val uv: V = lanes[T, V](u, i, u0);
+            val vv: V = lanes[T, V](v, i, v0);
+            val cv: V = lanes[T, V](cos, i, cos0);
+            val sv: V = lanes[T, V](sin, i, sin0);
+            var rl: V = uv * cv;
+            var rh: V = vv * cv;
+            if (inverse) {
+                rl = rl + vv * sv;
+                rh = rh - uv * sv;
+            }
+            or {
+                rl = rl - vv * sv;
+                rh = rh + uv * sv;
+            }
+            if (alpha != 1.0) {
+                val av: V = vector.each[T, V](alpha);
+                rl = av * rl;
+                rh = av * rh;
+            }
+            if (beta != 0.0) {
+                val bv: V = vector.each[T, V](beta);
+                val yl: V = lo[i, $length_of(V)]::V;
+                val yh: V = hi[i, $length_of(V)]::V;
+                rl = rl + bv * yl;
+                rh = rh + bv * yh;
+            }
+            lo[i, $length_of(V)] = rl::L;
+            hi[i, $length_of(V)] = rh::L;
+            i                    = i + $length_of(L);
+        }
+    }
+    for (i < n) {
+        val u1v: T = u.at[i * u.by];
+        val v1v: T = v.at[i * v.by];
+        val c1v: T = cos.at[i * cos.by];
+        val s1v: T = sin.at[i * sin.by];
+        var rl:  T = u1v * c1v;
+        var rh:  T = v1v * c1v;
+        if (inverse) {
+            rl = rl + v1v * s1v;
+            rh = rh - u1v * s1v;
+        }
+        or {
+            rl = rl - v1v * s1v;
+            rh = rh + u1v * s1v;
+        }
+        if (alpha != 1.0) {
+            rl = alpha * rl;
+            rh = alpha * rh;
+        }
+        if (beta != 0.0) {
+            val yl: T = lo[i];
+            val yh: T = hi[i];
+            rl = rl + beta * yl;
+            rh = rh + beta * yh;
+        }
+        lo[i] = rl;
+        hi[i] = rh;
+        i     = i + 1;
+    }
+}
+
+# whether a view holds the working precision side by side, or one element for the whole row
+#[inline("always")]
+fun in_place[T](v: *B.View) u1 {
+    ret stage.native[T](v.buffer.dtype) && v.strides[3] <= 1;
+}
+
+# whether a row can be read and written directly without staging. y shares elements with a only at the same places, and
+# both halves are read before either is written
+#[inline("always")]
+fun direct_ok[T](c: *B.Command) u1 {
+    ret in_place[T](?c.a) && in_place[T](?c.b) && stage.native[T](c.y.buffer.dtype) && c.y.strides[3] == 1;
+}
+
+# one row whose operands and output halves all lie in place
+#[inline("always")]
+fun direct[T, V, L](c: *B.Command, a: usize, b: usize, y: usize, inverse: u1) {
+    val pair:  *T = c.a.buffer.mapped;
+    val turns: *T = c.b.buffer.mapped;
+    val out:   *T = c.y.buffer.mapped;
+    compute[T, V, L](
+        Row[T]{at: ?pair[a], by: c.a.strides[3]},
+        Row[T]{at: ?pair[a + c.a.step], by: c.a.strides[3]},
+        Row[T]{at: ?turns[b], by: c.b.strides[3]},
+        Row[T]{at: ?turns[b + c.b.step], by: c.b.strides[3]},
+        inverse,
+        c.alpha::T,
+        c.beta::T,
+        ?out[y],
+        ?out[y + c.y.step],
+        c.dims[3],
+    );
+}
+
+# one row at any strides and in any storage, a stage at a time
+#[inline("always")]
+fun staged[T, V, L](c: *B.Command, a: usize, b: usize, y: usize, inverse: u1, s: *Space[T]) {
+    val sa: usize = c.a.strides[3];
+    val sb: usize = c.b.strides[3];
+    val sy: usize = c.y.strides[3];
+    var i:  usize = 0;
+    for (i < c.dims[3]) {
+        var n: usize = c.dims[3] - i;
+        if (n > STAGE) { n = STAGE; }
+        val u:   Row[T] = row[T](?c.a, a + i * sa, sa, n, ?s.u[0]);
+        val v:   Row[T] = row[T](?c.a, a + c.a.step + i * sa, sa, n, ?s.v[0]);
+        val cos: Row[T] = row[T](?c.b, b + i * sb, sb, n, ?s.cos[0]);
+        val sin: Row[T] = row[T](?c.b, b + c.b.step + i * sb, sb, n, ?s.sin[0]);
+        if (c.beta != 0.0) {
+            stage.gather[T](?c.y, y + i * sy, sy, n, ?s.lo[0]);
+            stage.gather[T](?c.y, y + c.y.step + i * sy, sy, n, ?s.hi[0]);
+        }
+        compute[T, V, L](u, v, cos, sin, inverse, c.alpha::T, c.beta::T, ?s.lo[0], ?s.hi[0], n);
+        stage.spread[T](?c.y, y + i * sy, sy, n, ?s.lo[0]);
+        stage.spread[T](?c.y, y + c.y.step + i * sy, sy, n, ?s.hi[0]);
+        i = i + n;
+    }
+}
+
+#[inline("always")]
+fun rows[T, V, L](c: *B.Command, inverse: u1) {
+    val whole: u1 = direct_ok[T](c);
+    var s:     Space[T];
+
+    var i0: usize = 0;
+    for (i0 < c.dims[0]) {
+        var i1: usize = 0;
+        for (i1 < c.dims[1]) {
+            var i2: usize = 0;
+            for (i2 < c.dims[2]) {
+                val r: stage.Row = stage.place(c, i0, i1, i2);
+                if (whole) { direct[T, V, L](c, r.a, r.b, r.y, inverse); }
+                or         { staged[T, V, L](c, r.a, r.b, r.y, inverse, ?s); }
+                i2 = i2 + 1;
+            }
+            i1 = i1 + 1;
+        }
+        i0 = i0 + 1;
+    }
+}
+
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    #[extension("avx2")]
+    fun wide_single(c: *B.Command, inverse: u1) {
+        rows[f32, f32x8, [8]f32](c, inverse);
+    }
+
+    #[extension("avx2")]
+    fun wide_double(c: *B.Command, inverse: u1) {
+        rows[f64, f64x4, [4]f64](c, inverse);
+    }
+
+    #[testing]
+    val SAMPLES: usize = 333;
+
+    test avx2_changes_no_bit {
+        if (!vector.wide()) { ret 77; }
+
+        var a:  [SAMPLES * 2]f64;
+        var b:  [SAMPLES * 2]f64;
+        var y0: [SAMPLES * 2]f64;
+        var y1: [SAMPLES * 2]f64;
+        var k:  usize = 0;
+        for (k < 4) {
+            var dtype: B.DType = B.DType.double{};
+            if (k % 2 == 1) { dtype = B.DType.single{}; }
+            val inverse: u1 = (k >= 2)::u1;
+
+            var ab:   B.Buffer = B.Buffer{dtype: dtype, mapped: ?a[0], bytes: SAMPLES * 2 * $size_of(f64)};
+            var bb:   B.Buffer = B.Buffer{dtype: dtype, mapped: ?b[0], bytes: SAMPLES * 2 * $size_of(f64)};
+            var wide: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y0[0], bytes: SAMPLES * 2 * $size_of(f64)};
+            var base: B.Buffer = B.Buffer{dtype: dtype, mapped: ?y1[0], bytes: SAMPLES * 2 * $size_of(f64)};
+            var i:    usize    = 0;
+            for (i < SAMPLES * 2) {
+                B.store(dtype, ?a[0], i, (i::f64 - 170.0) * 0.137);
+                B.store(dtype, ?b[0], i, ((i % 29)::f64 - 14.0) * 0.0625);
+                i = i + 1;
+            }
+
+            var c: B.Command = B.command(B.Kind.rotate{B.Rotate{inverse: inverse}});
+            c.dims = [B.RANK]usize{1, 1, 1, SAMPLES};
+            c.a    = B.View{buffer: ?ab, strides: [B.RANK]usize{0, 0, 0, 1}, step: SAMPLES};
+            c.b    = B.View{buffer: ?bb, strides: [B.RANK]usize{0, 0, 0, 1}, step: SAMPLES};
+            c.y    = B.View{buffer: ?wide, strides: [B.RANK]usize{0, 0, 0, 1}, step: SAMPLES};
+            evaluate(?c, inverse);
+
+            c.y.buffer = ?base;
+            if (sel dtype.double)                                               { rows[f64, f64x2, [2]f64](?c, inverse); }
+            or                                                                  { rows[f32, f32x4, [4]f32](?c, inverse); }
+            if (!memory.raw_equal(?y0[0], ?y1[0], SAMPLES * 2 * $size_of(f64))) { ret (1 + k)::i32; }
+            k = k + 1;
+        }
+    }
+}
+
+# evaluate every output of a command
+# ---
+# c:       command covers accepts
+# inverse: zero for forward rotation, one for inverse
+pub fun evaluate(c: *B.Command, inverse: u1) {
+    val double: u1 = sel c.y.buffer.dtype.double;
+    $if ($mach.build.arch == $mach.arch.x86_64) {
+        if (vector.wide()) {
+            if (double) { wide_double(c, inverse); }
+            or          { wide_single(c, inverse); }
+            ret;
+        }
+    }
+    if (double) { rows[f64, f64x2, [2]f64](c, inverse); }
+    or          { rows[f32, f32x4, [4]f32](c, inverse); }
+}

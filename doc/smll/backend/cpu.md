@@ -77,7 +77,7 @@ choose a kernel from the physical layout and the storage precision, splitting la
 | :--- | :--- |
 | `context` | nil to run on the calling thread, or the state of an opened device |
 | `c` | validated command |
-| **returns** | one on completion, zero for a missing scalar rule |
+| **returns** | one on completion, zero for a missing scalar rule or failed HOST scratch allocation |
 
 ### driver
 
