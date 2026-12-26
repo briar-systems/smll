@@ -237,7 +237,7 @@ pub rec Memory {
 # block:  block this record is for
 # memory: keys and values of earlier tokens, nil for a pass over whole sequences
 # index:  number of the block
-# turns:  cosines then sines of the pass's rotary angles, nil for the block to build its own on the tape it runs on
+# turns:  cosines then sines of the pass's rotary angles, copied onto the segment tape when checkpointed
 rec Pass {
     model:  *Llama;
     block:  *Block;
@@ -833,8 +833,8 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
     if (x == nil) { ret nil; }
 
     var turns: *T.Tensor = p.turns;
-    if (turns == nil) {
-        turns = angles(t, t, p.model, 0, x.dims[1]);
+    if (turns.tape != t) {
+        turns = T.transfer(t, turns, 0);
         if (turns == nil) { ret nil; }
     }
 
@@ -854,11 +854,10 @@ fun block(t: *T.Tape, context: ptr, x: *T.Tensor) *T.Tensor {
 fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, m: *Memory, turns: *T.Tensor) *T.Tensor {
     if (x == nil) { ret nil; }
 
-    # a checkpointed block runs on tapes of its own, so it builds its angles there
     val frugal: u1    = l.frugal && t.training;
     val passes: *Pass = T.reserve[Pass](t, l.config.layers);
     if (passes == nil) { ret nil; }
-    if (turns == nil && !frugal) {
+    if (turns == nil) {
         turns = angles(t, t, l, 0, x.dims[1]);
         if (turns == nil) { ret nil; }
     }
@@ -868,7 +867,10 @@ fun blocks(t: *T.Tape, l: *Llama, x: *T.Tensor, m: *Memory, turns: *T.Tensor) *T
     var i:     usize     = 0;
     for (i < l.config.layers) {
         passes[i] = Pass{model: l, block: ?l.blocks[i], memory: m, index: i, turns: turns};
-        if (frugal)   { y = autograd.checkpoint(t, block, ?passes[i], y); }
+        if (frugal) {
+            y = autograd.checkpoint(t, block, ?passes[i], y);
+            T.also_reads(y, turns);
+        }
         or            { y = block(t, ?passes[i], y); }
         if (y == nil) { ret nil; }
 
@@ -2226,4 +2228,70 @@ test profile_label_restored_after_pass_and_logits {
     if (B.profile_current(?dev) != outer || spy.last_label != outer)              { ret 19; }
 
     if (!B.profile_stop(?dev, nil) || B.profile_current(?dev) != nil) { ret 20; }
+}
+
+#[testing]
+rec UploadSpy {
+    uploads: usize;
+}
+
+#[testing]
+fun upload_spy_transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val s: *UploadSpy = context;
+    if (upload) { s.uploads = s.uploads + 1; }
+    ret cpu.HOST.transfer(nil, b, offset, host, size, upload);
+}
+
+test frugal_shares_angles_across_blocks {
+    var spy: UploadSpy;
+    var dev: B.Device = B.Device{
+        context:  ?spy,
+        supports: host_supports,
+        allocate: host_allocate,
+        release:  host_release,
+        transfer: upload_spy_transfer,
+        dispatch: host_dispatch,
+    };
+
+    var m: nn.Model;
+    if (!nn.init(?m, 3) || !nn.place(?m, ?dev, B.DType.double{})) { ret 1; }
+    fin { nn.dnit(?m); }
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var tokens:  [SMALL_TOKENS]usize;
+    var targets: [SMALL_TOKENS]usize;
+    var i:       usize = 0;
+    for (i < SMALL_TOKENS) {
+        tokens[i]  = (3 * i + 1) % c.vocabulary;
+        targets[i] = (2 * i + 3) % c.vocabulary;
+        i          = i + 1;
+    }
+
+    var t: T.Tape;
+    if (!T.init(?t, 1) || !T.place(?t, ?dev)) { ret 3; }
+    fin { T.dnit(?t); }
+
+    var flat: [2]usize = [2]usize{SMALL_TOKENS, c.vocabulary};
+    spy.uploads = 0;
+    val out_k:  *T.Tensor = logits(?t, l, T.indices(?t, ?tokens[0], SMALL_TOKENS), 2);
+    val loss_k: *T.Tensor = nn.nll(?t, nn.log_softmax(?t, T.reshape(?t, out_k, ?flat[0], 2)), T.indices(?t, ?targets[0], SMALL_TOKENS));
+    if (loss_k == nil || !autograd.backward(?t, loss_k)) { ret 4; }
+    val keep_uploads: usize = spy.uploads;
+    val keep_loss:    f64   = T.get(loss_k, 0);
+
+    T.reset(?t);
+    l.frugal    = 1;
+    spy.uploads = 0;
+    val mark:  T.Mark    = T.mark(?t);
+    var out_f: *T.Tensor = logits(?t, l, T.indices(?t, ?tokens[0], SMALL_TOKENS), 2);
+    if (out_f == nil || !T.rewind(?t, mark, ?out_f, 1)) { ret 5; }
+    val loss_f: *T.Tensor = nn.nll(?t, nn.log_softmax(?t, T.reshape(?t, out_f, ?flat[0], 2)), T.indices(?t, ?targets[0], SMALL_TOKENS));
+    if (loss_f == nil || !autograd.backward(?t, loss_f)) { ret 6; }
+    val frugal_uploads: usize = spy.uploads;
+    val frugal_loss:    f64   = T.get(loss_f, 0);
+
+    if (frugal_uploads == 0 || frugal_uploads != keep_uploads)    { ret 7; }
+    if (!(F.abs_f64(keep_loss - frugal_loss) <= CHECK_TOLERANCE)) { ret 8; }
 }
