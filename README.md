@@ -6,7 +6,7 @@ Build models with ordinary Mach records and functions. SMLL tracks tensor operat
 
 ## Train your first model
 
-With Mach 8.24.0 or newer installed, run the XOR classifier from the repository root. It trains a small network from scratch and checks all four predictions. No dataset or GPU is required.
+With Mach 8.24.8 or newer installed, run the XOR classifier from the repository root. It trains a small network from scratch and checks all four predictions. No dataset or GPU is required.
 
 ```sh
 mach dep pull .
