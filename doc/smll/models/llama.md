@@ -34,7 +34,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`attention`](#attention) | the query and value projections, the pair adapters are most often trained on |
 | [`every`](#every) | every projection of a block |
 | [`adapt`](#adapt) | train low-rank adapters on a model in place of its weights |
-| [`angles`](#angles) | cosines and sines of the rotary angles of consecutive positions, each shaped [count, 1, depth / 2] to turn every head alike |
+| [`angles`](#angles) | cosines then sines of the rotary angles of consecutive positions, shaped [count, 1, depth] to turn every head alike |
 | [`mix`](#mix) | mix values by the scores of queries whose heads share the keys and values in groups |
 | [`states`](#states) | what the blocks make of tokens that continue sequences held in a memory |
 | [`score`](#score) | scores of the token after each of some states |
@@ -247,8 +247,7 @@ pub rec Session {
     kept:     smll.tensor.Tape;
     work:     smll.tensor.Tape;
     held:     smll.nn.cache.Cache;
-    cosine:   *smll.tensor.Tensor;
-    sine:     *smll.tensor.Tensor;
+    turns:    *smll.tensor.Tensor;
     ids:      *usize;
     capacity: usize;
     seen:     usize;
@@ -263,8 +262,7 @@ the state of one generation: the keys and values of every position fed so far, s
 | `kept` | `smll.tensor.Tape` | tape owning the keys, values and kept token ids, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `held` | `smll.nn.cache.Cache` | rotated keys and values of every block |
-| `cosine` | `*smll.tensor.Tensor` | cached rotary cosines on the session device |
-| `sine` | `*smll.tensor.Tensor` | cached rotary sines on the session device |
+| `turns` | `*smll.tensor.Tensor` | cached rotary cosines and sines on the session device |
 | `ids` | `*usize` | token ids held at positions 0..seen |
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
@@ -468,22 +466,19 @@ safetensors.save(m) writes the adapters alone, as PEFT's adapter_model.safetenso
 ### angles
 
 ```mach
-pub fun angles(t: *smll.tensor.Tape, scratch: *smll.tensor.Tape, l: *Llama, first: usize, count: usize, cosine: **smll.tensor.Tensor, sine: **smll.tensor.Tensor) u1
+pub fun angles(t: *smll.tensor.Tape, scratch: *smll.tensor.Tape, l: *Llama, first: usize, count: usize) *smll.tensor.Tensor
 ```
 
-cosines and sines of the rotary angles of consecutive positions, each shaped [count, 1, depth / 2] to turn every head
-alike
+cosines then sines of the rotary angles of consecutive positions, shaped [count, 1, depth] to turn every head alike
 
 | Parameter | |
 | :--- | :--- |
-| `t` | tape owning the results |
+| `t` | tape owning the result |
 | `scratch` | tape for what is computed on the host, which may be t |
 | `l` | model |
 | `first` | first position |
 | `count` | positive number of positions |
-| `cosine` | receives the cosines |
-| `sine` | receives the sines |
-| **returns** | one on success, zero with the failure on t |
+| **returns** | angle table shaped [count, 1, depth] or nil with the failure on t |
 
 ### mix
 
@@ -506,7 +501,7 @@ mix values by the scores of queries whose heads share the keys and values in gro
 ### states
 
 ```mach
-pub fun states(t: *smll.tensor.Tape, l: *Llama, ids: *smll.tensor.Tensor, m: *Memory, cosine: *smll.tensor.Tensor, sine: *smll.tensor.Tensor) *smll.tensor.Tensor
+pub fun states(t: *smll.tensor.Tape, l: *Llama, ids: *smll.tensor.Tensor, m: *Memory, turns: *smll.tensor.Tensor) *smll.tensor.Tensor
 ```
 
 what the blocks make of tokens that continue sequences held in a memory
@@ -517,8 +512,7 @@ what the blocks make of tokens that continue sequences held in a memory
 | `l` | model |
 | `ids` | int32 vector of tokens in any order the memory knows, from T.indices |
 | `m` | keys and values of the tokens before them |
-| `cosine` | cosines of the rotary angle of each token's position, shaped as by angles |
-| `sine` | sines of the same angles |
+| `turns` | cosines then sines of the rotary angle of each token's position, shaped as by angles |
 | **returns** | states shaped [1, tokens, width] for score, or nil on failure |
 
 ### score

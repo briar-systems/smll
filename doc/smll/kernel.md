@@ -19,6 +19,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`unary`](#unary) | y = alpha * f(a) + beta * y with right-aligned broadcasting of a to y, host backends only |
 | [`binary`](#binary) | y = alpha * f(a, b) + beta * y with right-aligned broadcasting of a and b to y, host backends only |
 | [`affine`](#affine) | y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of scale and shift to y |
+| [`rotate`](#rotate) | y = alpha * rot(x, turns, inverse) + beta * y over pairs split along the last axis |
 | [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
@@ -144,6 +145,24 @@ y = alpha * (x * scale + shift) + beta * y with right-aligned broadcasting of sc
 | `alpha` | result scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### rotate
+
+```mach
+pub fun rotate(y: *Tensor, x: *Tensor, turns: *Tensor, inverse: u1, alpha: f64, beta: f64) u1
+```
+
+y = alpha * rot(x, turns, inverse) + beta * y over pairs split along the last axis
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view whose last axis is positive and even, disjoint from turns and either disjoint from x or matching its layout |
+| `x` | input view with the same shape as y |
+| `turns` | angle table holding cosines then sines along its last axis, matching the last axis of y and broadcasting across its others |
+| `inverse` | zero for forward rotation (u cos - v sin, v cos + u sin), one for inverse |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, invalid overlap or unsupported work |
 
 ### softmax
 
