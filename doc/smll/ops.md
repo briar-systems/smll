@@ -37,7 +37,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`write_affine`](#write_affine) | write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own |
 | [`rotate`](#rotate) | turn pairs of elements by angles, as rotary position embeddings do |
 | [`spreads`](#spreads) | whether a tensor broadcasts to the shape of another |
-| [`operand`](#operand) | prepare an operand for a forward matrix product or convolution |
+| [`operand`](#operand) | prepare an operand for a forward matrix product or convolution, caching the narrow copy per tape and storage |
 | [`matmul`](#matmul) | multiply [..., m, k] by [..., k, n] with broadcast batch axes |
 | [`sum`](#sum) | sum all elements |
 | [`sum_axis`](#sum_axis) | sum along one dimension and keep that dimension at size one |
@@ -422,7 +422,7 @@ whether a tensor broadcasts to the shape of another
 pub fun operand(t: *Tape, x: *Tensor) *Tensor
 ```
 
-prepare an operand for a forward matrix product or convolution
+prepare an operand for a forward matrix product or convolution, caching the narrow copy per tape and storage
 
 | Parameter | |
 | :--- | :--- |

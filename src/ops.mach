@@ -66,7 +66,7 @@ fun extent(x: *Tensor, distance: usize) usize {
 
 # a fresh output shaped like x, for the caller to overwrite entirely
 fun like(t: *Tape, x: *Tensor, tracked: u1) *Tensor {
-    ret T.blank(t, x.dims, x.rank, tracked);
+    ret T.blank_as(t, x.dims, x.rank, tracked, T.element_dtype(t));
 }
 
 # write a value into every element without a host round trip
@@ -281,7 +281,7 @@ fun broadcast(t: *Tape, a: *Tensor, b: *Tensor, tail: usize) *Tensor {
         i = i + 1;
     }
 
-    var dtype: B.DType = t.dtype;
+    var dtype: B.DType = T.element_dtype(t);
     if (tail == 2) { dtype = T.product_dtype(t); }
     ret T.blank_as(t, ?dims[0], rank, T.tracked(a) || T.tracked(b), dtype);
 }
@@ -554,7 +554,42 @@ fun matmul_pull(n: *Node) {
     if (T.tracked(b)) { give(b, matmul(t, T.transpose(t, a, a.rank - 2, a.rank - 1), g)); }
 }
 
-# prepare an operand for a forward matrix product or convolution
+# whether x spans every element of its root storage exactly once, allowing permutation of axes
+fun full_view(x: *Tensor) u1 {
+    val root: *Tensor = x.store.root;
+    if (x.store != root.store || x.offset != 0 || x.count != root.count) { ret 0; }
+    if (x == root || T.dense(x))                                         { ret 1; }
+
+    var dims:    [T.MAX_RANK]usize;
+    var strides: [T.MAX_RANK]usize;
+    var n:       usize = 0;
+    var i:       usize = 0;
+    for (i < x.rank) {
+        if (x.dims[i] != 1) {
+            var at: usize = n;
+            for (at > 0 && strides[at - 1] > x.strides[i]) {
+                dims[at]    = dims[at - 1];
+                strides[at] = strides[at - 1];
+                at          = at - 1;
+            }
+            dims[at]    = x.dims[i];
+            strides[at] = x.strides[i];
+            n           = n + 1;
+        }
+        i = i + 1;
+    }
+
+    var expected: usize = 1;
+    i = 0;
+    for (i < n) {
+        if (strides[i] != expected) { ret 0; }
+        expected = expected * dims[i];
+        i        = i + 1;
+    }
+    ret expected == x.count;
+}
+
+# prepare an operand for a forward matrix product or convolution, caching the narrow copy per tape and storage
 # ---
 # t:   tape selecting the product precision
 # x:   operand on t
@@ -562,9 +597,25 @@ fun matmul_pull(n: *Node) {
 pub fun operand(t: *Tape, x: *Tensor) *Tensor {
     if (!T.valid(t, x))                                             { ret nil; }
     if (t.consumed || !sel t.dtype.single || sel t.autocast.native) { ret x; }
-    val dtype: B.DType = x.store.buffer.dtype;
-    if ((sel t.autocast.half && sel dtype.half) || (sel t.autocast.bfloat && sel dtype.bfloat)) { ret x; }
-    ret cast(t, x, T.product_dtype(t));
+    val target: B.DType = T.product_dtype(t);
+    if (B.same(x.store.buffer.dtype, target)) { ret x; }
+    if (!full_view(x))                        { ret cast(t, x, target); }
+
+    val s:      *T.Storage = x.store;
+    val wanted: u1         = t.training && s.tracked;
+    var base:   *Tensor    = s.narrow;
+    val fresh:  u1         = base != nil && base.tape == t && !base.store.released &&
+        B.same(base.store.buffer.dtype, target) && base.store.tracked == wanted &&
+        s.narrow_version == s.version && (s.source == nil || s.narrow_source_version == s.source.version);
+    if (!fresh) {
+        base = cast(t, s.root, target);
+        if (base == nil) { ret nil; }
+        s.narrow         = base;
+        s.narrow_version = s.version;
+        if (s.source != nil) { s.narrow_source_version = s.source.version; }
+    }
+    if (x == s.root) { ret base; }
+    ret T.strided(t, base, x.dims, x.strides, x.rank, x.offset);
 }
 
 # multiply [..., m, k] by [..., k, n] with broadcast batch axes
@@ -1879,7 +1930,7 @@ fun assemble(t: *Tape, xs: **Tensor, count: usize, axis: usize, insert: u1) *Ten
     }
     if (!insert) { dims[axis] = total; }
 
-    val y: *Tensor = T.blank(t, ?dims[0], rank, tracked);
+    val y: *Tensor = T.blank_as(t, ?dims[0], rank, tracked, T.element_dtype(t));
     if (y == nil) { ret nil; }
 
     var start: usize = 0;
@@ -2081,6 +2132,129 @@ test write_affine_queries_accumulation_dtype_on_narrow_tape {
             if (T.get(y, j) != want[j]) { ret 10 + (i * 20)::i32 + j::i32; }
             j = j + 1;
         }
+        i = i + 1;
+    }
+}
+
+test operand_caches_and_invalidates {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    t.dtype    = B.DType.single{};
+    t.autocast = T.Autocast.bfloat{};
+
+    var dims: [2]usize = [2]usize{2, 3};
+    var vals: [6]f64   = [6]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    val x:    *Tensor  = T.from(?t, ?dims[0], 2, ?vals[0], 6, 1);
+    if (x == nil) { ret 2; }
+
+    # repeated calls on x reuse the same narrow tensor without new allocations
+    val a0:    *Tensor = operand(?t, x);
+    val alloc: usize   = t.allocations;
+    val a1:    *Tensor = operand(?t, x);
+    if (a0 == nil || a0 != a1 || t.allocations != alloc) { ret 3; }
+    if (!sel a0.store.buffer.dtype.bfloat)               { ret 4; }
+
+    # full views share the cached narrow storage with the view's layout
+    val xt:    *Tensor  = T.transpose(?t, x, 0, 1);
+    var rdims: [2]usize = [2]usize{3, 2};
+    val xr:    *Tensor  = T.reshape(?t, x, ?rdims[0], 2);
+    val at:    *Tensor  = operand(?t, xt);
+    val ar:    *Tensor  = operand(?t, xr);
+    if (at == nil || ar == nil || at.store != a0.store || ar.store != a0.store)         { ret 5; }
+    if (at.dims[0] != 3 || at.dims[1] != 2 || at.strides[0] != 1 || at.strides[1] != 3) { ret 6; }
+    if (t.allocations != alloc)                                                         { ret 7; }
+
+    # partial views and detached copies never alias x's cached narrow tensor
+    val xs: *Tensor = T.slice(?t, x, 0, 0, 1);
+    val as: *Tensor = operand(?t, xs);
+    val xd: *Tensor = detach(?t, x);
+    val ad: *Tensor = operand(?t, xd);
+    if (as == nil || ad == nil || as.store == a0.store || ad.store == a0.store) { ret 8; }
+
+    # overlapping strided views must not reuse the root cache
+    var odims:    [2]usize = [2]usize{2, 3};
+    var ostrides: [2]usize = [2]usize{0, 1};
+    val xo:       *Tensor  = T.strided(?t, x, ?odims[0], ?ostrides[0], 2, 0);
+    val ao:       *Tensor  = operand(?t, xo);
+    if (ao == nil || ao.store == a0.store) { ret 9; }
+
+    # switching autocast precision invalidates the cache
+    t.autocast = T.Autocast.half{};
+    val ah: *Tensor = operand(?t, x);
+    if (ah == nil || ah == a0 || !sel ah.store.buffer.dtype.half) { ret 10; }
+
+    # mutating x invalidates the cache
+    T.write(x, 0, 9.0);
+    val am: *Tensor = operand(?t, x);
+    if (am == nil || am == ah || T.get(am, 0) != 9.0) { ret 11; }
+
+    # rewinding past the cached tensor releases it and forces a fresh cast
+    val mark: T.Mark = T.mark(?t);
+    T.write(x, 0, 10.0);
+    val aw0: *Tensor = operand(?t, x);
+    if (aw0 == nil || aw0 == am || !T.rewind(?t, mark, nil, 0)) { ret 12; }
+    val aw1: *Tensor = operand(?t, x);
+    if (aw1 == nil || aw1 == aw0 || T.get(aw1, 0) != 10.0) { ret 13; }
+
+    # bound parameters invalidate when their source tensor is mutated
+    var pt: Tape;
+    if (!T.init(?pt, 0)) { ret 14; }
+    fin { T.dnit(?pt); }
+    val src: *Tensor = T.from(?pt, ?dims[0], 2, ?vals[0], 6, 0);
+    val loc: *Tensor = T.bind(?t, src);
+    val p0:  *Tensor = operand(?t, loc);
+    val p1:  *Tensor = operand(?t, loc);
+    if (p0 == nil || p0 != p1) { ret 15; }
+    T.write(src, 0, 12.0);
+    val p2: *Tensor = operand(?t, loc);
+    if (p2 == nil || p2 == p0 || T.get(p2, 0) != 12.0) { ret 16; }
+}
+
+test narrow_scope_dtypes_and_reset {
+    var t: Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+    t.dtype    = B.DType.single{};
+    t.autocast = T.Autocast.bfloat{};
+    t.narrow   = 1;
+
+    var dims: [2]usize = [2]usize{2, 3};
+    var vals: [6]f64   = [6]f64{0.25, -0.5, 1.0, 2.0, -1.5, 0.5};
+    val x:    *Tensor  = T.from(?t, ?dims[0], 2, ?vals[0], 6, 0);
+    val s0:   *Tensor  = silu(?t, x);
+    val m0:   *Tensor  = mul(?t, s0, x);
+    val a0:   *Tensor  = add(?t, s0, m0);
+    val k0:   *Tensor  = scale(?t, s0, 2.0);
+    val c0:   *Tensor  = copy(?t, s0);
+    val j0:   *Tensor  = concat(?t, s0, m0, 0);
+    val tot:  *Tensor  = sum(?t, s0);
+    val one:  *Tensor  = constant(?t, 1.0);
+    if (j0 == nil || tot == nil || one == nil) { ret 2; }
+    if (!sel s0.store.buffer.dtype.bfloat)     { ret 3; }
+    if (!sel m0.store.buffer.dtype.bfloat)     { ret 4; }
+    if (!sel a0.store.buffer.dtype.bfloat)     { ret 5; }
+    if (!sel k0.store.buffer.dtype.bfloat)     { ret 6; }
+    if (!sel c0.store.buffer.dtype.bfloat)     { ret 7; }
+    if (!sel j0.store.buffer.dtype.bfloat)     { ret 8; }
+    if (!sel tot.store.buffer.dtype.single)    { ret 9; }
+    if (!sel one.store.buffer.dtype.single)    { ret 10; }
+
+    # reset clears t.narrow while keeping t.autocast
+    T.reset(?t);
+    if (t.narrow || !sel t.autocast.bfloat) { ret 11; }
+
+    # native autocast ignores t.narrow and stays single bit for bit
+    val xn: *Tensor = T.from(?t, ?dims[0], 2, ?vals[0], 6, 0);
+    t.autocast = T.Autocast.native{};
+    t.narrow   = 0;
+    val ref_y: *Tensor = mul(?t, silu(?t, xn), xn);
+    t.narrow = 1;
+    val nar_y: *Tensor = mul(?t, silu(?t, xn), xn);
+    if (ref_y == nil || nar_y == nil || !sel nar_y.store.buffer.dtype.single) { ret 12; }
+    var i: usize = 0;
+    for (i < 6) {
+        if (T.get(ref_y, i) != T.get(nar_y, i)) { ret 13 + i::i32; }
         i = i + 1;
     }
 }

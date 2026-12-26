@@ -162,10 +162,12 @@ fun sweep(t: *Tape, root: *Tensor, seed: *Tensor, graph: u1) u1 {
 # f:        function of one input, deterministic and free of side effects
 # context:  state passed to every run
 # autocast: forward precision policy during the original invocation
+# narrow:   whether elementwise operations stayed in the autocast precision during the original invocation
 rec Segment {
     f:        fun(*Tape, ptr, *Tensor) *Tensor;
     context:  ptr;
     autocast: T.Autocast;
+    narrow:   u1;
 }
 
 # a training tape on t's device and precision for one run of a segment
@@ -177,6 +179,7 @@ fun scratch(s: *Tape, t: *Tape) u1 {
     }
     s.dtype    = t.dtype;
     s.autocast = t.autocast;
+    s.narrow   = t.narrow;
     ret 1;
 }
 
@@ -224,6 +227,7 @@ fun checkpoint_pull(n: *Node) {
     fin { T.dnit(?s); }
 
     s.autocast = seg.autocast;
+    s.narrow   = seg.narrow;
     val input: *Tensor = enter(?s, n.left);
     if (input == nil) {
         T.fail(t, s.failure);
@@ -300,7 +304,7 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
 
     val seg: *Segment = T.reserve[Segment](t, 1);
     if (seg == nil) { ret nil; }
-    @seg = Segment{f: f, context: context, autocast: t.autocast};
+    @seg = Segment{f: f, context: context, autocast: t.autocast, narrow: t.narrow};
     ret T.record_reading(y, input, nil, seg, checkpoint_pull, T.Reads{left: 1});
 }
 
@@ -2178,5 +2182,115 @@ test custom_op_autograd_rewind_and_fallback {
         if (F.abs_f64(grad(hx, i) - grad(x, i)) > GRAD_TOLERANCE) { ret (50 + i)::i32; }
         if (F.abs_f64(grad(hw, i) - grad(w, i)) > GRAD_TOLERANCE) { ret (60 + i)::i32; }
         i = i + 1;
+    }
+}
+
+#[testing]
+rec SwigluWeights {
+    gate: *Tensor;
+    up:   *Tensor;
+    down: *Tensor;
+}
+
+#[testing]
+fun swiglu_block(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val w:     *SwigluWeights = context;
+    val saved: u1             = t.narrow;
+    t.narrow = 1;
+    fin { t.narrow = saved; }
+    val g: *Tensor = O.matmul(t, x, T.bind(t, w.gate));
+    val u: *Tensor = O.matmul(t, x, T.bind(t, w.up));
+    val m: *Tensor = O.mul(t, O.silu(t, g), u);
+    val d: *Tensor = O.matmul(t, m, T.bind(t, w.down));
+    t.narrow = saved;
+    ret O.add(t, x, d);
+}
+
+test cached_operand_and_narrow_gradients {
+    # shared cached operand across two matmuls accumulates exact gradients and supports hessian_vector
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    t.dtype    = B.DType.single{};
+    t.autocast = T.Autocast.bfloat{};
+
+    var xd: [2]usize = [2]usize{2, 2};
+    var xv: [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var w1: [4]f64   = [4]f64{0.5, -1.0, 1.5, 0.25};
+    var w2: [4]f64   = [4]f64{-0.5, 2.0, 0.25, 1.0};
+    val x:  *Tensor  = T.from(?t, ?xd[0], 2, ?xv[0], 4, 1);
+    val a:  *Tensor  = T.from(?t, ?xd[0], 2, ?w1[0], 4, 0);
+    val b:  *Tensor  = T.from(?t, ?xd[0], 2, ?w2[0], 4, 0);
+    val y0: *Tensor  = O.matmul(?t, x, a);
+    val y1: *Tensor  = O.matmul(?t, x, b);
+    val n0: *Tensor  = O.operand(?t, x);
+    if (n0 == nil || !backward(?t, O.sum(?t, O.add(?t, y0, y1)))) { ret 2; }
+    # d/dx sum(x @ a + x @ b) = sum over columns of (a + b)
+    var want_dx: [4]f64 = [4]f64{-0.5 + 1.5, 1.75 + 1.25, -0.5 + 1.5, 1.75 + 1.25};
+    var i:       usize  = 0;
+    for (i < 4) {
+        if (F.abs_f64(grad(x, i) - want_dx[i]) > 1.0e-2) { ret (3 + i)::i32; }
+        i = i + 1;
+    }
+
+    # hessian_vector through shared cached operand on quadratic sum((x @ a)^2 + (x @ b)^2)
+    T.reset(?t);
+    val hx:  *Tensor = T.from(?t, ?xd[0], 2, ?xv[0], 4, 1);
+    val ha:  *Tensor = T.from(?t, ?xd[0], 2, ?w1[0], 4, 0);
+    val hb:  *Tensor = T.from(?t, ?xd[0], 2, ?w2[0], 4, 0);
+    var dv:  [4]f64  = [4]f64{1.0, 0.0, 0.0, 1.0};
+    val dir: *Tensor = T.from(?t, ?xd[0], 2, ?dv[0], 4, 0);
+    val hy0: *Tensor = O.matmul(?t, hx, ha);
+    val hy1: *Tensor = O.matmul(?t, hx, hb);
+    val hl:  *Tensor = O.sum(?t, O.add(?t, O.mul(?t, hy0, hy0), O.mul(?t, hy1, hy1)));
+    val hv:  *Tensor = hessian_vector(?t, hl, hx, dir);
+    if (hv == nil) { ret 10; }
+    i = 0;
+    for (i < 4) {
+        val v: f64 = T.get(hv, i);
+        if (!(v == v)) { ret (11 + i)::i32; }
+        i = i + 1;
+    }
+
+    # SwiGLU block with t.narrow = 1 matches checkpointed gradients under half and bfloat autocast
+    var modes: [2]T.Autocast = [2]T.Autocast{T.Autocast.half{}, T.Autocast.bfloat{}};
+    var mi:    usize         = 0;
+    for (mi < 2) {
+        var pm: Tape;
+        if (!T.init(?pm, 1)) { ret 20; }
+        fin { T.dnit(?pm); }
+        var w: SwigluWeights = SwigluWeights{
+            gate: T.from(?pm, ?xd[0], 2, ?w1[0], 4, 1),
+            up:   T.from(?pm, ?xd[0], 2, ?w2[0], 4, 1),
+            down: T.from(?pm, ?xd[0], 2, ?w1[0], 4, 1),
+        };
+        var g_direct: [4]f64;
+        var g_check:  [4]f64;
+        var mode:     usize = 0;
+        for (mode < 2) {
+            var st: Tape;
+            if (!T.init(?st, 1)) { ret 21; }
+            fin { T.dnit(?st); }
+            st.dtype    = B.DType.single{};
+            st.autocast = modes[mi];
+            val sx: *Tensor = T.from(?st, ?xd[0], 2, ?xv[0], 4, 1);
+            var sy: *Tensor = nil;
+            if (mode == 0)                                   { sy = swiglu_block(?st, ?w, sx); }
+            or                                               { sy = checkpoint(?st, swiglu_block, ?w, sx); }
+            if (sy == nil || !backward(?st, O.sum(?st, sy))) { ret 22 + (mi * 2 + mode)::i32; }
+            i = 0;
+            for (i < 4) {
+                if (mode == 0) { g_direct[i] = grad(sx, i); }
+                or             { g_check[i] = grad(sx, i); }
+                i = i + 1;
+            }
+            mode = mode + 1;
+        }
+        i = 0;
+        for (i < 4) {
+            if (F.abs_f64(g_direct[i] - g_check[i]) > 1.0e-3) { ret 30 + (mi * 4 + i)::i32; }
+            i = i + 1;
+        }
+        mi = mi + 1;
     }
 }

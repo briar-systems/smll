@@ -22,6 +22,7 @@ Uses types from [`smll.backend`](backend.md).
 | Functions | |
 | :--- | :--- |
 | [`product_dtype`](#product_dtype) | select the output precision for a matrix product |
+| [`element_dtype`](#element_dtype) | select the output precision for an elementwise operation |
 | [`init_with`](#init_with) | initialize a tape over a caller-supplied allocator |
 | [`init`](#init) | initialize a page-backed tape on the default CPU device |
 | [`place`](#place) | select placement before creating tensors |
@@ -171,6 +172,7 @@ pub rec Tape {
     lent:        *Storage;
     memory:      smll.backend.Memory;
     autocast:    Autocast;
+    narrow:      u1;
 }
 ```
 
@@ -208,30 +210,35 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `lent` | `*Storage` | older storage that the open lease hands back too, nil for none |
 | `memory` | `smll.backend.Memory` | device buffer usage including spares |
 | `autocast` | `Autocast` | forward product precision, preserved across reset |
+| `narrow` | `u1` | whether elementwise operations stay in the autocast product precision, cleared by reset |
 
 ### Storage
 
 ```mach
 pub rec Storage {
-    buffer:    *smll.backend.Buffer;
-    slot:      *Slot;
-    grad:      *Tensor;
-    pass:      u64;
-    exclusive: u1;
-    tracked:   u1;
-    root:      *Tensor;
-    version:   u64;
-    tracking:  u64;
-    owner:     *Tensor;
-    unloaded:  u1;
-    maker:     *Node;
-    next:      *Storage;
-    number:    u64;
-    reader:    *Node;
-    beside:    *Storage;
-    given:     u1;
-    released:  u1;
-    severed:   *Storage;
+    buffer:                *smll.backend.Buffer;
+    slot:                  *Slot;
+    grad:                  *Tensor;
+    pass:                  u64;
+    exclusive:             u1;
+    tracked:               u1;
+    root:                  *Tensor;
+    version:               u64;
+    tracking:              u64;
+    owner:                 *Tensor;
+    unloaded:              u1;
+    maker:                 *Node;
+    next:                  *Storage;
+    number:                u64;
+    reader:                *Node;
+    beside:                *Storage;
+    given:                 u1;
+    released:              u1;
+    severed:               *Storage;
+    source:                *Storage;
+    narrow:                *Tensor;
+    narrow_version:        u64;
+    narrow_source_version: u64;
 }
 ```
 
@@ -258,6 +265,10 @@ physical elements shared by all views of an allocation
 | `given` | `u1` | whether a rewind gave the values up, so that they go once the reader has run |
 | `released` | `u1` | whether the values are gone, their buffer being back with the tape |
 | `severed` | `*Storage` | storage records that share the buffer without its gradient, and are released with it |
+| `source` | `*Storage` | persistent storage behind a bound local copy, nil for owned storage |
+| `narrow` | `*Tensor` | cached autocast copy of root on the owning tape, nil when none is cached |
+| `narrow_version` | `u64` | version of this storage when narrow was created |
+| `narrow_source_version` | `u64` | version of source when narrow was created |
 
 ### Tensor
 
@@ -361,6 +372,19 @@ select the output precision for a matrix product
 | :--- | :--- |
 | `t` | tape running a forward or reverse pass |
 | **returns** | requested narrow type during single precision forward, otherwise the tape precision |
+
+### element_dtype
+
+```mach
+pub fun element_dtype(t: *Tape) smll.backend.DType
+```
+
+select the output precision for an elementwise operation
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape running a forward or reverse pass |
+| **returns** | product precision when t.narrow is set during forward autocast, otherwise the tape precision |
 
 ### init_with
 
