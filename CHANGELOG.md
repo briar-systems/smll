@@ -9,7 +9,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
-## [0.17.0] - 2026-12-27
+## [0.17.0] - 2026-12-26
 
 ### Added
 
