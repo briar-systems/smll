@@ -24,15 +24,6 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 - `autograd.checkpoint` drops the same elements when it computes a block again in the backward pass. It drew a new mask, so gradients were wrong and training with dropout could diverge ([#255](https://github.com/briar-systems/smll/issues/255)).
 
-### Added
-
-- `Operation.dropout`, `Kind.dropout`, `kernel.dropout` and `backend.philox` compute Philox4x32-10 dropout masks on the device over logical row-major coordinates, with a multithreaded CPU implementation and exact host fallback ([#255](https://github.com/briar-systems/smll/issues/255)).
-- `tensor.draw_key` and `autograd.checkpoint` record 64-bit random keys drawn during a forward segment and replay them in the same order on recomputation ([#255](https://github.com/briar-systems/smll/issues/255)).
-
-### Changed
-
-- `nn.dropout` draws one 64-bit key per call from `Rng` and derives the elementwise mask from Philox4x32-10 instead of materializing and uploading a mask tensor, cutting GPU wait and memory while working inside `autograd.checkpoint`. Drawn numbers differ from earlier releases. With the Vulkan dropout kernel on an RTX 2080 SUPER, a 4x128 training step of SmolLM2-135M with dropout drops from 388 ms to 167 ms under `--keep` and from 431 ms to 201 ms when checkpointed ([#255](https://github.com/briar-systems/smll/issues/255)).
-
 ## [0.16.0] - 2026-12-26
 
 ### Added
