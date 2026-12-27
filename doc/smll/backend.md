@@ -37,6 +37,7 @@ Source: [`src/backend.mach`](../../src/backend.mach)
 | [`Rotate`](#rotate) | `rec` | rotation direction for paired rotary turns |
 | [`Sdpa`](#sdpa) | `rec` | scaled dot-product attention over 4-D operands: queries a [batch, heads, rows, depth], keys b [batch, kv, keys, depth], read-only values more[0] [batch, kv, keys, value_depth], optional additive score bias broadcast over [batch, heads, rows, keys], output y [batch, heads, rows, value_depth] matching dims and inner = keys >= 1, and optional natural log-sum-exp output more[1] [batch, heads, rows, 1] written without alpha or beta |
 | [`SdpaGrad`](#sdpagrad) | `rec` | gradients of scaled dot-product attention into optional destinations dQ (y), dK (dk), and dV (dv) |
+| [`Dropout`](#dropout) | `rec` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
 | [`Kind`](#kind) | `tag` | structured command family holding every operation-specific payload by value |
 | [`Command`](#command) | `rec` | one dispatch over a rank-four output space: y = alpha * (op(a, b) + bias) + beta * y |
 | [`Memory`](#memory) | `rec` | device buffer capacity in bytes, including size class rounding |
@@ -181,6 +182,7 @@ pub tag Operation: u8 {
     pool_max;
     pool_max_grad;
     adam;
+    dropout;
     sdpa;
     sdpa_grad;
     custom;
@@ -239,6 +241,7 @@ operations understood by the device dispatcher. a and b address elements at each
 | `pool_max` |  | greatest pixel of every window over an image in a, see Convolution |
 | `pool_max_grad` |  | gradient of the image in a from a gradient b of its greatest pixels |
 | `adam` |  | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `dropout` |  | deterministic Philox4x32-10 dropout over a: zero when word \< threshold, else a, with alpha/beta blend |
 | `sdpa` |  | scaled dot-product attention over queries a, keys b, values more[0], optional score bias, and optional lse more[1] |
 | `sdpa_grad` |  | gradients of scaled dot-product attention into optional dQ (y), dK (kind.sdpa_grad.dk), and dV (kind.sdpa_grad.dv) |
 | `custom` |  | backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters |
@@ -890,6 +893,28 @@ y, dk, or dv must name a buffer, and alpha and beta apply once per written outpu
 | `dv` | `View` | optional destination [batch, kv, keys, value_depth], nil to omit dV |
 | `lse` | `View` | precomputed forward natural log-sum-exp [batch, heads, rows, 1] |
 
+### Dropout
+
+```mach
+pub rec Dropout {
+    key:       u64;
+    offset:    u64;
+    threshold: u32;
+}
+```
+
+deterministic Philox4x32-10 dropout mask over logical row-major coordinates
+
+element i = offset + (((i0 * d1 + i1) * d2 + i2) * d3 + i3) draws philox.element(key, i). when the word is strictly
+below threshold, op(a) is zero; otherwise op(a) is a (with NaN/Inf masked cleanly to zero when dropped), and
+y = alpha * op(a) + beta * y
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `key` | `u64` | 64-bit Philox4x32-10 key for this call |
+| `offset` | `u64` | starting logical element index (advanced when leading outer axes split into multiple dispatches) |
+| `threshold` | `u32` | exclusive 32-bit unsigned drop cutoff floor(p * 2^32) |
+
 ### Kind
 
 ```mach
@@ -911,6 +936,7 @@ pub tag Kind: u8 {
     convolve:  Convolve;
     pool:      Pool;
     adam:      Adam;
+    dropout:   Dropout;
     sdpa:      Sdpa;
     sdpa_grad: SdpaGrad;
     custom:    Custom;
@@ -938,6 +964,7 @@ structured command family holding every operation-specific payload by value
 | `convolve` | `Convolve` | convolution output, image gradient or filter gradient |
 | `pool` | `Pool` | max pooling output or image gradient |
 | `adam` | `Adam` | fused Adam/AdamW update over y, m (more[0]) and v (more[1]), or overflow check into more[2] |
+| `dropout` | `Dropout` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
 | `sdpa` | `Sdpa` | scaled dot-product attention with queries a, keys b, read-only values more[0], optional bias, and optional lse more[1] |
 | `sdpa_grad` | `SdpaGrad` | gradients of scaled dot-product attention over a (Q), b (K), more[0] (V), more[1] (dY), more[2] (Y) |
 | `custom` | `Custom` | backend-defined compute kernel dispatch carrying transient bindings and parameter pointers |
@@ -992,7 +1019,7 @@ y[py] = alpha * (u * cos - way * v * sin) + beta * y[py] and
 y[py + y.step] = alpha * (v * cos + way * u * sin) + beta * y[py + y.step], with way = +1 when inverse is zero and -1
 otherwise. y writes each element at most once across both halves and may alias a only with identical layout (in place)
 
-every operation-specific payload lives inside kind across its 19 families (Custom pointers are transient to dispatch);
+every operation-specific payload lives inside kind across its 20 families (Custom pointers are transient to dispatch);
 adam ignores alpha, beta, b and bias
 
 | Field | Type | |

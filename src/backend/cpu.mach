@@ -12,6 +12,7 @@ use smll.backend.cpu.adam;
 use smll.backend.cpu.affine;
 use smll.backend.cpu.conv;
 use smll.backend.cpu.dot;
+use smll.backend.cpu.dropout;
 use smll.backend.cpu.gemm;
 use smll.backend.cpu.lanes;
 use smll.backend.cpu.narrow;
@@ -321,6 +322,10 @@ pub fun scalar(context: ptr, c: *B.Command) u1 {
     or (sel c.kind.sdpa_grad) {
         var sg: B.SdpaGrad = c.kind.sdpa_grad;
         sdpa.grad_scalar(c, ?sg);
+    }
+    or (sel c.kind.dropout) {
+        var dr: B.Dropout = c.kind.dropout;
+        dropout.evaluate_scalar(c, ?dr);
     }
     or { evaluate(c); }
     ret 1;
@@ -786,6 +791,10 @@ fun serial(c: *B.Command, scratch: ptr) {
         if (adam.covers(c)) { adam.evaluate(c, ?p); }
         or                  { evaluate(c); }
     }
+    or (sel c.kind.dropout) {
+        var dr: B.Dropout = c.kind.dropout;
+        dropout.evaluate(c, ?dr, 0, B.count(c));
+    }
     or (sel c.kind.indexed) {
         val op: B.Indexed = c.kind.indexed;
         if (sel op.scatter)                             { scatter(c, 0, c.dims[2]); }
@@ -1111,10 +1120,37 @@ fun portions(c: *B.Command, threads: usize) usize {
     ret parts;
 }
 
+rec DropoutSplit {
+    c:     *B.Command;
+    n:     usize;
+    parts: usize;
+}
+
+fun dropout_boundary(n: usize, parts: usize, index: usize) usize {
+    if (index == 0)     { ret 0; }
+    if (index == parts) { ret n; }
+    ret (n * index / parts) & ~(3::usize);
+}
+
+fun dropout_part(context: ptr, index: usize, thread: usize) {
+    val s:  *DropoutSplit = context;
+    val c:  *B.Command    = s.c;
+    var dr: B.Dropout;
+    if (sel c.kind.dropout) { dr = c.kind.dropout; }
+    dropout.evaluate(c, ?dr, dropout_boundary(s.n, s.parts, index), dropout_boundary(s.n, s.parts, index + 1));
+}
+
 fun split(x: *Context, c: *B.Command) {
     val parts: usize = portions(c, pool.size(?x.workers));
     if (parts < 2) {
         serial(c, x.scratch);
+        ret;
+    }
+
+    if (sel c.kind.dropout) {
+        var ds:  DropoutSplit = DropoutSplit{c: c, n: B.count(c), parts: parts};
+        var job: pool.Job     = pool.Job{context: ?ds, run: dropout_part, parts: parts};
+        pool.execute(?x.workers, ?job);
         ret;
     }
 
@@ -4518,7 +4554,7 @@ fun canonical_op_cmd(
 
     c.a = B.View{buffer: a_s, strides: [B.RANK]usize{1, 1, 1, 1}, step: 1};
 
-    if (sel kind.unary) { ret c; }
+    if (sel kind.unary || sel kind.dropout) { ret c; }
     if (sel kind.reduce) {
         c.inner = 2;
         ret c;
@@ -4642,7 +4678,7 @@ test cpu_supports_matches_submit_across_operations {
     val sm:  B.Softmax = B.Softmax{scale: 1.0, visible: 1};
     val ad:  B.Adam    = B.Adam{scale: 1.0, penalty: 0.0, keep: 1.0, beta1: 0.9, beta2: 0.999, step: 0.01, epsilon: 1.0e-8, round: B.DType.single{}};
 
-    val kinds: [48]B.Kind = [48]B.Kind{
+    val kinds: [49]B.Kind = [49]B.Kind{
         B.Kind.pointwise{B.Pointwise.fill{}},
         B.Kind.pointwise{B.Pointwise.copy{}},
         B.Kind.pointwise{B.Pointwise.add{}},
@@ -4691,11 +4727,12 @@ test cpu_supports_matches_submit_across_operations {
         B.Kind.pool{B.Pool{target: B.PoolTarget.output{}, shape: shape}},
         B.Kind.pool{B.Pool{target: B.PoolTarget.image{}, shape: shape}},
         B.Kind.adam{ad},
+        B.Kind.dropout{B.Dropout{key: 7, threshold: 0x80000000}},
     };
 
     val sentinel: f64   = 42.0;
     var i:        usize = 0;
-    for (i < 48) {
+    for (i < 49) {
         val kind: B.Kind      = kinds[i];
         var c:    B.Command   = canonical_op_cmd(kind, ?ys, ?a_s, ?b_s, ?m_s, ?v_s, ?idx, ?w_q4, ?w_q4_min, ?w_q8);
         var q:    B.Query     = B.query(?c);
@@ -4901,4 +4938,52 @@ test host_scratch__concurrent_products {
     thread.join(?t0);
 
     if (!j0.ok || !j1.ok || !memory.raw_equal(y0.mapped, y1.mapped, y0.bytes)) { ret 2; }
+}
+
+test dropout_split_matches_host_across_threads {
+    var alloc: A.Allocator;
+    val made:  err[A.Error] = page.make(?alloc);
+    if (sel made.err) { ret 1; }
+
+    var config: Config   = Config{threads: 4};
+    val driver: B.Driver = configured(?config);
+    var d:      B.Device;
+    if (!driver.open(driver.context, 0, ?d)) { ret 2; }
+    fin { B.close(?d); }
+
+    val d0: usize = 4;
+    val d1: usize = 3;
+    val d2: usize = 64;
+    val d3: usize = 96;
+    val n:  usize = d0 * d1 * d2 * d3;
+
+    var a: B.Buffer = filled(?alloc, B.DType.single{}, n, 3);
+    a.device = ?HOST;
+    var at: B.Buffer = a;
+    at.device = ?d;
+    var yh: B.Buffer = filled(?alloc, B.DType.half{}, n, 5);
+    var yt: B.Buffer = filled(?alloc, B.DType.half{}, n, 5);
+    yh.device = ?HOST;
+    yt.device = ?d;
+    fin {
+        release(nil, ?a);
+        release(nil, ?yh);
+        release(nil, ?yt);
+    }
+
+    val payload: B.Dropout = B.Dropout{key: 0x0123456789abcdef, offset: 0xfffffffe, threshold: 0x60000000};
+    var ch:      B.Command = B.command(B.Kind.dropout{payload});
+    ch.dims  = [B.RANK]usize{d0, d1, d2, d3};
+    ch.alpha = 1.6;
+    ch.beta  = 0.25;
+    ch.a     = B.View{buffer: ?a, offset: 0, strides: [B.RANK]usize{d2 * d3, d0 * d2 * d3, d3, 1}};
+    ch.y     = B.View{buffer: ?yh, strides: [B.RANK]usize{d1 * d2 * d3, d2 * d3, d3, 1}};
+
+    var ct: B.Command = ch;
+    ct.a.buffer = ?at;
+    ct.y.buffer = ?yt;
+
+    if (!B.submit(?ch) || !B.submit(?ct))                  { ret 3; }
+    if (!B.sync(?d))                                       { ret 4; }
+    if (!memory.raw_equal(yh.mapped, yt.mapped, yh.bytes)) { ret 5; }
 }

@@ -69,6 +69,11 @@ Uses types from [`smll.backend`](backend.md).
 | [`crossed`](#crossed) | what the rule of a product reads: each factor scales the gradient of the other |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
 | [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
+| [`draw_key`](#draw_key) | obtain one 64-bit pseudorandom key from rng, recording for checkpoints or replaying during recomputation |
+| [`start_key_record`](#start_key_record) | enable key recording on a checkpoint scratch tape, inheriting active replay state from parent when nested |
+| [`take_keys`](#take_keys) | materialize keys recorded on src into dst's arena and propagate them to dst when dst is recording forward |
+| [`start_key_replay`](#start_key_replay) | prepare a checkpoint scratch tape to replay exact keys drawn during its forward pass |
+| [`end_key_replay`](#end_key_replay) | finish key replay on t and verify the segment consumed the exact recorded key count |
 | [`replay_bindings`](#replay_bindings) | pair recomputed bindings with the enclosing tape's forward bindings |
 | [`each_binding`](#each_binding) | visit borrowed parameters in reverse binding order |
 | [`fresh`](#fresh) | check every borrowed parameter still holds the version it was bound at |
@@ -177,6 +182,15 @@ pub rec Tape {
     cycle:       u64;
     scratch:     *Tape;
     parent:      *Tape;
+    key_record:  u1;
+    key_replay:  u1;
+    keys_head:   *KeyChunk;
+    keys_tail:   *KeyChunk;
+    keys_count:  usize;
+    replay_keys: *u64;
+    replay_len:  usize;
+    replay_pos:  usize;
+    replay_from: *Tape;
 }
 ```
 
@@ -1073,6 +1087,76 @@ retain parameter dependencies before discarding a checkpoint segment
 | `t` | enclosing training tape |
 | `segment` | completed forward pass on a temporary tape |
 | **returns** | one if the segment is fresh and its sources are bound on t |
+
+### draw_key
+
+```mach
+pub fun draw_key(t: *Tape, rng: *std.rand.Rng, out: *u64) u1
+```
+
+obtain one 64-bit pseudorandom key from rng, recording for checkpoints or replaying during recomputation
+
+| Parameter | |
+| :--- | :--- |
+| `t` | active pass or checkpoint scratch tape |
+| `rng` | caller random stream (not advanced during checkpoint recomputation) |
+| `out` | destination receiving the drawn or replayed 64-bit key |
+| **returns** | one on success, zero with Error.configuration or Error.allocation on t |
+
+### start_key_record
+
+```mach
+pub fun start_key_record(t: *Tape, parent: *Tape)
+```
+
+enable key recording on a checkpoint scratch tape, inheriting active replay state from parent when nested
+
+| Parameter | |
+| :--- | :--- |
+| `t` | checkpoint scratch tape about to run the segment |
+| `parent` | enclosing tape that owns the checkpoint |
+
+### take_keys
+
+```mach
+pub fun take_keys(dst: *Tape, src: *Tape, count: *usize) *u64
+```
+
+materialize keys recorded on src into dst's arena and propagate them to dst when dst is recording forward
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | enclosing tape that owns the Segment |
+| `src` | scratch tape that ran the segment |
+| `count` | receives the number of keys extracted |
+| **returns** | array of count keys in dst's arena, or nil when zero keys were drawn or on allocation failure |
+
+### start_key_replay
+
+```mach
+pub fun start_key_replay(t: *Tape, keys: *u64, count: usize)
+```
+
+prepare a checkpoint scratch tape to replay exact keys drawn during its forward pass
+
+| Parameter | |
+| :--- | :--- |
+| `t` | checkpoint scratch tape |
+| `keys` | recorded 64-bit keys |
+| `count` | number of recorded keys |
+
+### end_key_replay
+
+```mach
+pub fun end_key_replay(t: *Tape) u1
+```
+
+finish key replay on t and verify the segment consumed the exact recorded key count
+
+| Parameter | |
+| :--- | :--- |
+| `t` | checkpoint scratch tape |
+| **returns** | one when every recorded key was consumed cleanly |
 
 ### replay_bindings
 

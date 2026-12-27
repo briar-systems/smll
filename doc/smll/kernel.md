@@ -22,6 +22,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`rotate`](#rotate) | y = alpha * rot(x, turns, inverse) + beta * y over pairs split along the last axis |
 | [`softmax`](#softmax) | y = alpha * softmax(x) + beta * y along the last axis, over a matrix for each index of the axes before the last two |
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
+| [`dropout`](#dropout) | y = alpha * dropout(x, key, threshold) + beta * y over logical row-major coordinates |
 | [`sdpa_saved`](#sdpa_saved) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y, optionally writing natural log-sum-exp per query row into lse without alpha or beta |
 | [`sdpa`](#sdpa) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y |
 | [`sdpa_grad`](#sdpa_grad) | fused backward of scaled dot-product attention into optional destinations dq, dk, and dv |
@@ -201,6 +202,24 @@ y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient 
 | `p` | probabilities of the same shape and with the same last axis |
 | `g` | gradient of the probabilities, likewise |
 | `alpha` | result scale, which takes in the scale of the scores |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes or unsupported work |
+
+### dropout
+
+```mach
+pub fun dropout(y: *Tensor, x: *Tensor, key: u64, threshold: u32, alpha: f64, beta: f64) u1
+```
+
+y = alpha * dropout(x, key, threshold) + beta * y over logical row-major coordinates
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view |
+| `x` | input view matching or broadcasting to y |
+| `key` | 64-bit Philox4x32-10 key for this call |
+| `threshold` | exclusive 32-bit drop cutoff floor(p * 2^32) |
+| `alpha` | survivor scale |
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes or unsupported work |
 
