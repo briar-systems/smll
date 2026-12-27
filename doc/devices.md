@@ -82,20 +82,29 @@ uv run demo/compare/compare.py
 
 [uv](https://docs.astral.sh/uv/) fetches the PyTorch build the script names into an environment of its own. The script prints the least, median and greatest time of 100 runs after a warmup, and writes every time to `demo/compare/out/compare.json` with the versions and the hardware. Run it while the machine does nothing else.
 
-Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL 0.17.0 (`513787f`) with `smll-be-vulkan` 0.17.0, Mach 8.24.10 and PyTorch 2.16.0 (CUDA, driver 620.85.02). The script ran three times on an idle machine, and each figure is the middle one of its three medians:
+Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL after 0.5.0 (d056ccc), Mach 8.24.0 and PyTorch 2.16. The script ran three times on an idle machine, and each figure is the middle one of its three medians:
 
 | Workload | Precision | SMLL, CPU | PyTorch, CPU | SMLL, Vulkan | PyTorch, CUDA |
 | --- | --- | --- | --- | --- | --- |
-| 1024 by 1024 product | `single` | 5.0 | 5.7 | 0.48 | 0.24 |
-| 1024 by 1024 product | `half` | | | 0.15 | 0.10 |
-| 2048 by 2048 product | `single` | 31.7 | 43.8 | 2.3 | 1.6 |
-| 2048 by 2048 product | `half` | | | 0.58 | 0.46 |
-| Perceptron training step, 256 rows | `single` | 2.1 | 2.1 | 0.79 | 0.88 |
-| Convolutional training step, 128 images | `single` | 9.1 | 7.0 | 2.2 | 1.4 |
+| 1024 by 1024 product | `single` | 3.3 | 2.9 | 0.69 | 0.24 |
+| 1024 by 1024 product | `half` | | | 0.22 | 0.10 |
+| 2048 by 2048 product | `single` | 24 | 23 | 2.8 | 1.6 |
+| 2048 by 2048 product | `half` | | | 1.0 | 0.45 |
+| Perceptron training step, 256 rows | `single` | 1.6 | 1.2 | 0.66 | 0.61 |
+| Convolutional training step, 128 images | `single` | 6.2 | 4.3 | 2.5 | 1.2 |
 
-### SmolLM2 fine-tuning and chat on 0.17.0
+Vulkan matrix products from SMLL 0.17.0 (`513787f`) with `smll-be-vulkan` 0.17.0, Mach 8.24.10 and PyTorch 2.16.0 (CUDA, driver 620.85.02), taking the middle of three medians on the same RTX 2080 SUPER. CPU rows and host-bound small training steps stay on the idle 0.5.0 run above until re-measured on an idle host:
 
-Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on Vulkan after pipeline warm-up (steps 10 to 50 for `135M`, steps 10 to 20 for `1.7B`):
+| Workload | Precision | SMLL, Vulkan | PyTorch, CUDA |
+| --- | --- | --- | --- |
+| 1024 by 1024 product | `single` | 0.48 | 0.24 |
+| 1024 by 1024 product | `half` | 0.15 | 0.10 |
+| 2048 by 2048 product | `single` | 2.3 | 1.6 |
+| 2048 by 2048 product | `half` | 0.58 | 0.46 |
+
+### SmolLM2 fine-tuning on 0.17.0
+
+Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on Vulkan (`smll-be-vulkan` 0.17.0), each from one run after pipeline warm-up, averaged over steps 10 to 50 (40 steps) for `135M` and steps 10 to 20 (10 steps) for `1.7B`:
 
 | Workload | Step time |
 | --- | --- |
@@ -105,7 +114,7 @@ Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on V
 | SmolLM2-135M LoRA adapters, checkpointed | 163 ms |
 | SmolLM2-1.7B LoRA adapters, `--compact` checkpointed | 3.3 s |
 
-`demo/chat --check` matched all `40` greedy tokens per prompt against the PyTorch reference on Vulkan for `135M`, `360M` and `1.7B` (`--compact`). On the CPU (`single`), `demo/chat` ran at `36.3` tokens a second on `135M` and `14.1` on `360M`. On Vulkan in `single`, single-question `demo/chat` runs measured `56.0` tokens a second on `135M` and `66.0` on `360M` including initial pipeline compilation. Warmed decode and prefill rates are in [Packed weights](#packed-weights).
+`demo/chat --check` matched all `40` greedy tokens per prompt against the PyTorch reference on Vulkan for `135M`, `360M` and `1.7B` (`--compact`). Warmed Vulkan decode and prefill rates are in [Packed weights](#packed-weights).
 
 Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
 
@@ -250,9 +259,9 @@ Before and after, both built with Mach 8.20.4 and run in turn. Cycles are user c
 
 ### Packed weights
 
-[INT8 and INT4 weights](quantization.md) against the same dense models, measured on SMLL 0.17.0 with `smll-be-vulkan` 0.17.0 and Mach 8.24.10 on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER with driver 620.85.02. Packing and warm-up are not part of the timed runs.
+[INT8 and INT4 weights](quantization.md) against the same dense models on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER with driver 620.85.02. Packing and warm-up are not part of the timed runs.
 
-SmolLM2 on Vulkan with 16-bit weights and narrow compute, `--device vulkan --dtype bfloat --narrow`:
+SmolLM2 on Vulkan with 16-bit weights and narrow compute from SMLL 0.17.0 (`513787f`), `smll-be-vulkan` 0.17.0 and Mach 8.24.10 (`--device vulkan --dtype bfloat --narrow`), where each time is the best of five runs after one warm-up:
 
 | Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -269,18 +278,16 @@ SmolLM2 on Vulkan with 16-bit weights and narrow compute, `--device vulkan --dty
 | | INT4 | 1208 MB | 1531 MB | 1532 MB | 3.1 s | 95 ms | 96 |
 | | INT4-min | 1208 MB | 1531 MB | 1532 MB | 13.6 s | 95 ms | 97 |
 
-On the CPU with binary32 weights, `--device cpu --dtype single`:
+On the CPU with binary32 weights (`--device cpu --dtype single`), measured earlier with Mach 8.20.1 where each time is the best of several runs after a warm-up while other programs used parts of the processor:
 
 | Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 135M | dense | 538 MB | 642 MB | 677 MB | | 298 ms | 35 |
-| | INT8 | 233 MB | 337 MB | 371 MB | 0.33 s | 354 ms | 94 |
-| | INT4 | 180 MB | 284 MB | 318 MB | 0.29 s | 351 ms | 120 |
-| | INT4-min | 180 MB | 284 MB | 318 MB | 1.0 s | 405 ms | 108 |
-| 360M | dense | 1447 MB | 1554 MB | 1611 MB | | 738 ms | 14 |
-| | INT8 | 543 MB | 650 MB | 707 MB | 0.72 s | 961 ms | 38 |
-| | INT4 | 386 MB | 492 MB | 550 MB | 0.64 s | 979 ms | 47 |
-| | INT4-min | 386 MB | 492 MB | 550 MB | 2.6 s | 905 ms | 50 |
+| 135M | dense | 538 MB | 643 MB | 677 MB | | 641 ms | 30 |
+| | INT8 | 233 MB | 337 MB | 371 MB | 0.4 s | 868 ms | 45 |
+| | INT4 | 180 MB | 284 MB | 318 MB | 0.4 s | 743 ms | 51 |
+| 360M | dense | 1447 MB | 1554 MB | 1611 MB | | 1372 ms | 13 |
+| | INT8 | 543 MB | 650 MB | 707 MB | 1.1 s | 1691 ms | 24 |
+| | INT4 | 386 MB | 492 MB | 549 MB | 0.9 s | 1853 ms | 25 |
 
 Tokens a second are for 64 tokens after the 512-token prompt. The packing time starts from a dense model already on the same device. From the host to the GPU, loading and packing 1.7B together took 6 to 9 seconds in the chat demo.
 
