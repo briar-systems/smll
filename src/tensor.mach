@@ -8,6 +8,7 @@ use std.allocator.arena;
 use std.allocator.heap;
 use std.allocator.page;
 use std.memory;
+use std.rand;
 use std.sync.atomic;
 use std.types.error.err;
 use std.types.option.opt;
@@ -149,6 +150,15 @@ pub rec Tape {
     cycle:       u64;
     scratch:     *Tape;
     parent:      *Tape;
+    key_record:  u1;
+    key_replay:  u1;
+    keys_head:   *KeyChunk;
+    keys_tail:   *KeyChunk;
+    keys_count:  usize;
+    replay_keys: *u64;
+    replay_len:  usize;
+    replay_pos:  usize;
+    replay_from: *Tape;
 }
 
 # select the output precision for a matrix product
@@ -288,6 +298,14 @@ rec Slot {
     buffer: B.Buffer;
     next:   *Slot;
     pass:   u64;
+}
+
+val KEY_CHUNK: usize = 16;
+
+rec KeyChunk {
+    keys:  [KEY_CHUNK]u64;
+    count: usize;
+    next:  *KeyChunk;
 }
 
 # initialize a tape over a caller-supplied allocator
@@ -741,17 +759,26 @@ pub fun reset(t: *Tape) {
     }
     recycle(t);
     arena.reset(?t.pool);
-    t.reusing    = 1;
-    t.last       = nil;
-    t.made       = 0;
-    t.guarded    = 0;
-    t.bindings   = nil;
-    t.failure    = Error.ok{};
-    t.loss_scale = 1.0;
-    t.consumed   = 0;
-    t.graph      = 0;
-    t.narrow     = 0;
-    t.pass       = t.pass + 1;
+    t.reusing     = 1;
+    t.last        = nil;
+    t.made        = 0;
+    t.guarded     = 0;
+    t.bindings    = nil;
+    t.failure     = Error.ok{};
+    t.loss_scale  = 1.0;
+    t.consumed    = 0;
+    t.graph       = 0;
+    t.narrow      = 0;
+    t.pass        = t.pass + 1;
+    t.key_record  = 0;
+    t.key_replay  = 0;
+    t.keys_head   = nil;
+    t.keys_tail   = nil;
+    t.keys_count  = 0;
+    t.replay_keys = nil;
+    t.replay_len  = 0;
+    t.replay_pos  = 0;
+    t.replay_from = nil;
     if (t.scratch != nil) {
         reset(t.scratch);
         if (ok && !sel t.scratch.failure.ok) {
@@ -1714,6 +1741,128 @@ pub fun inherit_bindings(t: *Tape, segment: *Tape) u1 {
         b = b.next;
     }
     ret 1;
+}
+
+fun append_key(t: *Tape, key: u64) u1 {
+    if (t.keys_tail == nil || t.keys_tail.count == KEY_CHUNK) {
+        val c: *KeyChunk = reserve[KeyChunk](t, 1);
+        if (c == nil)           { ret 0; }
+        if (t.keys_head == nil) { t.keys_head = c; }
+        or                      { t.keys_tail.next = c; }
+        t.keys_tail = c;
+    }
+    t.keys_tail.keys[t.keys_tail.count] = key;
+    t.keys_tail.count                   = t.keys_tail.count + 1;
+    t.keys_count                        = t.keys_count + 1;
+    ret 1;
+}
+
+# obtain one 64-bit pseudorandom key from rng, recording for checkpoints or replaying during recomputation
+# ---
+# t:   active pass or checkpoint scratch tape
+# rng: caller random stream (not advanced during checkpoint recomputation)
+# out: destination receiving the drawn or replayed 64-bit key
+# ret: one on success, zero with Error.configuration or Error.allocation on t
+pub fun draw_key(t: *Tape, rng: *rand.Rng, out: *u64) u1 {
+    if (t == nil || out == nil) { ret 0; }
+    if (rng == nil) {
+        fail(t, Error.configuration{});
+        ret 0;
+    }
+
+    var key: u64 = 0;
+    if (t.key_replay) {
+        var src: *Tape = t;
+        if (t.replay_from != nil) { src = t.replay_from; }
+        if (src.replay_pos >= src.replay_len) {
+            fail(t, Error.configuration{});
+            ret 0;
+        }
+        key            = src.replay_keys[src.replay_pos];
+        src.replay_pos = src.replay_pos + 1;
+    }
+    or {
+        key = rand.next(rng);
+    }
+
+    if (t.key_record && !append_key(t, key)) { ret 0; }
+    @out = key;
+    ret 1;
+}
+
+# enable key recording on a checkpoint scratch tape, inheriting active replay state from parent when nested
+# ---
+# t:      checkpoint scratch tape about to run the segment
+# parent: enclosing tape that owns the checkpoint
+pub fun start_key_record(t: *Tape, parent: *Tape) {
+    t.key_record  = 1;
+    t.key_replay  = 0;
+    t.keys_head   = nil;
+    t.keys_tail   = nil;
+    t.keys_count  = 0;
+    t.replay_from = nil;
+    if (parent != nil && parent.key_replay) {
+        t.key_replay = 1;
+        if (parent.replay_from != nil) { t.replay_from = parent.replay_from; }
+        or                             { t.replay_from = parent; }
+    }
+}
+
+# materialize keys recorded on src into dst's arena and propagate them to dst when dst is recording forward
+# ---
+# dst:   enclosing tape that owns the Segment
+# src:   scratch tape that ran the segment
+# count: receives the number of keys extracted
+# ret:   array of count keys in dst's arena, or nil when zero keys were drawn or on allocation failure
+pub fun take_keys(dst: *Tape, src: *Tape, count: *usize) *u64 {
+    val n: usize = src.keys_count;
+    @count = n;
+    if (n == 0) { ret nil; }
+
+    val out: *u64 = reserve[u64](dst, n);
+    if (out == nil) { ret nil; }
+
+    var pos: usize     = 0;
+    var c:   *KeyChunk = src.keys_head;
+    for (c != nil) {
+        var i: usize = 0;
+        for (i < c.count) {
+            val k: u64 = c.keys[i];
+            out[pos] = k;
+            if (dst.key_record && !dst.key_replay && !append_key(dst, k)) { ret nil; }
+            pos = pos + 1;
+            i   = i + 1;
+        }
+        c = c.next;
+    }
+    ret out;
+}
+
+# prepare a checkpoint scratch tape to replay exact keys drawn during its forward pass
+# ---
+# t:     checkpoint scratch tape
+# keys:  recorded 64-bit keys
+# count: number of recorded keys
+pub fun start_key_replay(t: *Tape, keys: *u64, count: usize) {
+    t.key_replay  = 1;
+    t.replay_keys = keys;
+    t.replay_len  = count;
+    t.replay_pos  = 0;
+    t.replay_from = nil;
+}
+
+# finish key replay on t and verify the segment consumed the exact recorded key count
+# ---
+# t:   checkpoint scratch tape
+# ret: one when every recorded key was consumed cleanly
+pub fun end_key_replay(t: *Tape) u1 {
+    val ok: u1 = t.replay_pos == t.replay_len;
+    t.key_replay  = 0;
+    t.replay_keys = nil;
+    t.replay_len  = 0;
+    t.replay_pos  = 0;
+    t.replay_from = nil;
+    ret ok;
 }
 
 # pair recomputed bindings with the enclosing tape's forward bindings

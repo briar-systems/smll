@@ -17,6 +17,8 @@ use smll.backend.cpu;
 use A: std.allocator;
 #[testing]
 use F: std.math.float;
+#[testing]
+use std.rand;
 
 val NEG_INFINITY: f64 = (0xfff0000000000000u64):~f64;
 
@@ -161,15 +163,19 @@ fun sweep(t: *Tape, root: *Tensor, seed: *Tensor, graph: u1) u1 {
 
 # a function rerun during backward, given its own tape so its intermediates are freed between runs
 # ---
-# f:        function of one input, deterministic and free of side effects
-# context:  state passed to every run
-# autocast: forward precision policy during the original invocation
-# narrow:   whether elementwise operations stayed in the autocast precision during the original invocation
+# f:         function of one input, deterministic and free of side effects
+# context:   state passed to every run
+# autocast:  forward precision policy during the original invocation
+# narrow:    whether elementwise operations stayed in the autocast precision during the original invocation
+# keys:      dropout keys drawn during the forward invocation, replayed on recomputation
+# key_count: number of recorded keys in keys
 rec Segment {
-    f:        fun(*Tape, ptr, *Tensor) *Tensor;
-    context:  ptr;
-    autocast: T.Autocast;
-    narrow:   u1;
+    f:         fun(*Tape, ptr, *Tensor) *Tensor;
+    context:   ptr;
+    autocast:  T.Autocast;
+    narrow:    u1;
+    keys:      *u64;
+    key_count: usize;
 }
 
 # obtain and clear the enclosing tape's reusable scratch tape for one segment
@@ -228,6 +234,7 @@ fun checkpoint_pull(n: *Node) {
 
     s.autocast = seg.autocast;
     s.narrow   = seg.narrow;
+    T.start_key_replay(s, seg.keys, seg.key_count);
     val input: *Tensor = enter(s, n.left);
     if (input == nil) {
         T.fail(t, s.failure);
@@ -237,7 +244,8 @@ fun checkpoint_pull(n: *Node) {
     var output: *Tensor = seg.f(s, seg.context, input);
 
     # the segment's tape is out of reach, so only its own rules read what it made
-    if (output != nil && !T.rewind(s, start, ?output, 1)) { output = nil; }
+    if (!T.end_key_replay(s) && sel s.failure.ok)                                { T.fail(s, T.Error.configuration{}); }
+    if (output != nil && (!sel s.failure.ok || !T.rewind(s, start, ?output, 1))) { output = nil; }
     var same_shape: u1    = output != nil && T.tracked(output) && output.rank == n.output.rank;
     var i:          usize = 0;
     for (same_shape && i < output.rank) {
@@ -270,10 +278,11 @@ fun checkpoint_pull(n: *Node) {
 
 # evaluate f without keeping its intermediates, recomputing them during backward to save memory
 #
-# every run uses the scratch tape of t, whose buffers serve the next run. t keeps the input, result and
-# parameter bindings so backward rejects stale weights before recomputation. f must be deterministic as
-# dropout streams and running statistics would advance twice. a graph-recording backward pass such as
-# hessian_vector rejects the node with a configuration error
+# every run uses the scratch tape of t, whose buffers serve the next run. t keeps the input, result,
+# parameter bindings, and any dropout keys drawn during the first run so backward rejects stale weights
+# and replays exact keys on recomputation. f must otherwise be deterministic as running statistics would
+# advance twice. a graph-recording backward pass such as hessian_vector rejects the node with a
+# configuration error
 # ---
 # t:       training or inference tape owning the input and the result
 # f:       function building the result from its tape, context and input
@@ -289,6 +298,7 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
     if (s == nil) { ret T.fail(t, T.Error.allocation{}); }
     fin { T.reset(s); }
 
+    T.start_key_record(s, t);
     val entered: *Tensor = enter(s, input);
     if (entered == nil) { ret T.fail(t, s.failure); }
     val output: *Tensor = f(s, context, entered);
@@ -298,13 +308,16 @@ pub fun checkpoint(t: *Tape, f: fun(*Tape, ptr, *Tensor) *Tensor, context: ptr, 
     }
 
     if (!T.inherit_bindings(t, s)) { ret nil; }
+    var key_count: usize = 0;
+    val keys:      *u64  = T.take_keys(t, s, ?key_count);
+    if (key_count != 0 && keys == nil) { ret nil; }
 
     val y: *Tensor = leave(t, output, T.tracked(output));
     if (y == nil || !T.tracked(y)) { ret y; }
 
     val seg: *Segment = T.reserve[Segment](t, 1);
     if (seg == nil) { ret nil; }
-    @seg = Segment{f: f, context: context, autocast: t.autocast, narrow: t.narrow};
+    @seg = Segment{f: f, context: context, autocast: t.autocast, narrow: t.narrow, keys: keys, key_count: key_count};
     ret T.record_reading(y, input, nil, seg, checkpoint_pull, T.Reads{left: 1});
 }
 
@@ -2506,4 +2519,103 @@ test checkpoints_reuse_one_scratch_tape {
         if (!sel t.failure.ok) { ret 17; }
     }
     if (dev.memory.reserved != leaves.memory.reserved || other.memory.reserved != 0) { ret 18; }
+}
+
+#[testing]
+rec KeySegmentState {
+    rng:    *rand.Rng;
+    weight: *Tensor;
+    drawn:  usize;
+    drift:  i32;
+    calls:  usize;
+}
+
+#[testing]
+fun keyed_scale_segment(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val st: *KeySegmentState = context;
+    st.calls = st.calls + 1;
+    var y: *Tensor = O.mul(t, x, T.bind(t, st.weight));
+    var n: usize   = st.drawn;
+    if (st.calls > 1) {
+        if (st.drift > 0)          { n = n + 1; }
+        or (st.drift < 0 && n > 0) { n = n - 1; }
+    }
+    var i: usize = 0;
+    for (i < n) {
+        var key: u64 = 0;
+        if (!T.draw_key(t, st.rng, ?key)) { ret nil; }
+        val factor: f64 = ((key & 7)::f64 + 1.0) * 0.25;
+        y = O.scale(t, y, factor);
+        i = i + 1;
+    }
+    ret y;
+}
+
+#[testing]
+fun nested_keyed_segment(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val mid: *Tensor          = checkpoint(t, keyed_scale_segment, context, x);
+    var key: u64              = 0;
+    val st:  *KeySegmentState = context;
+    if (!T.draw_key(t, st.rng, ?key)) { ret nil; }
+    val factor: f64 = ((key & 3)::f64 + 1.0) * 0.5;
+    ret O.scale(t, mid, factor);
+}
+
+test checkpoint_replays_keys_and_rejects_mismatched_draws {
+    var leaves: Tape;
+    if (!T.init(?leaves, 1)) { ret 1; }
+    fin { T.dnit(?leaves); }
+    var dims: [1]usize = [1]usize{3};
+    val wp:   *Tensor  = leaf(?leaves, ?dims[0], 1, 1.5);
+    val wc:   *Tensor  = leaf(?leaves, ?dims[0], 1, 1.5);
+    val x:    *Tensor  = leaf(?leaves, ?dims[0], 1, 2.0);
+    if (wp == nil || wc == nil || x == nil) { ret 2; }
+
+    # nested segment drawing 20 keys (> KEY_CHUNK=16) matches uncheckpointed rng advancement and gradient
+    var rng_plain: rand.Rng        = rand.seed(11, 22, 33, 44);
+    var rng_chk:   rand.Rng        = rand.seed(11, 22, 33, 44);
+    var st_plain:  KeySegmentState = KeySegmentState{rng: ?rng_plain, weight: wp, drawn: 20};
+    var st_chk:    KeySegmentState = KeySegmentState{rng: ?rng_chk, weight: wc, drawn: 20};
+
+    var tp: Tape;
+    var tc: Tape;
+    if (!T.init(?tp, 1) || !T.init(?tc, 1)) { ret 3; }
+    fin {
+        T.dnit(?tc);
+        T.dnit(?tp);
+    }
+
+    val yp: *Tensor = nested_keyed_segment(?tp, ?st_plain, T.bind(?tp, x));
+    if (yp == nil || !backward(?tp, O.sum(?tp, yp))) { ret 4; }
+    var want_g: [3]f64;
+    var i:      usize = 0;
+    for (i < 3) {
+        want_g[i] = grad(wp, i);
+        i         = i + 1;
+    }
+
+    val yc: *Tensor = checkpoint(?tc, nested_keyed_segment, ?st_chk, T.bind(?tc, x));
+    if (yc == nil || rng_plain.s0 != rng_chk.s0 || rng_plain.s1 != rng_chk.s1) { ret 5; }
+    if (!backward(?tc, O.sum(?tc, yc)))                                        { ret 6; }
+    if (rng_plain.s0 != rng_chk.s0 || rng_plain.s1 != rng_chk.s1)              { ret 7; }
+    i = 0;
+    for (i < 3) {
+        if (F.abs_f64(T.get(yp, i) - T.get(yc, i)) > GRAD_TOLERANCE) { ret 8; }
+        if (F.abs_f64(grad(wc, i) - want_g[i]) > GRAD_TOLERANCE)     { ret 9; }
+        i = i + 1;
+    }
+
+    # replay drawing too few or too many keys fails backward with Error.configuration
+    var mode: usize = 0;
+    for (mode < 2) {
+        T.reset(?tc);
+        var rng_bad: rand.Rng = rand.seed(5, 6, 7, 8);
+        var drift:   i32      = -1;
+        if (mode == 1) { drift = 1; }
+        var st_bad: KeySegmentState = KeySegmentState{rng: ?rng_bad, weight: wp, drawn: 2, drift: drift};
+        val yb:     *Tensor         = checkpoint(?tc, keyed_scale_segment, ?st_bad, T.bind(?tc, x));
+        if (yb == nil)                                                      { ret 10 + mode::i32; }
+        if (backward(?tc, O.sum(?tc, yb)) || !sel tc.failure.configuration) { ret 12 + mode::i32; }
+        mode = mode + 1;
+    }
 }
