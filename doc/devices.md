@@ -93,7 +93,30 @@ Median milliseconds on a Ryzen 7 5800X3D and an RTX 2080 SUPER, from SMLL after 
 | Perceptron training step, 256 rows | `single` | 1.6 | 1.2 | 0.66 | 0.61 |
 | Convolutional training step, 128 images | `single` | 6.2 | 4.3 | 2.5 | 1.2 |
 
+Vulkan matrix products from SMLL 0.17.0 (`513787f`) with `smll-be-vulkan` 0.17.0, Mach 8.24.10 and PyTorch 2.16.0 (CUDA, driver 620.85.02), taking the middle of three medians on the same RTX 2080 SUPER. CPU rows and host-bound small training steps stay on the idle 0.5.0 run above until re-measured on an idle host:
+
+| Workload | Precision | SMLL, Vulkan | PyTorch, CUDA |
+| --- | --- | --- | --- |
+| 1024 by 1024 product | `single` | 0.48 | 0.24 |
+| 1024 by 1024 product | `half` | 0.15 | 0.10 |
+| 2048 by 2048 product | `single` | 2.3 | 1.6 |
+| 2048 by 2048 product | `half` | 0.58 | 0.46 |
+
 Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
+
+### SmolLM2 fine-tuning on 0.17.0
+
+Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on Vulkan (`smll-be-vulkan` 0.17.0), each from one run after pipeline warm-up, averaged over steps 10 to 50 (40 steps) for `135M` and steps 10 to 20 (10 steps) for `1.7B`:
+
+| Workload | Step time |
+| --- | --- |
+| SmolLM2-135M full fine-tuning, `--keep` | 155 ms |
+| SmolLM2-135M full fine-tuning, checkpointed | 200 ms |
+| SmolLM2-135M LoRA adapters, `--keep` | 113 ms |
+| SmolLM2-135M LoRA adapters, checkpointed | 163 ms |
+| SmolLM2-1.7B LoRA adapters, `--compact` checkpointed | 3.3 s |
+
+`demo/chat --check` matched all `40` greedy tokens per prompt against the PyTorch reference on Vulkan for `135M`, `360M` and `1.7B` (`--compact`). Warmed Vulkan decode and prefill rates are in [Packed weights](#packed-weights).
 
 ### Earlier runs
 
@@ -236,23 +259,26 @@ Before and after, both built with Mach 8.20.4 and run in turn. Cycles are user c
 
 ### Packed weights
 
-[INT8 and INT4 weights](quantization.md) against the same dense models, measured with Mach 8.20.1 on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER with driver 620.85.02. The machine was shared with other work, so each time is the best of several runs after a warm-up, and differences of a few percent mean nothing. Packing and warm-up are not part of the timed runs.
+[INT8 and INT4 weights](quantization.md) against the same dense models on a Ryzen 7 5800X3D with 16 threads and an RTX 2080 SUPER with driver 620.85.02. Packing and warm-up are not part of the timed runs.
 
-SmolLM2 on Vulkan with 16-bit weights, `--device vulkan --dtype bfloat`:
+SmolLM2 on Vulkan with 16-bit weights and narrow compute from SMLL 0.17.0 (`513787f`), `smll-be-vulkan` 0.17.0 and Mach 8.24.10 (`--device vulkan --dtype bfloat --narrow`), where each time is the best of five runs after one warm-up:
 
 | Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 135M | dense | 269 MB | 373 MB | 408 MB | | 92 ms | 54 |
-| | INT8 | 176 MB | 281 MB | 315 MB | 0.4 s | 92 ms | 58 |
-| | INT4 | 123 MB | 228 MB | 262 MB | 0.4 s | 92 ms | 60 |
-| 360M | dense | 724 MB | 830 MB | 887 MB | | 166 ms | 39 |
-| | INT8 | 448 MB | 555 MB | 612 MB | 1.1 s | 167 ms | 48 |
-| | INT4 | 291 MB | 398 MB | 455 MB | 1.0 s | 165 ms | 49 |
-| 1.7B | dense | 3423 MB | 3809 MB | 3824 MB | | 461 ms | 16 |
-| | INT8 | 2013 MB | 2400 MB | 2415 MB | 5.2 s | 459 ms | 37 |
-| | INT4 | 1208 MB | 1594 MB | 1610 MB | 8.3 s | 458 ms | 36 |
+| 135M | dense | 269 MB | 324 MB | 341 MB | | 15 ms | 199 |
+| | INT8 | 176 MB | 231 MB | 248 MB | 0.33 s | 17 ms | 203 |
+| | INT4 | 123 MB | 178 MB | 195 MB | 0.32 s | 17 ms | 221 |
+| | INT4-min | 123 MB | 178 MB | 195 MB | 0.97 s | 16 ms | 225 |
+| 360M | dense | 724 MB | 807 MB | 810 MB | | 27 ms | 157 |
+| | INT8 | 448 MB | 532 MB | 535 MB | 0.71 s | 32 ms | 163 |
+| | INT4 | 291 MB | 375 MB | 377 MB | 0.67 s | 32 ms | 175 |
+| | INT4-min | 291 MB | 375 MB | 377 MB | 2.79 s | 32 ms | 175 |
+| 1.7B | dense | 3423 MB | 3746 MB | 3746 MB | | 78 ms | 84 |
+| | INT8 | 2014 MB | 2337 MB | 2337 MB | 3.2 s | 93 ms | 86 |
+| | INT4 | 1208 MB | 1531 MB | 1532 MB | 3.1 s | 95 ms | 96 |
+| | INT4-min | 1208 MB | 1531 MB | 1532 MB | 13.6 s | 95 ms | 97 |
 
-On the CPU with binary32 weights, `--device cpu --dtype single`. Other programs used more of the processor during these runs:
+On the CPU with binary32 weights (`--device cpu --dtype single`), measured earlier with Mach 8.20.1 where each time is the best of several runs after a warm-up while other programs used parts of the processor:
 
 | Model | Projections | Weights | Peak live | Peak reserved | Packing | 512-token prompt | Tokens a second |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -320,7 +346,6 @@ mach run demo/vulkan --profile release -- bench
 - Pooling has no ceiling mode, no option to leave the border out of an average, and no returned indices. Padding is constant only.
 - CPU products and convolutions sum in binary32 unless the output is `double`, and the scalar reference sums in binary64. A `half` or `bfloat` result is therefore usually the reference's, or its neighbour when the two sums fall on different sides of a halfway point. Where large terms cancel, the small result can be further off. The tests allow a difference of 2^-10 for `half` and 2^-7 for `bfloat`, relative to one plus the size of the result. The thread count never changes a result.
 - On the CPU, products of INT8, INT4, and asymmetric 4-bit `INT4_MIN` (`q4_min`) weights with 16-bit activations still run through the scalar reference, and so do products and convolutions of `double` operands with narrower outputs.
-- Dropout masks are drawn on the host and uploaded.
 - Whisper decodes greedily, without timestamps.
 - Sound is read from WAV files only.
 - `ops.erf` and `ops.gelu_erf` compute to binary64 precision on `double` tensors (rational Chebyshev approximation); `single` and 16-bit tensors use the 5-term approximation with absolute error up to 1.5e-7 before rounding. Their gradients use the analytic derivatives.
