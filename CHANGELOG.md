@@ -9,6 +9,21 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-26
+
+### Added
+
+- `Operation.dropout` and `kernel.dropout` compute dropout in one command from a 64-bit key, with the Philox4x32-10 generator in `backend.philox`. A device that does not claim the command gets the same mask from the host ([#255](https://github.com/briar-systems/smll/issues/255)).
+- `tensor.draw_key` draws a key for a random operation. `start_key_record`, `take_keys`, `start_key_replay` and `end_key_replay` record keys and give them out again ([#255](https://github.com/briar-systems/smll/issues/255)).
+
+### Changed
+
+- `nn.dropout` draws one key for each call and stores no mask. The same seed drops different elements than in 0.16. With smll-be-vulkan 0.17.0 on an RTX 2080 SUPER, a training step of SmolLM2-135M over 4 sequences of 128 tokens with dropout of 0.1 takes 167 ms instead of 388, and with checkpointing 201 instead of 431, the same as without dropout ([#255](https://github.com/briar-systems/smll/issues/255)).
+
+### Fixed
+
+- `autograd.checkpoint` drops the same elements when it computes a block again in the backward pass. It drew a new mask, so gradients were wrong and training with dropout could diverge ([#255](https://github.com/briar-systems/smll/issues/255)).
+
 ### Added
 
 - `Operation.dropout`, `Kind.dropout`, `kernel.dropout` and `backend.philox` compute Philox4x32-10 dropout masks on the device over logical row-major coordinates, with a multithreaded CPU implementation and exact host fallback ([#255](https://github.com/briar-systems/smll/issues/255)).
