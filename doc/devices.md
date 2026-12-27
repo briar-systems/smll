@@ -102,6 +102,8 @@ Vulkan matrix products from SMLL 0.17.0 (`513787f`) with `smll-be-vulkan` 0.17.0
 | 2048 by 2048 product | `single` | 2.3 | 1.6 |
 | 2048 by 2048 product | `half` | 0.58 | 0.46 |
 
+Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
+
 ### SmolLM2 fine-tuning on 0.17.0
 
 Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on Vulkan (`smll-be-vulkan` 0.17.0), each from one run after pipeline warm-up, averaged over steps 10 to 50 (40 steps) for `135M` and steps 10 to 20 (10 steps) for `1.7B`:
@@ -115,8 +117,6 @@ Fine-tuning step times from `demo/finetune` (`4` sequences of `128` tokens) on V
 | SmolLM2-1.7B LoRA adapters, `--compact` checkpointed | 3.3 s |
 
 `demo/chat --check` matched all `40` greedy tokens per prompt against the PyTorch reference on Vulkan for `135M`, `360M` and `1.7B` (`--compact`). Warmed Vulkan decode and prefill rates are in [Packed weights](#packed-weights).
-
-Every timed step ends by reading one number back to the host, so both libraries wait for the device alike. A training step covers the forward pass, the backward pass and AdamW, whose fused form PyTorch uses. PyTorch gets the faster of half and all hardware threads and of both image layouts, and SMLL its defaults. The step of SMLL does more in one respect: it checks the whole update for infinities and NaN before it changes a weight.
 
 ### Earlier runs
 
