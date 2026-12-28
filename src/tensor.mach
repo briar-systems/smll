@@ -206,6 +206,7 @@ pub fun element_dtype(t: *Tape) B.DType {
 # severed:   storage records that share the buffer without its gradient, and are released with it
 # narrow:    root in the autocast precision, kept for the products that read it, nil when none is kept
 # narrowed:  writes of the buffer when narrow was made
+# binding:   owning binding record for a borrowed parameter, nil otherwise
 pub rec Storage {
     buffer:    *B.Buffer;
     slot:      *Slot;
@@ -228,6 +229,7 @@ pub rec Storage {
     severed:   *Storage;
     narrow:    *Tensor;
     narrowed:  u64;
+    binding:   *Binding;
 }
 
 # strided view of elements. all pointers expire on tape reset or destruction
@@ -286,6 +288,9 @@ rec Binding {
     local:    *Tensor;
     version:  u64;
     tracking: u64;
+    target:   *Binding;
+    direct:   u1;
+    touched:  u1;
     next:     *Binding;
 }
 
@@ -1590,6 +1595,39 @@ pub fun tracked(x: *Tensor) u1 {
     ret x != nil && x.store.tracked;
 }
 
+fun borrow_grad(t: *Tape, grad: *Tensor) *Tensor {
+    val g:  *Tensor  = reserve[Tensor](t, 1);
+    val gs: *Storage = reserve[Storage](t, 1);
+    if (g == nil || gs == nil) { ret nil; }
+
+    @g        = @grad;
+    g.tape    = t;
+    g.store   = gs;
+    gs.root   = g;
+    gs.buffer = grad.store.buffer;
+    ret g;
+}
+
+# view a gradient buffer in x's layout on x's tape, borrowing when it lives on another tape
+# ---
+# x:    live tensor defining the target tape and layout
+# grad: dense gradient tensor matching x's root shape
+# ret:  gradient view on x's tape, or nil on invalid input or allocation failure
+pub fun gradient_view(x: *Tensor, grad: *Tensor) *Tensor {
+    if (x == nil || x.store == nil || grad == nil) { ret nil; }
+    var base: *Tensor = grad;
+    if (grad.tape != x.tape) {
+        base = borrow_grad(x.tape, grad);
+        if (base == nil) { ret nil; }
+    }
+    if (x == x.store.root) { ret base; }
+
+    val y: *Tensor = view(x.tape, x);
+    if (y == nil) { ret nil; }
+    y.store = base.store;
+    ret y;
+}
+
 # current gradient of a tensor in its own layout
 # ---
 # x:   live tensor
@@ -1597,12 +1635,7 @@ pub fun tracked(x: *Tensor) u1 {
 pub fun gradient(x: *Tensor) *Tensor {
     val s: *Storage = x.store;
     if (s.grad == nil || s.pass != s.root.tape.pass) { ret nil; }
-    if (x == s.root)                                 { ret s.grad; }
-
-    val y: *Tensor = view(x.tape, x);
-    if (y == nil) { ret nil; }
-    y.store = s.grad.store;
-    ret y;
+    ret gradient_view(x, s.grad);
 }
 
 # attach a reverse rule when the output tracks gradients
@@ -1719,9 +1752,147 @@ pub fun bind(t: *Tape, source: *Tensor) *Tensor {
     storage.buffer  = source.store.buffer;
     storage.tracked = t.training && source.store.tracked;
 
-    @b         = Binding{source: source, local: local, version: source.store.version, tracking: source.store.tracking, next: t.bindings};
-    t.bindings = b;
+    @b              = Binding{source: source, local: local, version: source.store.version, tracking: source.store.tracking, next: t.bindings};
+    storage.binding = b;
+    t.bindings      = b;
     ret local;
+}
+
+# mark fresh tracked bound leaves on t to accumulate directly into their owning parameter gradients
+# ---
+# t: training tape starting a backward pass
+pub fun begin_direct(t: *Tape) {
+    if (t == nil) { ret; }
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        val loc: *Storage = b.local.store;
+        val src: *Storage = b.source.store;
+        b.touched = 0;
+        b.direct  = loc.tracked && loc.maker == nil && src.tracked && (src.grad == nil || src.pass != src.root.tape.pass);
+        if (b.direct) { b.target = b; }
+        or            { b.target = nil; }
+        b = b.next;
+    }
+}
+
+# inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment
+# ---
+# t:       enclosing tape whose bindings were configured for direct accumulation
+# segment: recomputed segment tape about to run its backward sweep
+# ret:     one if every segment binding belongs to t, zero with a configuration error on segment otherwise
+pub fun link_bindings(t: *Tape, segment: *Tape) u1 {
+    if (t == nil || segment == nil) { ret 0; }
+    var b: *Binding = segment.bindings;
+    for (b != nil) {
+        var parent: *Binding = t.bindings;
+        for (parent != nil && parent.source != b.source) { parent = parent.next; }
+        if (parent == nil) {
+            fail(segment, Error.configuration{});
+            ret 0;
+        }
+        b.touched = 0;
+        if (parent.target != nil && b.local.store.tracked && b.local.store.maker == nil) {
+            b.direct = 1;
+            b.target = parent.target;
+        }
+        or {
+            b.direct = 0;
+            b.target = nil;
+        }
+        b = b.next;
+    }
+    ret 1;
+}
+
+# check whether x is a borrowed parameter currently targeting its owning gradient directly
+# ---
+# x:   tensor or nil
+# ret: one when x's storage belongs to an active direct binding
+pub fun direct(x: *Tensor) u1 {
+    if (x == nil || x.store == nil) { ret 0; }
+    val b: *Binding = x.store.binding;
+    ret b != nil && b.direct && b.target != nil;
+}
+
+# return the owning source parameter for a direct binding and report whether this pass already wrote it
+# ---
+# x:       tensor or nil
+# touched: destination receiving one if the target gradient was already written in this pass
+# ret:     owning source tensor, or nil when x is not directly bound or touched is nil
+pub fun direct_source(x: *Tensor, touched: *u1) *Tensor {
+    if (touched == nil || !direct(x)) { ret nil; }
+    val b: *Binding = x.store.binding;
+    @touched = b.target.touched;
+    ret b.target.source;
+}
+
+# record that the current backward pass has written to x's direct target gradient
+# ---
+# x: tensor belonging to a direct binding, or nil
+pub fun mark_direct(x: *Tensor) {
+    if (x == nil || x.store == nil) { ret; }
+    val b: *Binding = x.store.binding;
+    if (b != nil && b.target != nil) { b.target.touched = 1; }
+}
+
+# borrow touched direct parameter gradients onto t without publishing them yet
+# ---
+# t:   training tape whose backward sweep succeeded
+# ret: one on success, zero after aborting direct state and recording the error on t
+pub fun stage_direct(t: *Tape) u1 {
+    if (t == nil) { ret 0; }
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        if (b.direct && b.touched) {
+            if (b.source.store.grad == nil) {
+                abort_direct(t);
+                fail(t, Error.configuration{});
+                ret 0;
+            }
+            val g: *Tensor = borrow_grad(t, b.source.store.grad);
+            if (g == nil) {
+                abort_direct(t);
+                ret 0;
+            }
+            b.local.store.grad = g;
+        }
+        b = b.next;
+    }
+    ret 1;
+}
+
+# publish all touched direct parameter gradients and clear direct-binding state on t
+# ---
+# t: training tape whose backward pass and merges succeeded
+pub fun commit_direct(t: *Tape) {
+    if (t == nil) { ret; }
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        if (b.direct && b.touched) {
+            b.source.store.pass     = b.source.store.root.tape.pass;
+            b.local.store.pass      = t.pass;
+            b.local.store.exclusive = 0;
+        }
+        b.direct  = 0;
+        b.target  = nil;
+        b.touched = 0;
+        b         = b.next;
+    }
+}
+
+# discard staged direct gradient references and clear direct-binding state without publishing
+# ---
+# t: training tape whose backward pass failed
+pub fun abort_direct(t: *Tape) {
+    if (t == nil) { ret; }
+    var b: *Binding = t.bindings;
+    for (b != nil) {
+        if (b.direct) { b.local.store.grad = nil; }
+        b.direct  = 0;
+        b.target  = nil;
+        b.touched = 0;
+        b         = b.next;
+    }
 }
 
 # retain parameter dependencies before discarding a checkpoint segment

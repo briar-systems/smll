@@ -39,8 +39,12 @@ pub fun backward_scaled(t: *Tape, loss: *Tensor, scale: f64) u1
 
 seed backward with a larger gradient to protect small derivatives in narrow arithmetic
 
-gradients on this tape carry the scale. every contribution to a bound parameter is divided by it
-when accumulated in the owning model, including contributions from recomputed segments
+gradients on this tape carry the scale. when t.retain is zero, fresh bound parameters accumulate
+unscaled straight into their owning model gradient storage (including inside recomputed segments)
+and are published only if the full backward pass succeeds. when t.retain is set or a parameter
+already holds a gradient from this pass, contributions accumulate scaled on the tape and merge at
+the end, leaving prior model gradients intact on failure. on direct passes T.gradient(local) views
+the unscaled owning gradient buffer; set t.retain = 1 for an isolated scaled local copy
 
 | Parameter | |
 | :--- | :--- |

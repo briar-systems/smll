@@ -61,6 +61,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`assign`](#assign) | overwrite every value of a tensor with those of another, in its own device and precision |
 | [`get`](#get) | read a logical element in row-major order |
 | [`tracked`](#tracked) | check whether operations on a tensor record gradients |
+| [`gradient_view`](#gradient_view) | view a gradient buffer in x's layout on x's tape, borrowing when it lives on another tape |
 | [`gradient`](#gradient) | current gradient of a tensor in its own layout |
 | [`record`](#record) | attach a reverse rule when the output tracks gradients |
 | [`record_reading`](#record_reading) | attach a reverse rule that states whose values it reads |
@@ -68,6 +69,14 @@ Uses types from [`smll.backend`](backend.md).
 | [`settle`](#settle) | hand back what a rewind gave up and no rule older than one that has run reads |
 | [`crossed`](#crossed) | what the rule of a product reads: each factor scales the gradient of the other |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
+| [`begin_direct`](#begin_direct) | mark fresh tracked bound leaves on t to accumulate directly into their owning parameter gradients |
+| [`link_bindings`](#link_bindings) | inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment |
+| [`direct`](#direct) | check whether x is a borrowed parameter currently targeting its owning gradient directly |
+| [`direct_source`](#direct_source) | return the owning source parameter for a direct binding and report whether this pass already wrote it |
+| [`mark_direct`](#mark_direct) | record that the current backward pass has written to x's direct target gradient |
+| [`stage_direct`](#stage_direct) | borrow touched direct parameter gradients onto t without publishing them yet |
+| [`commit_direct`](#commit_direct) | publish all touched direct parameter gradients and clear direct-binding state on t |
+| [`abort_direct`](#abort_direct) | discard staged direct gradient references and clear direct-binding state without publishing |
 | [`inherit_bindings`](#inherit_bindings) | retain parameter dependencies before discarding a checkpoint segment |
 | [`draw_key`](#draw_key) | obtain one 64-bit pseudorandom key from rng, recording for checkpoints or replaying during recomputation |
 | [`start_key_record`](#start_key_record) | enable key recording on a checkpoint scratch tape, inheriting active replay state from parent when nested |
@@ -258,6 +267,7 @@ pub rec Storage {
     severed:   *Storage;
     narrow:    *Tensor;
     narrowed:  u64;
+    binding:   *Binding;
 }
 ```
 
@@ -286,6 +296,7 @@ physical elements shared by all views of an allocation
 | `severed` | `*Storage` | storage records that share the buffer without its gradient, and are released with it |
 | `narrow` | `*Tensor` | root in the autocast precision, kept for the products that read it, nil when none is kept |
 | `narrowed` | `u64` | writes of the buffer when narrow was made |
+| `binding` | `*Binding` | owning binding record for a borrowed parameter, nil otherwise |
 
 ### Tensor
 
@@ -968,6 +979,20 @@ check whether operations on a tensor record gradients
 | `x` | tensor or nil |
 | **returns** | one if the storage is tracked |
 
+### gradient_view
+
+```mach
+pub fun gradient_view(x: *Tensor, grad: *Tensor) *Tensor
+```
+
+view a gradient buffer in x's layout on x's tape, borrowing when it lives on another tape
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor defining the target tape and layout |
+| `grad` | dense gradient tensor matching x's root shape |
+| **returns** | gradient view on x's tape, or nil on invalid input or allocation failure |
+
 ### gradient
 
 ```mach
@@ -1073,6 +1098,108 @@ borrow a dense persistent tensor once per tape and check its version before back
 | `t` | tape owning the result and any saved gradients |
 | `source` | original dense tensor that outlives this pass, tracked for parameters |
 | **returns** | local tensor or nil on failure |
+
+### begin_direct
+
+```mach
+pub fun begin_direct(t: *Tape)
+```
+
+mark fresh tracked bound leaves on t to accumulate directly into their owning parameter gradients
+
+| Parameter | |
+| :--- | :--- |
+| `t` | training tape starting a backward pass |
+
+### link_bindings
+
+```mach
+pub fun link_bindings(t: *Tape, segment: *Tape) u1
+```
+
+inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment
+
+| Parameter | |
+| :--- | :--- |
+| `t` | enclosing tape whose bindings were configured for direct accumulation |
+| `segment` | recomputed segment tape about to run its backward sweep |
+| **returns** | one if every segment binding belongs to t, zero with a configuration error on segment otherwise |
+
+### direct
+
+```mach
+pub fun direct(x: *Tensor) u1
+```
+
+check whether x is a borrowed parameter currently targeting its owning gradient directly
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor or nil |
+| **returns** | one when x's storage belongs to an active direct binding |
+
+### direct_source
+
+```mach
+pub fun direct_source(x: *Tensor, touched: *u1) *Tensor
+```
+
+return the owning source parameter for a direct binding and report whether this pass already wrote it
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor or nil |
+| `touched` | destination receiving one if the target gradient was already written in this pass |
+| **returns** | owning source tensor, or nil when x is not directly bound or touched is nil |
+
+### mark_direct
+
+```mach
+pub fun mark_direct(x: *Tensor)
+```
+
+record that the current backward pass has written to x's direct target gradient
+
+| Parameter | |
+| :--- | :--- |
+| `x` | tensor belonging to a direct binding, or nil |
+
+### stage_direct
+
+```mach
+pub fun stage_direct(t: *Tape) u1
+```
+
+borrow touched direct parameter gradients onto t without publishing them yet
+
+| Parameter | |
+| :--- | :--- |
+| `t` | training tape whose backward sweep succeeded |
+| **returns** | one on success, zero after aborting direct state and recording the error on t |
+
+### commit_direct
+
+```mach
+pub fun commit_direct(t: *Tape)
+```
+
+publish all touched direct parameter gradients and clear direct-binding state on t
+
+| Parameter | |
+| :--- | :--- |
+| `t` | training tape whose backward pass and merges succeeded |
+
+### abort_direct
+
+```mach
+pub fun abort_direct(t: *Tape)
+```
+
+discard staged direct gradient references and clear direct-binding state without publishing
+
+| Parameter | |
+| :--- | :--- |
+| `t` | training tape whose backward pass failed |
 
 ### inherit_bindings
 

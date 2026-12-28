@@ -57,21 +57,29 @@ pub fun backward(t: *Tape, loss: *Tensor) u1 {
 
 # seed backward with a larger gradient to protect small derivatives in narrow arithmetic
 #
-# gradients on this tape carry the scale. every contribution to a bound parameter is divided by it
-# when accumulated in the owning model, including contributions from recomputed segments
+# gradients on this tape carry the scale. when t.retain is zero, fresh bound parameters accumulate
+# unscaled straight into their owning model gradient storage (including inside recomputed segments)
+# and are published only if the full backward pass succeeds. when t.retain is set or a parameter
+# already holds a gradient from this pass, contributions accumulate scaled on the tape and merge at
+# the end, leaving prior model gradients intact on failure. on direct passes T.gradient(local) views
+# the unscaled owning gradient buffer; set t.retain = 1 for an isolated scaled local copy
 # ---
 # t:     unused training tape
 # loss:  tracked single-element result
 # scale: finite multiplier of at least one, exactly representable in the tape precision
 # ret:   one on success, zero with the error on t
 pub fun backward_scaled(t: *Tape, loss: *Tensor, scale: f64) u1 {
-    if (!reverse(t, loss, 0, scale)) { ret 0; }
+    val direct: u1 = !t.retain;
+    if (!reverse(t, loss, 0, scale, direct)) { ret 0; }
+    if (direct && !T.stage_direct(t))        { ret 0; }
 
     # merge shared parameters once after all reverse rules run
     if (!T.each_binding(t, merge)) {
+        if (direct) { T.abort_direct(t); }
         T.fail(t, T.Error.backend{});
         ret 0;
     }
+    if (direct) { T.commit_direct(t); }
     ret sel t.failure.ok;
 }
 
@@ -82,7 +90,7 @@ fun merge(source: *Tensor, local: *Tensor) u1 {
 }
 
 # run every recorded rule whose output received a gradient, newest first
-fun reverse(t: *Tape, loss: *Tensor, graph: u1, scale: f64) u1 {
+fun reverse(t: *Tape, loss: *Tensor, graph: u1, scale: f64, direct: u1) u1 {
     if (!T.valid(t, loss)) { ret 0; }
     if (t.consumed) {
         T.fail(t, T.Error.consumed{});
@@ -117,7 +125,10 @@ fun reverse(t: *Tape, loss: *Tensor, graph: u1, scale: f64) u1 {
     }
 
     t.loss_scale = scale;
-    ret sweep(t, loss, O.constant(t, scale), graph);
+    if (direct) { T.begin_direct(t); }
+    val ok: u1 = sweep(t, loss, O.constant(t, scale), graph);
+    if (!ok && direct) { T.abort_direct(t); }
+    ret ok;
 }
 
 # whether the gradient of a rule's output goes with the rule, which made the storage, and is the tape's own
@@ -259,6 +270,10 @@ fun checkpoint_pull(n: *Node) {
     }
 
     s.loss_scale = t.loss_scale;
+    if (!T.link_bindings(t, s)) {
+        T.fail(t, s.failure);
+        ret;
+    }
     val seed: *Tensor = enter(s, T.gradient(n.output));
     if (seed == nil || !sweep(s, output, seed, 0)) {
         T.fail(t, s.failure);
@@ -339,7 +354,7 @@ pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) 
     }
 
     # the first pass records how the gradient of x depends on x
-    if (!reverse(t, loss, 1, 1.0)) { ret nil; }
+    if (!reverse(t, loss, 1, 1.0, 0)) { ret nil; }
 
     val g:      *Tensor = T.gradient(x);
     var change: *Tensor;
@@ -348,7 +363,7 @@ pub fun hessian_vector(t: *Tape, loss: *Tensor, x: *Tensor, direction: *Tensor) 
         if (inner == nil) { ret nil; }
 
         t.consumed = 0;
-        if (!reverse(t, inner, 0, 1.0)) { ret nil; }
+        if (!reverse(t, inner, 0, 1.0, 0)) { ret nil; }
         change = T.gradient(x);
     }
 
@@ -2616,6 +2631,645 @@ test checkpoint_replays_keys_and_rejects_mismatched_draws {
         val yb:     *Tensor         = checkpoint(?tc, keyed_scale_segment, ?st_bad, T.bind(?tc, x));
         if (yb == nil)                                                      { ret 10 + mode::i32; }
         if (backward(?tc, O.sum(?tc, yb)) || !sel tc.failure.configuration) { ret 12 + mode::i32; }
+        mode = mode + 1;
+    }
+}
+
+#[testing]
+val DIRECT_BATCH:       usize = 2;
+#[testing]
+val DIRECT_DIM:         usize = 64;
+#[testing]
+val DIRECT_SLICE_START: usize = 16;
+#[testing]
+val DIRECT_SLICE_LEN:   usize = 16;
+
+#[testing]
+rec DirectParams {
+    w_mat:    *Tensor;
+    b_vec:    *Tensor;
+    w_slice:  *Tensor;
+    w_emb:    *Tensor;
+    w_act:    *Tensor;
+    w_aff:    *Tensor;
+    w_prod:   *Tensor;
+    w_chk:    *Tensor;
+    b_chk:    *Tensor;
+    w_unused: *Tensor;
+}
+
+#[testing]
+rec DirectAffineSpy {
+    block_affine:      u1;
+    affine_dispatches: usize;
+}
+
+#[testing]
+fun direct_affine_spy_supports(context: ptr, q: *B.Query) u1 {
+    val spy: *DirectAffineSpy = context;
+    if (spy.block_affine) { ret without_affine(nil, q); }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun direct_affine_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *DirectAffineSpy = context;
+    if (sel c.kind.affine) { spy.affine_dispatches = spy.affine_dispatches + 1; }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+rec DirectAffineCtx {
+    scale: *Tensor;
+    shift: *Tensor;
+    twice: u1;
+}
+
+#[testing]
+fun direct_affine_pull(n: *Node) {
+    val ctx: *DirectAffineCtx = n.context;
+    val g:   *Tensor          = T.gradient(n.output);
+    O.accumulate_affine(n.left, g, ctx.scale, ctx.shift);
+    if (ctx.twice) {
+        O.accumulate_affine(n.left, g, ctx.scale, ctx.shift);
+    }
+}
+
+#[testing]
+fun direct_product_pull(n: *Node) {
+    val factor: *Tensor = n.context;
+    val g:      *Tensor = T.gradient(n.output);
+    O.accumulate_product(n.left, g, factor);
+    O.accumulate_product(n.left, g, factor);
+}
+
+#[testing]
+fun direct_chk_inner(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val p: *DirectParams = context;
+    val w: *Tensor       = T.bind(t, p.w_chk);
+    val b: *Tensor       = T.bind(t, p.b_chk);
+    ret O.silu(t, O.add(t, O.matmul(t, x, T.transpose(t, w, 0, 1)), b));
+}
+
+#[testing]
+fun direct_chk_outer(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val p: *DirectParams = context;
+    val y: *Tensor       = checkpoint(t, direct_chk_inner, context, x);
+    ret O.add(t, y, T.bind(t, p.b_chk));
+}
+
+#[testing]
+fun scaled_leaf(t: *Tape, dims: *usize, rank: usize, seed: f64, factor: f64) *Tensor {
+    val x: *Tensor = leaf(t, dims, rank, seed);
+    if (x == nil) { ret nil; }
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, T.get(x, i) * factor);
+        i = i + 1;
+    }
+    ret x;
+}
+
+#[testing]
+fun dyadic_tensor(t: *Tape, dims: *usize, rank: usize, phase: usize, tracked: u1) *Tensor {
+    val x: *Tensor = T.zeros(t, dims, rank, tracked);
+    if (x == nil) { ret nil; }
+    var i: usize = 0;
+    for (i < x.count) {
+        var sign: f64 = 1.0;
+        if ((i + phase) % 2 == 1) { sign = -1.0; }
+        T.write(x, i, sign * (((i + phase) % 4)::f64 + 1.0) * 0.25);
+        i = i + 1;
+    }
+    ret x;
+}
+
+#[testing]
+fun init_direct_params(model: *Tape, p: *DirectParams) u1 {
+    var mat_dims:  [2]usize = [2]usize{DIRECT_DIM, DIRECT_DIM};
+    var bias_dims: [2]usize = [2]usize{1, DIRECT_DIM};
+    var act_dims:  [2]usize = [2]usize{DIRECT_BATCH, DIRECT_DIM};
+    @p = DirectParams{
+        w_mat:    scaled_leaf(model, ?mat_dims[0], 2, 0.2, 0.125),
+        b_vec:    scaled_leaf(model, ?bias_dims[0], 2, 1.1, 0.125),
+        w_slice:  scaled_leaf(model, ?mat_dims[0], 2, 0.7, 0.125),
+        w_emb:    scaled_leaf(model, ?mat_dims[0], 2, 1.5, 0.125),
+        w_act:    scaled_leaf(model, ?act_dims[0], 2, 0.4, 0.5),
+        w_aff:    scaled_leaf(model, ?act_dims[0], 2, 2.3, 0.5),
+        w_prod:   scaled_leaf(model, ?act_dims[0], 2, 3.1, 0.5),
+        w_chk:    scaled_leaf(model, ?mat_dims[0], 2, -0.6, 0.125),
+        b_chk:    scaled_leaf(model, ?bias_dims[0], 2, 0.9, 0.125),
+        w_unused: scaled_leaf(model, ?mat_dims[0], 2, 1.9, 0.125),
+    };
+    ret p.w_mat != nil && p.b_vec != nil && p.w_slice != nil && p.w_emb != nil && p.w_act != nil &&
+        p.w_aff != nil && p.w_prod != nil && p.w_chk != nil && p.b_chk != nil && p.w_unused != nil;
+}
+
+#[testing]
+fun direct_param_bytes(p: *DirectParams) usize {
+    ret p.w_mat.store.buffer.bytes + p.b_vec.store.buffer.bytes + p.w_slice.store.buffer.bytes +
+        p.w_emb.store.buffer.bytes + p.w_act.store.buffer.bytes + p.w_aff.store.buffer.bytes +
+        p.w_prod.store.buffer.bytes + p.w_chk.store.buffer.bytes + p.b_chk.store.buffer.bytes;
+}
+
+#[testing]
+fun direct_graph(t: *Tape, p: *DirectParams, unused_local: **Tensor, mat_local: **Tensor) *Tensor {
+    var act_dims:  [2]usize = [2]usize{DIRECT_BATCH, DIRECT_DIM};
+    var bias_dims: [2]usize = [2]usize{1, DIRECT_DIM};
+    var mix_dims:  [2]usize = [2]usize{DIRECT_BATCH, 4};
+
+    val x: *Tensor = dyadic_tensor(t, ?act_dims[0], 2, 0, 0);
+    if (x == nil) { ret nil; }
+
+    # unreachable bound parameter must never receive a gradient
+    @unused_local = T.bind(t, p.w_unused);
+
+    # looped shared weights (give_matmul with transposed bound weight + bias broadcast)
+    var h:    *Tensor = x;
+    var step: usize   = 0;
+    for (step < 2) {
+        val wm: *Tensor = T.bind(t, p.w_mat);
+        val bv: *Tensor = T.bind(t, p.b_vec);
+        if (step == 0) { @mat_local = wm; }
+        h    = O.add(t, O.matmul(t, h, T.transpose(t, wm, 0, 1)), bv);
+        step = step + 1;
+    }
+
+    # partial slice of a bound parameter via both give_matmul and elementwise add
+    val ws:      *Tensor = T.bind(t, p.w_slice);
+    val part_mm: *Tensor = T.slice(t, ws, 0, DIRECT_SLICE_START, DIRECT_SLICE_LEN);
+    val part_el: *Tensor = T.slice(t, ws, 0, DIRECT_SLICE_START + 2, DIRECT_BATCH);
+    val h_16:    *Tensor = T.slice(t, h, 1, 0, DIRECT_SLICE_LEN);
+    h = O.add(t, h, O.add(t, O.matmul(t, h_16, part_mm), part_el));
+
+    # gather with duplicate indices (pick_pull)
+    var picks:   [4]usize = [4]usize{5, 2, 5, 5};
+    val emb:     *Tensor  = O.gather(t, T.bind(t, p.w_emb), T.indices(t, ?picks[0], 4));
+    val emb_mix: *Tensor  = dyadic_tensor(t, ?mix_dims[0], 2, 1, 0);
+    h = O.add(t, h, O.matmul(t, emb_mix, emb));
+
+    # silu directly on a bound parameter (activation_pull, first and second touch)
+    val wa:  *Tensor = T.bind(t, p.w_act);
+    val act: *Tensor = O.add(t, O.silu(t, wa), O.scale(t, O.silu(t, wa), 0.5));
+    h = O.add(t, h, act);
+
+    # custom pull calling O.accumulate_affine twice (beta = 0.0 then beta = 1.0)
+    val wf:      *Tensor          = T.bind(t, p.w_aff);
+    val aff_ctx: *DirectAffineCtx = T.reserve[DirectAffineCtx](t, 1);
+    if (aff_ctx == nil) { ret nil; }
+    @aff_ctx = DirectAffineCtx{
+        scale: dyadic_tensor(t, ?bias_dims[0], 2, 2, 0),
+        shift: dyadic_tensor(t, ?bias_dims[0], 2, 3, 0),
+        twice: 1,
+    };
+    val ya: *Tensor = O.attach_reading(t, O.detach(t, wf), wf, nil, aff_ctx, direct_affine_pull, T.Reads{});
+    T.also_reads(ya, aff_ctx.scale);
+    T.also_reads(ya, aff_ctx.shift);
+    h = O.add(t, h, ya);
+
+    # custom pull calling O.accumulate_product twice (beta = 0.0 then beta = 1.0)
+    val wp:     *Tensor = T.bind(t, p.w_prod);
+    val factor: *Tensor = dyadic_tensor(t, ?bias_dims[0], 2, 4, 0);
+    val yp:     *Tensor = O.attach_reading(t, O.detach(t, wp), wp, nil, factor, direct_product_pull, T.Reads{});
+    T.also_reads(yp, factor);
+    h = O.add(t, h, yp);
+
+    # nested checkpoint segments binding parameters
+    h = checkpoint(t, direct_chk_outer, p, h);
+
+    val loss_w: *Tensor = dyadic_tensor(t, ?act_dims[0], 2, 5, 0);
+    ret O.sum(t, O.mul(t, h, loss_w));
+}
+
+#[testing]
+fun check_param_grad(got: *Tensor, want: *Tensor, tol: f64, require_nonzero: u1) i32 {
+    val gs: *Tensor = T.gradient(got);
+    val ws: *Tensor = T.gradient(want);
+    if (gs == nil || ws == nil) { ret 1; }
+    if (gs.count != ws.count)   { ret 2; }
+    var nonzero: u1    = 0;
+    var i:       usize = 0;
+    for (i < gs.count) {
+        val gv: f64 = T.get(gs, i);
+        val wv: f64 = T.get(ws, i);
+        if (gv != gv || wv != wv) { ret 3; }
+        if (tol == 0.0) {
+            if (gv != wv) { ret 4; }
+        }
+        or {
+            if (!(F.abs_f64(gv - wv) <= tol * (1.0 + F.abs_f64(wv)))) { ret 4; }
+        }
+        if (wv != 0.0) { nonzero = 1; }
+        i = i + 1;
+    }
+    if (require_nonzero && !nonzero) { ret 5; }
+    ret 0;
+}
+
+#[testing]
+fun check_all_direct_grads(got: *DirectParams, want: *DirectParams, tol: f64) i32 {
+    if (check_param_grad(got.w_mat, want.w_mat, tol, 1) != 0)     { ret 1; }
+    if (check_param_grad(got.b_vec, want.b_vec, tol, 1) != 0)     { ret 2; }
+    if (check_param_grad(got.w_slice, want.w_slice, tol, 1) != 0) { ret 3; }
+    if (check_param_grad(got.w_emb, want.w_emb, tol, 1) != 0)     { ret 4; }
+    if (check_param_grad(got.w_act, want.w_act, tol, 1) != 0)     { ret 5; }
+    if (check_param_grad(got.w_aff, want.w_aff, tol, 1) != 0)     { ret 6; }
+    if (check_param_grad(got.w_prod, want.w_prod, tol, 1) != 0)   { ret 7; }
+    if (check_param_grad(got.w_chk, want.w_chk, tol, 1) != 0)     { ret 8; }
+    if (check_param_grad(got.b_chk, want.b_chk, tol, 1) != 0)     { ret 9; }
+
+    # verify untouched rows of w_slice stay 0.0 while sliced rows accumulate
+    val gs:       *Tensor = T.gradient(got.w_slice);
+    var slice_nz: u1      = 0;
+    var r:        usize   = 0;
+    for (r < DIRECT_DIM) {
+        val inside: u1    = r >= DIRECT_SLICE_START && r < DIRECT_SLICE_START + DIRECT_SLICE_LEN;
+        var c:      usize = 0;
+        for (c < DIRECT_DIM) {
+            val v: f64 = T.get(gs, r * DIRECT_DIM + c);
+            if (!inside && v != 0.0) { ret 10; }
+            if (inside && v != 0.0)  { slice_nz = 1; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    if (!slice_nz) { ret 11; }
+
+    # verify untouched rows of w_emb stay 0.0 while picked rows 2 and 5 accumulate
+    val ge:      *Tensor = T.gradient(got.w_emb);
+    var row2_nz: u1      = 0;
+    var row5_nz: u1      = 0;
+    r = 0;
+    for (r < DIRECT_DIM) {
+        var c: usize = 0;
+        for (c < DIRECT_DIM) {
+            val v: f64 = T.get(ge, r * DIRECT_DIM + c);
+            if (r == 2) {
+                if (v != 0.0) { row2_nz = 1; }
+            }
+            or (r == 5) {
+                if (v != 0.0) { row5_nz = 1; }
+            }
+            or (v != 0.0) { ret 12; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    if (!row2_nz || !row5_nz) { ret 13; }
+    ret 0;
+}
+
+#[testing]
+fun run_direct_scenario(dtype: B.DType, autocast: T.Autocast, scale: f64, block_affine: u1, tol: f64, base: i32) i32 {
+    var spy: DirectAffineSpy = DirectAffineSpy{block_affine: block_affine};
+    var dev: B.Device        = cpu.HOST;
+    dev.context  = ?spy;
+    dev.supports = direct_affine_spy_supports;
+    dev.dispatch = direct_affine_spy_dispatch;
+    dev.memory   = B.Memory{};
+    dev.users    = 0;
+
+    var model: Tape;
+    var work:  Tape;
+    if (!T.init(?model, 1) || !T.place(?model, ?dev)) { ret base + 1; }
+    fin { T.dnit(?model); }
+    model.dtype = dtype;
+    if (!T.init(?work, 1) || !T.place(?work, ?dev)) { ret base + 2; }
+    fin { T.dnit(?work); }
+    work.dtype    = dtype;
+    work.autocast = autocast;
+
+    var p: DirectParams;
+    if (!init_direct_params(?model, ?p)) { ret base + 3; }
+    val param_grad_bytes: usize = direct_param_bytes(?p);
+
+    # step 0 warms spare pools before peak measurement
+    var unused_local: *Tensor = nil;
+    var mat_local:    *Tensor = nil;
+    val loss0:        *Tensor = direct_graph(?work, ?p, ?unused_local, ?mat_local);
+    if (loss0 == nil || !backward_scaled(?work, loss0, scale)) { ret base + 4; }
+    T.reset(?work);
+
+    # pre-dirty reused slice/gather gradient buffers so step 1 must zero-fill untouched rows
+    val prev_slice: *Tensor = T.gradient(p.w_slice);
+    val prev_emb:   *Tensor = T.gradient(p.w_emb);
+    if (prev_slice == nil || prev_emb == nil)               { ret base + 23; }
+    if (!K.fill(prev_slice, 7.0) || !K.fill(prev_emb, 7.0)) { ret base + 24; }
+
+    # step 1 measures live and peak live memory excluding parameter shadow gradients
+    B.reset_peaks(?dev.memory);
+    B.reset_peaks(?work.memory);
+    model.pass = model.pass + 1;
+
+    val loss1: *Tensor = direct_graph(?work, ?p, ?unused_local, ?mat_local);
+    if (loss1 == nil) { ret base + 5; }
+    val fwd_live: usize = work.memory.live;
+    spy.affine_dispatches = 0;
+    if (!backward_scaled(?work, loss1, scale))       { ret base + 5; }
+    if (block_affine && spy.affine_dispatches != 0)  { ret base + 6; }
+    if (!block_affine && spy.affine_dispatches != 2) { ret base + 7; }
+    if (unused_local == nil || T.gradient(unused_local) != nil || T.gradient(p.w_unused) != nil) {
+        ret base + 8;
+    }
+    if (work.memory.peak_live >= param_grad_bytes ||
+        (work.memory.live > fwd_live && work.memory.live - fwd_live >= p.b_vec.store.buffer.bytes)) {
+        ret base + 9;
+    }
+
+    # reference pass with retain = 1 on a fresh model tape using native Operation.affine
+    var ref_spy: DirectAffineSpy = DirectAffineSpy{block_affine: 0};
+    var ref_dev: B.Device        = cpu.HOST;
+    ref_dev.context  = ?ref_spy;
+    ref_dev.supports = direct_affine_spy_supports;
+    ref_dev.dispatch = direct_affine_spy_dispatch;
+    ref_dev.memory   = B.Memory{};
+    ref_dev.users    = 0;
+
+    var ref_model: Tape;
+    var ref_work:  Tape;
+    if (!T.init(?ref_model, 1) || !T.place(?ref_model, ?ref_dev)) { ret base + 10; }
+    fin { T.dnit(?ref_model); }
+    ref_model.dtype = dtype;
+    if (!T.init(?ref_work, 1) || !T.place(?ref_work, ?ref_dev)) { ret base + 11; }
+    fin { T.dnit(?ref_work); }
+    ref_work.dtype    = dtype;
+    ref_work.autocast = autocast;
+    ref_work.retain   = 1;
+
+    var rp: DirectParams;
+    if (!init_direct_params(?ref_model, ?rp)) { ret base + 12; }
+    var ref_unused: *Tensor = nil;
+    var ref_mat:    *Tensor = nil;
+    val ref_loss:   *Tensor = direct_graph(?ref_work, ?rp, ?ref_unused, ?ref_mat);
+    if (ref_loss == nil || !backward_scaled(?ref_work, ref_loss, scale)) { ret base + 13; }
+    if (ref_spy.affine_dispatches != 2)                                  { ret base + 25; }
+    if (check_all_direct_grads(?p, ?rp, tol) != 0)                       { ret base + 14; }
+
+    # with retain = 1 and scale = 256.0, local gradient stays scaled while source gradient is unscaled
+    if (scale == 256.0 && sel dtype.double && !block_affine) {
+        val rl: *Tensor = T.gradient(ref_mat);
+        val rs: *Tensor = T.gradient(rp.w_mat);
+        if (rl == nil || rs == nil || rl.count != rs.count) { ret base + 15; }
+        var i: usize = 0;
+        for (i < rs.count) {
+            if (T.get(rl, i) != 256.0 * T.get(rs, i)) { ret base + 16; }
+            i = i + 1;
+        }
+    }
+
+    # ownership / UAF safety: local gradient view belongs to work, survives detach/drop/reset on model
+    if (scale == 256.0 && sel dtype.double && !block_affine) {
+        val gl: *Tensor = T.gradient(mat_local);
+        if (gl == nil || gl.tape != ?work) { ret base + 17; }
+        val det: *Tensor = O.detach(?work, T.gradient(T.transpose(?work, mat_local, 0, 1)));
+        if (det == nil || det.tape != ?work) { ret base + 18; }
+        val gs: *Tensor = T.gradient(p.w_mat);
+        if (gs == nil || gs.count != DIRECT_DIM * DIRECT_DIM) { ret base + 19; }
+        var saved: [4096]f64;
+        if (!T.download(gs, ?saved[0], gs.count)) { ret base + 20; }
+        T.drop(det);
+        T.drop(gl);
+        T.reset(?work);
+        val after: *Tensor = T.gradient(p.w_mat);
+        if (after == nil || after.store.released || !sel model.failure.ok) { ret base + 21; }
+        var i: usize = 0;
+        for (i < after.count) {
+            if (T.get(after, i) != saved[i]) { ret base + 22; }
+            i = i + 1;
+        }
+    }
+    ret 0;
+}
+
+test direct_param_gradients_avoid_shadow_peak {
+    # double native scale=1.0 (exact), double native scale=256.0 (exact),
+    # double without_affine scale=256.0 (2-op fallback vs native ref), single half-autocast scale=256.0
+    var rc: i32 = run_direct_scenario(B.DType.double{}, T.Autocast.native{}, 1.0, 0, 0.0, 10);
+    if (rc != 0) { ret rc; }
+    rc = run_direct_scenario(B.DType.double{}, T.Autocast.native{}, 256.0, 0, 0.0, 40);
+    if (rc != 0) { ret rc; }
+    rc = run_direct_scenario(B.DType.double{}, T.Autocast.native{}, 256.0, 1, 1.0e-12, 80);
+    if (rc != 0) { ret rc; }
+    rc = run_direct_scenario(B.DType.single{}, T.Autocast.half{}, 256.0, 0, 1.0e-3, 110);
+    if (rc != 0) { ret rc; }
+
+    # hessian_vector on a bound parameter leaves persistent model gradient nil
+    var model: Tape;
+    var work:  Tape;
+    if (!T.init(?model, 1) || !T.init(?work, 1)) { ret 150; }
+    fin {
+        T.dnit(?work);
+        T.dnit(?model);
+    }
+    var hv_dims: [2]usize = [2]usize{1, 2};
+    var hv_vals: [2]f64   = [2]f64{2.0, 3.0};
+    var dv_vals: [2]f64   = [2]f64{1.0, -2.0};
+    val hp:      *Tensor  = T.from(?model, ?hv_dims[0], 2, ?hv_vals[0], 2, 1);
+    val dir:     *Tensor  = T.from(?work, ?hv_dims[0], 2, ?dv_vals[0], 2, 0);
+    if (hp == nil || dir == nil) { ret 151; }
+    model.pass = model.pass + 1;
+    val local_hp: *Tensor = T.bind(?work, hp);
+    val z:        *Tensor = O.matmul(?work, local_hp, T.transpose(?work, local_hp, 0, 1));
+    val hv:       *Tensor = hessian_vector(?work, O.mul(?work, z, z), local_hp, dir);
+    if (hv == nil)                                       { ret 152; }
+    if (T.get(hv, 0) != -12.0 || T.get(hv, 1) != -200.0) { ret 153; }
+    if (T.gradient(hp) != nil)                           { ret 154; }
+}
+
+#[testing]
+rec ReplayBindCtx {
+    base:  *Tensor;
+    extra: *Tensor;
+    calls: usize;
+}
+
+#[testing]
+fun replay_binds_extra(t: *Tape, context: ptr, input: *Tensor) *Tensor {
+    val c: *ReplayBindCtx = context;
+    c.calls = c.calls + 1;
+    var y: *Tensor = O.mul(t, input, T.bind(t, c.base));
+    if (c.calls > 1) {
+        y = O.add(t, y, T.bind(t, c.extra));
+    }
+    ret y;
+}
+
+#[testing]
+fun weighted_matmul_loss(t: *Tape, x: *Tensor, p: *Tensor, w: *Tensor) *Tensor {
+    ret O.sum(t, O.mul(t, O.matmul(t, x, T.transpose(t, T.bind(t, p), 0, 1)), w));
+}
+
+test direct_param_gradients_rollback_and_accumulate {
+    var dev: B.Device = cpu.HOST;
+    dev.memory = B.Memory{};
+    dev.users  = 0;
+
+    var model: Tape;
+    var work:  Tape;
+    if (!T.init(?model, 1) || !T.place(?model, ?dev)) { ret 1; }
+    fin { T.dnit(?model); }
+    if (!T.init(?work, 1) || !T.place(?work, ?dev)) { ret 2; }
+    fin { T.dnit(?work); }
+
+    var mat_dims: [2]usize = [2]usize{4, 4};
+    var act_dims: [2]usize = [2]usize{2, 4};
+    val p:        *Tensor  = dyadic_tensor(?model, ?mat_dims[0], 2, 0, 1);
+    val p_chk:    *Tensor  = dyadic_tensor(?model, ?act_dims[0], 2, 1, 1);
+    val p_a:      *Tensor  = dyadic_tensor(?model, ?mat_dims[0], 2, 2, 1);
+    val p_b:      *Tensor  = dyadic_tensor(?model, ?mat_dims[0], 2, 3, 1);
+    val extra:    *Tensor  = dyadic_tensor(?model, ?act_dims[0], 2, 4, 1);
+    if (p == nil || p_chk == nil || p_a == nil || p_b == nil || extra == nil) { ret 3; }
+
+    # 1. fresh direct + checkpoint + later reject_pull rolls back both parameters
+    val x_r:     *Tensor = dyadic_tensor(?work, ?act_dims[0], 2, 1, 1);
+    val earlier: *Tensor = T.record(x_r, nil, nil, nil, reject_pull);
+    val mid:     *Tensor = O.matmul(?work, earlier, T.transpose(?work, T.bind(?work, p), 0, 1));
+    val chk_out: *Tensor = checkpoint(?work, scaled_segment, p_chk, mid);
+    val loss_r:  *Tensor = O.sum(?work, chk_out);
+    if (loss_r == nil || backward_scaled(?work, loss_r, 256.0) || !sel work.failure.backend) { ret 4; }
+    if (T.gradient(p) != nil || T.gradient(p_chk) != nil)                                    { ret 5; }
+
+    # 2. multi-microbatch accumulation and rollback on failing microbatch 2
+    model.pass = model.pass + 1;
+    T.reset(?work);
+    var xv0: [8]f64  = [8]f64{1.0, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25};
+    var xv1: [8]f64  = [8]f64{0.5, 1.0, -0.5, 0.25, 2.0, -0.25, -1.0, 0.75};
+    var wv:  [8]f64  = [8]f64{1.0, 0.5, -0.25, 0.75, -0.5, 1.25, 0.25, -1.0};
+    val x0:  *Tensor = T.from(?work, ?act_dims[0], 2, ?xv0[0], 8, 0);
+    val w0:  *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val l0:  *Tensor = weighted_matmul_loss(?work, x0, p, w0);
+    if (l0 == nil || !backward_scaled(?work, l0, 256.0)) { ret 6; }
+
+    var want0: [16]f64;
+    var want1: [16]f64;
+    var j:     usize = 0;
+    for (j < 4) {
+        var k: usize = 0;
+        for (k < 4) {
+            want0[j * 4 + k] = wv[j] * xv0[k] + wv[4 + j] * xv0[4 + k];
+            want1[j * 4 + k] = wv[j] * xv1[k] + wv[4 + j] * xv1[4 + k];
+            k                = k + 1;
+        }
+        j = j + 1;
+    }
+    val g0: *Tensor = T.gradient(p);
+    if (g0 == nil) { ret 7; }
+    var i: usize = 0;
+    for (i < 16) {
+        if (T.get(g0, i) != want0[i]) { ret 8; }
+        i = i + 1;
+    }
+
+    # microbatch 1 accumulates without bumping model.pass
+    T.reset(?work);
+    val x1: *Tensor = T.from(?work, ?act_dims[0], 2, ?xv1[0], 8, 0);
+    val w1: *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val l1: *Tensor = weighted_matmul_loss(?work, x1, p, w1);
+    if (l1 == nil || !backward_scaled(?work, l1, 256.0)) { ret 9; }
+    val g01: *Tensor = T.gradient(p);
+    if (g01 == nil) { ret 10; }
+    i = 0;
+    for (i < 16) {
+        if (T.get(g01, i) != want0[i] + want1[i]) { ret 11; }
+        i = i + 1;
+    }
+
+    # microbatch 2 triggers reject_pull after writing to p; g0 + g1 stays intact
+    T.reset(?work);
+    val x2:    *Tensor = T.from(?work, ?act_dims[0], 2, ?xv0[0], 8, 1);
+    val w2:    *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val fail2: *Tensor = T.record(x2, nil, nil, nil, reject_pull);
+    val l2:    *Tensor = weighted_matmul_loss(?work, fail2, p, w2);
+    if (l2 == nil || backward_scaled(?work, l2, 256.0) || !sel work.failure.backend) { ret 12; }
+    val g_after: *Tensor = T.gradient(p);
+    if (g_after == nil) { ret 13; }
+    i = 0;
+    for (i < 16) {
+        if (T.get(g_after, i) != want0[i] + want1[i]) { ret 14; }
+        i = i + 1;
+    }
+
+    # 3. mixed pass: param a fresh/direct, param b pre-existing/non-direct
+    model.pass = model.pass + 1;
+    T.reset(?work);
+    val xb_pre: *Tensor = T.from(?work, ?act_dims[0], 2, ?xv0[0], 8, 0);
+    val wb_pre: *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val lb_pre: *Tensor = weighted_matmul_loss(?work, xb_pre, p_b, wb_pre);
+    if (lb_pre == nil || !backward_scaled(?work, lb_pre, 256.0)) { ret 15; }
+    if (T.gradient(p_a) != nil || T.gradient(p_b) == nil)        { ret 16; }
+
+    T.reset(?work);
+    val xm: *Tensor = T.from(?work, ?act_dims[0], 2, ?xv1[0], 8, 0);
+    val wm: *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val lm: *Tensor = O.add(?work, weighted_matmul_loss(?work, xm, p_a, wm), weighted_matmul_loss(?work, xm, p_b, wm));
+    if (lm == nil || !backward_scaled(?work, lm, 256.0)) { ret 17; }
+    val ga_mix: *Tensor = T.gradient(p_a);
+    val gb_mix: *Tensor = T.gradient(p_b);
+    if (ga_mix == nil || gb_mix == nil) { ret 18; }
+    i = 0;
+    for (i < 16) {
+        if (T.get(ga_mix, i) != want1[i] || T.get(gb_mix, i) != want0[i] + want1[i]) { ret 19; }
+        i = i + 1;
+    }
+
+    # failing mixed pass leaves fresh a at nil and pre-existing b at gb_prev
+    model.pass = model.pass + 1;
+    T.reset(?work);
+    val xb_pre2: *Tensor = T.from(?work, ?act_dims[0], 2, ?xv0[0], 8, 0);
+    val wb_pre2: *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val lb_pre2: *Tensor = weighted_matmul_loss(?work, xb_pre2, p_b, wb_pre2);
+    if (lb_pre2 == nil || !backward_scaled(?work, lb_pre2, 256.0)) { ret 20; }
+    if (T.gradient(p_a) != nil || T.gradient(p_b) == nil)          { ret 21; }
+
+    T.reset(?work);
+    val xf:      *Tensor = T.from(?work, ?act_dims[0], 2, ?xv1[0], 8, 1);
+    val wf:      *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+    val fail_ab: *Tensor = T.record(xf, nil, nil, nil, reject_pull);
+    val lf:      *Tensor = O.add(?work, weighted_matmul_loss(?work, fail_ab, p_a, wf), weighted_matmul_loss(?work, fail_ab, p_b, wf));
+    if (lf == nil || backward_scaled(?work, lf, 256.0) || !sel work.failure.backend) { ret 22; }
+    if (T.gradient(p_a) != nil)                                                      { ret 23; }
+    val gb_after: *Tensor = T.gradient(p_b);
+    if (gb_after == nil) { ret 24; }
+    i = 0;
+    for (i < 16) {
+        if (T.get(gb_after, i) != want0[i]) { ret 25; }
+        i = i + 1;
+    }
+
+    # 4. non-deterministic checkpoint replay binding extra only during backward
+    var mode: usize = 0;
+    for (mode < 2) {
+        model.pass = model.pass + 1;
+        T.reset(?work);
+        if (mode == 1) {
+            val xp: *Tensor = T.from(?work, ?act_dims[0], 2, ?xv0[0], 8, 0);
+            val wp: *Tensor = T.from(?work, ?act_dims[0], 2, ?wv[0], 8, 0);
+            val lp: *Tensor = O.sum(?work, O.mul(?work, O.mul(?work, xp, T.bind(?work, p_chk)), wp));
+            if (lp == nil || !backward_scaled(?work, lp, 256.0)) { ret 26; }
+            if (T.gradient(p_chk) == nil)                        { ret 27; }
+            T.reset(?work);
+        }
+        var ctx:     ReplayBindCtx = ReplayBindCtx{base: p_chk, extra: extra};
+        val xn:      *Tensor       = T.from(?work, ?act_dims[0], 2, ?xv1[0], 8, 0);
+        val p_loc:   *Tensor       = T.bind(?work, p_chk);
+        val base1:   *Tensor       = O.mul(?work, xn, p_loc);
+        val chk_n:   *Tensor       = checkpoint(?work, replay_binds_extra, ?ctx, base1);
+        val touched: *Tensor       = O.mul(?work, xn, p_loc);
+        if (chk_n == nil || touched == nil || ctx.calls != 1) { ret 28 + mode::i32; }
+        if (backward_scaled(?work, O.sum(?work, O.add(?work, chk_n, touched)), 256.0) || !sel work.failure.configuration) {
+            ret 30 + mode::i32;
+        }
+        if (ctx.calls != 2 || T.gradient(extra) != nil) { ret 32 + mode::i32; }
+        if (mode == 0 && T.gradient(p_chk) != nil)      { ret 34; }
+        if (mode == 1) {
+            val kept: *Tensor = T.gradient(p_chk);
+            if (kept == nil) { ret 35; }
+            i = 0;
+            for (i < 8) {
+                if (T.get(kept, i) != xv0[i] * wv[i]) { ret 36; }
+                i = i + 1;
+            }
+        }
         mode = mode + 1;
     }
 }

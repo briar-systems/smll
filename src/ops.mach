@@ -385,15 +385,8 @@ pub fun affine(t: *Tape, x: *Tensor, scale: *Tensor, shift: *Tensor) *Tensor {
     ret T.record_reading(y, x, scale, shift, affine_pull, T.crossed(x, scale));
 }
 
-# write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own
-# ---
-# y:     dense tensor of the shape of x, which no gradient has read
-# x:     input on the tape of y
-# scale: factors whose shape broadcasts to that of x
-# shift: terms of the same shape as scale
-# beta:  factor of the previous values, zero to overwrite them unread
-# ret:   one on success, zero with the error on the tape of y
-pub fun write_affine(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, beta: f64) u1 {
+# write x * scale + shift + beta * y over y scaled by alpha without recording a gradient
+fun write_affine_scaled(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, alpha: f64, beta: f64) u1 {
     val t: *Tape = x.tape;
     if (scale == nil || shift == nil) { ret 0; }
 
@@ -406,16 +399,28 @@ pub fun write_affine(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, bet
         b:  opt[B.DType].some{B.accumulation(t.dtype)},
     };
     if (!B.supports(t.device, ?q)) {
-        done = K.pointwise(B.Pointwise.mul{}, y, x, scale, 1.0, beta) &&
-            K.pointwise(B.Pointwise.copy{}, y, shift, nil, 1.0, 1.0);
+        done = K.pointwise(B.Pointwise.mul{}, y, x, scale, alpha, beta) &&
+            K.pointwise(B.Pointwise.copy{}, y, shift, nil, alpha, 1.0);
     }
     or {
         val pair: *Tensor = paired(t, scale, shift);
         if (pair == nil) { ret 0; }
-        done = K.affine(y, x, pair, 1.0, beta);
+        done = K.affine(y, x, pair, alpha, beta);
     }
     if (!done) { T.fail(t, T.Error.backend{}); }
     ret done;
+}
+
+# write x * scale + shift + beta * y over y without recording a gradient, for reverse rules and layers with their own
+# ---
+# y:     dense tensor of the shape of x, which no gradient has read
+# x:     input on the tape of y
+# scale: factors whose shape broadcasts to that of x
+# shift: terms of the same shape as scale
+# beta:  factor of the previous values, zero to overwrite them unread
+# ret:   one on success, zero with the error on the tape of y
+pub fun write_affine(y: *Tensor, x: *Tensor, scale: *Tensor, shift: *Tensor, beta: f64) u1 {
+    ret write_affine_scaled(y, x, scale, shift, 1.0, beta);
 }
 
 # what the reverse rule of a rotation needs beside its angle table
@@ -563,16 +568,13 @@ fun give_matmul(x: *Tensor, a: *Tensor, b: *Tensor) {
         give(x, matmul(t, a, b));
         ret;
     }
-    val beta: f64 = claim(t, x, full_view(x));
-    if (beta < 0.0) { ret; }
-
-    val target: *Tensor = T.gradient(x);
-    if (target == nil)                       { ret; }
-    if (K.contract(target, a, b, 1.0, beta)) { ret; }
+    val dst: Target = claim_target(t, x, full_view(x));
+    if (dst.beta < 0.0 || dst.tensor == nil)               { ret; }
+    if (K.contract(dst.tensor, a, b, dst.alpha, dst.beta)) { ret; }
 
     # axes that do not run on, or a precision the device does not multiply into, take a product of their own
     val whole: *Tensor = sum_to(t, matmul(t, a, b), x);
-    if (whole == nil || !into(target, whole, beta)) { T.fail(t, T.Error.backend{}); }
+    if (whole == nil || !into(dst.tensor, whole, dst.alpha, dst.beta)) { T.fail(t, T.Error.backend{}); }
 }
 
 # whether x spans every element of its root storage exactly once, allowing axis permutation
@@ -949,14 +951,11 @@ pub fun min_axis(t: *Tape, x: *Tensor, axis: usize) *Tensor {
 
 # write directly into the gradient view, accumulating when another branch has reached it
 fun activation_pull(n: *Node, op: B.Pointwise) {
-    val t:    *Tape   = n.output.tape;
-    val x:    *Tensor = n.left;
-    val beta: f64     = claim(t, x, T.dense(x));
-    if (beta < 0.0) { ret; }
-
-    val target: *Tensor = T.gradient(x);
-    if (target == nil) { ret; }
-    if (!K.pointwise(op, target, x, T.gradient(n.output), 1.0, beta)) {
+    val t:   *Tape   = n.output.tape;
+    val x:   *Tensor = n.left;
+    val dst: Target  = claim_target(t, x, T.dense(x));
+    if (dst.beta < 0.0 || dst.tensor == nil) { ret; }
+    if (!K.pointwise(op, dst.tensor, x, T.gradient(n.output), dst.alpha, dst.beta)) {
         T.fail(t, T.Error.backend{});
     }
 }
@@ -1170,16 +1169,13 @@ pub fun accumulate(x: *Tensor, c: *Tensor) {
         ret;
     }
 
-    val beta: f64 = claim(t, x, T.dense(x));
-    if (beta < 0.0) { ret; }
-
-    val target: *Tensor = T.gradient(x);
-    if (target == nil)         { ret; }
-    if (into(target, c, beta)) { ret; }
+    val dst: Target = claim_target(t, x, T.dense(x));
+    if (dst.beta < 0.0 || dst.tensor == nil)      { ret; }
+    if (into(dst.tensor, c, dst.alpha, dst.beta)) { ret; }
 
     # contributions broadcasting along several separated axes reduce in steps
     val reduced: *Tensor = sum_to(t, c, x);
-    if (reduced == nil || !into(target, reduced, beta)) { T.fail(t, T.Error.backend{}); }
+    if (reduced == nil || !into(dst.tensor, reduced, dst.alpha, dst.beta)) { T.fail(t, T.Error.backend{}); }
 }
 
 # add a contribution that its rule gives away, so that its storage can become the gradient without a copy
@@ -1199,9 +1195,9 @@ pub fun give(x: *Tensor, c: *Tensor) {
 fun fits(x: *Tensor, c: *Tensor) u1 {
     val s: *T.Storage = x.store;
     val t: *Tape      = c.tape;
-    if (t.graph || !T.tracked(x) || s.root.tape != t)       { ret 0; }
-    if (s.grad != nil && (s.exclusive || s.pass == t.pass)) { ret 0; }
-    if (!T.dense(x) || !T.dense(c) || c.count != x.count)   { ret 0; }
+    if (t.graph || !T.tracked(x) || s.root.tape != t || T.direct(x)) { ret 0; }
+    if (s.grad != nil && (s.exclusive || s.pass == t.pass))          { ret 0; }
+    if (!T.dense(x) || !T.dense(c) || c.count != x.count)            { ret 0; }
     ret B.same(c.store.buffer.dtype, gradient_type(t, x));
 }
 
@@ -1238,18 +1234,16 @@ fun share(a: *Tensor, b: *Tensor, c: *Tensor) {
 # scale: factors whose shape broadcasts to that of c
 # shift: terms of the same shape as scale
 pub fun accumulate_affine(x: *Tensor, c: *Tensor, scale: *Tensor, shift: *Tensor) {
-    if (c == nil || !T.tracked(x)) { ret; }
+    if (c == nil || scale == nil || shift == nil || !T.tracked(x)) { ret; }
 
     val t: *Tape = c.tape;
     if (t.graph) {
         give(x, affine(t, c, scale, shift));
         ret;
     }
-    val beta: f64 = claim(t, x, T.dense(x));
-    if (beta < 0.0) { ret; }
-
-    val target: *Tensor = T.gradient(x);
-    if (target != nil) { write_affine(target, c, scale, shift, beta); }
+    val dst: Target = claim_target(t, x, T.dense(x));
+    if (dst.beta < 0.0 || dst.tensor == nil) { ret; }
+    write_affine_scaled(dst.tensor, c, scale, shift, dst.alpha, dst.beta);
 }
 
 # add the product of a contribution and a factor to a gradient without a buffer for the product
@@ -1265,12 +1259,9 @@ pub fun accumulate_product(x: *Tensor, c: *Tensor, factor: *Tensor) {
         give(x, mul(t, c, factor));
         ret;
     }
-    val beta: f64 = claim(t, x, T.dense(x));
-    if (beta < 0.0) { ret; }
-
-    val target: *Tensor = T.gradient(x);
-    if (target == nil)                                                 { ret; }
-    if (!K.pointwise(B.Pointwise.mul{}, target, c, factor, 1.0, beta)) { T.fail(t, T.Error.backend{}); }
+    val dst: Target = claim_target(t, x, T.dense(x));
+    if (dst.beta < 0.0 || dst.tensor == nil)                                         { ret; }
+    if (!K.pointwise(B.Pointwise.mul{}, dst.tensor, c, factor, dst.alpha, dst.beta)) { T.fail(t, T.Error.backend{}); }
 }
 
 # merge a dense local gradient into its persistent parameter, unscaling before accumulation
@@ -1307,6 +1298,61 @@ pub fun gradient_type(t: *Tape, x: *Tensor) B.DType {
     ret dtype;
 }
 
+rec Target {
+    tensor: *Tensor;
+    alpha:  f64;
+    beta:   f64;
+}
+
+fun ensure_grad(t: *Tape, x: *Tensor) *Tensor {
+    val s:    *T.Storage = x.store;
+    val home: *Tape      = s.root.tape;
+    # a gradient that belongs to a recorded graph is never overwritten
+    if (s.grad == nil || !s.exclusive) {
+        # either the coming write covers it or the fill below clears it
+        s.grad      = T.blank_as(home, s.root.dims, s.root.rank, 0, gradient_type(t, x));
+        s.exclusive = 1;
+        if (s.grad == nil) {
+            if (home != t) {
+                if (!sel home.failure.ok) { T.fail(t, home.failure); }
+                or                        { T.fail(t, T.Error.allocation{}); }
+            }
+            ret nil;
+        }
+
+        # a gradient outlives the rule that first reaches it
+        T.persist(s.grad);
+    }
+    ret s.grad;
+}
+
+fun claim_target(t: *Tape, x: *Tensor, overwrite: u1) Target {
+    if (!sel t.failure.ok) { ret Target{beta: -1.0}; }
+    var touched: u1      = 0;
+    val source:  *Tensor = T.direct_source(x, ?touched);
+    if (source == nil) {
+        val beta: f64 = claim(t, x, overwrite);
+        if (beta < 0.0) { ret Target{beta: -1.0}; }
+        ret Target{tensor: T.gradient(x), alpha: 1.0, beta: beta};
+    }
+
+    val grad: *Tensor = ensure_grad(t, source);
+    if (grad == nil) { ret Target{beta: -1.0}; }
+    val target: *Tensor = T.gradient_view(x, grad);
+    if (target == nil) { ret Target{beta: -1.0}; }
+
+    var beta: f64 = 1.0;
+    if (!touched) {
+        if (overwrite) { beta = 0.0; }
+        or (!K.fill(grad, 0.0)) {
+            T.fail(t, T.Error.backend{});
+            ret Target{beta: -1.0};
+        }
+        T.mark_direct(x);
+    }
+    ret Target{tensor: target, alpha: 1.0 / t.loss_scale, beta: beta};
+}
+
 # make x's gradient a private buffer for this pass
 # ---
 # t:         tape running backward
@@ -1319,29 +1365,21 @@ fun claim(t: *Tape, x: *Tensor, overwrite: u1) f64 {
     val first: u1         = s.grad == nil || s.pass != home.pass;
     if (!first) { ret 1.0; }
 
-    # a gradient that belongs to a recorded graph is never overwritten
-    if (s.grad == nil || !s.exclusive) {
-        # either the coming write covers it or the fill below clears it
-        s.grad      = T.blank_as(home, s.root.dims, s.root.rank, 0, gradient_type(t, x));
-        s.exclusive = 1;
-        if (s.grad == nil) { ret -1.0; }
-
-        # a gradient outlives the rule that first reaches it
-        T.persist(s.grad);
-    }
+    val grad: *Tensor = ensure_grad(t, x);
+    if (grad == nil) { ret -1.0; }
     s.pass = home.pass;
     if (overwrite) { ret 0.0; }
 
-    if (!K.fill(s.grad, 0.0)) {
+    if (!K.fill(grad, 0.0)) {
         T.fail(t, T.Error.backend{});
         ret -1.0;
     }
     ret 1.0;
 }
 
-fun into(target: *Tensor, c: *Tensor, beta: f64) u1 {
-    if (c.count >= target.count) { ret K.reduce(B.Reduction.sum{}, target, c, 1.0, beta); }
-    ret K.pointwise(B.Pointwise.copy{}, target, c, nil, 1.0, beta);
+fun into(target: *Tensor, c: *Tensor, alpha: f64, beta: f64) u1 {
+    if (c.count >= target.count) { ret K.reduce(B.Reduction.sum{}, target, c, alpha, beta); }
+    ret K.pointwise(B.Pointwise.copy{}, target, c, nil, alpha, beta);
 }
 
 fun graph_accumulate(t: *Tape, x: *Tensor, c: *Tensor) {
@@ -1669,9 +1707,12 @@ fun pick_pull(n: *Node) {
 
     # indices may repeat, so contributions combine through the segment plan straight into x's gradient
     val plan: *Plan = planned(t, s);
-    if (plan == nil || claim(t, x, 0) < 0.0) { ret; }
-    val target: *Tensor = T.gradient(x);
-    if (target == nil || !K.scatter(target, g, plan.indices, plan.count, s.axis, 1.0, 1.0)) { T.fail(t, T.Error.backend{}); }
+    if (plan == nil) { ret; }
+    val dst: Target = claim_target(t, x, 0);
+    if (dst.beta < 0.0 || dst.tensor == nil) { ret; }
+    if (!K.scatter(dst.tensor, g, plan.indices, plan.count, s.axis, dst.alpha, dst.beta)) {
+        T.fail(t, T.Error.backend{});
+    }
 }
 
 # gather slices of x along the selection axis
