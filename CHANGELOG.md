@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-29
+
+### Added
+
+- `tensor.download_rows` splits a tensor's logical row-major values into equal rows in separate host buffers, with at most one device read even for strided views ([#277](https://github.com/briar-systems/smll/issues/277)).
+
+### Changed
+
+- Contiguous tensor downloads, including views with a nonzero offset, use `backend.cpu.lanes.host_values` to widen values without per-element coordinate division. On x86-64 with AVX2 and F16C, it converts four `half` values at a time ([#276](https://github.com/briar-systems/smll/issues/276)).
+- `llama_batch.feed` writes scores directly into each `Turn.scores` buffer. For 16 sequences with 49,152 scores each, this saves a 6 MiB host write and a 6 MiB read per step. `demo/eval` reuses `Batch.scores` instead of allocating another array ([#277](https://github.com/briar-systems/smll/issues/277)).
+- The demos use smll-be-vulkan 0.20.0 with a local SMLL checkout. Projects that install both packages by version need smll-be-vulkan 0.20.1 or a later compatible release.
+
 ## [0.18.0] - 2026-12-29
 
 ### Added
