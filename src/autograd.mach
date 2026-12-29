@@ -57,12 +57,16 @@ pub fun backward(t: *Tape, loss: *Tensor) u1 {
 
 # seed backward with a larger gradient to protect small derivatives in narrow arithmetic
 #
-# gradients on this tape carry the scale. when t.retain is zero, fresh bound parameters accumulate
+# gradients on this tape carry the scale. when t.retain is zero, bound parameters whose owning
+# gradient pass stamp is stale and whose local and owning gradient precisions match accumulate
 # unscaled straight into their owning model gradient storage (including inside recomputed segments)
-# and are published only if the full backward pass succeeds. when t.retain is set or a parameter
-# already holds a gradient from this pass, contributions accumulate scaled on the tape and merge at
-# the end, leaving prior model gradients intact on failure. on direct passes T.gradient(local) views
-# the unscaled owning gradient buffer; set t.retain = 1 for an isolated scaled local copy
+# and are published only if backward and any merges succeed. otherwise, contributions accumulate
+# scaled on the tape and merge into owning storage in place at the end. failures before the merge
+# leave prior model gradients intact and direct gradients unpublished; a failure during the merge
+# still leaves direct gradients unpublished, but can leave partial accumulation on already-merged
+# fallback parameters, so callers should discard accumulated gradients (e.g. optim.zero_grad)
+# after a merge failure. on direct bindings T.gradient(local) views the unscaled owning gradient
+# buffer; set t.retain = 1 for an isolated scaled local copy
 # ---
 # t:     unused training tape
 # loss:  tracked single-element result
@@ -3272,4 +3276,351 @@ test direct_param_gradients_rollback_and_accumulate {
         }
         mode = mode + 1;
     }
+}
+
+#[testing]
+rec NoMixedNonCopySpy {
+    mixed_non_copy: usize;
+}
+
+#[testing]
+fun is_mixed_non_copy(q: *B.Query) u1 {
+    if (q == nil || sel q.op.copy) { ret 0; }
+    if (sel q.y.some) {
+        val yd: B.DType = q.y.some;
+        if (!B.real(yd)) { ret 0; }
+        if (sel q.a.some) {
+            val ad: B.DType = q.a.some;
+            if (B.real(ad) && !B.same(yd, ad)) { ret 1; }
+        }
+        if (sel q.b.some) {
+            val bd: B.DType = q.b.some;
+            if (B.real(bd) && !B.same(yd, bd)) { ret 1; }
+        }
+    }
+    ret 0;
+}
+
+#[testing]
+fun no_mixed_supports(context: ptr, q: *B.Query) u1 {
+    if (is_mixed_non_copy(q)) { ret 0; }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun no_mixed_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *NoMixedNonCopySpy = context;
+    val q:   B.Query            = B.query(c);
+    if (is_mixed_non_copy(?q)) {
+        spy.mixed_non_copy = spy.mixed_non_copy + 1;
+        ret 0;
+    }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+fun half_silu_seg(t: *Tape, context: ptr, input: *Tensor) *Tensor {
+    val p: *Tensor = context;
+    ret O.add(t, input, O.silu(t, T.bind(t, p)));
+}
+
+#[testing]
+val HALF_BATCH: usize = 2;
+#[testing]
+val HALF_DIM:   usize = 4;
+
+#[testing]
+rec HalfDirectParams {
+    w_mat:  *Tensor;
+    b_vec:  *Tensor;
+    w_emb:  *Tensor;
+    w_act:  *Tensor;
+    w_aff:  *Tensor;
+    w_prod: *Tensor;
+    w_chk:  *Tensor;
+    b_chk:  *Tensor;
+}
+
+#[testing]
+fun half_dyadic(t: *Tape, dims: *usize, rank: usize, phase: usize, tracked: u1) *Tensor {
+    val x: *Tensor = dyadic_tensor(t, dims, rank, phase, tracked);
+    if (x == nil) { ret nil; }
+    var i: usize = 0;
+    for (i < x.count) {
+        T.write(x, i, T.get(x, i) * 0.25);
+        i = i + 1;
+    }
+    ret x;
+}
+
+#[testing]
+fun half_direct_chk_inner(t: *Tape, context: ptr, x: *Tensor) *Tensor {
+    val p: *HalfDirectParams = context;
+    val w: *Tensor           = T.bind(t, p.w_chk);
+    val b: *Tensor           = T.bind(t, p.b_chk);
+    ret O.silu(t, O.mul(t, O.add(t, O.matmul(t, x, T.transpose(t, w, 0, 1)), b), T.bind(t, p.w_act)));
+}
+
+#[testing]
+fun init_half_direct_params(model: *Tape, p: *HalfDirectParams) u1 {
+    var mat_dims:  [2]usize = [2]usize{HALF_DIM, HALF_DIM};
+    var bias_dims: [2]usize = [2]usize{1, HALF_DIM};
+    var act_dims:  [2]usize = [2]usize{HALF_BATCH, HALF_DIM};
+    @p = HalfDirectParams{
+        w_mat:  half_dyadic(model, ?mat_dims[0], 2, 0, 1),
+        b_vec:  half_dyadic(model, ?bias_dims[0], 2, 1, 1),
+        w_emb:  half_dyadic(model, ?mat_dims[0], 2, 2, 1),
+        w_act:  half_dyadic(model, ?act_dims[0], 2, 3, 1),
+        w_aff:  half_dyadic(model, ?act_dims[0], 2, 0, 1),
+        w_prod: half_dyadic(model, ?act_dims[0], 2, 1, 1),
+        w_chk:  half_dyadic(model, ?mat_dims[0], 2, 2, 1),
+        b_chk:  half_dyadic(model, ?bias_dims[0], 2, 3, 1),
+    };
+    ret p.w_mat != nil && p.b_vec != nil && p.w_emb != nil && p.w_act != nil &&
+        p.w_aff != nil && p.w_prod != nil && p.w_chk != nil && p.b_chk != nil;
+}
+
+#[testing]
+fun half_direct_graph(t: *Tape, p: *HalfDirectParams) *Tensor {
+    var act_dims:  [2]usize = [2]usize{HALF_BATCH, HALF_DIM};
+    var bias_dims: [2]usize = [2]usize{1, HALF_DIM};
+    var mix_dims:  [2]usize = [2]usize{HALF_BATCH, 4};
+
+    val x: *Tensor = half_dyadic(t, ?act_dims[0], 2, 0, 0);
+    if (x == nil) { ret nil; }
+
+    # give_matmul (w_mat) + accumulate (b_vec)
+    var h: *Tensor = O.add(t, O.matmul(t, x, T.transpose(t, T.bind(t, p.w_mat), 0, 1)), T.bind(t, p.b_vec));
+
+    # pick_pull (O.gather with int32 indices and duplicates)
+    var picks:   [4]usize = [4]usize{3, 1, 3, 3};
+    val emb:     *Tensor  = O.gather(t, T.bind(t, p.w_emb), T.indices(t, ?picks[0], 4));
+    val emb_mix: *Tensor  = half_dyadic(t, ?mix_dims[0], 2, 1, 0);
+    h = O.add(t, h, O.matmul(t, emb_mix, emb));
+
+    # activation_pull (O.silu directly on bound param, twice)
+    val wa: *Tensor = T.bind(t, p.w_act);
+    h = O.add(t, h, O.add(t, O.silu(t, wa), O.scale(t, O.silu(t, wa), 0.5)));
+
+    # accumulate_affine (twice: beta = 0.0 then beta = 1.0)
+    val wf:      *Tensor          = T.bind(t, p.w_aff);
+    val aff_ctx: *DirectAffineCtx = T.reserve[DirectAffineCtx](t, 1);
+    if (aff_ctx == nil) { ret nil; }
+    @aff_ctx = DirectAffineCtx{
+        scale: half_dyadic(t, ?bias_dims[0], 2, 2, 0),
+        shift: half_dyadic(t, ?bias_dims[0], 2, 3, 0),
+        twice: 1,
+    };
+    val ya: *Tensor = O.attach_reading(t, O.detach(t, wf), wf, nil, aff_ctx, direct_affine_pull, T.Reads{});
+    T.also_reads(ya, aff_ctx.scale);
+    T.also_reads(ya, aff_ctx.shift);
+    h = O.add(t, h, ya);
+
+    # accumulate_product (twice: beta = 0.0 then beta = 1.0)
+    val wp:     *Tensor = T.bind(t, p.w_prod);
+    val factor: *Tensor = half_dyadic(t, ?bias_dims[0], 2, 1, 0);
+    val yp:     *Tensor = O.attach_reading(t, O.detach(t, wp), wp, nil, factor, direct_product_pull, T.Reads{});
+    T.also_reads(yp, factor);
+    h = O.add(t, h, yp);
+
+    # checkpoint segment binding parameters
+    h = checkpoint(t, half_direct_chk_inner, p, h);
+
+    val loss_w: *Tensor = half_dyadic(t, ?act_dims[0], 2, 2, 0);
+    ret O.sum(t, O.mul(t, h, loss_w));
+}
+
+#[testing]
+fun check_finite_param_grad(got: *Tensor, want: *Tensor, tol: f64) i32 {
+    val rc: i32 = check_param_grad(got, want, tol, 1);
+    if (rc != 0) { ret rc; }
+    val gs: *Tensor = T.gradient(got);
+    val ws: *Tensor = T.gradient(want);
+    var i:  usize   = 0;
+    for (i < gs.count) {
+        if (F.abs_f64(T.get(gs, i)) == -NEG_INFINITY || F.abs_f64(T.get(ws, i)) == -NEG_INFINITY) { ret 6; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+test direct_param_gradients_released_owner_and_mixed_precision {
+    # Part 1: released owner buffer keeps current pass stamp
+    var m: Tape;
+    var t: Tape;
+    if (!T.init(?m, 1)) { ret 1; }
+    fin { T.dnit(?m); }
+    if (!T.init(?t, 1)) { ret 2; }
+    fin { T.dnit(?t); }
+
+    var one_v: f64     = 1.0;
+    val a:     *Tensor = T.from(?m, nil, 0, ?one_v, 1, 1);
+    if (a == nil) { ret 3; }
+    val p: *Tensor = O.add(?m, a, a);
+    if (p == nil || !backward(?m, p)) { ret 4; }
+    if (T.gradient(p) != nil)         { ret 5; }
+
+    val x1:      *Tensor = T.from(?t, nil, 0, ?one_v, 1, 1);
+    val earlier: *Tensor = T.record(x1, nil, nil, nil, reject_pull);
+    val fail1:   *Tensor = O.add(?t, earlier, T.bind(?t, p));
+    if (fail1 == nil || backward(?t, fail1) || !sel t.failure.backend) { ret 6; }
+    if (T.gradient(p) != nil)                                          { ret 7; }
+
+    T.reset(?t);
+    val x2:       *Tensor = T.from(?t, nil, 0, ?one_v, 1, 1);
+    val earlier2: *Tensor = T.record(x2, nil, nil, nil, reject_pull);
+    val fail2:    *Tensor = O.add(?t, earlier2, T.bind(?t, p));
+    if (fail2 == nil || backward_scaled(?t, fail2, 256.0) || !sel t.failure.backend) { ret 8; }
+    if (T.gradient(p) != nil)                                                        { ret 9; }
+
+    T.reset(?t);
+    val one_const: *Tensor = T.from(?t, nil, 0, ?one_v, 1, 0);
+    val ok_loss:   *Tensor = O.add(?t, one_const, T.bind(?t, p));
+    if (ok_loss == nil || !backward_scaled(?t, ok_loss, 256.0)) { ret 10; }
+    val pg: *Tensor = T.gradient(p);
+    if (pg == nil)           { ret 11; }
+    if (T.get(pg, 0) != 1.0) { ret 12; }
+
+    # Part 2A: exact half/half O.silu repro on no_mixed_dev
+    var spy:          NoMixedNonCopySpy;
+    var no_mixed_dev: B.Device = cpu.HOST;
+    no_mixed_dev.context  = ?spy;
+    no_mixed_dev.supports = no_mixed_supports;
+    no_mixed_dev.dispatch = no_mixed_dispatch;
+    no_mixed_dev.memory   = B.Memory{};
+    no_mixed_dev.users    = 0;
+
+    var hm: Tape;
+    var ht: Tape;
+    if (!T.init(?hm, 1) || !T.place(?hm, ?no_mixed_dev)) { ret 20; }
+    fin { T.dnit(?hm); }
+    hm.dtype = B.DType.half{};
+    if (!T.init(?ht, 1) || !T.place(?ht, ?no_mixed_dev)) { ret 21; }
+    fin { T.dnit(?ht); }
+    ht.dtype = B.DType.half{};
+
+    val hp: *Tensor = T.zeros(?hm, nil, 0, 1);
+    val hy: *Tensor = O.silu(?ht, T.bind(?ht, hp));
+    if (hy == nil || !backward_scaled(?ht, hy, 256.0)) { ret 22; }
+    if (spy.mixed_non_copy != 0)                       { ret 23; }
+    val hg: *Tensor = T.gradient(hp);
+    if (hg == nil)           { ret 24; }
+    if (T.get(hg, 0) != 0.5) { ret 25; }
+
+    # Part 2B: all 6 writers + checkpoint on half/half on no_mixed_dev vs retain=1 reference
+    var dm: Tape;
+    var dt: Tape;
+    if (!T.init(?dm, 1) || !T.place(?dm, ?no_mixed_dev)) { ret 30; }
+    fin { T.dnit(?dm); }
+    dm.dtype = B.DType.half{};
+    if (!T.init(?dt, 1) || !T.place(?dt, ?no_mixed_dev)) { ret 31; }
+    fin { T.dnit(?dt); }
+    dt.dtype = B.DType.half{};
+
+    var dp: HalfDirectParams;
+    if (!init_half_direct_params(?dm, ?dp)) { ret 32; }
+    val dloss: *Tensor = half_direct_graph(?dt, ?dp);
+    spy.mixed_non_copy = 0;
+    if (dloss == nil || !backward_scaled(?dt, dloss, 256.0)) { ret 33; }
+    if (spy.mixed_non_copy != 0)                             { ret 34; }
+
+    var ref_m: Tape;
+    var ref_t: Tape;
+    if (!T.init(?ref_m, 1)) { ret 35; }
+    fin { T.dnit(?ref_m); }
+    ref_m.dtype = B.DType.half{};
+    if (!T.init(?ref_t, 1)) { ret 36; }
+    fin { T.dnit(?ref_t); }
+    ref_t.dtype  = B.DType.half{};
+    ref_t.retain = 1;
+
+    var rp: HalfDirectParams;
+    if (!init_half_direct_params(?ref_m, ?rp)) { ret 37; }
+    val rloss: *Tensor = half_direct_graph(?ref_t, ?rp);
+    if (rloss == nil || !backward_scaled(?ref_t, rloss, 256.0)) { ret 38; }
+
+    if (check_finite_param_grad(dp.w_mat, rp.w_mat, 1.0e-3) != 0)   { ret 40; }
+    if (check_finite_param_grad(dp.b_vec, rp.b_vec, 1.0e-3) != 0)   { ret 41; }
+    if (check_finite_param_grad(dp.w_emb, rp.w_emb, 1.0e-3) != 0)   { ret 42; }
+    if (check_finite_param_grad(dp.w_act, rp.w_act, 1.0e-3) != 0)   { ret 43; }
+    if (check_finite_param_grad(dp.w_aff, rp.w_aff, 1.0e-3) != 0)   { ret 44; }
+    if (check_finite_param_grad(dp.w_prod, rp.w_prod, 1.0e-3) != 0) { ret 45; }
+    if (check_finite_param_grad(dp.w_chk, rp.w_chk, 1.0e-3) != 0)   { ret 46; }
+    if (check_finite_param_grad(dp.b_chk, rp.b_chk, 1.0e-3) != 0)   { ret 47; }
+
+    # untouched rows 0 and 2 of w_emb stay 0.0 while picked rows 1 and 3 accumulate
+    val ge:      *Tensor = T.gradient(dp.w_emb);
+    var row1_nz: u1      = 0;
+    var row3_nz: u1      = 0;
+    var r:       usize   = 0;
+    for (r < HALF_DIM) {
+        var c: usize = 0;
+        for (c < HALF_DIM) {
+            val v: f64 = T.get(ge, r * HALF_DIM + c);
+            if (r == 1) {
+                if (v != 0.0) { row1_nz = 1; }
+            }
+            or (r == 3) {
+                if (v != 0.0) { row3_nz = 1; }
+            }
+            or (v != 0.0) { ret 48; }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    if (!row1_nz || !row3_nz) { ret 49; }
+
+    # Part 2C: link_bindings mixed-autocast checkpoint
+    var cm: Tape;
+    var cw: Tape;
+    if (!T.init(?cm, 1) || !T.place(?cm, ?no_mixed_dev)) { ret 80; }
+    fin { T.dnit(?cm); }
+    cm.dtype = B.DType.half{};
+    if (!T.init(?cw, 1) || !T.place(?cw, ?no_mixed_dev)) { ret 81; }
+    fin { T.dnit(?cw); }
+    cw.dtype = B.DType.single{};
+
+    val cp: *Tensor = T.zeros(?cm, nil, 0, 1);
+    val cx: *Tensor = T.zeros_as(?cw, nil, 0, 0, B.DType.half{});
+    if (cp == nil || cx == nil) { ret 82; }
+    spy.mixed_non_copy = 0;
+    cw.autocast        = T.Autocast.half{};
+    cw.narrow          = 1;
+    val cy: *Tensor = checkpoint(?cw, half_silu_seg, cp, cx);
+    cw.autocast = T.Autocast.native{};
+    cw.narrow   = 0;
+    if (cy == nil || !sel cy.store.buffer.dtype.half || spy.mixed_non_copy != 0) { ret 83; }
+    if (!backward_scaled(?cw, cy, 256.0))                                        { ret 84; }
+    if (spy.mixed_non_copy != 0)                                                 { ret 85; }
+    val cg: *Tensor = T.gradient(cp);
+    if (cg == nil)                                  { ret 86; }
+    if (!(F.abs_f64(T.get(cg, 0) - 0.5) <= 1.0e-3)) { ret 87; }
+
+    # Part 2D: stale pre-allocated half src.grad on half model bound onto single native work
+    var sm: Tape;
+    var sw: Tape;
+    if (!T.init(?sm, 1)) { ret 90; }
+    fin { T.dnit(?sm); }
+    sm.dtype = B.DType.half{};
+    if (!T.init(?sw, 1)) { ret 91; }
+    fin { T.dnit(?sw); }
+    sw.dtype    = B.DType.single{};
+    sw.autocast = T.Autocast.native{};
+
+    val sp: *Tensor = T.zeros(?sm, nil, 0, 1);
+    val sy: *Tensor = O.silu(?sm, sp);
+    if (sy == nil || !backward(?sm, sy)) { ret 92; }
+    val sp_g0: *Tensor = T.gradient(sp);
+    if (sp_g0 == nil || !sel sp_g0.store.buffer.dtype.half) { ret 93; }
+
+    sm.pass = sm.pass + 1;
+    val loc:     *Tensor = T.bind(?sw, sp);
+    val sw_loss: *Tensor = O.add(?sw, T.zeros(?sw, nil, 0, 0), loc);
+    if (sw_loss == nil || !backward_scaled(?sw, sw_loss, 256.0)) { ret 94; }
+    val loc_g: *Tensor = T.gradient(loc);
+    if (loc_g == nil || !sel loc_g.store.buffer.dtype.single) { ret 95; }
+    if (T.get(loc_g, 0) != 256.0)                             { ret 96; }
+    val sp_g1: *Tensor = T.gradient(sp);
+    if (sp_g1 == nil || !sel sp_g1.store.buffer.dtype.half) { ret 97; }
+    if (T.get(sp_g1, 0) != 1.0)                             { ret 98; }
 }

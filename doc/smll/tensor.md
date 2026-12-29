@@ -69,8 +69,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`settle`](#settle) | hand back what a rewind gave up and no rule older than one that has run reads |
 | [`crossed`](#crossed) | what the rule of a product reads: each factor scales the gradient of the other |
 | [`bind`](#bind) | borrow a dense persistent tensor once per tape and check its version before backward |
-| [`begin_direct`](#begin_direct) | mark fresh tracked bound leaves on t to accumulate directly into their owning parameter gradients |
-| [`link_bindings`](#link_bindings) | inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment |
+| [`begin_direct`](#begin_direct) | mark fresh tracked bound leaves with a stale owner pass and matching gradient precision to accumulate directly into their owning parameter gradients |
+| [`link_bindings`](#link_bindings) | inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment when gradient precisions match |
 | [`direct`](#direct) | check whether x is a borrowed parameter currently targeting its owning gradient directly |
 | [`direct_source`](#direct_source) | return the owning source parameter for a direct binding and report whether this pass already wrote it |
 | [`mark_direct`](#mark_direct) | record that the current backward pass has written to x's direct target gradient |
@@ -1105,7 +1105,7 @@ borrow a dense persistent tensor once per tape and check its version before back
 pub fun begin_direct(t: *Tape)
 ```
 
-mark fresh tracked bound leaves on t to accumulate directly into their owning parameter gradients
+mark fresh tracked bound leaves with a stale owner pass and matching gradient precision to accumulate directly into their owning parameter gradients
 
 | Parameter | |
 | :--- | :--- |
@@ -1117,7 +1117,7 @@ mark fresh tracked bound leaves on t to accumulate directly into their owning pa
 pub fun link_bindings(t: *Tape, segment: *Tape) u1
 ```
 
-inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment
+inherit direct-accumulation targets from an enclosing tape onto a recomputed checkpoint segment when gradient precisions match
 
 | Parameter | |
 | :--- | :--- |
