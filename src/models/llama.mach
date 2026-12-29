@@ -19,6 +19,7 @@ use std.collections.slice.Slice;
 use fs: std.filesystem;
 use F:  std.math.float;
 use std.memory;
+use std.types.option.opt;
 use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
@@ -43,6 +44,8 @@ use std.types.string.str_equals;
 
 val MAX_ANGLE_PAIRS: usize = ~(0::usize) / $size_of(f64) / 2;
 val PREFILL_CHUNK:   usize = 512;
+val KV_MAX_CODE:     f64   = 127.0;
+val KV_MIN_AMAX:     f64   = 1.0e-30;
 
 # where a checkpoint names its blocks, and where PEFT names the adapters of the same blocks
 val ACTIVATION:     *u8 = "silu";
@@ -202,25 +205,31 @@ pub rec Llama {
 
 # the state of one generation: the keys and values of every position fed so far, so each new token costs one position
 # ---
-# model:    model the session runs
-# kept:     tape owning the keys, values and kept token ids, never reset
-# work:     tape of one pass, reset before each
-# held:     rotated keys and values of every block
-# turns:    cached rotary cosines and sines on the session device
-# ids:      token ids held at positions 0..seen
-# capacity: positions the session can hold
-# seen:     positions fed so far
-# products: effective product precision of the held positions when seen is positive
+# model:        model the session runs
+# kept:         tape owning the keys, values, scales and kept token ids, never reset
+# work:         tape of one pass, reset before each
+# held:         rotated keys and values of every block
+# turns:        cached rotary cosines and sines on the session device
+# ids:          token ids held at positions 0..seen
+# capacity:     positions the session can hold
+# seen:         positions fed so far
+# products:     effective product precision of the held positions when seen is positive
+# cache_dtype:  precision of the keys and values stored in held
+# key_scales:   one [capacity, shared] tensor per block when cache_dtype is int8, nil otherwise
+# value_scales: likewise for values
 pub rec Session {
-    model:    *Llama;
-    kept:     T.Tape;
-    work:     T.Tape;
-    held:     cache.Cache;
-    turns:    *T.Tensor;
-    ids:      *usize;
-    capacity: usize;
-    seen:     usize;
-    products: B.DType;
+    model:        *Llama;
+    kept:         T.Tape;
+    work:         T.Tape;
+    held:         cache.Cache;
+    turns:        *T.Tensor;
+    ids:          *usize;
+    capacity:     usize;
+    seen:         usize;
+    products:     B.DType;
+    cache_dtype:  B.DType;
+    key_scales:   **T.Tensor;
+    value_scales: **T.Tensor;
 }
 
 # where the blocks of a pass find the keys and values of the tokens before it
@@ -780,12 +789,108 @@ pub fun mix(t: *T.Tape, q: *T.Tensor, keys: *T.Tensor, values: *T.Tensor, first:
     ret T.reshape(t, rows, ?merged[0], 3);
 }
 
+# append rows to a quantized int8 cache and return all held rows dequantized into t.dtype
+fun extend_quantized(t: *T.Tape, codes: *T.Tensor, scales: *T.Tensor, rows: *T.Tensor, first: usize) *T.Tensor {
+    if (!T.valid(t, rows)) { ret nil; }
+    if (codes == nil || scales == nil || rows.rank != 4 || rows.dims[0] != 1) {
+        ret T.fail(t, T.Error.shape{});
+    }
+    val fresh:  usize = rows.dims[1];
+    val shared: usize = rows.dims[2];
+    val depth:  usize = rows.dims[3];
+    if (codes.rank != 2 || scales.rank != 2 || !sel codes.store.buffer.dtype.int8 || !B.real(scales.store.buffer.dtype)) {
+        ret T.fail(t, T.Error.shape{});
+    }
+    if (codes.dims[1] != shared * depth || scales.dims[1] != shared || codes.dims[0] != scales.dims[0]) {
+        ret T.fail(t, T.Error.shape{});
+    }
+    if (first > codes.dims[0] || fresh > codes.dims[0] - first) {
+        ret T.fail(t, T.Error.bounds{});
+    }
+
+    val code_bound:  *T.Tensor = T.bind(t, codes);
+    val scale_bound: *T.Tensor = T.bind(t, scales);
+    if (code_bound == nil || scale_bound == nil) { ret nil; }
+
+    val wide:  B.DType = scales.store.buffer.dtype;
+    val qmark: T.Mark  = T.mark(t);
+
+    var d3:     [3]usize  = [3]usize{fresh, shared, depth};
+    var sd3:    [3]usize  = [3]usize{fresh, shared, 1};
+    var x_wide: *T.Tensor = T.reshape(t, rows, ?d3[0], 3);
+    if (x_wide == nil) { ret nil; }
+    if (!B.same(rows.store.buffer.dtype, wide)) {
+        val widened: *T.Tensor = T.blank_as(t, ?d3[0], 3, 0, wide);
+        if (widened == nil)                                                   { ret nil; }
+        if (!K.pointwise(B.Pointwise.copy{}, widened, x_wide, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+        x_wide = widened;
+    }
+
+    val abs_x:       *T.Tensor = T.blank_as(t, ?d3[0], 3, 0, wide);
+    val neg_x:       *T.Tensor = T.blank_as(t, ?d3[0], 3, 0, wide);
+    val amax:        *T.Tensor = T.blank_as(t, ?sd3[0], 3, 0, wide);
+    val diff:        *T.Tensor = T.blank_as(t, ?sd3[0], 3, 0, wide);
+    val scale_slice: *T.Tensor = T.reshape(t, T.slice(t, scale_bound, 0, first, fresh), ?sd3[0], 3);
+    val code_slice:  *T.Tensor = T.reshape(t, T.slice(t, code_bound, 0, first, fresh), ?d3[0], 3);
+    if (abs_x == nil || neg_x == nil || amax == nil || diff == nil || scale_slice == nil || code_slice == nil) {
+        ret nil;
+    }
+
+    if (!K.pointwise(B.Pointwise.relu{}, abs_x, x_wide, nil, 1.0, 0.0))                   { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.copy{}, neg_x, x_wide, nil, -1.0, 0.0))                  { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.relu{}, abs_x, neg_x, nil, 1.0, 1.0))                    { ret T.fail(t, T.Error.backend{}); }
+    if (!K.reduce(B.Reduction.maximum{}, amax, abs_x, 1.0, 0.0))                          { ret T.fail(t, T.Error.backend{}); }
+    if (!K.fill(diff, -KV_MIN_AMAX))                                                      { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.copy{}, diff, amax, nil, 1.0, 1.0))                      { ret T.fail(t, T.Error.backend{}); }
+    if (!K.fill(scale_slice, KV_MIN_AMAX / KV_MAX_CODE))                                  { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.relu{}, scale_slice, diff, nil, 1.0 / KV_MAX_CODE, 1.0)) { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.div{}, abs_x, x_wide, scale_slice, 1.0, 0.0))            { ret T.fail(t, T.Error.backend{}); }
+    if (!K.fill(neg_x, -0.5))                                                             { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.step{}, neg_x, abs_x, nil, 1.0, 1.0))                    { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.copy{}, neg_x, abs_x, nil, 1.0, 1.0))                    { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.copy{}, code_slice, neg_x, nil, 1.0, 0.0))               { ret T.fail(t, T.Error.backend{}); }
+    if (!T.rewind(t, qmark, nil, 0))                                                      { ret nil; }
+
+    val held:        usize     = first + fresh;
+    var d4:          [4]usize  = [4]usize{1, held, shared, depth};
+    var s4:          [4]usize  = [4]usize{1, held, shared, 1};
+    val codes_view:  *T.Tensor = T.reshape(t, T.slice(t, code_bound, 0, 0, held), ?d4[0], 4);
+    val scales_view: *T.Tensor = T.reshape(t, T.slice(t, scale_bound, 0, 0, held), ?s4[0], 4);
+    if (codes_view == nil || scales_view == nil) { ret nil; }
+
+    val dmark: T.Mark    = T.mark(t);
+    val deq:   *T.Tensor = T.blank_as(t, ?d4[0], 4, 0, wide);
+    if (deq == nil)                                                       { ret nil; }
+    if (!K.pointwise(B.Pointwise.copy{}, deq, codes_view, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    if (!K.pointwise(B.Pointwise.mul{}, deq, deq, scales_view, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    if (B.same(t.dtype, wide))                                            { ret deq; }
+
+    var out: *T.Tensor = T.blank_as(t, ?d4[0], 4, 0, t.dtype);
+    if (out == nil)                                                { ret nil; }
+    if (!K.pointwise(B.Pointwise.copy{}, out, deq, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
+    if (!T.rewind(t, dmark, ?out, 1))                              { ret nil; }
+    ret out;
+}
+
 # extend the keys and values of a session by those of a pass, whose queries see all of them up to their own
 fun recall(t: *T.Tape, context: ptr, index: usize, q: *T.Tensor, keys: *T.Tensor, values: *T.Tensor) *T.Tensor {
-    val r: *Reach = context;
+    val r: *Reach   = context;
+    val s: *Session = r.session;
     phase(t, "cache");
-    val k: *T.Tensor = cache.extend(t, r.session.held.keys[index], keys, r.first);
-    val v: *T.Tensor = cache.extend(t, r.session.held.values[index], values, r.first);
+    var k: *T.Tensor = nil;
+    var v: *T.Tensor = nil;
+    if (sel s.cache_dtype.int8) {
+        k = extend_quantized(t, s.held.keys[index], s.key_scales[index], keys, r.first);
+        v = extend_quantized(t, s.held.values[index], s.value_scales[index], values, r.first);
+    }
+    or {
+        k = cache.extend(t, s.held.keys[index], keys, r.first);
+        v = cache.extend(t, s.held.values[index], values, r.first);
+        if (!B.same(s.cache_dtype, t.dtype)) {
+            k = ops.cast(t, k, t.dtype);
+            v = ops.cast(t, v, t.dtype);
+        }
+    }
     ret mix(t, q, k, v, r.first, nil);
 }
 
@@ -940,6 +1045,83 @@ pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor
     ret head(t, l, out);
 }
 
+fun supports_op(d: *B.Device, op: B.Operation, y: B.DType, a: opt[B.DType], b: opt[B.DType]) u1 {
+    var q: B.Query = B.Query{op: op, y: opt[B.DType].some{y}, a: a, b: b};
+    ret B.supports(d, ?q);
+}
+
+# whether a device can run a session whose passes compute in dtype and whose cache stores cache_dtype
+# ---
+# d:           live device
+# dtype:       real compute precision
+# cache_dtype: real precision or int8 for quantized keys and values
+# ret:         one when the device supports every operation the cache path submits, zero otherwise
+pub fun cache_supports(d: *B.Device, dtype: B.DType, cache_dtype: B.DType) u1 {
+    if (d == nil || !B.real(dtype) || (!B.real(cache_dtype) && !sel cache_dtype.int8)) { ret 0; }
+    val none: opt[B.DType] = opt[B.DType].none{};
+    val dt:   opt[B.DType] = opt[B.DType].some{dtype};
+    if (sel cache_dtype.int8) {
+        val wide:  B.DType      = B.accumulation(dtype);
+        val wopt:  opt[B.DType] = opt[B.DType].some{wide};
+        val i8opt: opt[B.DType] = opt[B.DType].some{B.DType.int8{}};
+        if (!B.same(dtype, wide)) {
+            if (!supports_op(d, B.Operation.copy{}, wide, dt, none) ||
+                !supports_op(d, B.Operation.copy{}, dtype, wopt, none)) {
+                ret 0;
+            }
+        }
+        ret supports_op(d, B.Operation.copy{}, B.DType.int8{}, wopt, none) &&
+            supports_op(d, B.Operation.copy{}, wide, i8opt, none) &&
+            supports_op(d, B.Operation.copy{}, B.DType.int8{}, i8opt, none) &&
+            supports_op(d, B.Operation.copy{}, wide, wopt, none) &&
+            supports_op(d, B.Operation.fill{}, wide, none, none) &&
+            supports_op(d, B.Operation.relu{}, wide, wopt, none) &&
+            supports_op(d, B.Operation.step{}, wide, wopt, none) &&
+            supports_op(d, B.Operation.div{}, wide, wopt, wopt) &&
+            supports_op(d, B.Operation.mul{}, wide, wopt, wopt) &&
+            supports_op(d, B.Operation.maximum{}, wide, wopt, none);
+    }
+
+    val copt: opt[B.DType] = opt[B.DType].some{cache_dtype};
+    ret supports_op(d, B.Operation.copy{}, cache_dtype, dt, none) &&
+        supports_op(d, B.Operation.copy{}, dtype, copt, none) &&
+        supports_op(d, B.Operation.copy{}, cache_dtype, copt, none);
+}
+
+# start a generation on the device the model's parameters live on, with a chosen key and value cache precision
+# ---
+# s:           uninitialized session, whose address must stay stable until close
+# l:           model that outlives the session
+# dtype:       real precision the passes compute in
+# cache_dtype: real precision or int8 for the keys and values kept in the cache
+# capacity:    positive number of positions the session can hold
+# ret:         one on success, zero with nothing held when memory or the device refuses
+pub fun open_with(s: *Session, l: *Llama, dtype: B.DType, cache_dtype: B.DType, capacity: usize) u1 {
+    if (s == nil) { ret 0; }
+    @s = Session{};
+    if (l == nil || capacity == 0 || !B.real(dtype) || (!B.real(cache_dtype) && !sel cache_dtype.int8)) { ret 0; }
+
+    val device: *B.Device = l.embed.table.value.store.buffer.device;
+    if (!cache_supports(device, dtype, cache_dtype)) { ret 0; }
+    if (!T.init(?s.kept, 0))                         { ret 0; }
+    if (!T.init(?s.work, 0)) {
+        T.dnit(?s.kept);
+        ret 0;
+    }
+
+    s.model       = l;
+    s.capacity    = capacity;
+    s.seen        = 0;
+    s.ids         = nil;
+    s.kept.dtype  = dtype;
+    s.work.dtype  = dtype;
+    s.cache_dtype = cache_dtype;
+
+    if (T.place(?s.kept, device) && T.place(?s.work, device) && stores(s)) { ret 1; }
+    close(s);
+    ret 0;
+}
+
 # start a generation on the device the model's parameters live on
 # ---
 # s:        uninitialized session, whose address must stay stable until close
@@ -948,26 +1130,7 @@ pub fun logits(t: *T.Tape, l: *Llama, tokens: *T.Tensor, batch: usize) *T.Tensor
 # capacity: positive number of positions the session can hold
 # ret:      one on success, zero with nothing held when memory or the device refuses
 pub fun open(s: *Session, l: *Llama, dtype: B.DType, capacity: usize) u1 {
-    if (s == nil) { ret 0; }
-    @s = Session{};
-    if (l == nil || capacity == 0 || !B.real(dtype)) { ret 0; }
-    if (!T.init(?s.kept, 0))                         { ret 0; }
-    if (!T.init(?s.work, 0)) {
-        T.dnit(?s.kept);
-        ret 0;
-    }
-
-    s.model      = l;
-    s.capacity   = capacity;
-    s.seen       = 0;
-    s.ids        = nil;
-    s.kept.dtype = dtype;
-    s.work.dtype = dtype;
-
-    val device: *B.Device = l.embed.table.value.store.buffer.device;
-    if (T.place(?s.kept, device) && T.place(?s.work, device) && stores(s)) { ret 1; }
-    close(s);
-    ret 0;
+    ret open_with(s, l, dtype, dtype, capacity);
 }
 
 # the keys and values of every block, on the tape that is never reset
@@ -977,7 +1140,24 @@ fun stores(s: *Session) u1 {
     s.turns = angles(?s.kept, ?s.work, s.model, 0, s.capacity);
     if (s.turns == nil) { ret 0; }
     s.ids = T.reserve[usize](?s.kept, s.capacity);
-    ret s.ids != nil && cache.reserve(?s.kept, ?s.held, c.layers, s.capacity, head_depth(@c) * c.shared);
+    if (s.ids == nil || !cache.reserve_as(?s.kept, ?s.held, c.layers, s.capacity, head_depth(@c) * c.shared, s.cache_dtype)) {
+        ret 0;
+    }
+    if (!sel s.cache_dtype.int8) { ret 1; }
+
+    val scale_dt: B.DType  = B.accumulation(s.kept.dtype);
+    var sdims:    [2]usize = [2]usize{s.capacity, c.shared};
+    s.key_scales   = T.reserve[*T.Tensor](?s.kept, c.layers);
+    s.value_scales = T.reserve[*T.Tensor](?s.kept, c.layers);
+    if (s.key_scales == nil || s.value_scales == nil) { ret 0; }
+    var i: usize = 0;
+    for (i < c.layers) {
+        s.key_scales[i]   = T.zeros_as(?s.kept, ?sdims[0], 2, 0, scale_dt);
+        s.value_scales[i] = T.zeros_as(?s.kept, ?sdims[0], 2, 0, scale_dt);
+        if (s.key_scales[i] == nil || s.value_scales[i] == nil) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
 }
 
 # release a session's tapes
@@ -1078,9 +1258,15 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
 }
 
 # bytes of one position in the keys or the values of a block
-fun row_bytes(s: *Session) usize {
+fun code_row_bytes(s: *Session) usize {
     val c: *Config = ?s.model.config;
-    ret head_depth(@c) * c.shared * B.size(s.kept.dtype);
+    ret head_depth(@c) * c.shared * B.size(s.cache_dtype);
+}
+
+# bytes of one position in the key or value scales of a block, zero unless the cache is quantized
+fun scale_row_bytes(s: *Session) usize {
+    if (!sel s.cache_dtype.int8) { ret 0; }
+    ret s.model.config.shared * B.size(B.accumulation(s.kept.dtype));
 }
 
 # the keys or the values of a block, where which counts the keys and then the values of every block in turn
@@ -1089,18 +1275,27 @@ fun kept_rows(s: *Session, which: usize) *T.Tensor {
     ret s.held.keys[which / 2];
 }
 
-# pack the keys and values of a range of positions into one tensor on the session's work tape
-fun gathered(s: *Session, first: usize, count: usize) *T.Tensor {
-    val t:     *T.Tape   = ?s.work;
-    val width: usize     = row_bytes(s) / B.size(s.kept.dtype);
-    var each:  usize     = count * width;
-    var dims:  [2]usize  = [2]usize{2 * s.model.config.layers, each};
-    val y:     *T.Tensor = T.blank_as(t, ?dims[0], 2, 0, s.kept.dtype);
+# the key or value scales of a block, ordered like kept_rows
+fun kept_scales(s: *Session, which: usize) *T.Tensor {
+    if (which % 2 == 1) { ret s.value_scales[which / 2]; }
+    ret s.key_scales[which / 2];
+}
+
+# pack one plane (codes or scales) of a range of positions into one tensor on the session's work tape
+fun gathered_plane(s: *Session, first: usize, count: usize, dtype: B.DType, width: usize, scales: u1) *T.Tensor {
+    val t:    *T.Tape   = ?s.work;
+    var each: usize     = count * width;
+    var dims: [2]usize  = [2]usize{2 * s.model.config.layers, each};
+    val y:    *T.Tensor = T.blank_as(t, ?dims[0], 2, 0, dtype);
+    if (y == nil) { ret nil; }
 
     var next: usize = 1;
     var i:    usize = 0;
     for (i < dims[0]) {
-        val from: *T.Tensor = T.strided(t, T.bind(t, kept_rows(s, i)), ?each, ?next, 1, first * width);
+        var src: *T.Tensor = nil;
+        if (scales) { src = kept_scales(s, i); }
+        or          { src = kept_rows(s, i); }
+        val from: *T.Tensor = T.strided(t, T.bind(t, src), ?each, ?next, 1, first * width);
         val to:   *T.Tensor = T.strided(t, y, ?each, ?next, 1, i * each);
         if (from == nil || to == nil)                                  { ret nil; }
         if (!K.pointwise(B.Pointwise.copy{}, to, from, nil, 1.0, 0.0)) { ret T.fail(t, T.Error.backend{}); }
@@ -1113,14 +1308,14 @@ fun gathered(s: *Session, first: usize, count: usize) *T.Tensor {
 # ---
 # s:     open session
 # count: positions, at most s.capacity
-# ret:   bytes of their keys and values in every block, in the precision of the session
+# ret:   bytes of their keys and values in every block in s.cache_dtype, plus per-(position, head) scales when int8
 pub fun state_bytes(s: *Session, count: usize) usize {
-    ret 2 * s.model.config.layers * count * row_bytes(s);
+    ret 2 * s.model.config.layers * count * (code_row_bytes(s) + scale_row_bytes(s));
 }
 
 # copy the token ids, keys and values of a range of positions to host memory
 #
-# every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds. changing product precision without feeding again fails with T.Error.configuration
+# every block in turn leaves the keys of all the positions, then their values. when s.cache_dtype is int8, the quantized codes are followed by a second plane holding every block's key and value scales in the same order. a range the session does not hold fails with T.Error.bounds. changing product precision without feeding again fails with T.Error.configuration
 # ---
 # s:     open session
 # first: first position
@@ -1141,13 +1336,28 @@ pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, siz
         ret 0;
     }
 
-    # a download waits for the device, so the whole range takes one
+    val layers2:     usize = 2 * s.model.config.layers;
+    val code_bytes:  usize = layers2 * count * code_row_bytes(s);
+    val scale_bytes: usize = layers2 * count * scale_row_bytes(s);
+    val code_width:  usize = head_depth(s.model.config) * s.model.config.shared;
+    val dst:         *u8   = out;
+
+    # a download waits for the device, so each plane takes one
     T.reset(?s.work);
-    val packed: *T.Tensor = gathered(s, first, count);
+    val packed: *T.Tensor = gathered_plane(s, first, count, s.cache_dtype, code_width, 0);
     if (packed == nil) { ret 0; }
-    if (!B.transfer(packed.store.buffer, 0, out, state_bytes(s, count), 0)) {
+    if (!B.transfer(packed.store.buffer, 0, dst, code_bytes, 0)) {
         T.fail(?s.work, T.Error.backend{});
         ret 0;
+    }
+
+    if (sel s.cache_dtype.int8) {
+        val spacked: *T.Tensor = gathered_plane(s, first, count, B.accumulation(s.kept.dtype), s.model.config.shared, 1);
+        if (spacked == nil) { ret 0; }
+        if (!B.transfer(spacked.store.buffer, 0, ?dst[code_bytes], scale_bytes, 0)) {
+            T.fail(?s.work, T.Error.backend{});
+            ret 0;
+        }
     }
 
     var i: usize = 0;
@@ -1158,7 +1368,7 @@ pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, siz
     ret 1;
 }
 
-# continue a session from the token ids, keys and values that save copied from one of the same model, compute precision and product precision
+# continue a session from the token ids, keys and values that save copied from one of the same model, compute precision, product precision and cache precision
 #
 # the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. the caller must match the precision of the saved bytes. a change in product precision of the preceding positions fails with T.Error.configuration. later positions are dropped on success. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
 # ---
@@ -1189,18 +1399,35 @@ pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr,
     }
 
     s.seen = first;
-    val row:  usize = row_bytes(s);
-    val each: usize = count * row;
-    val rows: *u8   = data;
+    val layers2:   usize = 2 * s.model.config.layers;
+    val code_row:  usize = code_row_bytes(s);
+    val each_code: usize = count * code_row;
+    val rows:      *u8   = data;
     i = 0;
-    for (i < 2 * s.model.config.layers) {
+    for (i < layers2) {
         val x: *T.Tensor = kept_rows(s, i);
         x.store.version = x.store.version + 1;
-        if (!B.transfer(x.store.buffer, first * row, ?rows[i * each], each, 1)) {
+        if (!B.transfer(x.store.buffer, first * code_row, ?rows[i * each_code], each_code, 1)) {
             T.fail(?s.work, T.Error.backend{});
             ret 0;
         }
         i = i + 1;
+    }
+
+    if (sel s.cache_dtype.int8) {
+        val scale_row:  usize = scale_row_bytes(s);
+        val each_scale: usize = count * scale_row;
+        val scale_base: usize = layers2 * each_code;
+        i = 0;
+        for (i < layers2) {
+            val sc: *T.Tensor = kept_scales(s, i);
+            sc.store.version = sc.store.version + 1;
+            if (!B.transfer(sc.store.buffer, first * scale_row, ?rows[scale_base + i * each_scale], each_scale, 1)) {
+                T.fail(?s.work, T.Error.backend{});
+                ret 0;
+            }
+            i = i + 1;
+        }
     }
 
     i = 0;
@@ -2392,4 +2619,476 @@ test save_downloads_once {
     if (size > 1024 || !feed(?s, ?ids[0], 4, ?scores[0])) { ret 5; }
     downloads = 0;
     if (!save(?s, 0, 4, ?ids[0], ?bytes[0], size) || downloads != 1) { ret 6; }
+}
+
+#[testing]
+fun opt_is_byte(o: opt[B.DType]) u1 {
+    if (sel o.some) {
+        val dt: B.DType = o.some;
+        ret sel dt.int8 || sel dt.uint8;
+    }
+    ret 0;
+}
+
+#[testing]
+fun no_byte_supports(context: ptr, q: *B.Query) u1 {
+    if (q == nil)                                                 { ret 0; }
+    if (opt_is_byte(q.y) || opt_is_byte(q.a) || opt_is_byte(q.b)) { ret 0; }
+    ret cpu.HOST.supports(nil, q);
+}
+
+test extend_quantized_round_trips_and_bounds {
+    var kept: T.Tape;
+    var work: T.Tape;
+    if (!T.init(?kept, 0)) { ret 1; }
+    fin { T.dnit(?kept); }
+    if (!T.init(?work, 0)) { ret 2; }
+    fin { T.dnit(?work); }
+    kept.dtype = B.DType.single{};
+    work.dtype = B.DType.single{};
+
+    var cdims:  [2]usize  = [2]usize{4, 8};
+    var sdims:  [2]usize  = [2]usize{4, 2};
+    var rdims:  [4]usize  = [4]usize{1, 2, 2, 4};
+    var r2dims: [4]usize  = [4]usize{1, 1, 2, 4};
+    val codes:  *T.Tensor = T.zeros_as(?kept, ?cdims[0], 2, 0, B.DType.int8{});
+    val scales: *T.Tensor = T.zeros_as(?kept, ?sdims[0], 2, 0, B.DType.single{});
+    if (codes == nil || scales == nil) { ret 3; }
+
+    var data1: [16]f64 = [16]f64{
+        0.0, 0.0, 0.0, 0.0,
+        -127.0, -1.5, 0.5, 1.5,
+        -4.0, -2.0, -1.0, -0.5,
+        65504.0, -65504.0, 10000.0, -10000.0,
+    };
+    val rows1: *T.Tensor = T.from(?work, ?rdims[0], 4, ?data1[0], 16, 0);
+    val x1:    *T.Tensor = extend_quantized(?work, codes, scales, rows1, 0);
+    if (x1 == nil || x1.rank != 4 || x1.dims[0] != 1 || x1.dims[1] != 2 || x1.dims[2] != 2 || x1.dims[3] != 4) { ret 4; }
+    if (!B.same(x1.store.buffer.dtype, B.DType.single{}))                                                      { ret 5; }
+
+    # (pos=0, head=0) exact zeros -> zero codes, finite positive scale, exact zero dequantization
+    val s0: f64 = T.get(scales, 0);
+    if (!(s0 > 0.0 && s0 == s0 && s0 < 1000000.0)) { ret 6; }
+    var i: usize = 0;
+    for (i < 4) {
+        if (T.get(codes, i) != 0.0 || T.get(x1, i) != 0.0) { ret 7; }
+        i = i + 1;
+    }
+
+    # (pos=0, head=1) scale=1.0, halfway ties round away from zero
+    if (!(F.abs_f64(T.get(scales, 1) - 1.0) <= 0.00001)) { ret 8; }
+    var want_ties1: [4]f64 = [4]f64{-127.0, -2.0, 1.0, 2.0};
+    i = 0;
+    for (i < 4) {
+        if (T.get(codes, 4 + i) != want_ties1[i]) { ret 9; }
+        i = i + 1;
+    }
+
+    # every element obeys int8 range and quantization error bound
+    var prev_codes:  [16]f64;
+    var prev_scales: [4]f64;
+    i = 0;
+    for (i < 4) {
+        val sc: f64 = T.get(scales, i);
+        if (!(sc > 0.0 && sc == sc && sc < 100000000.0)) { ret 10; }
+        prev_scales[i] = sc;
+        var d: usize = 0;
+        for (d < 4) {
+            val idx:  usize = i * 4 + d;
+            val code: f64   = T.get(codes, idx);
+            val deq:  f64   = T.get(x1, idx);
+            val orig: f64   = data1[idx];
+            if (!(code >= -127.0 && code <= 127.0))                                       { ret 11; }
+            if (!(F.abs_f64(deq - orig) <= 0.5 * sc + 0.00001 * (1.0 + F.abs_f64(orig)))) { ret 12; }
+            if (!(F.abs_f64(deq - code * sc) <= 0.00001 * (1.0 + F.abs_f64(deq))))        { ret 13; }
+            prev_codes[idx] = code;
+            d               = d + 1;
+        }
+        i = i + 1;
+    }
+
+    # append at first=2 (with -0.5 and 0.5 ties under scale=1.0) after resetting work tape
+    T.reset(?work);
+    var data2: [8]f64 = [8]f64{
+        -127.0, -0.5, 0.0, 0.5,
+        127.0, -127.0, 2.5, -2.5,
+    };
+    var want_codes2: [8]f64    = [8]f64{-127.0, -1.0, 0.0, 1.0, 127.0, -127.0, 3.0, -3.0};
+    val rows2:       *T.Tensor = T.from(?work, ?r2dims[0], 4, ?data2[0], 8, 0);
+    val x2:          *T.Tensor = extend_quantized(?work, codes, scales, rows2, 2);
+    if (x2 == nil || x2.rank != 4 || x2.dims[0] != 1 || x2.dims[1] != 3 || x2.dims[2] != 2 || x2.dims[3] != 4) { ret 14; }
+    if (!B.same(x2.store.buffer.dtype, B.DType.single{}))                                                      { ret 15; }
+    i = 0;
+    for (i < 4) {
+        if (T.get(scales, i) != prev_scales[i]) { ret 16; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 16) {
+        val sc:   f64 = prev_scales[i / 4];
+        val orig: f64 = data1[i];
+        val deq:  f64 = T.get(x2, i);
+        if (T.get(codes, i) != prev_codes[i])                                         { ret 17; }
+        if (!(F.abs_f64(deq - orig) <= 0.5 * sc + 0.00001 * (1.0 + F.abs_f64(orig)))) { ret 18; }
+        i = i + 1;
+    }
+    if (!(F.abs_f64(T.get(scales, 4) - 1.0) <= 0.00001) || !(F.abs_f64(T.get(scales, 5) - 1.0) <= 0.00001)) { ret 19; }
+    i = 0;
+    for (i < 8) {
+        if (T.get(codes, 16 + i) != want_codes2[i])                      { ret 20; }
+        if (!(F.abs_f64(T.get(x2, 16 + i) - want_codes2[i]) <= 0.00001)) { ret 21; }
+        i = i + 1;
+    }
+
+    # error arms: capacity overflow, wrong codes dtype, scales width mismatch, rows.dims[0] != 1
+    T.reset(?work);
+    if (extend_quantized(?work, codes, scales, T.from(?work, ?r2dims[0], 4, ?data2[0], 8, 0), 4) != nil || !sel work.failure.bounds) { ret 22; }
+    T.reset(?work);
+    if (extend_quantized(?work, codes, scales, T.from(?work, ?rdims[0], 4, ?data1[0], 16, 0), 3) != nil || !sel work.failure.bounds) { ret 23; }
+    T.reset(?work);
+    val bad_codes: *T.Tensor = T.zeros_as(?kept, ?cdims[0], 2, 0, B.DType.single{});
+    if (extend_quantized(?work, bad_codes, scales, T.from(?work, ?r2dims[0], 4, ?data2[0], 8, 0), 0) != nil || !sel work.failure.shape) { ret 24; }
+    T.reset(?work);
+    var bad_sdims:  [2]usize  = [2]usize{4, 3};
+    val bad_scales: *T.Tensor = T.zeros_as(?kept, ?bad_sdims[0], 2, 0, B.DType.single{});
+    if (extend_quantized(?work, codes, bad_scales, T.from(?work, ?r2dims[0], 4, ?data2[0], 8, 0), 0) != nil || !sel work.failure.shape) { ret 25; }
+    T.reset(?work);
+    var bad_rdims: [4]usize = [4]usize{2, 1, 2, 4};
+    if (extend_quantized(?work, codes, scales, T.from(?work, ?bad_rdims[0], 4, ?data1[0], 16, 0), 0) != nil || !sel work.failure.shape) { ret 26; }
+}
+
+test cache_supports_and_open_with_gates {
+    var reals:      [4]B.DType = [4]B.DType{B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.double{}};
+    var caches:     [5]B.DType = [5]B.DType{B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.double{}, B.DType.int8{}};
+    var bad_reals:  [3]B.DType = [3]B.DType{B.DType.int32{}, B.DType.int8{}, B.DType.uint8{}};
+    var bad_caches: [2]B.DType = [2]B.DType{B.DType.int32{}, B.DType.uint8{}};
+
+    var i: usize = 0;
+    for (i < 4) {
+        var j: usize = 0;
+        for (j < 5) {
+            if (!cache_supports(?cpu.HOST, reals[i], caches[j])) { ret 1 + (i * 5 + j)::i32; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    if (cache_supports(nil, reals[0], caches[4])) { ret 30; }
+    i = 0;
+    for (i < 3) {
+        if (cache_supports(?cpu.HOST, bad_reals[i], B.DType.single{})) { ret 31 + i::i32; }
+        if (cache_supports(?cpu.HOST, bad_reals[i], B.DType.int8{}))   { ret 34 + i::i32; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 2) {
+        if (cache_supports(?cpu.HOST, B.DType.single{}, bad_caches[i])) { ret 37 + i::i32; }
+        i = i + 1;
+    }
+
+    var dev: B.Device = B.Device{
+        supports: no_byte_supports,
+        allocate: host_allocate,
+        release:  host_release,
+        transfer: host_transfer,
+        dispatch: host_dispatch,
+    };
+    i = 0;
+    for (i < 4) {
+        if (cache_supports(?dev, reals[i], B.DType.int8{}))    { ret 40 + i::i32; }
+        if (!cache_supports(?dev, reals[i], B.DType.single{})) { ret 44 + i::i32; }
+        if (!cache_supports(?dev, reals[i], B.DType.half{}))   { ret 48 + i::i32; }
+        i = i + 1;
+    }
+
+    var dirty: Session = Session{seen: 99, capacity: 12};
+    if (open_with(?dirty, nil, B.DType.single{}, B.DType.int8{}, 4) || dirty.model != nil || dirty.capacity != 0 || dirty.seen != 0 || dirty.key_scales != nil || dirty.value_scales != nil) { ret 55; }
+
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 56; }
+    fin { nn.dnit(?m); }
+    val l: *Llama = build(?m, tiny());
+    if (l == nil) { ret 57; }
+
+    dirty = Session{seen: 99, capacity: 12};
+    if (open_with(?dirty, l, B.DType.single{}, B.DType.int8{}, 0) || dirty.model != nil || dirty.capacity != 0 || dirty.seen != 0 || dirty.key_scales != nil || dirty.value_scales != nil) { ret 58; }
+
+    i = 0;
+    for (i < 2) {
+        dirty = Session{seen: 99, capacity: 12};
+        if (open_with(?dirty, l, B.DType.single{}, bad_caches[i], 4) || dirty.model != nil || dirty.capacity != 0 || dirty.seen != 0 || dirty.key_scales != nil || dirty.value_scales != nil) { ret 60 + i::i32; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 3) {
+        dirty = Session{seen: 99, capacity: 12};
+        if (open_with(?dirty, l, bad_reals[i], B.DType.single{}, 4) || dirty.model != nil || dirty.capacity != 0 || dirty.seen != 0 || dirty.key_scales != nil || dirty.value_scales != nil) { ret 65 + i::i32; }
+        i = i + 1;
+    }
+
+    var m_no_byte: nn.Model;
+    if (!nn.init(?m_no_byte, 7) || !nn.place(?m_no_byte, ?dev, B.DType.single{})) { ret 70; }
+    fin { nn.dnit(?m_no_byte); }
+    val l_no_byte: *Llama = build(?m_no_byte, tiny());
+    if (l_no_byte == nil) { ret 71; }
+
+    dirty = Session{seen: 99, capacity: 12};
+    if (open_with(?dirty, l_no_byte, B.DType.single{}, B.DType.int8{}, 4) || dirty.model != nil || dirty.capacity != 0 || dirty.seen != 0 || dirty.key_scales != nil || dirty.value_scales != nil) { ret 72; }
+
+    if (!open_with(?dirty, l_no_byte, B.DType.single{}, B.DType.half{}, 4)) { ret 73; }
+    if (dirty.key_scales != nil || dirty.value_scales != nil || !B.same(dirty.cache_dtype, B.DType.half{})) {
+        close(?dirty);
+        ret 74;
+    }
+    close(?dirty);
+
+    if (!open_with(?dirty, l, B.DType.single{}, B.DType.int8{}, 4)) { ret 75; }
+    if (dirty.key_scales == nil || dirty.value_scales == nil || !B.same(dirty.cache_dtype, B.DType.int8{}) ||
+        !B.same(dirty.held.keys[0].store.buffer.dtype, B.DType.int8{}) ||
+        !B.same(dirty.key_scales[0].store.buffer.dtype, B.DType.single{})) {
+        close(?dirty);
+        ret 76;
+    }
+    close(?dirty);
+}
+
+#[testing]
+fun continues_with(l: *Llama, dtype: B.DType, cache_dtype: B.DType, ids: *usize, downloads: *usize, want_downloads: usize) i32 {
+    var from: Session;
+    if (!open_with(?from, l, dtype, cache_dtype, SMALL_TOKENS)) { ret 1; }
+    fin { close(?from); }
+    var to: Session;
+    if (!open_with(?to, l, dtype, cache_dtype, SMALL_TOKENS)) { ret 2; }
+    fin { close(?to); }
+
+    val c:               Config = l.config;
+    val is_i8:           u1     = sel cache_dtype.int8;
+    val code_row_bytes:  usize  = head_depth(c) * c.shared * B.size(cache_dtype);
+    var scale_row_bytes: usize  = 0;
+    if (is_i8) { scale_row_bytes = c.shared * B.size(B.accumulation(dtype)); }
+    val want_size: usize = 2 * c.layers * 6 * (code_row_bytes + scale_row_bytes);
+    val size:      usize = state_bytes(?from, 6);
+    if (size != want_size || size > 1024) { ret 3; }
+
+    var scores: [23]f64;
+    var want:   [23]f64;
+    var bytes:  [1024]u8;
+    var again:  [1024]u8;
+    var held:   [6]usize;
+    if (!feed(?from, ids, 6, ?want[0])) { ret 4; }
+    @downloads = 0;
+    if (!save(?from, 0, 6, ?held[0], ?bytes[0], size) || @downloads != want_downloads) { ret 5; }
+
+    val code_ver: u64 = to.held.keys[1].store.version;
+    var ksc_ver:  u64 = 0;
+    var vsc_ver:  u64 = 0;
+    if (is_i8) {
+        ksc_ver = to.key_scales[1].store.version;
+        vsc_ver = to.value_scales[1].store.version;
+    }
+    if (!restore(?to, 0, 6, ?held[0], ?bytes[0], size) || to.seen != 6 || to.held.keys[1].store.version == code_ver) { ret 6; }
+    if (is_i8 && (to.key_scales[1].store.version == ksc_ver || to.value_scales[1].store.version == vsc_ver))         { ret 7; }
+    if (!is_i8 && (to.key_scales != nil || to.value_scales != nil))                                                  { ret 8; }
+
+    if (!save(?to, 0, 6, ?held[0], ?again[0], size)) { ret 9; }
+    var i: usize = 0;
+    for (i < size) {
+        if (bytes[i] != again[i]) { ret 10; }
+        i = i + 1;
+    }
+    if (!feed(?from, ids, 8, ?want[0]) || !feed(?to, ids, 8, ?scores[0]) || !close_to(?scores[0], ?want[0], 23)) { ret 11; }
+
+    var other: [6]usize = [6]usize{ids[0], ids[1], 1, 1, 1, 1};
+    if (!feed(?to, ?other[0], 6, ?scores[0]) || !save(?from, 2, 3, ?held[0], ?bytes[0], size)) { ret 12; }
+    if (!restore(?to, 2, 3, ?held[0], ?bytes[0], size) || to.seen != 5)                        { ret 13; }
+    # different chunk sizes (fresh=2 at 6 vs fresh=3 at 5) shift f32 GEMM accumulation by 1-2 ULPs (~2e-6)
+    if (!feed(?to, ids, 8, ?scores[0])) { ret 14; }
+    i = 0;
+    for (i < 23) {
+        if (!(F.abs_f64(scores[i] - want[i]) <= 0.00001)) { ret 14; }
+        i = i + 1;
+    }
+
+    # bounds refusal and mid-transfer rollback on held.keys[1] (and key_scales[1] for int8)
+    val size4: usize = state_bytes(?from, 4);
+    if (size4 == 0 || size4 > 1024 || !feed(?from, ids, 6, ?scores[0]) || !save(?from, 2, 4, ?held[0], ?bytes[0], size4)) { ret 15; }
+    if (restore(?from, 2, 4, ?held[0], ?bytes[0], size4 - 1) || !sel from.work.failure.bounds || from.seen != 6)          { ret 16; }
+
+    val whole: *T.Tensor = from.held.keys[1];
+    var dims:  [2]usize  = [2]usize{1, whole.dims[1]};
+    from.held.keys[1] = T.zeros_as(?from.kept, ?dims[0], 2, 0, cache_dtype);
+    val done_code: u1 = restore(?from, 2, 4, ?held[0], ?bytes[0], size4);
+    from.held.keys[1] = whole;
+    if (done_code || !sel from.work.failure.backend || from.seen != 2) { ret 17; }
+
+    if (is_i8) {
+        if (!feed(?from, ids, 6, ?scores[0])) { ret 18; }
+        val swhole: *T.Tensor = from.key_scales[1];
+        var sdims:  [2]usize  = [2]usize{1, swhole.dims[1]};
+        from.key_scales[1] = T.zeros_as(?from.kept, ?sdims[0], 2, 0, B.accumulation(dtype));
+        val done_scale: u1 = restore(?from, 2, 4, ?held[0], ?bytes[0], size4);
+        from.key_scales[1] = swhole;
+        if (done_scale || !sel from.work.failure.backend || from.seen != 2) { ret 19; }
+    }
+    ret 0;
+}
+
+test int8_session_matches_dense_and_saves {
+    # state_bytes ratio on depth=64 config: int8 = 1088, half = 2048 (53.125% < 55%), single = 4096
+    {
+        var mr: nn.Model;
+        if (!nn.init(?mr, 7)) { ret 1; }
+        fin { nn.dnit(?mr); }
+        val wide: Config = Config{vocabulary: 16, width: 64, layers: 2, heads: 2, shared: 1, hidden: 64, epsilon: 0.00001, theta: 5000.0, depth: 64};
+        val lw:   *Llama = build(?mr, wide);
+        if (lw == nil) { ret 2; }
+        var si8:  Session;
+        var sf16: Session;
+        var sf32: Session;
+        if (!open_with(?si8, lw, B.DType.single{}, B.DType.int8{}, 4)) { ret 3; }
+        fin { close(?si8); }
+        if (!open_with(?sf16, lw, B.DType.single{}, B.DType.half{}, 4)) { ret 4; }
+        fin { close(?sf16); }
+        if (!open_with(?sf32, lw, B.DType.single{}, B.DType.single{}, 4)) { ret 5; }
+        fin { close(?sf32); }
+        val bi8:  usize = state_bytes(?si8, 4);
+        val bf16: usize = state_bytes(?sf16, 4);
+        val bf32: usize = state_bytes(?sf32, 4);
+        if (bi8 != 1088 || bf16 != 2048 || bf32 != 4096)                                                          { ret 6; }
+        if (!(bi8 * 100 < bf16 * 55))                                                                             { ret 7; }
+        if (si8.key_scales == nil || si8.value_scales == nil || sf16.key_scales != nil || sf32.key_scales != nil) { ret 8; }
+    }
+
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 9; }
+    fin { nn.dnit(?m); }
+    val c: Config = tiny();
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 10; }
+
+    var ids: [SMALL_TOKENS]usize;
+    var i:   usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    # compare dense logits vs int8 session (chunked prefill and step-by-step feed) across compute dtypes + autocast
+    var dtypes: [5]B.DType    = [5]B.DType{B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.double{}, B.DType.single{}};
+    var casts:  [5]T.Autocast = [5]T.Autocast{T.Autocast.native{}, T.Autocast.native{}, T.Autocast.native{}, T.Autocast.native{}, T.Autocast.bfloat{}};
+    var bounds: [5]f64        = [5]f64{0.08, 0.15, 0.15, 0.08, 0.15};
+    i = 0;
+    for (i < 5) {
+        var t: T.Tape;
+        if (!T.init(?t, 0)) { ret 11 + i::i32; }
+        fin { T.dnit(?t); }
+        t.dtype    = dtypes[i];
+        t.autocast = casts[i];
+        var want: [SMALL_TOKENS * 23]f64;
+        if (!T.download(logits(?t, l, T.indices(?t, ?ids[0], SMALL_TOKENS), 1), ?want[0], SMALL_TOKENS * 23)) { ret 16 + i::i32; }
+
+        var s: Session;
+        if (!open_with(?s, l, dtypes[i], B.DType.int8{}, SMALL_TOKENS)) { ret 21 + i::i32; }
+        fin { close(?s); }
+        s.work.autocast = casts[i];
+        if (!B.same(s.held.keys[0].store.buffer.dtype, B.DType.int8{}) || !B.same(s.held.values[0].store.buffer.dtype, B.DType.int8{}))                         { ret 26 + i::i32; }
+        if (!B.same(s.key_scales[0].store.buffer.dtype, B.accumulation(dtypes[i])) || !B.same(s.value_scales[0].store.buffer.dtype, B.accumulation(dtypes[i]))) { ret 31 + i::i32; }
+
+        var scores: [23]f64;
+        if (!pass(?s, ?ids[0], SMALL_TOKENS, ?scores[0], 3) || s.seen != SMALL_TOKENS) { ret 36 + i::i32; }
+        var peak: f64   = 0.0;
+        var j:    usize = 0;
+        for (j < 23) {
+            val w: f64 = F.abs_f64(want[(SMALL_TOKENS - 1) * 23 + j]);
+            if (w > peak) { peak = w; }
+            j = j + 1;
+        }
+        j = 0;
+        for (j < 23) {
+            val v:   f64 = scores[j];
+            val gap: f64 = F.abs_f64(v - want[(SMALL_TOKENS - 1) * 23 + j]);
+            if (!(v == v && F.abs_f64(v) < 1000000.0)) { ret 41 + i::i32; }
+            if (!(gap <= bounds[i] * (1.0 + peak)))    { ret 46 + i::i32; }
+            j = j + 1;
+        }
+
+        restart(?s);
+        if (s.seen != 0) { ret 51 + i::i32; }
+        var k: usize = 0;
+        for (k < SMALL_TOKENS) {
+            if (!feed(?s, ?ids[0], k + 1, ?scores[0]) || s.seen != k + 1) { ret 56 + i::i32; }
+            var rpeak: f64 = 0.0;
+            j = 0;
+            for (j < 23) {
+                val w: f64 = F.abs_f64(want[k * 23 + j]);
+                if (w > rpeak) { rpeak = w; }
+                j = j + 1;
+            }
+            j = 0;
+            for (j < 23) {
+                val v:   f64 = scores[j];
+                val gap: f64 = F.abs_f64(v - want[k * 23 + j]);
+                if (!(v == v && F.abs_f64(v) < 1000000.0)) { ret 61 + i::i32; }
+                if (!(gap <= bounds[i] * (1.0 + rpeak)))   { ret 66 + i::i32; }
+                j = j + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    # prefix reuse, bounds refusal, and restart on int8 session
+    {
+        var a: [SMALL_TOKENS]usize;
+        var b: [SMALL_TOKENS]usize;
+        i = 0;
+        for (i < SMALL_TOKENS) {
+            a[i] = (5 * i + 2) % c.vocabulary;
+            b[i] = a[i];
+            if (i >= 3) { b[i] = (a[i] + 1) % c.vocabulary; }
+            i = i + 1;
+        }
+        var s: Session;
+        if (!open_with(?s, l, B.DType.single{}, B.DType.int8{}, SMALL_TOKENS)) { ret 75; }
+        fin { close(?s); }
+        var scores: [23]f64;
+        if (!feed(?s, ?a[0], 6, ?scores[0])) { ret 76; }
+        val row:    usize = head_depth(c) * c.shared;
+        var poison: f64   = 123.0;
+        if (T.get(s.held.keys[0], 3 * row) == 123.0) { poison = -123.0; }
+        T.write(s.held.keys[0], 2 * row, poison);
+        T.write(s.held.keys[0], 3 * row, poison);
+        if (!feed(?s, ?b[0], 7, ?scores[0]))          { ret 77; }
+        if (T.get(s.held.keys[0], 2 * row) != poison) { ret 78; }
+        if (T.get(s.held.keys[0], 3 * row) == poison) { ret 79; }
+
+        val good: usize = b[4];
+        b[4] = c.vocabulary;
+        if (feed(?s, ?b[0], 5, ?scores[0]) || !sel s.work.failure.bounds || s.seen != 7) { ret 80; }
+        b[4] = good;
+        if (feed(?s, ?b[0], 0, ?scores[0]) || !sel s.work.failure.bounds || s.seen != 7) { ret 81; }
+        restart(?s);
+        if (s.seen != 0) { ret 82; }
+    }
+
+    # save/restore round-trip, versions, rollback, and download count spy for int8 (2) and single+half (1)
+    var downloads: usize;
+    var dev:       B.Device = B.Device{
+        context:  ?downloads,
+        supports: host_supports,
+        allocate: host_allocate,
+        release:  host_release,
+        transfer: count_downloads,
+        dispatch: host_dispatch,
+    };
+    var md: nn.Model;
+    if (!nn.init(?md, 7) || !nn.place(?md, ?dev, B.DType.single{})) { ret 90; }
+    fin { nn.dnit(?md); }
+    val ld: *Llama = build(?md, c);
+    if (ld == nil) { ret 91; }
+
+    val r_i8: i32 = continues_with(ld, B.DType.single{}, B.DType.int8{}, ?ids[0], ?downloads, 2);
+    if (r_i8 != 0) { ret 100 + r_i8; }
+    val r_half: i32 = continues_with(ld, B.DType.single{}, B.DType.half{}, ?ids[0], ?downloads, 1);
+    if (r_half != 0) { ret 130 + r_half; }
 }

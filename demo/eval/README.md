@@ -13,12 +13,14 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan --dtype bfloat --json
 mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan --dtype bfloat --pack int4
 mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan --dtype bfloat --narrow
+mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan --dtype bfloat --kv int8
 ```
 
 ## Flags
 
 - `-d`, `--device <cpu|vulkan>` — execution backend (default `cpu`).
-- `-p`, `--dtype <single|half|bfloat>` — weight storage precision (default `single`; computation and KV cache use `B.accumulation(dtype)`).
+- `-p`, `--dtype <single|half|bfloat>` — weight storage precision (default `single`; computation uses `B.accumulation(dtype)`).
+- `-k`, `--kv <single|half|bfloat|int8>` — KV cache precision for `llama.Session` evaluation (default `single`; cannot be combined with `--together`).
 - `-m`, `--dir <model_dir>` — required Hugging Face Llama directory containing `config.json`, `model.safetensors`, `vocab.json`, and `merges.txt`.
 - `-t`, `--text <path>` — optional text file for sliding-window perplexity (defaults to a short built-in validation paragraph).
 - `-c`, `--context <n>` — sliding window length (default `512`).
@@ -27,11 +29,13 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 - `-r`, `--runs <n>` — timed repetitions for prefill and decode after one untimed warm-up; the best run is reported (default `3`).
 - `-w`, `--narrow` — multiply in the 16 bits of the weights, for the perplexity and the times. Needs `--dtype half` or `bfloat`. With `--pack` the packed weights stay as they are, and what they multiply is rounded. `products` in the report names the precision.
 - `-q`, `--pack <int8|int4|int4-min>` — pack the projections of every block, and report how far the logits moved from the dense model's.
-- `-b`, `--together <n>` — also time the decode steps of `n` sequences at once through `llama_batch`, reported as `together_tok_s` over all of them. Sequence `i` starts at token `i` of the prompt, so no two are alike or of one length.
+- `-b`, `--together <n>` — also time the decode steps of `n` sequences at once through `llama_batch`, reported as `together_tok_s` over all of them. Sequence `i` starts at token `i` of the prompt, so no two are alike or of one length. Cannot be combined with `--kv`.
 - `--json` — emit a single JSON object to stdout.
 
-With `--pack` the dense model is loaded on the device first and scores up to 128 tokens. It is then packed, timed as `pack_ms` with the device synchronized on both sides, and released. The packed model scores the same tokens, and `logit_rms_error` and `logit_max_error` compare every score. All of this happens before the warm-up and the timed runs, and outside the memory peaks.
+With `--pack` the dense model is loaded on the device first and scores up to 128 tokens with native products. It is then packed, timed as `pack_ms` with the device synchronized on both sides, and released. The packed model scores the same tokens (through a `llama.Session` when `--kv` is also given), and `logit_rms_error` and `logit_max_error` compare every score against that native dense baseline. With `--kv` alone (without `--pack`), the harness compares a `llama.Session` in the requested cache precision against the dense `llama.logits` pass using the same autocast setting, isolating KV quantization or cache-cast error. All logit comparisons happen before the warm-up and the timed runs, and outside the memory peaks.
 
-`weight_bytes` counts what the weights take on the device, with the scales and padding of packed ones. `threads` is the number of CPU threads in use.
+When `--kv` is passed explicitly, perplexity runs token-by-token through `llama.Session` (`O(N)` decode steps per window instead of one `llama.logits` pass), so large `--text` files take noticeably longer to score than omitting `--kv`. When comparing `peak_live_bytes` for a quantized or narrower KV cache, compare against `--kv single` rather than omitting `--kv`, because the default path runs perplexity through `llama.logits` instead of a session.
+
+`weight_bytes` counts what the weights take on the device, with the scales and padding of packed ones. `kv` reports the cache precision name and `kv_bytes` reports `llama.state_bytes` for the throughput session capacity (`prefill_tokens + decode_tokens`). `threads` is the number of CPU threads in use.
 
 The harness reports sliding-window `perplexity`, `mean_nll`, `scored_tokens`, warm best-of-N prefill and greedy decode throughput, and `peak_live_bytes` / `peak_reserved_bytes` after model load and warmup.

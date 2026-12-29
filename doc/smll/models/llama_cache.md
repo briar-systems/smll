@@ -28,22 +28,23 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 
 ```mach
 pub rec Store {
-    alloc:    *std.allocator.Allocator;
-    model:    *smll.models.llama.Llama;
-    dtype:    smll.backend.DType;
-    products: smll.backend.DType;
-    size:     usize;
-    limit:    usize;
-    used:     usize;
-    blocks:   usize;
-    tree:     smll.models.prefix.Tree;
-    stage:    *u8;
+    alloc:       *std.allocator.Allocator;
+    model:       *smll.models.llama.Llama;
+    dtype:       smll.backend.DType;
+    products:    smll.backend.DType;
+    cache_dtype: smll.backend.DType;
+    size:        usize;
+    limit:       usize;
+    used:        usize;
+    blocks:      usize;
+    tree:        smll.models.prefix.Tree;
+    stage:       *u8;
 }
 ```
 
 blocks of 16 tokens with their keys and values, in a tree where conversations share what they begin with
 
-it belongs to one model and precision and to one thread. when weights of the model change, adapters included, release it and start another
+it belongs to one model and set of precisions and to one thread. when weights of the model change, adapters included, release it and start another
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -51,6 +52,7 @@ it belongs to one model and precision and to one thread. when weights of the mod
 | `model` | `*smll.models.llama.Llama` | model of the sessions it serves |
 | `dtype` | `smll.backend.DType` | compute precision of those sessions |
 | `products` | `smll.backend.DType` | effective product precision of those sessions |
+| `cache_dtype` | `smll.backend.DType` | key and value cache precision of those sessions |
 | `size` | `usize` | bytes of the keys and values of a block |
 | `limit` | `usize` | most bytes of all blocks |
 | `used` | `usize` | bytes of all blocks |
