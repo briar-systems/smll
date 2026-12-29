@@ -45,7 +45,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
 | [`state_bytes`](#state_bytes) | host bytes that save fills and restore reads for a number of positions |
 | [`save`](#save) | copy the token ids, keys and values of a range of positions to host memory |
-| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model and precision |
+| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model, compute precision and product precision |
 
 ---
 
@@ -251,6 +251,7 @@ pub rec Session {
     ids:      *usize;
     capacity: usize;
     seen:     usize;
+    products: smll.backend.DType;
 }
 ```
 
@@ -266,6 +267,7 @@ the state of one generation: the keys and values of every position fed so far, s
 | `ids` | `*usize` | token ids held at positions 0..seen |
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
+| `products` | `smll.backend.DType` | effective product precision of the held positions when seen is positive |
 
 ### Memory
 
@@ -594,7 +596,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 
-the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
+the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. a change of product precision starts the sequence over. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
 
 | Parameter | |
 | :--- | :--- |
@@ -626,7 +628,7 @@ pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, siz
 
 copy the token ids, keys and values of a range of positions to host memory
 
-every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds
+every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds. changing product precision without feeding again fails with T.Error.configuration
 
 | Parameter | |
 | :--- | :--- |
@@ -644,9 +646,9 @@ every block in turn leaves the keys of all the positions, then their values. a r
 pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1
 ```
 
-continue a session from the token ids, keys and values that save copied from one of the same model and precision
+continue a session from the token ids, keys and values that save copied from one of the same model, compute precision and product precision
 
-the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. later ones are dropped. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
+the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. the caller must match the precision of the saved bytes. a change in product precision of the preceding positions fails with T.Error.configuration. later positions are dropped on success. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
 
 | Parameter | |
 | :--- | :--- |

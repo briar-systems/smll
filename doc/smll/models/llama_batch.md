@@ -101,6 +101,7 @@ pub rec Batch {
     model:     *smll.models.llama.Llama;
     kept:      smll.tensor.Tape;
     work:      smll.tensor.Tape;
+    products:  smll.backend.DType;
     pool:      smll.nn.cache.Cache;
     turns:     *smll.tensor.Tensor;
     sequences: *Sequence;
@@ -124,6 +125,7 @@ the state of several generations
 | `model` | `*smll.models.llama.Llama` | model they run |
 | `kept` | `smll.tensor.Tape` | tape owning the pool and the tables, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
+| `products` | `smll.backend.DType` | effective product precision of all blocks in the pool |
 | `pool` | `smll.nn.cache.Cache` | rotated keys and values of every block of the model, 16 positions for each block of the pool |
 | `turns` | `*smll.tensor.Tensor` | cached rotary cosines and sines on the device |
 | `sequences` | `*Sequence` | what each sequence holds |
@@ -193,7 +195,7 @@ pub fun feed(b: *Batch, turns: *Turn, count: usize) u1
 
 extend sequences together, each reusing the prefix it holds or another one left, and report the scores that follow them
 
-a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are
+a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are. changing product precision while the pool holds blocks, even of forgotten sequences, fails with T.Error.configuration
 
 turns that are empty, too long, name a sequence twice or hold an id outside the vocabulary fail with T.Error.bounds and change nothing. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
 
