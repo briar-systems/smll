@@ -16,13 +16,13 @@ mach run demo/eval -p release -- --dir demo/chat/out/data/135M --device vulkan -
 mach run demo/eval -p release -- --dir demo/chat/out/data/135M --dtype bfloat --kv int8
 ```
 
-Running `--device vulkan --kv int8` requires a `smll-be-vulkan` release newer than `0.18.0` (containing `briar-systems/smll-be-vulkan#56`); earlier pins support `--kv single`, `half`, and `bfloat` on Vulkan.
+Running `--device vulkan --kv int8` requires `smll-be-vulkan` `0.19.0` or newer (satisfied by the checked-in `0.20.0` pin) on a device with 8-bit storage buffer support; earlier pins support `--kv single`, `half`, and `bfloat` on Vulkan.
 
 ## Flags
 
 - `-d`, `--device <cpu|vulkan>` — execution backend (default `cpu`).
 - `-p`, `--dtype <single|half|bfloat>` — weight storage precision (default `single`; computation uses `B.accumulation(dtype)`).
-- `-k`, `--kv <single|half|bfloat|int8>` — KV cache precision for `llama.Session` evaluation (default `single`; cannot be combined with `--together`; `--device vulkan --kv int8` requires `smll-be-vulkan` newer than `0.18.0`).
+- `-k`, `--kv <single|half|bfloat|int8>` — KV cache precision for `llama.Session` evaluation (default `single`; cannot be combined with `--together`; `--device vulkan --kv int8` requires `smll-be-vulkan` `0.19.0` or newer, satisfied by the checked-in `0.20.0` pin, on a device with 8-bit storage buffer support).
 - `-m`, `--dir <model_dir>` — required Hugging Face Llama directory containing `config.json`, `model.safetensors`, `vocab.json`, and `merges.txt`.
 - `-t`, `--text <path>` — optional text file for sliding-window perplexity (defaults to a short built-in validation paragraph).
 - `-c`, `--context <n>` — sliding window length (default `512`).

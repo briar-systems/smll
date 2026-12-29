@@ -39,7 +39,8 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`states`](#states) | what the blocks make of tokens that continue sequences held in a memory |
 | [`score`](#score) | scores of the token after each of some states |
 | [`logits`](#logits) | scores of the next token after every position of whole sequences, for training and evaluation |
-| [`cache_supports`](#cache_supports) | whether a device can run a session whose passes compute in dtype and whose cache stores cache_dtype |
+| [`cache_supports_with`](#cache_supports_with) | whether a device can run a session whose passes compute in dtype with autocast and whose cache stores cache_dtype |
+| [`cache_supports`](#cache_supports) | whether a device can run a session whose passes compute in dtype with native products and whose cache stores cache_dtype |
 | [`open_with`](#open_with) | start a generation on the device the model's parameters live on, with a chosen key and value cache precision |
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
@@ -556,20 +557,38 @@ scores of the next token after every position of whole sequences, for training a
 | `batch` | positive number of sequences |
 | **returns** | scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure |
 
+### cache_supports_with
+
+```mach
+pub fun cache_supports_with(d: *smll.backend.Device, dtype: smll.backend.DType, autocast: smll.tensor.Autocast, cache_dtype: smll.backend.DType) u1
+```
+
+whether a device can run a session whose passes compute in dtype with autocast and whose cache stores cache_dtype
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `dtype` | real compute precision |
+| `autocast` | product precision policy on the session work tape |
+| `cache_dtype` | real precision or int8 for quantized keys and values |
+| **returns** | one when the device supports every operation the cache path submits, zero otherwise |
+
 ### cache_supports
 
 ```mach
 pub fun cache_supports(d: *smll.backend.Device, dtype: smll.backend.DType, cache_dtype: smll.backend.DType) u1
 ```
 
-whether a device can run a session whose passes compute in dtype and whose cache stores cache_dtype
+whether a device can run a session whose passes compute in dtype with native products and whose cache stores cache_dtype
+
+callers setting s.work.autocast should call cache_supports_with instead
 
 | Parameter | |
 | :--- | :--- |
 | `d` | live device |
 | `dtype` | real compute precision |
 | `cache_dtype` | real precision or int8 for quantized keys and values |
-| **returns** | one when the device supports every operation the cache path submits, zero otherwise |
+| **returns** | one when the device supports every operation the native-product cache path submits, zero otherwise |
 
 ### open_with
 
@@ -636,7 +655,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 
-the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. a change of product precision starts the sequence over. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
+the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. a change of product precision starts the sequence over. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. an unsupported autocast policy for the cache precision fails with T.Error.backend without changing s.seen. a failed pass leaves the shared prefix held
 
 | Parameter | |
 | :--- | :--- |
