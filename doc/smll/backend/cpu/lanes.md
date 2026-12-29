@@ -28,6 +28,7 @@ Uses types from [`smll.backend`](../../backend.md).
 | [`covers_unary`](#covers_unary) | whether a unary callback command is evaluated here |
 | [`covers_binary`](#covers_binary) | whether a binary callback command is evaluated here |
 | [`covers_reduce`](#covers_reduce) | whether a reduction command is evaluated here |
+| [`host_values`](#host_values) | decode a contiguous row as backend.load does |
 | [`evaluate_pointwise`](#evaluate_pointwise) | evaluate a pointwise command this module covers |
 | [`evaluate_adaptive`](#evaluate_adaptive) | evaluate an adaptive command this module covers |
 | [`evaluate_unary`](#evaluate_unary) | evaluate a unary callback command this module covers |
@@ -106,6 +107,21 @@ whether a reduction command is evaluated here
 | :--- | :--- |
 | `c` | validated reduce command |
 | **returns** | one when input and output share one real precision |
+
+### host_values
+
+```mach
+pub fun host_values(dtype: smll.backend.DType, from: ptr, n: usize, out: *f64)
+```
+
+decode a contiguous row as backend.load does
+
+| Parameter | |
+| :--- | :--- |
+| `dtype` | representation of the row |
+| `from` | first element |
+| `n` | number of elements |
+| `out` | receives n host values |
 
 ### evaluate_pointwise
 
