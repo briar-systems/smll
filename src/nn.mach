@@ -1740,7 +1740,7 @@ pub fun attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
     if (q.rank < 2 || k.rank < 2 || v.rank < 2)             { ret T.fail(t, T.Error.shape{}); }
     val keys: usize = k.dims[k.rank - 2];
     if (v.dims[v.rank - 2] != keys) { ret T.fail(t, T.Error.shape{}); }
-    val direct: *Tensor = try_sdpa(t, q, k, v, nil, keys);
+    val direct: *Tensor = try_sdpa(t, q, k, v, nil, keys, nil);
     if (direct != nil || !sel t.failure.ok) { ret direct; }
     if (keys > ATTENTION_TILE)              { ret tiled_attention(t, q, k, v, keys); }
     ret scaled_attention(t, q, k, v, nil, keys);
@@ -1760,7 +1760,7 @@ pub fun masked_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Te
     if (q.rank < 2 || k.rank < 2 || v.rank < 2)                                  { ret T.fail(t, T.Error.shape{}); }
     val keys: usize = k.dims[k.rank - 2];
     if (v.dims[v.rank - 2] != keys) { ret T.fail(t, T.Error.shape{}); }
-    val direct: *Tensor = try_sdpa(t, q, k, v, bias, keys);
+    val direct: *Tensor = try_sdpa(t, q, k, v, bias, keys, nil);
     if (direct != nil || !sel t.failure.ok) { ret direct; }
     ret scaled_attention(t, q, k, v, bias, keys);
 }
@@ -1776,6 +1776,89 @@ pub fun causal_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor) *Tensor {
     if (!T.valid(t, q) || !T.valid(t, k))                                     { ret nil; }
     if (q.rank < 2 || k.rank < 2 || q.dims[q.rank - 2] != k.dims[k.rank - 2]) { ret T.fail(t, T.Error.shape{}); }
     ret causal_attention_offset(t, q, k, v, 0);
+}
+
+# both copies belong to the tape. a declined gradient or higher derivative needs the host boundaries
+rec Documents {
+    rows:   *i32;
+    starts: *Tensor;
+}
+
+# end of the document starting at row at in one sequence
+fun document_end(starts: *i32, at: usize, rows: usize) usize {
+    var end: usize = at + 1;
+    for (end < rows && starts[end] == starts[at]) { end = end + 1; }
+    ret end;
+}
+
+fun document(t: *Tape, x: *Tensor, b: usize, at: usize, n: usize) *Tensor {
+    ret stripe(t, T.slice(t, x, 0, b, 1), at, n);
+}
+
+# keep the ordinary device and tiled paths available for each independent history
+fun separate_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, starts: *i32) *Tensor {
+    val rows:      usize    = q.dims[q.rank - 2];
+    val batch:     usize    = q.dims[0];
+    val parts:     **Tensor = T.reserve[*Tensor](t, rows);
+    val sequences: **Tensor = T.reserve[*Tensor](t, batch);
+    if (parts == nil || sequences == nil) { ret nil; }
+    var b: usize = 0;
+    for (b < batch) {
+        var at:    usize = 0;
+        var count: usize = 0;
+        for (at < rows) {
+            val end: usize = document_end(?starts[b * rows], at, rows);
+            val n:   usize = end - at;
+            parts[count] = causal_attention(t, document(t, q, b, at, n), document(t, k, b, at, n), document(t, v, b, at, n));
+            if (parts[count] == nil) { ret nil; }
+            count = count + 1;
+            at    = end;
+        }
+        sequences[b] = parts[0];
+        if (count > 1)           { sequences[b] = O.join(t, parts, count, q.rank - 2); }
+        if (sequences[b] == nil) { ret nil; }
+        b = b + 1;
+    }
+    if (batch == 1) { ret sequences[0]; }
+    ret O.join(t, sequences, batch, 0);
+}
+
+# causal self-attention over independent documents packed into equal-length sequences
+#
+# each row attends from the start of its own document through itself. for lengths 2, 1 and 3, pass
+# [0, 0, 2, 3, 3, 3]. numbering restarts at zero in each sequence. head axes broadcast as in attention.
+# the tape copies the boundaries before returning. without packed device support each document runs separately
+# ---
+# t:      tape for all three inputs
+# q:      queries shaped [batch, ..., rows, depth]
+# k:      keys of the same rank shaped [batch, ..., rows, depth]
+# v:      values of the same rank shaped [batch, ..., rows, value depth]
+# starts: batch-major document starts shared by all heads. each repeats the preceding start or equals its row
+# count:  batch times rows, with at most 2^31 rows per sequence
+# ret:    attended values or nil on failure, with shape for wrong extents or bounds for invalid starts
+pub fun packed_causal_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, starts: *usize, count: usize) *Tensor {
+    if (!T.valid(t, q) || !T.valid(t, k) || !T.valid(t, v)) { ret nil; }
+    if (q.rank < 3 || k.rank != q.rank || v.rank != q.rank) { ret T.fail(t, T.Error.shape{}); }
+    val rows:  usize = q.dims[q.rank - 2];
+    val batch: usize = q.dims[0];
+    if (k.dims[0] != batch || v.dims[0] != batch || k.dims[q.rank - 2] != rows || v.dims[q.rank - 2] != rows ||
+        starts == nil || rows == 0 || batch == 0 || rows > 0x80000000 || count / rows != batch || count % rows != 0) {
+        ret T.fail(t, T.Error.shape{});
+    }
+
+    val host: *i32 = T.reserve[i32](t, count);
+    if (host == nil) { ret nil; }
+    var i: usize = 0;
+    for (i < count) {
+        val r: usize = i % rows;
+        if (starts[i] != r && (r == 0 || starts[i] != starts[i - 1])) { ret T.fail(t, T.Error.bounds{}); }
+        host[i] = starts[i]::i32;
+        i       = i + 1;
+    }
+
+    val direct: *Tensor = try_sdpa(t, q, k, v, nil, 0, host);
+    if (direct != nil || !sel t.failure.ok) { ret direct; }
+    ret separate_attention(t, q, k, v, host);
 }
 
 # mask a rectangular score matrix whose first query is at position first
@@ -1818,7 +1901,7 @@ pub fun causal_attention_offset(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, fi
     val rows: usize = q.dims[q.rank - 2];
     val keys: usize = k.dims[k.rank - 2];
     if (first > keys || rows > keys - first || v.dims[v.rank - 2] != keys) { ret T.fail(t, T.Error.shape{}); }
-    val direct: *Tensor = try_sdpa(t, q, k, v, nil, first);
+    val direct: *Tensor = try_sdpa(t, q, k, v, nil, first, nil);
     if (direct != nil || !sel t.failure.ok) { ret direct; }
     if (keys > ATTENTION_TILE)              { ret tiled_attention(t, q, k, v, first); }
     ret scaled_attention(t, q, k, v, nil, first + 1);
@@ -1835,6 +1918,7 @@ rec History {
     first: usize;
     stats: *Statistics;
     lse:   *Tensor;
+    docs:  Documents;
 }
 
 fun swap_last(t: *Tape, x: *Tensor) *Tensor {
@@ -2155,7 +2239,7 @@ rec StackTensor {
 fun stack_dense(st: *StackTensor, d: *B.Device, dims: *usize, rank: usize, dtype: B.DType) *Tensor {
     @st      = StackTensor{};
     st.buf   = B.Buffer{device: d, dtype: dtype};
-    st.store = T.Storage{buffer: ?st.buf};
+    st.store = T.Storage{buffer: ?st.buf, root: ?st.tensor};
     var count:  usize = 1;
     var stride: usize = 1;
     var i:      usize = rank;
@@ -2183,7 +2267,10 @@ fun stack_operand(st: *StackTensor, d: *B.Device, x: *Tensor, target: B.DType) *
     ret stack_dense(st, d, x.dims, x.rank, target);
 }
 
-fun try_sdpa_grad(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, y: *Tensor, dy: *Tensor, lse: *Tensor, first: usize) u1 {
+fun try_sdpa_grad(t: *Tape, q: *Tensor, k: *Tensor, h: *History, y: *Tensor, dy: *Tensor) u1 {
+    val v:    *Tensor = h.v;
+    val bias: *Tensor = h.bias;
+    val lse:  *Tensor = h.lse;
     if (dy == nil || lse == nil || (bias != nil && T.tracked(bias))) { ret 0; }
     val need_q: u1 = T.tracked(q);
     val need_k: u1 = T.tracked(k);
@@ -2196,7 +2283,7 @@ fun try_sdpa_grad(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, y
     sdpa_grad_types(t, q, k, v, ?dq_dt, ?dk_dt, ?dv_dt);
 
     val keys:  usize = k.dims[k.rank - 2];
-    val vis:   usize = sdpa_visible(keys, first);
+    val vis:   usize = sdpa_visible(keys, h.first);
     val scale: f64   = tempering(k);
 
     val mark: T.Mark  = T.mark(t);
@@ -2234,7 +2321,10 @@ fun try_sdpa_grad(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, y
         }
     }
 
-    if (!K.sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, bias, scale, vis, 1.0, 0.0)) {
+    var sent: u1 = 0;
+    if (h.docs.starts != nil) { sent = K.packed_sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, h.docs.starts, scale, 1.0, 0.0); }
+    or                        { sent = K.sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, bias, scale, vis, 1.0, 0.0); }
+    if (!sent) {
         T.rewind(t, mark, nil, 0);
         ret 0;
     }
@@ -2251,20 +2341,48 @@ fun attention_pull(node: *Node) {
     val h:      *History = node.context;
     val q:      *Tensor  = node.left;
     val k:      *Tensor  = node.right;
-    val rows:   usize    = q.dims[q.rank - 2];
+    val dy:     *Tensor  = T.gradient(node.output);
     val leased: u1       = !t.graph && !t.leasing;
     if (leased) { T.lease(t); }
     fin {
         if (leased) { T.reclaim(t); }
     }
 
-    if (!t.graph && try_sdpa_grad(t, q, k, h.v, h.bias, node.output, T.gradient(node.output), h.lse, h.first)) { ret; }
+    if (!t.graph && try_sdpa_grad(t, q, k, h, node.output, dy)) { ret; }
 
     # keep score normalization and probability reconstruction in the same precision
     val mode: T.Autocast = t.autocast;
     t.autocast = T.Autocast.native{};
     fin { t.autocast = mode; }
 
+    if (h.docs.rows == nil) {
+        pull_blocks(t, q, k, h, node.output, dy);
+        ret;
+    }
+
+    # recompute only inside the original document, even if a fused gradient was refused at dispatch
+    val rows: usize = q.dims[q.rank - 2];
+    var b:    usize = 0;
+    for (b < q.dims[0]) {
+        var at: usize = 0;
+        for (at < rows) {
+            val end:   usize   = document_end(?h.docs.rows[b * rows], at, rows);
+            val n:     usize   = end - at;
+            var part:  History = History{v: document(t, h.v, b, at, n)};
+            val query: *Tensor = document(t, q, b, at, n);
+            val key:   *Tensor = document(t, k, b, at, n);
+            val grad:  *Tensor = document(t, dy, b, at, n);
+            if (part.v == nil || query == nil || key == nil || grad == nil) { ret; }
+            pull_blocks(t, query, key, ?part, nil, grad);
+            if (!sel t.failure.ok) { ret; }
+            at = end;
+        }
+        b = b + 1;
+    }
+}
+
+fun pull_blocks(t: *Tape, q: *Tensor, k: *Tensor, h: *History, output: *Tensor, grad: *Tensor) {
+    val rows: usize = q.dims[q.rank - 2];
     # higher derivatives need a differentiable normalizer over the entire prefix
     val whole: u1   = t.graph || h.stats == nil;
     var mask:  *f64 = nil;
@@ -2278,11 +2396,11 @@ fun attention_pull(node: *Node) {
     for (at < rows) {
         val n:     usize   = block_rows(t, k, h.first + at, rows - at);
         val query: *Tensor = stripe(t, q, at, n);
-        val dy:    *Tensor = stripe(t, T.gradient(node.output), at, n);
+        val dy:    *Tensor = stripe(t, grad, at, n);
         if (query == nil || dy == nil) { ret; }
 
         if (whole)                                  { whole_pull(t, query, k, h.v, bias_slice(t, h.bias, at, n, rows), dy, h.first + at); }
-        or                                          { online_pull(t, query, k, h.v, stripe(t, node.output, at, n), dy, h.first + at, mask, ?h.stats[at / ATTENTION_TILE]); }
+        or                                          { online_pull(t, query, k, h.v, stripe(t, output, at, n), dy, h.first + at, mask, ?h.stats[at / ATTENTION_TILE]); }
         if (!t.graph && !T.rewind(t, mark, nil, 0)) { ret; }
         at = at + n;
     }
@@ -2357,6 +2475,7 @@ fun sdpa_can_fuse(
     k: *Tensor,
     v: *Tensor,
     bias: *Tensor,
+    starts: *Tensor,
     dims: *usize,
     rank: usize,
     y_dt: B.DType,
@@ -2368,7 +2487,10 @@ fun sdpa_can_fuse(
     vis: usize) u1 {
     var y_st:  StackTensor;
     val y_ask: *Tensor = stack_dense(?y_st, t.device, dims, rank, y_dt);
-    if (!tracked) { ret K.sdpa_supported(y_ask, nil, q, k, v, bias, scale, vis); }
+    if (!tracked) {
+        if (starts != nil) { ret K.packed_sdpa_supported(y_ask, nil, q, k, v, starts, scale); }
+        ret K.sdpa_supported(y_ask, nil, q, k, v, bias, scale, vis);
+    }
 
     var lse_dims: [T.MAX_RANK]usize;
     var i:        usize = 0;
@@ -2379,7 +2501,10 @@ fun sdpa_can_fuse(
     lse_dims[rank - 1] = 1;
     var lse_st:  StackTensor;
     val lse_ask: *Tensor = stack_dense(?lse_st, t.device, ?lse_dims[0], rank, B.accumulation(t.dtype));
-    if (!K.sdpa_supported(y_ask, lse_ask, q, k, v, bias, scale, vis)) { ret 0; }
+    if (starts != nil) {
+        if (!K.packed_sdpa_supported(y_ask, lse_ask, q, k, v, starts, scale)) { ret 0; }
+    }
+    or (!K.sdpa_supported(y_ask, lse_ask, q, k, v, bias, scale, vis)) { ret 0; }
 
     var dq_st:  StackTensor;
     var dk_st:  StackTensor;
@@ -2407,16 +2532,35 @@ fun sdpa_can_fuse(
         sdpa_kv_grad_dims(dims, rank, k, v, k.dims[k.rank - 2], v.dims[v.rank - 1], ?dv_dims[0]);
         dv_ask = stack_dense(?dv_st, t.device, ?dv_dims[0], rank, dv_dt.some);
     }
+    if (starts != nil) {
+        ret K.packed_sdpa_grad_supported(dq_ask, dk_ask, dv_ask, q, k, v, y_ask, y_ask, lse_ask, starts, scale);
+    }
     ret K.sdpa_grad_supported(dq_ask, dk_ask, dv_ask, q, k, v, y_ask, y_ask, lse_ask, bias, scale, vis);
 }
 
 # attempt fused sdpa kernel dispatch, returning nil without error when the device declines the attention or graph mode is active
-fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first: usize) *Tensor {
+fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first: usize, documents: *i32) *Tensor {
     if (t.graph) { ret nil; }
 
     var dims: [T.MAX_RANK]usize;
     var rank: usize = 0;
     if (!sdpa_shape(t, q, k, v, bias, ?dims[0], ?rank)) { ret nil; }
+
+    # as for the output and saved LSE, probe before allocating or uploading any device storage
+    var descriptor: StackTensor;
+    var starts:     *Tensor = nil;
+    if (documents != nil) {
+        if (!t.device.packed_sdpa) { ret nil; }
+        var shape: [T.MAX_RANK]usize;
+        var i:     usize = 0;
+        for (i < rank) {
+            shape[i] = 1;
+            i        = i + 1;
+        }
+        shape[0]        = dims[0];
+        shape[rank - 2] = dims[rank - 2];
+        starts          = stack_dense(?descriptor, t.device, ?shape[0], rank, B.DType.int32{});
+    }
 
     val keys:     usize   = k.dims[k.rank - 2];
     val vis:      usize   = sdpa_visible(keys, first);
@@ -2446,18 +2590,23 @@ fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first:
             if (T.tracked(k)) { dk_dt = opt[B.DType].some{sdpa_cast_grad_type(t, k, pd)}; }
             if (T.tracked(v)) { dv_dt = opt[B.DType].some{sdpa_cast_grad_type(t, v, pd)}; }
         }
-        cast_ok = sdpa_can_fuse(t, q_dt_ask, k_dt_ask, v_dt_ask, bias, ?dims[0], rank, pd, tracked, dq_dt, dk_dt, dv_dt, scale, vis);
+        cast_ok = sdpa_can_fuse(t, q_dt_ask, k_dt_ask, v_dt_ask, bias, starts, ?dims[0], rank, pd, tracked, dq_dt, dk_dt, dv_dt, scale, vis);
         if (cast_ok) { y_dt = pd; }
     }
 
     if (!cast_ok) {
         if (tracked) { sdpa_grad_types(t, q, k, v, ?dq_dt, ?dk_dt, ?dv_dt); }
-        if (!sdpa_can_fuse(t, q, k, v, bias, ?dims[0], rank, y_dt, tracked, dq_dt, dk_dt, dv_dt, scale, vis)) {
+        if (!sdpa_can_fuse(t, q, k, v, bias, starts, ?dims[0], rank, y_dt, tracked, dq_dt, dk_dt, dv_dt, scale, vis)) {
             ret nil;
         }
     }
 
     val mark: T.Mark = T.mark(t);
+    if (starts != nil) {
+        starts = T.blank_as(t, starts.dims, rank, 0, B.DType.int32{});
+        if (starts == nil)                                                                   { ret nil; }
+        if (!B.transfer(starts.store.buffer, 0, documents, starts.count * $size_of(i32), 1)) { ret T.fail(t, T.Error.backend{}); }
+    }
     if (cast_ok) {
         q = O.operand(t, q);
         k = O.operand(t, k);
@@ -2489,7 +2638,10 @@ fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first:
             ret nil;
         }
     }
-    if (!K.sdpa_saved(y, lse, q, k, v, bias, scale, vis, 1.0, 0.0)) {
+    var sent: u1 = 0;
+    if (starts != nil) { sent = K.packed_sdpa_saved(y, lse, q, k, v, starts, scale, 1.0, 0.0); }
+    or                 { sent = K.sdpa_saved(y, lse, q, k, v, bias, scale, vis, 1.0, 0.0); }
+    if (!sent) {
         T.rewind(t, mark, nil, 0);
         ret nil;
     }
@@ -2500,10 +2652,12 @@ fun try_sdpa(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, first:
         T.rewind(t, mark, nil, 0);
         ret nil;
     }
-    @history = History{v: v, bias: bias, first: first, lse: lse};
+    @history     = History{v: v, bias: bias, first: first, lse: lse};
+    history.docs = Documents{rows: documents, starts: starts};
     T.record_reading(y, q, k, history, attention_pull, T.Reads{left: 1, right: 1, output: 1});
     T.also_reads(y, v);
-    if (bias != nil) { T.also_reads(y, bias); }
+    if (bias != nil)   { T.also_reads(y, bias); }
+    if (starts != nil) { T.also_reads(y, starts); }
     T.also_reads(y, lse);
     ret y;
 }
@@ -6219,6 +6373,139 @@ fun refuse_sdpa_grad_dispatch(context: ptr, c: *B.Command) u1 {
     if (sel c.kind.sdpa_grad) { ret 0; }
     if (sel c.kind.sdpa)      { ret cpu.scalar(nil, c); }
     ret cpu.HOST.dispatch(nil, c);
+}
+
+#[testing]
+rec PackedResult {
+    y:  *Tensor;
+    dq: *Tensor;
+    dk: *Tensor;
+    dv: *Tensor;
+}
+
+# two batches with different boundaries, two query heads per KV head, and a nonuniform cotangent
+#[testing]
+fun packed_result(t: *Tape, change: u1, out: *PackedResult) u1 {
+    var starts: [134]usize;
+    var qd:     [5]usize = [5]usize{2, 2, 2, 67, 2};
+    var kd:     [5]usize = [5]usize{2, 2, 1, 67, 2};
+    var qs:     [1072]f64;
+    var ws:     [1072]f64;
+    var ks:     [536]f64;
+    var vs:     [536]f64;
+    var i:      usize    = 0;
+    for (i < 1072) {
+        qs[i] = ((i * 7 + 3) % 13)::f64 * 0.125 - 0.75;
+        ws[i] = ((i * 11 + 1) % 9)::f64 * 0.125 - 0.5;
+        if (i < 536) {
+            ks[i] = ((i * 5 + 2) % 11)::f64 * 0.125 - 0.625;
+            vs[i] = ((i * 3 + 5) % 14)::f64 * 0.125 - 0.875;
+        }
+        i = i + 1;
+    }
+    if (change) {
+        qs[0] = 8.0;
+        ks[0] = -4.0;
+        vs[0] = 5.0;
+    }
+    starts[63]      = 63;
+    starts[64]      = 64;
+    starts[65]      = 64;
+    starts[66]      = 64;
+    starts[67 + 65] = 65;
+    starts[67 + 66] = 65;
+    val q: *Tensor = T.from(t, ?qd[0], 5, ?qs[0], 1072, 1);
+    val k: *Tensor = T.from(t, ?kd[0], 5, ?ks[0], 536, 1);
+    val v: *Tensor = T.from(t, ?kd[0], 5, ?vs[0], 536, 1);
+    val w: *Tensor = T.from(t, ?qd[0], 5, ?ws[0], 1072, 0);
+    out.y = packed_causal_attention(t, q, k, v, ?starts[0], 134);
+    if (out.y == nil) { ret 0; }
+    starts[63]      = 0;
+    starts[67 + 65] = 0;
+    if (t.device.packed_sdpa) {
+        val h: *History = t.last.context;
+        if (h.docs.starts == nil || h.docs.starts.count != 134 || h.lse == nil) { ret 0; }
+        val score: f64 = (qs[126] * ks[126] + qs[127] * ks[127]) * tempering(k);
+        if (!(F.abs_f64(T.get(h.lse, 63) - score) < 0.00001)) { ret 0; }
+    }
+    if (!autograd.backward(t, O.sum(t, O.mul(t, out.y, w)))) { ret 0; }
+    out.dq = T.gradient(q);
+    out.dk = T.gradient(k);
+    out.dv = T.gradient(v);
+    ret out.dq != nil && out.dk != nil && out.dv != nil;
+}
+
+#[testing]
+fun outside_first(a: *Tensor, b: *Tensor) u1 {
+    var i: usize = 0;
+    for (i < a.count) {
+        if ((i >= a.count / 2 || (i / 2) % 67 >= 63) && T.get(a, i) != T.get(b, i)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test sdpa_packed_documents {
+    var spy: SdpaSpy;
+    var dev: B.Device = cpu.HOST;
+    dev.packed_sdpa = 1;
+    dev.context     = ?spy;
+    dev.supports    = with_sdpa_grad;
+    dev.dispatch    = dispatch_sdpa;
+    var t:         Tape;
+    var reference: Tape;
+    if (!T.init(?t, 1) || !T.init(?reference, 1) || !T.place(?t, ?dev)) { ret 1; }
+    fin {
+        T.dnit(?reference);
+        T.dnit(?t);
+    }
+    var want: PackedResult;
+    var got:  PackedResult;
+    if (!packed_result(?reference, 0, ?want)) { ret 2; }
+    var pass: usize = 0;
+    for (pass < 2) {
+        if (pass == 1) {
+            T.reset(?t);
+            dev.dispatch = refuse_sdpa_grad_dispatch;
+        }
+        if (!packed_result(?t, 0, ?got))                      { ret 3; }
+        if (spy.dispatches != 1 || spy.grad_dispatches != 1)  { ret 4; }
+        if (!close_tensor(got.y, want.y, 0.00001, 0.00001))   { ret 5; }
+        if (!close_tensor(got.dq, want.dq, 0.00001, 0.00001)) { ret 6; }
+        if (!close_tensor(got.dk, want.dk, 0.00001, 0.00001)) { ret 7; }
+        if (!close_tensor(got.dv, want.dv, 0.00001, 0.00001)) { ret 8; }
+        pass = pass + 1;
+    }
+
+    # change one document and require exact isolation of every other output and gradient
+    T.reset(?t);
+    dev.dispatch = dispatch_sdpa;
+    if (!packed_result(?t, 0, ?got)) { ret 9; }
+    T.reset(?reference);
+    if (!T.place(?reference, ?dev) || !packed_result(?reference, 1, ?want))                                    { ret 10; }
+    if (T.get(got.y, 0) == T.get(want.y, 0) || !outside_first(got.y, want.y))                                  { ret 11; }
+    if (!outside_first(got.dq, want.dq) || !outside_first(got.dk, want.dk) || !outside_first(got.dv, want.dv)) { ret 12; }
+}
+
+test sdpa_packed_invalid_starts {
+    var t: Tape;
+    if (!T.init(?t, 1)) { ret 1; }
+    fin { T.dnit(?t); }
+    var dims: [3]usize    = [3]usize{2, 3, 1};
+    var bad:  [3][6]usize = [3][6]usize{
+        [6]usize{0, 1, 0, 0, 0, 0},
+        [6]usize{0, 0, 0, 1, 1, 1},
+        [6]usize{0, 0, 0, 0, 2, 2},
+    };
+    var i: usize = 0;
+    for (i < 3) {
+        val x: *Tensor = T.zeros(?t, ?dims[0], 3, 0);
+        if (packed_causal_attention(?t, x, x, x, ?bad[i][0], 6) != nil || !sel t.failure.bounds) { ret 2 + i::i32; }
+        T.reset(?t);
+        i = i + 1;
+    }
+    val x: *Tensor = T.zeros(?t, ?dims[0], 3, 0);
+    if (packed_causal_attention(?t, x, x, x, ?bad[0][0], 5) != nil || !sel t.failure.shape) { ret 5; }
 }
 
 #[testing]
