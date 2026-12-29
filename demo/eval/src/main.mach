@@ -98,13 +98,16 @@ val FLAG_PACK: std_args.Flag = std_args.Flag{long: "pack", short: 'q', value: "i
 val FLAG_NARROW: std_args.Flag = std_args.Flag{long: "narrow", short: 'w', value: nil, repeat: false, negatable: false,
     help: "multiply in the 16 bits of the weights, with --dtype half or bfloat"};
 
+val FLAG_KV: std_args.Flag = std_args.Flag{long: "kv", short: 'k', value: "single|half|bfloat|int8", repeat: false, negatable: false,
+    help: "KV cache precision for session evaluation: single, half, bfloat, or int8 (default single)"};
+
 val FLAG_TOGETHER: std_args.Flag = std_args.Flag{long: "together", short: 'b', value: "n", repeat: false, negatable: false,
     help: "also time the decode steps of n sequences at once"};
 
-val FLAG_COUNT: usize                      = 12;
+val FLAG_COUNT: usize                      = 13;
 val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{
     ?FLAG_DEVICE, ?FLAG_DTYPE, ?FLAG_DIR, ?FLAG_TEXT, ?FLAG_CONTEXT, ?FLAG_STRIDE, ?FLAG_DECODE, ?FLAG_RUNS, ?FLAG_JSON, ?FLAG_PACK,
-    ?FLAG_NARROW, ?FLAG_TOGETHER,
+    ?FLAG_NARROW, ?FLAG_KV, ?FLAG_TOGETHER,
 };
 
 val ROOT: std_args.Command = std_args.Command{
@@ -119,6 +122,9 @@ rec Options {
     device:     *u8;
     dtype_name: *u8;
     stored:     B.DType;
+    kv_set:     u1;
+    kv_name:    *u8;
+    kv_dtype:   B.DType;
     dir:        *u8;
     text_path:  *u8;
     context:    usize;
@@ -132,18 +138,21 @@ rec Options {
     autocast:   T.Autocast;
 }
 
-# collected evaluation results. packing time and logit error are zero for a dense model, and together_tok_s counts the
+# collected evaluation results. packing time and logit error are zero for a dense model without --kv, and together_tok_s counts the
 # tokens of all sequences decoded at once
 rec Report {
     device:              *u8;
     dtype:               *u8;
     products:            *u8;
+    kv:                  *u8;
+    kv_bytes:            usize;
     threads:             usize;
     projections:         *u8;
     weight_bytes:        usize;
     pack_ms:             f64;
     logit_rms_error:     f64;
     logit_max_error:     f64;
+    perplexity_path:     *u8;
     perplexity:          f64;
     mean_nll:            f64;
     scored_tokens:       usize;
@@ -246,6 +255,17 @@ fun parse_options(line: *std_args.Parsed, opts: *Options) u1 {
         or (!str_equals(std_args.value(line, ?FLAG_PACK), "int8"))    { ret refuse("invalid --pack (expected int8, int4, or int4-min)"); }
     }
 
+    opts.kv_set   = std_args.given(line, ?FLAG_KV);
+    opts.kv_name  = "single";
+    opts.kv_dtype = B.DType.single{};
+    if (opts.kv_set) {
+        opts.kv_name = std_args.value(line, ?FLAG_KV);
+        if (str_equals(opts.kv_name, "int8")) { opts.kv_dtype = B.DType.int8{}; }
+        or (!parse_dtype(opts.kv_name, ?opts.kv_dtype)) {
+            ret refuse("invalid --kv (expected single, half, bfloat, or int8)");
+        }
+    }
+
     opts.autocast = T.Autocast.native{};
     if (std_args.given(line, ?FLAG_NARROW)) {
         if (sel opts.stored.half)   { opts.autocast = T.Autocast.half{}; }
@@ -274,6 +294,9 @@ fun parse_options(line: *std_args.Parsed, opts: *Options) u1 {
     if (!parse_usize_flag(line, ?FLAG_TOGETHER, 0, ?opts.together)) {
         ret refuse("invalid --together (must be non-negative integer)");
     }
+    if (opts.kv_set && opts.together > 0) {
+        ret refuse("--kv cannot be combined with --together");
+    }
     ret 1;
 }
 
@@ -282,6 +305,8 @@ fun measure_perplexity(
     device: *B.Device,
     compute: B.DType,
     autocast: T.Autocast,
+    kv_set: u1,
+    kv_dtype: B.DType,
     net: *llama.Llama,
     ids: *usize,
     total: usize,
@@ -292,48 +317,84 @@ fun measure_perplexity(
     if (total < 2) { ret refuse("sequence too short for perplexity"); }
 
     val vocab: usize = net.config.vocabulary;
-    var tape:  T.Tape;
-    if (!T.init(?tape, 0)) { ret fail("perplexity tape init"); }
-    fin { T.dnit(?tape); }
-    if (!T.place(?tape, device)) { ret fail("perplexity tape place"); }
-    tape.dtype    = compute;
-    tape.autocast = autocast;
+    if (vocab == 0) { ret refuse("invalid vocabulary size"); }
 
     var max_win: usize = context;
-    if (total < max_win)                             { max_win = total; }
-    if (vocab == 0 || max_win > ~(0::usize) / vocab) { ret refuse("perplexity logits buffer overflow"); }
-    val max_logits: usize = max_win * vocab;
-
-    val buf_res: res[*f64, A.Error] = A.allocate[f64](alloc, max_logits);
-    if (sel buf_res.err) { ret fail("perplexity logits buffer"); }
-    fin { A.deallocate[f64](alloc, buf_res.ok, max_logits); }
-    val buf: *f64 = buf_res.ok;
+    if (total < max_win) { max_win = total; }
 
     var prev_end: usize = 0;
     var nll_sum:  f64   = 0.0;
     var scored:   usize = 0;
-    for {
-        val w: M.Window = M.next_window(prev_end, total, context, stride);
-        if (w.len == 0) { brk; }
 
-        T.reset(?tape);
-        val tok: *T.Tensor = T.indices(?tape, ?ids[w.start], w.len);
-        val out: *T.Tensor = llama.logits(?tape, net, tok, 1);
-        if (out == nil)                           { ret fail("perplexity forward pass"); }
-        if (!T.download(out, buf, w.len * vocab)) { ret fail("perplexity download"); }
+    if (kv_set) {
+        var session: llama.Session;
+        if (!llama.open_with(?session, net, compute, kv_dtype, max_win)) { ret fail("perplexity session open"); }
+        fin { llama.close(?session); }
+        session.work.autocast = autocast;
 
-        var t: usize = w.score_from;
-        for (t < w.len) {
-            val target: usize = ids[w.start + t];
-            val row:    *f64  = ?buf[(t - 1) * vocab];
-            var ok:     u1    = 0;
-            val nll:    f64   = M.target_nll(row, vocab, target, ?ok);
-            if (!ok) { ret refuse("non-finite logits in perplexity"); }
-            nll_sum = nll_sum + nll;
-            scored  = scored + 1;
-            t       = t + 1;
+        val row_res: res[*f64, A.Error] = A.allocate[f64](alloc, vocab);
+        if (sel row_res.err) { ret fail("perplexity logits buffer"); }
+        fin { A.deallocate[f64](alloc, row_res.ok, vocab); }
+        val row: *f64 = row_res.ok;
+
+        for {
+            val w: M.Window = M.next_window(prev_end, total, context, stride);
+            if (w.len == 0) { brk; }
+
+            llama.restart(?session);
+            var t: usize = w.score_from;
+            for (t < w.len) {
+                if (!llama.feed(?session, ?ids[w.start], t, row)) { ret fail("perplexity session feed"); }
+                val target: usize = ids[w.start + t];
+                var ok:     u1    = 0;
+                val nll:    f64   = M.target_nll(row, vocab, target, ?ok);
+                if (!ok) { ret refuse("non-finite logits in perplexity"); }
+                nll_sum = nll_sum + nll;
+                scored  = scored + 1;
+                t       = t + 1;
+            }
+            prev_end = w.start + w.len;
         }
-        prev_end = w.start + w.len;
+    }
+    or {
+        var tape: T.Tape;
+        if (!T.init(?tape, 0)) { ret fail("perplexity tape init"); }
+        fin { T.dnit(?tape); }
+        if (!T.place(?tape, device)) { ret fail("perplexity tape place"); }
+        tape.dtype    = compute;
+        tape.autocast = autocast;
+
+        if (max_win > ~(0::usize) / vocab) { ret refuse("perplexity logits buffer overflow"); }
+        val max_logits: usize = max_win * vocab;
+
+        val buf_res: res[*f64, A.Error] = A.allocate[f64](alloc, max_logits);
+        if (sel buf_res.err) { ret fail("perplexity logits buffer"); }
+        fin { A.deallocate[f64](alloc, buf_res.ok, max_logits); }
+        val buf: *f64 = buf_res.ok;
+
+        for {
+            val w: M.Window = M.next_window(prev_end, total, context, stride);
+            if (w.len == 0) { brk; }
+
+            T.reset(?tape);
+            val tok: *T.Tensor = T.indices(?tape, ?ids[w.start], w.len);
+            val out: *T.Tensor = llama.logits(?tape, net, tok, 1);
+            if (out == nil)                           { ret fail("perplexity forward pass"); }
+            if (!T.download(out, buf, w.len * vocab)) { ret fail("perplexity download"); }
+
+            var t: usize = w.score_from;
+            for (t < w.len) {
+                val target: usize = ids[w.start + t];
+                val row:    *f64  = ?buf[(t - 1) * vocab];
+                var ok:     u1    = 0;
+                val nll:    f64   = M.target_nll(row, vocab, target, ?ok);
+                if (!ok) { ret refuse("non-finite logits in perplexity"); }
+                nll_sum = nll_sum + nll;
+                scored  = scored + 1;
+                t       = t + 1;
+            }
+            prev_end = w.start + w.len;
+        }
     }
 
     if (scored == 0) { ret refuse("zero scored tokens"); }
@@ -360,6 +421,7 @@ fun measure_throughput(
     alloc: *A.Allocator,
     compute: B.DType,
     autocast: T.Autocast,
+    kv_dtype: B.DType,
     net: *llama.Llama,
     prompt_ids: *usize,
     prefill_len: usize,
@@ -374,9 +436,10 @@ fun measure_throughput(
     val capacity: usize = prefill_len + decode_n;
 
     var session: llama.Session;
-    if (!llama.open(?session, net, compute, capacity)) { ret fail("session open"); }
+    if (!llama.open_with(?session, net, compute, kv_dtype, capacity)) { ret fail("session open"); }
     fin { llama.close(?session); }
     session.work.autocast = autocast;
+    r.kv_bytes            = llama.state_bytes(?session, capacity);
 
     val logits_res: res[*f64, A.Error] = A.allocate[f64](alloc, vocab);
     if (sel logits_res.err) { ret fail("decode logits buffer"); }
@@ -543,10 +606,44 @@ fun score(device: *B.Device, compute: B.DType, autocast: T.Autocast, net: *llama
     ret y != nil && T.download(y, out, y.count);
 }
 
+# scores after every one of count tokens through a session in kv_dtype
+fun score_session(compute: B.DType, kv_dtype: B.DType, autocast: T.Autocast, net: *llama.Llama, ids: *usize, count: usize, out: *f64) u1 {
+    var session: llama.Session;
+    if (!llama.open_with(?session, net, compute, kv_dtype, count)) { ret 0; }
+    fin { llama.close(?session); }
+    session.work.autocast = autocast;
+
+    val vocab: usize = net.config.vocabulary;
+    var p:     usize = 0;
+    for (p < count) {
+        if (!llama.feed(?session, ids, p + 1, ?out[p * vocab])) { ret 0; }
+        p = p + 1;
+    }
+    ret 1;
+}
+
+# record RMS and maximum absolute logit difference between got and want
+fun record_logit_error(got: *f64, want: *f64, size: usize, r: *Report) {
+    if (size == 0) { ret; }
+    var squares: f64   = 0.0;
+    var max_err: f64   = 0.0;
+    var i:       usize = 0;
+    for (i < size) {
+        val gap: f64 = got[i] - want[i];
+        squares = squares + gap * gap;
+        if (gap > max_err)  { max_err = gap; }
+        if (-gap > max_err) { max_err = -gap; }
+        i = i + 1;
+    }
+    r.logit_max_error = max_err;
+    r.logit_rms_error = F.sqrt_f64(squares / size::f64);
+}
+
 # load the model on the device, pack it into m there and measure how far its scores moved. the source is gone on return
 fun load_packed(alloc: *A.Allocator, m: *nn.Model, device: *B.Device, opts: *Options, cfg: llama.Config, file: *u8, ids: *usize, total: usize, r: *Report) *llama.Llama {
     var count: usize = total;
-    if (count > COMPARED) { count = COMPARED; }
+    if (count > COMPARED)                                                  { count = COMPARED; }
+    if (cfg.vocabulary == 0 || count > (~(0::usize) / 2) / cfg.vocabulary) { ret nil; }
     val size:    usize              = count * cfg.vocabulary;
     val buffers: res[*f64, A.Error] = A.allocate[f64](alloc, 2 * size);
     if (sel buffers.err) { ret nil; }
@@ -572,19 +669,43 @@ fun load_packed(alloc: *A.Allocator, m: *nn.Model, device: *B.Device, opts: *Opt
         if (sel took.err) { ret nil; }
         r.pack_ms = took.ok::f64 / NS_PER_MS;
     }
-    if (!score(device, compute, opts.autocast, net, ids, count, packed)) { ret nil; }
-
-    var squares: f64   = 0.0;
-    var i:       usize = 0;
-    for (i < size) {
-        val gap: f64 = packed[i] - dense[i];
-        squares = squares + gap * gap;
-        if (gap > r.logit_max_error)  { r.logit_max_error = gap; }
-        if (-gap > r.logit_max_error) { r.logit_max_error = -gap; }
-        i = i + 1;
+    if (opts.kv_set) {
+        if (!score_session(compute, opts.kv_dtype, opts.autocast, net, ids, count, packed)) { ret nil; }
     }
-    r.logit_rms_error = F.sqrt_f64(squares / size::f64);
+    or {
+        if (!score(device, compute, opts.autocast, net, ids, count, packed)) { ret nil; }
+    }
+
+    record_logit_error(packed, dense, size, r);
     ret net;
+}
+
+# measure how far a session's scores move from dense logits with matching autocast
+fun measure_kv_error(
+    alloc: *A.Allocator,
+    device: *B.Device,
+    compute: B.DType,
+    opts: *Options,
+    cfg: llama.Config,
+    net: *llama.Llama,
+    ids: *usize,
+    total: usize,
+    r: *Report,
+) u1 {
+    var count: usize = total;
+    if (count > COMPARED)                                                  { count = COMPARED; }
+    if (cfg.vocabulary == 0 || count > (~(0::usize) / 2) / cfg.vocabulary) { ret refuse("kv logit comparison buffer overflow"); }
+    val size:    usize              = count * cfg.vocabulary;
+    val buffers: res[*f64, A.Error] = A.allocate[f64](alloc, 2 * size);
+    if (sel buffers.err) { ret fail("kv logit comparison buffer"); }
+    fin { A.deallocate[f64](alloc, buffers.ok, 2 * size); }
+    val dense: *f64 = buffers.ok;
+    val got:   *f64 = ?dense[size];
+
+    if (!score(device, compute, opts.autocast, net, ids, count, dense))              { ret fail("kv baseline score"); }
+    if (!score_session(compute, opts.kv_dtype, opts.autocast, net, ids, count, got)) { ret fail("kv session score"); }
+    record_logit_error(got, dense, size, r);
+    ret 1;
 }
 
 fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report) u1 {
@@ -637,19 +758,22 @@ fun run_model(alloc: *A.Allocator, device: *B.Device, opts: *Options, r: *Report
     or {
         net = load_dense(?model, device, opts.stored, cfg, model_file);
         if (net == nil) { ret fail("load model.safetensors"); }
+        if (opts.kv_set && !measure_kv_error(alloc, device, compute, opts, cfg, net, ids.data, ids.len, r)) {
+            ret 0;
+        }
     }
     r.weight_bytes = llama.bytes(net);
 
     # reset memory peaks after model load and tokenization
     B.reset_peaks(?device.memory);
 
-    if (!measure_perplexity(alloc, device, compute, opts.autocast, net, ids.data, ids.len, opts.context, opts.stride, r)) {
+    if (!measure_perplexity(alloc, device, compute, opts.autocast, opts.kv_set, opts.kv_dtype, net, ids.data, ids.len, opts.context, opts.stride, r)) {
         ret 0;
     }
 
     var prefill_len: usize = ids.len;
     if (prefill_len > opts.context) { prefill_len = opts.context; }
-    if (!measure_throughput(alloc, compute, opts.autocast, net, ids.data, prefill_len, opts.decode, opts.runs, r)) {
+    if (!measure_throughput(alloc, compute, opts.autocast, opts.kv_dtype, net, ids.data, prefill_len, opts.decode, opts.runs, r)) {
         ret 0;
     }
     if (opts.together > 0 && !measure_together(alloc, compute, opts, net, ids.data, prefill_len, r)) { ret 0; }
@@ -676,6 +800,10 @@ fun write_json_report(w: *writer.Writer, r: *Report) err[WriteError] {
     if (sel e_dtype.err) { ret e_dtype; }
     val e_products: err[WriteError] = ndjson.field_str(?o, "products", r.products);
     if (sel e_products.err) { ret e_products; }
+    val e_kv: err[WriteError] = ndjson.field_str(?o, "kv", r.kv);
+    if (sel e_kv.err) { ret e_kv; }
+    val e_kv_bytes: err[WriteError] = ndjson.field_i64(?o, "kv_bytes", r.kv_bytes::i64);
+    if (sel e_kv_bytes.err) { ret e_kv_bytes; }
     val e_threads: err[WriteError] = ndjson.field_i64(?o, "threads", r.threads::i64);
     if (sel e_threads.err) { ret e_threads; }
     val e_proj: err[WriteError] = ndjson.field_str(?o, "projections", r.projections);
@@ -688,6 +816,8 @@ fun write_json_report(w: *writer.Writer, r: *Report) err[WriteError] {
     if (sel e_rms.err) { ret e_rms; }
     val e_max: err[WriteError] = json_f64(?o, "logit_max_error", r.logit_max_error);
     if (sel e_max.err) { ret e_max; }
+    val e_ppl_path: err[WriteError] = ndjson.field_str(?o, "perplexity_path", r.perplexity_path);
+    if (sel e_ppl_path.err) { ret e_ppl_path; }
     val e_ppl: err[WriteError] = json_f64(?o, "perplexity", r.perplexity);
     if (sel e_ppl.err) { ret e_ppl; }
     val e_nll: err[WriteError] = json_f64(?o, "mean_nll", r.mean_nll);
@@ -731,10 +861,11 @@ fun print_json(r: *Report) u1 {
 }
 
 fun print_human(r: *Report) {
-    print.printlnf("device={} threads={} dtype={} products={} projections={}", r.device, r.threads, r.dtype, r.products, r.projections);
+    print.printlnf("device={} threads={} dtype={} products={} kv={} projections={}", r.device, r.threads, r.dtype, r.products, r.kv, r.projections);
     print.printlnf("weights: {} bytes, packed in {} ms", r.weight_bytes, r.pack_ms);
+    print.printlnf("kv cache: {} bytes", r.kv_bytes);
     print.printlnf("logit error against dense: rms={} max={}", r.logit_rms_error, r.logit_max_error);
-    print.printlnf("perplexity: {} (mean_nll={} scored_tokens={})", r.perplexity, r.mean_nll, r.scored_tokens);
+    print.printlnf("perplexity: {} (path={} mean_nll={} scored_tokens={})", r.perplexity, r.perplexity_path, r.mean_nll, r.scored_tokens);
     print.printlnf("prefill: {} tokens in {} ms ({} tok/s)", r.prefill_tokens, r.prefill_ms, r.prefill_tok_s);
     print.printlnf("decode: {} tokens in {} ms ({} tok/s)", r.decode_tokens, r.decode_ms, r.decode_tok_s);
     if (r.together > 0) { print.printlnf("decode of {} sequences at once: {} tok/s", r.together, r.together_tok_s); }
@@ -749,7 +880,7 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat [-w]] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [-b together] [-q int8|int4|int4-min] [--json]");
+        print.eprintln("usage: eval [-d cpu|vulkan] [-p single|half|bfloat [-w]] [-k single|half|bfloat|int8] -m model_dir [-t text] [-c context] [-s stride] [-n decode] [-r runs] [-b together] [-q int8|int4|int4-min] [--json]");
         ret 2;
     }
 
@@ -774,9 +905,23 @@ fun main(argc: i64, argv: **u8) i64 {
         ret 4;
     }
 
+    val compute: B.DType = B.accumulation(opts.stored);
+    if (!llama.cache_supports_with(?device, compute, opts.autocast, opts.kv_dtype)) {
+        if (!sel opts.autocast.native) {
+            print.eprintlnf("eval: {} does not support --kv {} with --narrow", opts.device, opts.kv_name);
+        }
+        or {
+            print.eprintlnf("eval: {} does not support --kv {}", opts.device, opts.kv_name);
+        }
+        ret 4;
+    }
+
     var r: Report;
-    r.device = opts.device;
-    r.dtype  = opts.dtype_name;
+    r.device          = opts.device;
+    r.dtype           = opts.dtype_name;
+    r.kv              = opts.kv_name;
+    r.perplexity_path = "dense";
+    if (opts.kv_set) { r.perplexity_path = "session"; }
 
     # products run in the precision of the tape unless they are narrowed to the weights
     r.products = "single";

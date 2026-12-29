@@ -39,13 +39,16 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`states`](#states) | what the blocks make of tokens that continue sequences held in a memory |
 | [`score`](#score) | scores of the token after each of some states |
 | [`logits`](#logits) | scores of the next token after every position of whole sequences, for training and evaluation |
+| [`cache_supports_with`](#cache_supports_with) | whether a device can run a session whose passes compute in dtype with autocast and whose cache stores cache_dtype |
+| [`cache_supports`](#cache_supports) | whether a device can run a session whose passes compute in dtype with native products and whose cache stores cache_dtype |
+| [`open_with`](#open_with) | start a generation on the device the model's parameters live on, with a chosen key and value cache precision |
 | [`open`](#open) | start a generation on the device the model's parameters live on |
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
 | [`state_bytes`](#state_bytes) | host bytes that save fills and restore reads for a number of positions |
 | [`save`](#save) | copy the token ids, keys and values of a range of positions to host memory |
-| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model, compute precision and product precision |
+| [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model, compute precision, product precision and cache precision |
 
 ---
 
@@ -243,15 +246,18 @@ a model registered on an nn.Model, which owns it
 
 ```mach
 pub rec Session {
-    model:    *Llama;
-    kept:     smll.tensor.Tape;
-    work:     smll.tensor.Tape;
-    held:     smll.nn.cache.Cache;
-    turns:    *smll.tensor.Tensor;
-    ids:      *usize;
-    capacity: usize;
-    seen:     usize;
-    products: smll.backend.DType;
+    model:        *Llama;
+    kept:         smll.tensor.Tape;
+    work:         smll.tensor.Tape;
+    held:         smll.nn.cache.Cache;
+    turns:        *smll.tensor.Tensor;
+    ids:          *usize;
+    capacity:     usize;
+    seen:         usize;
+    products:     smll.backend.DType;
+    cache_dtype:  smll.backend.DType;
+    key_scales:   **smll.tensor.Tensor;
+    value_scales: **smll.tensor.Tensor;
 }
 ```
 
@@ -260,7 +266,7 @@ the state of one generation: the keys and values of every position fed so far, s
 | Field | Type | |
 | :--- | :--- | :--- |
 | `model` | `*Llama` | model the session runs |
-| `kept` | `smll.tensor.Tape` | tape owning the keys, values and kept token ids, never reset |
+| `kept` | `smll.tensor.Tape` | tape owning the keys, values, scales and kept token ids, never reset |
 | `work` | `smll.tensor.Tape` | tape of one pass, reset before each |
 | `held` | `smll.nn.cache.Cache` | rotated keys and values of every block |
 | `turns` | `*smll.tensor.Tensor` | cached rotary cosines and sines on the session device |
@@ -268,6 +274,9 @@ the state of one generation: the keys and values of every position fed so far, s
 | `capacity` | `usize` | positions the session can hold |
 | `seen` | `usize` | positions fed so far |
 | `products` | `smll.backend.DType` | effective product precision of the held positions when seen is positive |
+| `cache_dtype` | `smll.backend.DType` | precision of the keys and values stored in held |
+| `key_scales` | `**smll.tensor.Tensor` | one [capacity, shared] tensor per block when cache_dtype is int8, nil otherwise |
+| `value_scales` | `**smll.tensor.Tensor` | likewise for values |
 
 ### Memory
 
@@ -548,6 +557,56 @@ scores of the next token after every position of whole sequences, for training a
 | `batch` | positive number of sequences |
 | **returns** | scores shaped [batch, positions, vocabulary], position p of a sequence seeing only tokens up to p, or nil on failure |
 
+### cache_supports_with
+
+```mach
+pub fun cache_supports_with(d: *smll.backend.Device, dtype: smll.backend.DType, autocast: smll.tensor.Autocast, cache_dtype: smll.backend.DType) u1
+```
+
+whether a device can run a session whose passes compute in dtype with autocast and whose cache stores cache_dtype
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `dtype` | real compute precision |
+| `autocast` | product precision policy on the session work tape |
+| `cache_dtype` | real precision or int8 for quantized keys and values |
+| **returns** | one when the device supports every operation the cache path submits, zero otherwise |
+
+### cache_supports
+
+```mach
+pub fun cache_supports(d: *smll.backend.Device, dtype: smll.backend.DType, cache_dtype: smll.backend.DType) u1
+```
+
+whether a device can run a session whose passes compute in dtype with native products and whose cache stores cache_dtype
+
+callers setting s.work.autocast should call cache_supports_with instead
+
+| Parameter | |
+| :--- | :--- |
+| `d` | live device |
+| `dtype` | real compute precision |
+| `cache_dtype` | real precision or int8 for quantized keys and values |
+| **returns** | one when the device supports every operation the native-product cache path submits, zero otherwise |
+
+### open_with
+
+```mach
+pub fun open_with(s: *Session, l: *Llama, dtype: smll.backend.DType, cache_dtype: smll.backend.DType, capacity: usize) u1
+```
+
+start a generation on the device the model's parameters live on, with a chosen key and value cache precision
+
+| Parameter | |
+| :--- | :--- |
+| `s` | uninitialized session, whose address must stay stable until close |
+| `l` | model that outlives the session |
+| `dtype` | real precision the passes compute in |
+| `cache_dtype` | real precision or int8 for the keys and values kept in the cache |
+| `capacity` | positive number of positions the session can hold |
+| **returns** | one on success, zero with nothing held when memory or the device refuses |
+
 ### open
 
 ```mach
@@ -596,7 +655,7 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1
 
 feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
 
-the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. a change of product precision starts the sequence over. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed pass leaves the shared prefix held
+the session compares ids with the tokens it holds and computes only what follows their shared prefix, in causal chunks of up to 512 tokens. a change of product precision starts the sequence over. the last token is always computed, so a sequence may be shorter than the one before it or the same. a sequence that is empty, longer than s.capacity or holds an id outside the vocabulary fails with T.Error.bounds and changes nothing. an unsupported autocast policy for the cache precision fails with T.Error.backend without changing s.seen. a failed pass leaves the shared prefix held
 
 | Parameter | |
 | :--- | :--- |
@@ -618,7 +677,7 @@ host bytes that save fills and restore reads for a number of positions
 | :--- | :--- |
 | `s` | open session |
 | `count` | positions, at most s.capacity |
-| **returns** | bytes of their keys and values in every block, in the precision of the session |
+| **returns** | bytes of their keys and values in every block in s.cache_dtype, plus per-(position, head) scales when int8 |
 
 ### save
 
@@ -628,7 +687,7 @@ pub fun save(s: *Session, first: usize, count: usize, ids: *usize, out: ptr, siz
 
 copy the token ids, keys and values of a range of positions to host memory
 
-every block in turn leaves the keys of all the positions, then their values. a range the session does not hold fails with T.Error.bounds. changing product precision without feeding again fails with T.Error.configuration
+every block in turn leaves the keys of all the positions, then their values. when s.cache_dtype is int8, the quantized codes are followed by a second plane holding every block's key and value scales in the same order. a range the session does not hold fails with T.Error.bounds. changing product precision without feeding again fails with T.Error.configuration
 
 | Parameter | |
 | :--- | :--- |
@@ -646,7 +705,7 @@ every block in turn leaves the keys of all the positions, then their values. a r
 pub fun restore(s: *Session, first: usize, count: usize, ids: *usize, data: ptr, size: usize) u1
 ```
 
-continue a session from the token ids, keys and values that save copied from one of the same model, compute precision and product precision
+continue a session from the token ids, keys and values that save copied from one of the same model, compute precision, product precision and cache precision
 
 the session then holds the positions before first, which must be the ones that preceded the range when it was saved, and the range. the caller must match the precision of the saved bytes. a change in product precision of the preceding positions fails with T.Error.configuration. later positions are dropped on success. a range that does not fit, leaves a gap or has an id outside the vocabulary fails with T.Error.bounds and changes nothing. a failed transfer leaves the positions before first
 

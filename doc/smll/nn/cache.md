@@ -7,7 +7,7 @@ itself. it knows nothing of heads, angles or tokens, which stay with the model
 
 Source: [`src/nn/cache.mach`](../../../src/nn/cache.mach)
 
-Uses types from [`smll.tensor`](../tensor.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -15,6 +15,7 @@ Uses types from [`smll.tensor`](../tensor.md).
 
 | Functions | |
 | :--- | :--- |
+| [`reserve_as`](#reserve_as) | reserve the rows of every block on a tape that outlives the passes reading them, in a chosen precision |
 | [`reserve`](#reserve) | reserve the rows of every block on a tape that outlives the passes reading them |
 | [`extend`](#extend) | write the rows of a pass at their positions and view every row held from then on |
 
@@ -43,6 +44,24 @@ keys and values of a number of blocks, one row per position
 | `capacity` | `usize` | positions each tensor can hold |
 
 ## Functions
+
+### reserve_as
+
+```mach
+pub fun reserve_as(t: *smll.tensor.Tape, c: *Cache, blocks: usize, capacity: usize, width: usize, dtype: smll.backend.DType) u1
+```
+
+reserve the rows of every block on a tape that outlives the passes reading them, in a chosen precision
+
+| Parameter | |
+| :--- | :--- |
+| `t` | inference tape owning the rows, on its device |
+| `c` | receives the cache |
+| `blocks` | positive number of blocks |
+| `capacity` | positive number of positions |
+| `width` | positive number of elements in the keys, and in the values, of one position |
+| `dtype` | element precision of every key and value tensor |
+| **returns** | one on success, zero with the error on t |
 
 ### reserve
 
