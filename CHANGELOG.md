@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-29
+
+### Added
+
+- `llama.open_with` selects the KV cache precision independently of compute precision. With 64 values per head and one `single` scale, `int8` uses 68 bytes instead of 128 for `half` or `bfloat`, a 46.875% saving. `llama.open` keeps its existing defaults. `llama_cache.Store` preserves codes and scales and checks that session precisions match ([#161](https://github.com/briar-systems/smll/issues/161)).
+- `llama.cache_supports` checks native products and `llama.cache_supports_with` checks a specific autocast policy. `nn.cache.reserve_as` allocates a cache in a chosen precision.
+- `demo/eval --kv single|half|bfloat|int8` scores through a session and reports cache bytes, perplexity and logit error. For version-based installs, use smll-be-vulkan 0.20.2 or a later compatible release. Vulkan int8 caches require 8-bit storage buffer support.
+
+### Fixed
+
+- Int8 KV values just below half a step in magnitude round to zero. Exact ties still round away from zero ([#282](https://github.com/briar-systems/smll/issues/282)).
+
 ## [0.19.0] - 2026-12-29
 
 ### Added
