@@ -9,6 +9,21 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+
+- `nn.packed_causal_attention` takes one document start per token instead of a dense document mask. Each row attends only to its own document, up to and including itself. Devices can opt in to packed `sdpa` and `sdpa_grad`. Other devices run causal attention separately for each document ([#273](https://github.com/briar-systems/smll/issues/273)).
+
+### Changed
+
+- Backward can accumulate fresh bound parameter gradients directly into the model's storage, including inside checkpointed segments. This saves a second copy on the work tape when the gradient precisions match ([#266](https://github.com/briar-systems/smll/issues/266)).
+- The demos use smll-be-vulkan 0.19.0.
+
+### Fixed
+
+- Llama sessions recompute a live prefix when the effective product precision changes. Prefix stores and batch pools reject incompatible cached keys and values even when the compute dtype is unchanged ([#270](https://github.com/briar-systems/smll/issues/270)).
+
 ## [0.17.0] - 2026-12-26
 
 ### Added
