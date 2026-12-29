@@ -30,6 +30,14 @@ To add another backend, implement `backend.Driver` and populate the callbacks on
 
 Byte types (`int8` and `uint8`) are for storage: a backend moves and converts them (`fill`, `copy`, and `gather`), and arithmetic happens in a wider type. Floating-point to integer conversion truncates toward zero, clamps to the destination range (for example, `300` becomes `255` and `-1` becomes `0` in `uint8`), and stores `NaN` as `0` on every target; callers that want rounding must round first.
 
+### Packed causal attention
+
+For independent documents of lengths 2, 1 and 3 in one sequence, pass `[0, 0, 2, 3, 3, 3]` to [`nn.packed_causal_attention`](smll/nn.md). Row 4 can read keys 3 and 4. Each batch item starts again at zero. Pass one start per row in batch order, shared by all query and key/value heads. Each start must repeat the previous one or equal the row number. SMLL checks and copies these values, so the caller can reuse the array immediately.
+
+A driver sets `Device.packed_sdpa` only if it understands `Query.sdpa.starts`. When the field is `some(int32)`, the driver decides whether to accept `sdpa` and `sdpa_grad` separately. Training needs both. The kernels receive the same read-only `Sdpa.starts` view in both directions. Index it in elements as `offset + batch * strides[0] + query_head * strides[1] + row`. The head stride is normally zero, but can be nonzero when independent sequences occupy that axis. Use the query head before dividing by `group`. Exclude earlier documents from the normalization, the saved log-sum-exp and all three gradients. There is no additive bias.
+
+Callers of the lower-level [kernel API](smll/kernel.md) supply a validated, dense, untracked `int32` tensor of shape `[batch, 1..., rows, 1]` and keep it unchanged through backward. Submission checks the layout, device, allocation bounds and output aliases without reading the values back. The training API uploads starts only after a successful probe. Otherwise it runs ordinary causal attention separately for each document, without a sequence-wide document mask.
+
 ### Custom kernels
 
 A backend may accept caller-compiled compute kernels through `backend.Kind.custom` and `backend.Operation.custom`. Built-in CPU devices refuse it, and any caller should query support first:

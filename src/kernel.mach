@@ -300,11 +300,12 @@ pub fun dropout(y: *Tensor, x: *Tensor, key: u64, threshold: u32, alpha: f64, be
     ret S.emit(?s, ?c);
 }
 
-val S_Y:        usize = 0;
-val S_Q:        usize = 1;
-val S_K:        usize = 2;
-val S_V:        usize = 3;
-val S_BIAS:     usize = 4;
+val S_Y: usize = 0;
+val S_Q: usize = 1;
+val S_K: usize = 2;
+val S_V: usize = 3;
+# additive bias or packed document starts, never both
+val S_MASK:     usize = 4;
 val S_LSE:      usize = 5;
 val S_DQ:       usize = 6;
 val S_DY:       usize = 7;
@@ -400,8 +401,8 @@ fun sdpa_gqa(s: *SdpaLayout, head_strides: *usize) usize {
         val kv: usize = c - 2;
         val g:  usize = c - 1;
         if (sdpa_kv_broadcast(s, g) && sdpa_q_contiguous(s, kv, g, s.ld[g])) {
-            val bs: *[T.MAX_RANK]usize = ?s.strides[S_BIAS];
-            if (!s.active[S_BIAS] || (bs[0][kv] == 0 && bs[0][g] == 0) || bs[0][kv] == s.ld[g] * bs[0][g]) {
+            val bs: *[T.MAX_RANK]usize = ?s.strides[S_MASK];
+            if (!s.active[S_MASK] || (bs[0][kv] == 0 && bs[0][g] == 0) || bs[0][kv] == s.ld[g] * bs[0][g]) {
                 val group: usize = s.ld[g];
                 s.ld[kv] = s.ld[kv] * group;
                 var slot: usize = 0;
@@ -474,12 +475,15 @@ fun sdpa_set_views(c: *B.Command, out: **B.View) {
     out[S_Q]    = ?c.a;
     out[S_K]    = ?c.b;
     out[S_V]    = ?c.more[0];
-    out[S_BIAS] = ?c.bias;
-    out[S_LSE]  = ?c.more[1];
-    out[S_DQ]   = nil;
-    out[S_DY]   = nil;
-    out[S_DK]   = nil;
-    out[S_DV]   = nil;
+    out[S_MASK] = ?c.bias;
+    if (sel c.kind.sdpa) {
+        if (c.kind.sdpa.starts.buffer != nil) { out[S_MASK] = ?c.kind.sdpa.starts; }
+    }
+    out[S_LSE] = ?c.more[1];
+    out[S_DQ]  = nil;
+    out[S_DY]  = nil;
+    out[S_DK]  = nil;
+    out[S_DV]  = nil;
 }
 
 fun sdpa_grad_set_views(c: *B.Command, out: **B.View) {
@@ -489,12 +493,13 @@ fun sdpa_grad_set_views(c: *B.Command, out: **B.View) {
     out[S_Q]    = ?c.a;
     out[S_K]    = ?c.b;
     out[S_V]    = ?c.more[0];
-    out[S_BIAS] = ?c.bias;
-    out[S_LSE]  = ?g.lse;
-    out[S_DQ]   = ?c.y;
-    out[S_DY]   = ?c.more[1];
-    out[S_DK]   = ?g.dk;
-    out[S_DV]   = ?g.dv;
+    out[S_MASK] = ?c.bias;
+    if (g.sdpa.starts.buffer != nil) { out[S_MASK] = ?g.sdpa.starts; }
+    out[S_LSE] = ?g.lse;
+    out[S_DQ]  = ?c.y;
+    out[S_DY]  = ?c.more[1];
+    out[S_DK]  = ?g.dk;
+    out[S_DV]  = ?g.dv;
 }
 
 fun sdpa_apply_lead_strides(views: **B.View, s: *SdpaLayout, head_st: *usize) {
@@ -557,13 +562,38 @@ fun sdpa_submit_outer(c: *B.Command, views: **B.View, s: *SdpaLayout, outer: usi
     ret 1;
 }
 
+# prepare the one optional input whose leading strides also constrain head folding
+fun sdpa_mask(layout: *SdpaLayout, payload: *B.Sdpa, mask: *Tensor, packed: u1, y: *Tensor, keys: usize, bias: *B.View) u1 {
+    if (mask == nil) { ret !packed; }
+    val rows: usize  = y.dims[y.rank - 2];
+    val lead: *usize = ?layout.strides[S_MASK][0];
+    layout.active[S_MASK] = 1;
+    if (!packed) {
+        @bias = operand(mask);
+        ret sdpa_bias_ok(mask, y, rows, keys, lead, ?bias.strides[2], ?bias.strides[3]);
+    }
+
+    if (rows != keys || mask.rank != y.rank || mask.dims[0] != y.dims[0] || mask.rank < 3)                             { ret 0; }
+    if (mask.dims[mask.rank - 2] != rows || mask.dims[mask.rank - 1] != 1 || mask.store.root == nil || !T.dense(mask)) { ret 0; }
+    if (mask.store.buffer.device != y.store.buffer.device || !sel mask.store.buffer.dtype.int32 || T.tracked(mask))    { ret 0; }
+    var i: usize = 1;
+    for (i < mask.rank - 2) {
+        if (mask.dims[i] != 1) { ret 0; }
+        i = i + 1;
+    }
+    payload.starts            = operand(mask);
+    payload.starts.strides[2] = 1;
+    ret align(mask, y, lead, 2);
+}
+
 fun sdpa_build(
     y: *Tensor,
     lse: *Tensor,
     q: *Tensor,
     k: *Tensor,
     v: *Tensor,
-    bias: *Tensor,
+    mask: *Tensor,
+    packed: u1,
     scale: f64,
     visible: usize,
     alpha: f64,
@@ -573,7 +603,7 @@ fun sdpa_build(
     out_outer: *usize) u1 {
     if (y == nil || q == nil || k == nil || v == nil)         { ret 0; }
     if (y.rank < 2 || q.rank < 2 || k.rank < 2 || v.rank < 2) { ret 0; }
-    if (!apart(y, q) || !apart(y, k) || !apart(y, v) || (bias != nil && !apart(y, bias))) {
+    if (!apart(y, q) || !apart(y, k) || !apart(y, v) || (mask != nil && !apart(y, mask))) {
         ret 0;
     }
 
@@ -605,7 +635,7 @@ fun sdpa_build(
     }
 
     if (lse != nil) {
-        if (!apart(lse, y) || !apart(lse, q) || !apart(lse, k) || !apart(lse, v) || (bias != nil && !apart(lse, bias))) {
+        if (!apart(lse, y) || !apart(lse, q) || !apart(lse, k) || !apart(lse, v) || (mask != nil && !apart(lse, mask))) {
             ret 0;
         }
         var ls: Space = space(lse);
@@ -615,25 +645,23 @@ fun sdpa_build(
         out_s.active[S_LSE] = 1;
     }
 
-    var b_row: usize = 0;
-    var b_col: usize = 0;
-    if (bias != nil) {
-        if (!sdpa_bias_ok(bias, y, rows, keys, ?out_s.strides[S_BIAS][0], ?b_row, ?b_col)) { ret 0; }
-        out_s.active[S_BIAS] = 1;
-    }
+    var payload: B.Sdpa = B.Sdpa{scale: scale, visible: visible, depth: depth};
+    var bias:    B.View;
+    if (!sdpa_mask(out_s, ?payload, mask, packed, y, keys, ?bias)) { ret 0; }
 
     compact_sdpa(out_s, y.dims, lead_axes);
 
     var head_st: [SDPA_SLOTS]usize;
     val group:   usize = sdpa_gqa(out_s, ?head_st[0]);
+    payload.group = group;
 
-    @out_c                   = B.command(B.Kind.sdpa{B.Sdpa{scale: scale, visible: visible, depth: depth, group: group}});
+    @out_c                   = B.command(B.Kind.sdpa{payload});
     out_c.y                  = operand(y);
     out_c.a                  = operand(q);
     out_c.b                  = operand(k);
     out_c.more[0]            = operand(v);
     out_c.more[1]            = operand(lse);
-    out_c.bias               = operand(bias);
+    out_c.bias               = bias;
     out_c.alpha              = alpha;
     out_c.beta               = beta;
     out_c.inner              = keys;
@@ -648,8 +676,6 @@ fun sdpa_build(
     out_c.more[0].strides[2] = v.strides[v.rank - 2];
     out_c.more[0].strides[3] = v.strides[v.rank - 1];
     if (lse != nil) { out_c.more[1].strides[2] = lse.strides[lse.rank - 2]; }
-    out_c.bias.strides[2] = b_row;
-    out_c.bias.strides[3] = b_col;
 
     sdpa_fold_dims(out_s, ?out_c.dims[0], ?out_c.dims[1], out_outer);
 
@@ -674,10 +700,30 @@ fun sdpa_build(
 # beta:    previous output scale, zero to overwrite
 # ret:     one on submission, zero on incompatible shapes, overlapping storage or unsupported work
 pub fun sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
+    ret run_sdpa_saved(y, lse, q, k, v, bias, 0, scale, visible, alpha, beta);
+}
+
+# submit packed causal self-attention with equal query and key lengths
+# ---
+# y:      destination view shaped [..., rows, value_depth], apart in storage from all operands and injective
+# lse:    optional destination view shaped [..., rows, 1], matching leading dims of y and apart from all operands
+# q:      queries shaped [..., rows, depth], leading axes right-aligned to y
+# k:      keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed
+# v:      values shaped [..., keys, value_depth], leading axes matching k's broadcast structure
+# starts: untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa
+# scale:  finite score scale factor
+# alpha:  result scale
+# beta:   previous output scale, zero to overwrite
+# ret:    one on submission, zero on incompatible shapes, overlapping storage or unsupported work
+pub fun packed_sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, starts: *Tensor, scale: f64, alpha: f64, beta: f64) u1 {
+    ret run_sdpa_saved(y, lse, q, k, v, starts, 1, scale, 1, alpha, beta);
+}
+
+fun run_sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, mask: *Tensor, packed: u1, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
     var c:     B.Command;
     var s:     SdpaLayout;
     var outer: usize;
-    if (!sdpa_build(y, lse, q, k, v, bias, scale, visible, alpha, beta, ?c, ?s, ?outer)) { ret 0; }
+    if (!sdpa_build(y, lse, q, k, v, mask, packed, scale, visible, alpha, beta, ?c, ?s, ?outer)) { ret 0; }
     var views: [SDPA_SLOTS]*B.View;
     sdpa_set_views(?c, ?views[0]);
     ret sdpa_submit_outer(?c, ?views[0], ?s, outer);
@@ -720,7 +766,8 @@ fun sdpa_grad_build(
     dy: *Tensor,
     y: *Tensor,
     lse: *Tensor,
-    bias: *Tensor,
+    mask: *Tensor,
+    packed: u1,
     scale: f64,
     visible: usize,
     alpha: f64,
@@ -743,9 +790,9 @@ fun sdpa_grad_build(
     if (visible == 0 || visible > keys || !(scale == scale))            { ret 0; }
 
     if (lse.rank != y.rank || lse.dims[lse.rank - 2] != rows || lse.dims[lse.rank - 1] != 1) { ret 0; }
-    if (!sdpa_grad_out_ok(dq, q, k, v, dy, y, lse, bias, dk, dv))                            { ret 0; }
-    if (!sdpa_grad_out_ok(dk, q, k, v, dy, y, lse, bias, dq, dv))                            { ret 0; }
-    if (!sdpa_grad_out_ok(dv, q, k, v, dy, y, lse, bias, dq, dk))                            { ret 0; }
+    if (!sdpa_grad_out_ok(dq, q, k, v, dy, y, lse, mask, dk, dv))                            { ret 0; }
+    if (!sdpa_grad_out_ok(dk, q, k, v, dy, y, lse, mask, dq, dv))                            { ret 0; }
+    if (!sdpa_grad_out_ok(dv, q, k, v, dy, y, lse, mask, dq, dk))                            { ret 0; }
 
     @out_s              = SdpaLayout{};
     out_s.active[S_Y]   = 1;
@@ -779,17 +826,15 @@ fun sdpa_grad_build(
         out_s.active[S_DV] = 1;
     }
 
-    var b_row: usize = 0;
-    var b_col: usize = 0;
-    if (bias != nil) {
-        if (!sdpa_bias_ok(bias, y, rows, keys, ?out_s.strides[S_BIAS][0], ?b_row, ?b_col)) { ret 0; }
-        out_s.active[S_BIAS] = 1;
-    }
+    var payload: B.Sdpa = B.Sdpa{scale: scale, visible: visible, depth: depth};
+    var bias:    B.View;
+    if (!sdpa_mask(out_s, ?payload, mask, packed, y, keys, ?bias)) { ret 0; }
 
     compact_sdpa(out_s, y.dims, lead_axes);
 
     var head_st: [SDPA_SLOTS]usize;
     val group:   usize = sdpa_gqa(out_s, ?head_st[0]);
+    payload.group = group;
 
     var d0: usize = 0;
     var d1: usize = 0;
@@ -813,7 +858,7 @@ fun sdpa_grad_build(
     if (d1 / group > 1 && dk != nil && head_st[S_DK] == 0) { ret 0; }
     if (d1 / group > 1 && dv != nil && head_st[S_DV] == 0) { ret 0; }
 
-    var g: B.SdpaGrad = B.SdpaGrad{sdpa: B.Sdpa{scale: scale, visible: visible, depth: depth, group: group}};
+    var g: B.SdpaGrad = B.SdpaGrad{sdpa: payload};
     g.dk  = operand(dk);
     g.dv  = operand(dv);
     g.lse = operand(lse);
@@ -834,7 +879,7 @@ fun sdpa_grad_build(
     out_c.more[0] = operand(v);
     out_c.more[1] = operand(dy);
     out_c.more[2] = operand(y);
-    out_c.bias    = operand(bias);
+    out_c.bias    = bias;
     out_c.alpha   = alpha;
     out_c.beta    = beta;
     out_c.inner   = keys;
@@ -856,8 +901,6 @@ fun sdpa_grad_build(
     out_c.more[1].strides[3] = dy.strides[dy.rank - 1];
     out_c.more[2].strides[2] = y.strides[y.rank - 2];
     out_c.more[2].strides[3] = y.strides[y.rank - 1];
-    out_c.bias.strides[2]    = b_row;
-    out_c.bias.strides[3]    = b_col;
 
     var views: [SDPA_SLOTS]*B.View;
     sdpa_grad_set_views(out_c, ?views[0]);
@@ -883,10 +926,34 @@ fun sdpa_grad_build(
 # beta:    previous output scale applied once to each written output, zero to overwrite
 # ret:     one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work
 pub fun sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, bias: *Tensor, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
+    ret run_sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, bias, 0, scale, visible, alpha, beta);
+}
+
+# submit the gradient of packed causal self-attention with equal query and key lengths
+# ---
+# dq:     optional query gradient destination shaped like q and y, nil to omit dQ
+# dk:     optional key gradient destination shaped like k (no batch reduction), nil to omit dK
+# dv:     optional value gradient destination shaped like v (no batch reduction), nil to omit dV
+# q:      queries shaped [..., rows, depth]
+# k:      keys shaped [..., keys, depth]
+# v:      values shaped [..., keys, value_depth]
+# dy:     incoming output gradient shaped like y
+# y:      forward attention output shaped [..., rows, value_depth]
+# lse:    precomputed forward natural log-sum-exp [..., rows, 1]
+# starts: untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa
+# scale:  finite score scale factor used in forward attention
+# alpha:  result scale applied once to each written output
+# beta:   previous output scale applied once to each written output, zero to overwrite
+# ret:    one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work
+pub fun packed_sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, starts: *Tensor, scale: f64, alpha: f64, beta: f64) u1 {
+    ret run_sdpa_grad(dq, dk, dv, q, k, v, dy, y, lse, starts, 1, scale, 1, alpha, beta);
+}
+
+fun run_sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, mask: *Tensor, packed: u1, scale: f64, visible: usize, alpha: f64, beta: f64) u1 {
     var c:     B.Command;
     var s:     SdpaLayout;
     var outer: usize;
-    if (!sdpa_grad_build(dq, dk, dv, q, k, v, dy, y, lse, bias, scale, visible, alpha, beta, ?c, ?s, ?outer)) { ret 0; }
+    if (!sdpa_grad_build(dq, dk, dv, q, k, v, dy, y, lse, mask, packed, scale, visible, alpha, beta, ?c, ?s, ?outer)) { ret 0; }
     var views: [SDPA_SLOTS]*B.View;
     sdpa_grad_set_views(?c, ?views[0]);
     ret sdpa_submit_outer(?c, ?views[0], ?s, outer);
@@ -904,11 +971,29 @@ pub fun sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor,
 # visible: elements of the first query row visible along keys
 # ret:     one when the device claims the built sdpa command, zero otherwise
 pub fun sdpa_supported(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, bias: *Tensor, scale: f64, visible: usize) u1 {
+    ret run_sdpa_supported(y, lse, q, k, v, bias, 0, scale, visible);
+}
+
+# whether the device supports packed causal self-attention with equal query and key lengths
+# ---
+# y:      output tensor or stack descriptor
+# lse:    optional forward lse tensor or stack descriptor, nil when omitted
+# q:      queries tensor or stack descriptor
+# k:      keys tensor or stack descriptor
+# v:      values tensor or stack descriptor
+# starts: untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa
+# scale:  finite score scale
+# ret:    one when the device claims the built sdpa command, zero otherwise
+pub fun packed_sdpa_supported(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, starts: *Tensor, scale: f64) u1 {
+    ret run_sdpa_supported(y, lse, q, k, v, starts, 1, scale, 1);
+}
+
+fun run_sdpa_supported(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, mask: *Tensor, packed: u1, scale: f64, visible: usize) u1 {
     var c:     B.Command;
     var s:     SdpaLayout;
     var outer: usize;
-    if (!sdpa_build(y, lse, q, k, v, bias, scale, visible, 1.0, 0.0, ?c, ?s, ?outer)) { ret 0; }
-    if (c.y.buffer == nil || c.y.buffer.device == nil)                                { ret 0; }
+    if (!sdpa_build(y, lse, q, k, v, mask, packed, scale, visible, 1.0, 0.0, ?c, ?s, ?outer)) { ret 0; }
+    if (c.y.buffer == nil || c.y.buffer.device == nil)                                        { ret 0; }
     var asked: B.Query = B.query(?c);
     ret B.supports(c.y.buffer.device, ?asked);
 }
@@ -941,11 +1026,57 @@ pub fun sdpa_grad_supported(
     bias: *Tensor,
     scale: f64,
     visible: usize) u1 {
+    ret run_sdpa_grad_supported(dq, dk, dv, q, k, v, dy, y, lse, bias, 0, scale, visible);
+}
+
+# whether the device supports the gradient of packed causal self-attention with equal query and key lengths
+# ---
+# dq:     optional dQ destination tensor or stack descriptor, nil if omitted
+# dk:     optional dK destination tensor or stack descriptor, nil if omitted
+# dv:     optional dV destination tensor or stack descriptor, nil if omitted
+# q:      queries tensor or stack descriptor
+# k:      keys tensor or stack descriptor
+# v:      values tensor or stack descriptor
+# dy:     incoming output gradient tensor or stack descriptor
+# y:      forward output tensor or stack descriptor
+# lse:    forward lse tensor or stack descriptor
+# starts: untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa
+# scale:  finite score scale
+# ret:    one when the device claims the built sdpa_grad command, zero otherwise
+pub fun packed_sdpa_grad_supported(
+    dq: *Tensor,
+    dk: *Tensor,
+    dv: *Tensor,
+    q: *Tensor,
+    k: *Tensor,
+    v: *Tensor,
+    dy: *Tensor,
+    y: *Tensor,
+    lse: *Tensor,
+    starts: *Tensor,
+    scale: f64) u1 {
+    ret run_sdpa_grad_supported(dq, dk, dv, q, k, v, dy, y, lse, starts, 1, scale, 1);
+}
+
+fun run_sdpa_grad_supported(
+    dq: *Tensor,
+    dk: *Tensor,
+    dv: *Tensor,
+    q: *Tensor,
+    k: *Tensor,
+    v: *Tensor,
+    dy: *Tensor,
+    y: *Tensor,
+    lse: *Tensor,
+    mask: *Tensor,
+    packed: u1,
+    scale: f64,
+    visible: usize) u1 {
     var c:     B.Command;
     var s:     SdpaLayout;
     var outer: usize;
-    if (!sdpa_grad_build(dq, dk, dv, q, k, v, dy, y, lse, bias, scale, visible, 1.0, 0.0, ?c, ?s, ?outer)) { ret 0; }
-    if (c.a.buffer == nil || c.a.buffer.device == nil)                                                     { ret 0; }
+    if (!sdpa_grad_build(dq, dk, dv, q, k, v, dy, y, lse, mask, packed, scale, visible, 1.0, 0.0, ?c, ?s, ?outer)) { ret 0; }
+    if (c.a.buffer == nil || c.a.buffer.device == nil)                                                             { ret 0; }
     var asked: B.Query = B.query(?c);
     ret B.supports(c.a.buffer.device, ?asked);
 }

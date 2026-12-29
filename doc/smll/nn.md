@@ -77,6 +77,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn.vision`](nn/vision.md).
 | [`attention`](#attention) | apply scaled dot-product attention with broadcast batch axes |
 | [`masked_attention`](#masked_attention) | apply scaled dot-product attention after adding a bias to every score, such as one that hides keys by negative infinity |
 | [`causal_attention`](#causal_attention) | mask future keys before softmax for equal query and key lengths |
+| [`packed_causal_attention`](#packed_causal_attention) | causal self-attention over independent documents packed into equal-length sequences |
 | [`causal_attention_offset`](#causal_attention_offset) | causal attention over a suffix of queries against a longer key and value history |
 | [`padding_bias`](#padding_bias) | an attention bias that hides the padding of right-padded sequences from every query: zero over the first lengths[b] keys of sequence b and negative infinity over the rest |
 | [`layernorm`](#layernorm-1) | register layer normalization with unit scale and zero shift |
@@ -1198,6 +1199,28 @@ mask future keys before softmax for equal query and key lengths
 | `k` | keys shaped [..., key length, depth] |
 | `v` | values shaped [..., key length, value depth] |
 | **returns** | weighted prefix values or nil on failure |
+
+### packed_causal_attention
+
+```mach
+pub fun packed_causal_attention(t: *Tape, q: *Tensor, k: *Tensor, v: *Tensor, starts: *usize, count: usize) *Tensor
+```
+
+causal self-attention over independent documents packed into equal-length sequences
+
+each row attends from the start of its own document through itself. for lengths 2, 1 and 3, pass
+[0, 0, 2, 3, 3, 3]. numbering restarts at zero in each sequence. head axes broadcast as in attention.
+the tape copies the boundaries before returning. without packed device support each document runs separately
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape for all three inputs |
+| `q` | queries shaped [batch, ..., rows, depth] |
+| `k` | keys of the same rank shaped [batch, ..., rows, depth] |
+| `v` | values of the same rank shaped [batch, ..., rows, value depth] |
+| `starts` | batch-major document starts shared by all heads. each repeats the preceding start or equals its row |
+| `count` | batch times rows, with at most 2^31 rows per sequence |
+| **returns** | attended values or nil on failure, with shape for wrong extents or bounds for invalid starts |
 
 ### causal_attention_offset
 

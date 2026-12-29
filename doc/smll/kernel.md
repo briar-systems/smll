@@ -24,10 +24,14 @@ Uses types from [`smll.backend`](backend.md).
 | [`softmax_grad`](#softmax_grad) | y = alpha * p * (g - sum of p * g along the last axis) + beta * y, the gradient of the scores of a softmax |
 | [`dropout`](#dropout) | y = alpha * dropout(x, key, threshold) + beta * y over logical row-major coordinates |
 | [`sdpa_saved`](#sdpa_saved) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y, optionally writing natural log-sum-exp per query row into lse without alpha or beta |
+| [`packed_sdpa_saved`](#packed_sdpa_saved) | submit packed causal self-attention with equal query and key lengths |
 | [`sdpa`](#sdpa) | fused scaled dot-product attention y = alpha * sdpa(q, k, v, bias) + beta * y |
 | [`sdpa_grad`](#sdpa_grad) | fused backward of scaled dot-product attention into optional destinations dq, dk, and dv |
+| [`packed_sdpa_grad`](#packed_sdpa_grad) | submit the gradient of packed causal self-attention with equal query and key lengths |
 | [`sdpa_supported`](#sdpa_supported) | whether y's device supports fused forward sdpa for the exact command described by these tensor layouts |
+| [`packed_sdpa_supported`](#packed_sdpa_supported) | whether the device supports packed causal self-attention with equal query and key lengths |
 | [`sdpa_grad_supported`](#sdpa_grad_supported) | whether the device supports fused sdpa_grad for the exact command described by these tensor layouts |
+| [`packed_sdpa_grad_supported`](#packed_sdpa_grad_supported) | whether the device supports the gradient of packed causal self-attention with equal query and key lengths |
 | [`adaptive`](#adaptive) | blend an adaptive optimizer direction into a weight or velocity |
 | [`reduce`](#reduce) | reduce the axes where x is longer than y |
 | [`contract`](#contract) | batched matrix product y = alpha * a b + beta * y over broadcast leading axes, summed over those that y does not have |
@@ -246,6 +250,27 @@ log-sum-exp per query row into lse without alpha or beta
 | `beta` | previous output scale, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
 
+### packed_sdpa_saved
+
+```mach
+pub fun packed_sdpa_saved(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, starts: *Tensor, scale: f64, alpha: f64, beta: f64) u1
+```
+
+submit packed causal self-attention with equal query and key lengths
+
+| Parameter | |
+| :--- | :--- |
+| `y` | destination view shaped [..., rows, value_depth], apart in storage from all operands and injective |
+| `lse` | optional destination view shaped [..., rows, 1], matching leading dims of y and apart from all operands |
+| `q` | queries shaped [..., rows, depth], leading axes right-aligned to y |
+| `k` | keys shaped [..., keys, depth], leading axes right-aligned to y with GQA/MQA zero strides allowed |
+| `v` | values shaped [..., keys, value_depth], leading axes matching k's broadcast structure |
+| `starts` | untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa |
+| `scale` | finite score scale factor |
+| `alpha` | result scale |
+| `beta` | previous output scale, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping storage or unsupported work |
+
 ### sdpa
 
 ```mach
@@ -293,6 +318,31 @@ fused backward of scaled dot-product attention into optional destinations dq, dk
 | `beta` | previous output scale applied once to each written output, zero to overwrite |
 | **returns** | one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work |
 
+### packed_sdpa_grad
+
+```mach
+pub fun packed_sdpa_grad(dq: *Tensor, dk: *Tensor, dv: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, dy: *Tensor, y: *Tensor, lse: *Tensor, starts: *Tensor, scale: f64, alpha: f64, beta: f64) u1
+```
+
+submit the gradient of packed causal self-attention with equal query and key lengths
+
+| Parameter | |
+| :--- | :--- |
+| `dq` | optional query gradient destination shaped like q and y, nil to omit dQ |
+| `dk` | optional key gradient destination shaped like k (no batch reduction), nil to omit dK |
+| `dv` | optional value gradient destination shaped like v (no batch reduction), nil to omit dV |
+| `q` | queries shaped [..., rows, depth] |
+| `k` | keys shaped [..., keys, depth] |
+| `v` | values shaped [..., keys, value_depth] |
+| `dy` | incoming output gradient shaped like y |
+| `y` | forward attention output shaped [..., rows, value_depth] |
+| `lse` | precomputed forward natural log-sum-exp [..., rows, 1] |
+| `starts` | untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa |
+| `scale` | finite score scale factor used in forward attention |
+| `alpha` | result scale applied once to each written output |
+| `beta` | previous output scale applied once to each written output, zero to overwrite |
+| **returns** | one on submission, zero on incompatible shapes, overlapping/broadcast outputs or unsupported work |
+
 ### sdpa_supported
 
 ```mach
@@ -311,6 +361,25 @@ whether y's device supports fused forward sdpa for the exact command described b
 | `bias` | optional score bias tensor, nil for none |
 | `scale` | finite score scale |
 | `visible` | elements of the first query row visible along keys |
+| **returns** | one when the device claims the built sdpa command, zero otherwise |
+
+### packed_sdpa_supported
+
+```mach
+pub fun packed_sdpa_supported(y: *Tensor, lse: *Tensor, q: *Tensor, k: *Tensor, v: *Tensor, starts: *Tensor, scale: f64) u1
+```
+
+whether the device supports packed causal self-attention with equal query and key lengths
+
+| Parameter | |
+| :--- | :--- |
+| `y` | output tensor or stack descriptor |
+| `lse` | optional forward lse tensor or stack descriptor, nil when omitted |
+| `q` | queries tensor or stack descriptor |
+| `k` | keys tensor or stack descriptor |
+| `v` | values tensor or stack descriptor |
+| `starts` | untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa |
+| `scale` | finite score scale |
 | **returns** | one when the device claims the built sdpa command, zero otherwise |
 
 ### sdpa_grad_supported
@@ -347,6 +416,40 @@ whether the device supports fused sdpa_grad for the exact command described by t
 | `bias` | optional score bias tensor, nil for none |
 | `scale` | finite score scale |
 | `visible` | elements of the first query row visible along keys |
+| **returns** | one when the device claims the built sdpa_grad command, zero otherwise |
+
+### packed_sdpa_grad_supported
+
+```mach
+pub fun packed_sdpa_grad_supported(
+    dq: *Tensor,
+    dk: *Tensor,
+    dv: *Tensor,
+    q: *Tensor,
+    k: *Tensor,
+    v: *Tensor,
+    dy: *Tensor,
+    y: *Tensor,
+    lse: *Tensor,
+    starts: *Tensor,
+    scale: f64) u1
+```
+
+whether the device supports the gradient of packed causal self-attention with equal query and key lengths
+
+| Parameter | |
+| :--- | :--- |
+| `dq` | optional dQ destination tensor or stack descriptor, nil if omitted |
+| `dk` | optional dK destination tensor or stack descriptor, nil if omitted |
+| `dv` | optional dV destination tensor or stack descriptor, nil if omitted |
+| `q` | queries tensor or stack descriptor |
+| `k` | keys tensor or stack descriptor |
+| `v` | values tensor or stack descriptor |
+| `dy` | incoming output gradient tensor or stack descriptor |
+| `y` | forward output tensor or stack descriptor |
+| `lse` | forward lse tensor or stack descriptor |
+| `starts` | untracked dense int32 [batch, 1..., rows, 1] document starts as in backend.Sdpa |
+| `scale` | finite score scale |
 | **returns** | one when the device claims the built sdpa_grad command, zero otherwise |
 
 ### adaptive
