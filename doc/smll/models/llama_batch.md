@@ -137,7 +137,7 @@ the state of several generations
 | `nodes` | `*Node` | memory of the tree, one node for each block of the pool |
 | `free` | `*usize` | blocks that hold nothing |
 | `spare` | `usize` | number of those |
-| `scores` | `*f64` | room for the scores of every sequence |
+| `scores` | `*f64` | space callers can use for Turn.scores, one vocabulary-sized row per sequence |
 | `decode` | `DecodeAttention` | optional custom paged-KV decode attention hook; when unset or declined, falls back to read + llama.mix |
 
 ## Functions

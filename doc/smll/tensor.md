@@ -57,6 +57,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`direct_range`](#direct_range) | return a writable pointer to the host-mapped byte range [offset, offset + n) when the tensor is dense, host-mapped, and already stored in dtype; otherwise nil |
 | [`unpack_range`](#unpack_range) | replace a contiguous range of a dense tensor from packed elements of any precision |
 | [`download`](#download) | copy every logical value to the host in row-major order with a single transfer |
+| [`download_rows`](#download_rows) | split the row-major values into equal rows and download them together, regardless of the tensor's axes |
 | [`transfer`](#transfer) | copy logical values to another tape using its device and precision, detaching the source graph |
 | [`assign`](#assign) | overwrite every value of a tensor with those of another, in its own device and precision |
 | [`get`](#get) | read a logical element in row-major order |
@@ -919,6 +920,22 @@ copy every logical value to the host in row-major order with a single transfer
 | `x` | live tensor in any layout |
 | `out` | pointer to n writable values |
 | `n` | element count of x |
+| **returns** | one on success, zero with the error on the tensor's tape |
+
+### download_rows
+
+```mach
+pub fun download_rows(x: *Tensor, out: **f64, rows: usize, width: usize) u1
+```
+
+split the row-major values into equal rows and download them together, regardless of the tensor's axes
+
+| Parameter | |
+| :--- | :--- |
+| `x` | live tensor in any layout |
+| `out` | rows pointers to separate writable buffers of width values each, valid until return |
+| `rows` | positive number of destinations |
+| `width` | positive number of values per destination, with rows times width equal to the element count of x |
 | **returns** | one on success, zero with the error on the tensor's tape |
 
 ### transfer

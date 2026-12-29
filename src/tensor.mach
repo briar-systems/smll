@@ -1382,12 +1382,32 @@ pub fun unpack_range(x: *Tensor, offset: usize, dtype: B.DType, data: ptr, n: us
 # n:   element count of x
 # ret: one on success, zero with the error on the tensor's tape
 pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
+    ret download_rows(x, ?out, 1, n);
+}
+
+# split the row-major values into equal rows and download them together, regardless of the tensor's axes
+# ---
+# x:     live tensor in any layout
+# out:   rows pointers to separate writable buffers of width values each, valid until return
+# rows:  positive number of destinations
+# width: positive number of values per destination, with rows times width equal to the element count of x
+# ret:   one on success, zero with the error on the tensor's tape
+pub fun download_rows(x: *Tensor, out: **f64, rows: usize, width: usize) u1 {
     if (x == nil) { ret 0; }
     val t: *Tape = x.tape;
-    if ((n > 0 && out == nil) || n != x.count) {
+    if (out == nil || rows == 0 || width == 0 || rows::u128 * width::u128 != x.count) {
         fail(t, Error.shape{});
         ret 0;
     }
+    var r: usize = 0;
+    for (r < rows) {
+        if (out[r] == nil) {
+            fail(t, Error.shape{});
+            ret 0;
+        }
+        r = r + 1;
+    }
+
     val lack: Error = missing(x);
     if (!sel lack.ok) {
         fail(t, lack);
@@ -1400,7 +1420,7 @@ pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
             fail(t, Error.backend{});
             ret 0;
         }
-        decode(x, b.mapped, out);
+        decode(x, b.mapped, out, rows, width);
         ret 1;
     }
 
@@ -1423,22 +1443,31 @@ pub fun download(x: *Tensor, out: *f64, n: usize) u1 {
         fail(t, Error.backend{});
         ret 0;
     }
-    decode(x, stage.ok, out);
+    decode(x, stage.ok, out, rows, width);
     ret 1;
 }
 
-fun decode(x: *Tensor, data: ptr, out: *f64) {
+# widen from the mapped or staged root directly into the validated destinations
+fun decode(x: *Tensor, data: ptr, out: **f64, rows: usize, width: usize) {
     val dtype: B.DType = x.store.buffer.dtype;
+    var r:     usize   = 0;
     if (contiguous_layout(x)) {
-        val bytes: *u8 = data;
-        lanes.host_values(dtype, ?bytes[x.offset * B.size(dtype)], x.count, out);
+        val bytes: *u8   = data;
+        val size:  usize = B.size(dtype);
+        for (r < rows) {
+            lanes.host_values(dtype, ?bytes[(x.offset + r * width) * size], width, out[r]);
+            r = r + 1;
+        }
         ret;
     }
 
-    var i: usize = 0;
-    for (i < x.count) {
-        out[i] = B.load(dtype, data, position(x, i));
-        i      = i + 1;
+    for (r < rows) {
+        var i: usize = 0;
+        for (i < width) {
+            out[r][i] = B.load(dtype, data, position(x, r * width + i));
+            i         = i + 1;
+        }
+        r = r + 1;
     }
 }
 
@@ -2892,6 +2921,10 @@ test memory_counts_live_and_cached_buffers {
 fun staged_transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
     if (b == nil || b.handle == nil || host == nil || offset > b.bytes || size > b.bytes - offset) { ret 0; }
     if (size == 0)                                                                                 { ret 1; }
+    if (context != nil) {
+        val transfers: *usize = context;
+        @transfers = @transfers + 1;
+    }
     val data: *u8 = b.handle;
     if (upload) { memory.raw_copy(?data[offset], host, size); }
     or          { memory.raw_copy(host, ?data[offset], size); }
@@ -2924,6 +2957,56 @@ test download_views {
 
     var turned: [6]f64 = [6]f64{3.0, 6.0, 4.0, 7.0, 5.0, 8.0};
     if (!check_values(transpose(?t, rows, 0, 1), ?turned[0], 6)) { ret 3; }
+}
+
+test download_rows {
+    var d: B.Device = cpu.HOST;
+    var t: Tape;
+    if (!init(?t, 0)) { ret 1; }
+    fin { dnit(?t); }
+    if (!place(?t, ?d)) { ret 2; }
+    t.dtype = B.DType.half{};
+
+    var dims:   [2]usize = [2]usize{3, 3};
+    var values: [9]f64   = [9]f64{0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+    val x:      *Tensor  = from(?t, ?dims[0], 2, ?values[0], 9, 0);
+    val rows:   *Tensor  = slice(?t, x, 0, 1, 2);
+    val turned: *Tensor  = transpose(?t, rows, 0, 1);
+    if (turned == nil) { ret 3; }
+
+    # split across axes, leaving a gap between destinations
+    var a:   [4]f64;
+    var b:   [4]f64;
+    var out: [2]*f64 = [2]*f64{?b[0], ?a[1]};
+    if (!download_rows(turned, ?out[0], 2, 3))                    { ret 4; }
+    if (b[0] != 3.0 || b[1] != 6.0 || b[2] != 4.0 || b[3] != 0.0) { ret 5; }
+    if (a[0] != 0.0 || a[1] != 7.0 || a[2] != 5.0 || a[3] != 8.0) { ret 6; }
+
+    var transfers: usize     = 0;
+    val buf:       *B.Buffer = x.store.buffer;
+    val mapped:    ptr       = buf.mapped;
+    val handle:    ptr       = buf.handle;
+    fin {
+        buf.mapped = mapped;
+        buf.handle = handle;
+        d.context  = cpu.HOST.context;
+        d.transfer = cpu.HOST.transfer;
+    }
+    d.context  = ?transfers;
+    d.transfer = staged_transfer;
+    buf.handle = mapped;
+    buf.mapped = nil;
+    if (!download_rows(rows, ?out[0], 2, 3) || transfers != 1)    { ret 7; }
+    if (b[0] != 3.0 || b[1] != 4.0 || b[2] != 5.0 || b[3] != 0.0) { ret 8; }
+    if (a[0] != 0.0 || a[1] != 6.0 || a[2] != 7.0 || a[3] != 8.0) { ret 9; }
+
+    # reject a missing destination before writing the first and a wrapped product before reading the table
+    b[0]   = 0.0;
+    out[1] = nil;
+    if (download_rows(rows, ?out[0], 2, 3) || !sel t.failure.shape || b[0] != 0.0 || transfers != 1) { ret 10; }
+    t.failure = Error.ok{};
+    out[1]    = ?a[1];
+    if (download_rows(rows, ?out[0], 2, ~(0::usize) / 2 + 4) || !sel t.failure.shape) { ret 11; }
 }
 
 test unpack_range_chunked_same_and_cross_dtype {
