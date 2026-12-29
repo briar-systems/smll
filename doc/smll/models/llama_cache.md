@@ -28,15 +28,16 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 
 ```mach
 pub rec Store {
-    alloc:  *std.allocator.Allocator;
-    model:  *smll.models.llama.Llama;
-    dtype:  smll.backend.DType;
-    size:   usize;
-    limit:  usize;
-    used:   usize;
-    blocks: usize;
-    tree:   smll.models.prefix.Tree;
-    stage:  *u8;
+    alloc:    *std.allocator.Allocator;
+    model:    *smll.models.llama.Llama;
+    dtype:    smll.backend.DType;
+    products: smll.backend.DType;
+    size:     usize;
+    limit:    usize;
+    used:     usize;
+    blocks:   usize;
+    tree:     smll.models.prefix.Tree;
+    stage:    *u8;
 }
 ```
 
@@ -48,7 +49,8 @@ it belongs to one model and precision and to one thread. when weights of the mod
 | :--- | :--- | :--- |
 | `alloc` | `*std.allocator.Allocator` | allocator of the blocks and the stage |
 | `model` | `*smll.models.llama.Llama` | model of the sessions it serves |
-| `dtype` | `smll.backend.DType` | precision of those sessions |
+| `dtype` | `smll.backend.DType` | compute precision of those sessions |
+| `products` | `smll.backend.DType` | effective product precision of those sessions |
 | `size` | `usize` | bytes of the keys and values of a block |
 | `limit` | `usize` | most bytes of all blocks |
 | `used` | `usize` | bytes of all blocks |
@@ -70,7 +72,7 @@ start an empty store for sessions like one that is open
 | :--- | :--- |
 | `c` | store to initialize |
 | `a` | allocator that outlives it |
-| `s` | open session, whose model and precision it takes |
+| `s` | open session, whose model and precisions it takes after setting autocast |
 | `limit` | most bytes of blocks, beside room for one transfer |
 | **returns** | one on success |
 
