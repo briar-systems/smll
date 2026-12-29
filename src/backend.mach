@@ -238,31 +238,33 @@ pub rec Query {
 # what one attention asks of a device besides precisions. a fused kernel suits only some extents, and a device refuses
 # those that separate commands run sooner
 # ---
-# batch: independent sequences
-# heads: query heads of each
-# group: query heads per key/value head
-# rows:  query rows
-# keys:  keys and values of one head
-# depth: elements of one query or key
-# width: elements of one value
-# dense: the last axis of every operand lies side by side
-# apart: no operand shares a buffer with any written output
-# dk:    optional gradient of keys precision (sdpa_grad only)
-# dv:    optional gradient of values precision (sdpa_grad only)
-# lse:   natural log-sum-exp precision (required for sdpa_grad)
+# batch:  independent sequences
+# heads:  query heads of each
+# group:  query heads per key/value head
+# rows:   query rows
+# keys:   keys and values of one head
+# depth:  elements of one query or key
+# width:  elements of one value
+# dense:  the last axis of every operand lies side by side
+# apart:  no operand shares a buffer with any written output
+# dk:     optional gradient of keys precision (sdpa_grad only)
+# dv:     optional gradient of values precision (sdpa_grad only)
+# lse:    natural log-sum-exp precision (required for sdpa_grad)
+# starts: int32 document starts for packed causal attention, none for ordinary attention
 pub rec Attention {
-    batch: usize;
-    heads: usize;
-    group: usize;
-    rows:  usize;
-    keys:  usize;
-    depth: usize;
-    width: usize;
-    dense: u1;
-    apart: u1;
-    dk:    opt[DType];
-    dv:    opt[DType];
-    lse:   opt[DType];
+    batch:  usize;
+    heads:  usize;
+    group:  usize;
+    rows:   usize;
+    keys:   usize;
+    depth:  usize;
+    width:  usize;
+    dense:  u1;
+    apart:  u1;
+    dk:     opt[DType];
+    dv:     opt[DType];
+    lse:    opt[DType];
+    starts: opt[DType];
 }
 
 # storage shared by every view and parameter binding
@@ -676,16 +678,25 @@ pub rec Rotate {
 # min(visible + r, inner) keys; a visible prefix of all negative infinity produces NaN in y and more[1], and every view
 # walks its own four axes via strides[0..3] with zero strides to broadcast on inputs. written outputs share no element
 # with any input or with each other
+#
+# packed causal self-attention sets visible to one, keys equal to rows and bias absent. starts is an int32
+# view indexed by batch, query head and row, with at most 2^31 rows and unit row stride. heads share one vector
+# (zero head stride), though separate sequences can be folded into the head axis. row r reads keys in
+# [starts[r], r]. the first entry is zero and each next entry repeats the previous one or equals its own
+# row number. the producer validates these values before upload. keep the same read-only storage alive
+# through sdpa_grad, just as for Q, K and V. no output may share its buffer
 # ---
 # scale:   factor multiplying each dot-product score before adding bias
 # visible: elements of the first query row that are visible, at least one and at most inner
 # depth:   positive query/key contraction extent (inner extent of a and b)
 # group:   positive query heads per key/value head, dividing dims[1]
+# starts:  optional document starts [batch, heads, rows, 1], nil for ordinary attention
 pub rec Sdpa {
     scale:   f64;
     visible: usize;
     depth:   usize;
     group:   usize;
+    starts:  View;
 }
 
 # gradients of scaled dot-product attention into optional destinations dQ (y), dK (dk), and dV (dv)
@@ -696,7 +707,7 @@ pub rec Sdpa {
 # and lse is the precomputed natural log-sum-exp [batch, heads, rows, 1] from forward sdpa. at least one of
 # y, dk, or dv must name a buffer, and alpha and beta apply once per written output element
 # ---
-# sdpa: forward attention extents, scale, visibility, and GQA ratio
+# sdpa: forward attention extents, scale, visibility, GQA ratio and optional document starts
 # dk:   optional destination [batch, kv, keys, depth], nil to omit dK
 # dv:   optional destination [batch, kv, keys, value_depth], nil to omit dV
 # lse:  precomputed forward natural log-sum-exp [batch, heads, rows, 1]
@@ -929,6 +940,7 @@ pub rec Profiler {
 # memory:      aggregate buffer usage across attached tapes
 # profiler:    optional device timing hooks, all nil when unsupported
 # label:       current profiling label set via profile_label, nil when none
+# packed_sdpa: opt in to queries with document starts. supports still decides each direction and layout
 pub rec Device {
     context:     ptr;
     supports:    fun(ptr, *Query) u1;
@@ -943,6 +955,7 @@ pub rec Device {
     memory:      Memory;
     profiler:    Profiler;
     label:       *u8;
+    packed_sdpa: u1;
 }
 
 # application-supplied factory, independent of the device lifetime
@@ -1247,7 +1260,11 @@ fun some_real(v: opt[DType]) u1 {
 }
 
 fun valid_query(q: *Query) u1 {
-    if (q == nil)        { ret 0; }
+    if (q == nil) { ret 0; }
+    if (sel q.sdpa.starts.some) {
+        if (!(sel q.op.sdpa || sel q.op.sdpa_grad) || !sel q.sdpa.starts.some.int32)                    { ret 0; }
+        if (sel q.bias.some || q.sdpa.rows != q.sdpa.keys || q.sdpa.rows > 0x80000000 || !q.sdpa.apart) { ret 0; }
+    }
     if (sel q.op.custom) { ret empty_query_slots(q); }
     val op:     Operation = q.op;
     val extras: usize     = extra_views(op);
@@ -1346,17 +1363,27 @@ fun unique_output(out: *Buffer, seen: **Buffer, count: usize) u1 {
     ret 1;
 }
 
+# include the packed input in both directions without changing ordinary queries
+fun document_starts(a: *Attention, s: *Sdpa, y: *Buffer, second: *Buffer, third: *Buffer) {
+    val starts: *Buffer = s.starts.buffer;
+    if (starts == nil) { ret; }
+    a.starts = opt[DType].some{starts.dtype};
+    a.apart  = a.apart && starts != y && starts != second && starts != third;
+}
+
 fun attention(c: *Command, s: *Sdpa) Attention {
     val y:      *Buffer    = c.y.buffer;
     val lse:    *Buffer    = c.more[1].buffer;
     var inputs: [5]*Buffer = [5]*Buffer{c.a.buffer, c.b.buffer, c.more[0].buffer, c.bias.buffer, lse};
     var lse_in: [4]*Buffer = [4]*Buffer{c.a.buffer, c.b.buffer, c.more[0].buffer, c.bias.buffer};
-    ret Attention{
+    var out:    Attention  = Attention{
         batch: c.dims[0], heads: c.dims[1], group: s.group, rows: c.dims[2], keys: c.inner, depth: s.depth, width: c.dims[3],
         dense: beside(?c.y, c.dims[3]) && beside(?c.a, s.depth) && beside(?c.b, s.depth) &&
             beside(?c.more[0], c.dims[3]) && beside_row(?c.more[1], c.dims[2]),
         apart: unique_output(y, ?inputs[0], 5) && unique_output(lse, ?lse_in[0], 4)
     };
+    document_starts(?out, s, y, lse, nil);
+    ret out;
 }
 
 fun attention_grad(c: *Command, g: *SdpaGrad) Attention {
@@ -1373,6 +1400,7 @@ fun attention_grad(c: *Command, g: *SdpaGrad) Attention {
         apart: unique_output(dq, ?inputs[0], 7) && unique_output(dk, ?inputs[0], 7) && unique_output(dv, ?inputs[0], 7) &&
             (dq == nil || (dq != dk && dq != dv)) && (dk == nil || dk != dv)
     };
+    document_starts(?out, ?s, dq, dk, dv);
     if (dk != nil)           { out.dk = opt[DType].some{dk.dtype}; }
     if (dv != nil)           { out.dv = opt[DType].some{dv.dtype}; }
     if (g.lse.buffer != nil) { out.lse = opt[DType].some{g.lse.buffer.dtype}; }
@@ -1408,6 +1436,8 @@ pub fun query(c: *Command) Query {
 # ret: one when the query is valid and the device accepts it, zero otherwise
 pub fun supports(d: *Device, q: *Query) u1 {
     if (d == nil || d.supports == nil || q == nil || !valid_query(q)) { ret 0; }
+    # a driver written before document boundaries might claim every sdpa query
+    if (sel q.sdpa.starts.some && !d.packed_sdpa) { ret 0; }
     ret d.supports(d.context, q);
 }
 
@@ -1599,6 +1629,25 @@ fun valid_sdpa(c: *Command, s: *Sdpa) u1 {
     if (c.dims[1] % s.group != 0)                     { ret 0; }
     if (s.visible == 0 || s.visible > c.inner)        { ret 0; }
     if (!(s.scale == s.scale))                        { ret 0; }
+    if (s.starts.buffer != nil) {
+        if (c.a.buffer == nil || s.starts.buffer.device != c.a.buffer.device || s.visible != 1) { ret 0; }
+        if (s.starts.strides[2] != 1 || s.starts.strides[3] != 0)                               { ret 0; }
+
+        # prove every vector fits the allocation without wrapping offset or stride products
+        val n: usize = s.starts.buffer.bytes / $size_of(i32);
+        if (s.starts.offset > n) { ret 0; }
+        var left: usize = n - s.starts.offset;
+        var i:    usize = 0;
+        for (i < 2) {
+            if (c.dims[i] > 1) {
+                val last: usize = c.dims[i] - 1;
+                if (s.starts.strides[i] > left / last) { ret 0; }
+                left = left - last * s.starts.strides[i];
+            }
+            i = i + 1;
+        }
+        if (c.dims[2] > left) { ret 0; }
+    }
     ret 1;
 }
 
@@ -3016,4 +3065,47 @@ test sdpa_validation_and_query_contract {
     if (!submit(?g_partial) || spy.dispatches != 1)                                              { ret 77; }
     if (bdq.writes != 0 || bdk.writes != 1 || bdv.writes != 1 || blse.writes != 1)               { ret 78; }
     if (bq.writes != 0 || bk.writes != 0 || bv.writes != 0 || by.writes != 1 || bdy.writes != 0) { ret 79; }
+
+    # packed commands require explicit opt-in, even on a driver that claims all ordinary attention
+    var doc:  Buffer = Buffer{device: ?dev, dtype: DType.int32{}, bytes: 8};
+    var pack: Sdpa   = grad_base.sdpa;
+    pack.visible   = 1;
+    pack.starts    = View{buffer: ?doc, strides: [RANK]usize{0, 0, 1, 0}};
+    base.inner     = 2;
+    base.kind      = Kind.sdpa{pack};
+    grad_base.sdpa = pack;
+    gcmd.inner     = 2;
+    gcmd.kind      = Kind.sdpa_grad{grad_base};
+    spy            = QuerySpy{};
+    if (submit(?base) || submit(?gcmd) || spy.calls != 0) { ret 80; }
+    dev.packed_sdpa = 1;
+    if (!submit(?base) || !submit(?gcmd) || spy.dispatches != 2 || doc.writes != 0) { ret 81; }
+
+    # neither direction may alias, combine masks or read past the last start
+    var packed_q: Query = query(?base);
+    if (!(sel packed_q.sdpa.starts.some && sel packed_q.sdpa.starts.some.int32)) { ret 82; }
+    packed_q.sdpa.starts = h_dt;
+    if (supports(?dev, ?packed_q)) { ret 83; }
+    base.y.buffer = ?doc;
+    if (query(?base).sdpa.apart) { ret 84; }
+    base.y.buffer = ?by;
+    base.bias     = base.b;
+    if (submit(?base)) { ret 85; }
+    base.bias  = View{};
+    base.inner = 4;
+    if (submit(?base)) { ret 86; }
+    doc.device = ?other_dev;
+    if (submit(?gcmd)) { ret 87; }
+    doc.device = ?dev;
+    doc.bytes  = 7;
+    if (submit(?gcmd)) { ret 88; }
+    doc.bytes          = 8;
+    pack.starts.offset = 1;
+    base.inner         = 2;
+    base.kind          = Kind.sdpa{pack};
+    if (submit(?base)) { ret 89; }
+    pack.starts.offset     = 0;
+    pack.starts.strides[2] = 0;
+    base.kind              = Kind.sdpa{pack};
+    if (submit(?base) || spy.dispatches != 2) { ret 90; }
 }

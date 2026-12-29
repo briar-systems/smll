@@ -277,18 +277,19 @@ a slot left out (none) means the command carries no buffer there, not that the c
 
 ```mach
 pub rec Attention {
-    batch: usize;
-    heads: usize;
-    group: usize;
-    rows:  usize;
-    keys:  usize;
-    depth: usize;
-    width: usize;
-    dense: u1;
-    apart: u1;
-    dk:    opt[DType];
-    dv:    opt[DType];
-    lse:   opt[DType];
+    batch:  usize;
+    heads:  usize;
+    group:  usize;
+    rows:   usize;
+    keys:   usize;
+    depth:  usize;
+    width:  usize;
+    dense:  u1;
+    apart:  u1;
+    dk:     opt[DType];
+    dv:     opt[DType];
+    lse:    opt[DType];
+    starts: opt[DType];
 }
 ```
 
@@ -309,6 +310,7 @@ those that separate commands run sooner
 | `dk` | `opt[DType]` | optional gradient of keys precision (sdpa_grad only) |
 | `dv` | `opt[DType]` | optional gradient of values precision (sdpa_grad only) |
 | `lse` | `opt[DType]` | natural log-sum-exp precision (required for sdpa_grad) |
+| `starts` | `opt[DType]` | int32 document starts for packed causal attention, none for ordinary attention |
 
 ### Buffer
 
@@ -847,6 +849,7 @@ pub rec Sdpa {
     visible: usize;
     depth:   usize;
     group:   usize;
+    starts:  View;
 }
 ```
 
@@ -860,12 +863,20 @@ min(visible + r, inner) keys; a visible prefix of all negative infinity produces
 walks its own four axes via strides[0..3] with zero strides to broadcast on inputs. written outputs share no element
 with any input or with each other
 
+packed causal self-attention sets visible to one, keys equal to rows and bias absent. starts is an int32
+view indexed by batch, query head and row, with at most 2^31 rows and unit row stride. heads share one vector
+(zero head stride), though separate sequences can be folded into the head axis. row r reads keys in
+[starts[r], r]. the first entry is zero and each next entry repeats the previous one or equals its own
+row number. the producer validates these values before upload. keep the same read-only storage alive
+through sdpa_grad, just as for Q, K and V. no output may share its buffer
+
 | Field | Type | |
 | :--- | :--- | :--- |
 | `scale` | `f64` | factor multiplying each dot-product score before adding bias |
 | `visible` | `usize` | elements of the first query row that are visible, at least one and at most inner |
 | `depth` | `usize` | positive query/key contraction extent (inner extent of a and b) |
 | `group` | `usize` | positive query heads per key/value head, dividing dims[1] |
+| `starts` | `View` | optional document starts [batch, heads, rows, 1], nil for ordinary attention |
 
 ### SdpaGrad
 
@@ -888,7 +899,7 @@ y, dk, or dv must name a buffer, and alpha and beta apply once per written outpu
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `sdpa` | `Sdpa` | forward attention extents, scale, visibility, and GQA ratio |
+| `sdpa` | `Sdpa` | forward attention extents, scale, visibility, GQA ratio and optional document starts |
 | `dk` | `View` | optional destination [batch, kv, keys, depth], nil to omit dK |
 | `dv` | `View` | optional destination [batch, kv, keys, value_depth], nil to omit dV |
 | `lse` | `View` | precomputed forward natural log-sum-exp [batch, heads, rows, 1] |
@@ -1150,6 +1161,7 @@ pub rec Device {
     memory:      Memory;
     profiler:    Profiler;
     label:       *u8;
+    packed_sdpa: u1;
 }
 ```
 
@@ -1173,6 +1185,7 @@ with a fill command of zero first. buffers of a precision whose fill is unsuppor
 | `memory` | `Memory` | aggregate buffer usage across attached tapes |
 | `profiler` | `Profiler` | optional device timing hooks, all nil when unsupported |
 | `label` | `*u8` | current profiling label set via profile_label, nil when none |
+| `packed_sdpa` | `u1` | opt in to queries with document starts. supports still decides each direction and layout |
 
 ### Driver
 
