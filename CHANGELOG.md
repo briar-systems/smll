@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-30
+
+### Added
+
+- `tensor.reset_phase` lets sequential passes on one tape reuse buffers across a bounded training cycle. It invalidates local tensors and bindings like `tensor.reset`. Call `tensor.reset` after the last phase of each cycle to release spares unused for the whole cycle. Existing reset behavior is unchanged ([#289](https://github.com/briar-systems/smll/issues/289)).
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.21.2](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.21.2) or a later compatible release.
+
+### Changed
+
+- Batched Llama decoding reuses buffers for selected token IDs and optional scores across decode steps instead of allocating them for every feed ([#286](https://github.com/briar-systems/smll/issues/286)).
+
 ## [0.21.0] - 2026-12-30
 
 ### Added
