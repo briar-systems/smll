@@ -2,16 +2,18 @@
 
 # smll.dist
 
-synchronous collective communication contract over device-resident tensors. backend transports implement Group callbacks
+synchronous collective and directed point-to-point communication contract over device-resident tensors. backend
+transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
 with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
-explicit root) are synchronous over transport-validated tensors, with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
-ReduceOp.max reductions; fatal errors latch faulted and leave the group permanently unusable
+explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
+send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
+sequence spaces disjoint from Group.seq; fatal errors latch faulted and leave the group permanently unusable
 
 The directory's root module is [`smll.dist`](../dist.md).
 
 | Module | |
 | :--- | :--- |
-| [`rendezvous`](rendezvous.md) | in-process host-staged rendezvous transport implementing smll.dist collective groups across threads |
+| [`rendezvous`](rendezvous.md) | in-process host-staged rendezvous transport implementing smll.dist collective and directed point-to-point groups |
 

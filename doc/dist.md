@@ -1,8 +1,8 @@
-# Collective communication
+# Collective and point-to-point communication
 
 [SMLL](../README.md) · [API reference](smll/README.md) · [Examples](examples.md)
 
-`smll.dist` defines the synchronous collective group contract (`Group`, `ReduceOp`, `Error`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `dnit`, `faulted`, and `name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
+`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `dnit`, `faulted`, and `name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
 
 ## Creating a rendezvous and joining ranks
 
@@ -21,7 +21,21 @@ All four collectives are synchronous across all `world` ranks on `g.device`:
 - `dist.reduce_scatter(?g, src, dst, op)` — reduces `src` across all ranks with `ReduceOp.{sum, mean, min, max}` and writes rank `r`'s slice into `dst` (`dst.count * world == src.count`).
 - `dist.broadcast(?g, src, dst, root)` — copies `root`'s `src` into every rank's `dst` (`src.count == dst.count` on `root`; `dst` defines common dtype and count on all ranks).
 
+In addition, two synchronous directed point-to-point operations transfer raw bytes between two distinct ranks without advancing `Group.seq`:
+
+- `dist.send(?g, src, dst_rank)` — sends full-dense `src` on `g.device` (including rank-0 scalars, `tensor.bind`, and `tensor.sever` views) to `dst_rank`.
+- `dist.recv(?g, dst, src_rank)` — receives into full-dense owned-storage `dst` on `g.device` (`tensor.bind` and `tensor.gradient_view` destinations are rejected with `Error.shape`) from `src_rank`.
+
 Tensors must be full dense (including rank-0 scalars and `sever` views). `dst` must be backed by owned storage; borrowed `tensor.bind` or cross-tape `tensor.gradient_view` destinations are rejected with `Error.shape`. All ranks must agree on the collective operation, reduction kind (or `broadcast` `root`), source/destination dtypes, and per-rank element count. Re-entrant calls on the same `Group` fail immediately with `Error.configuration` without disturbing `g.busy`.
+
+### Directed point-to-point transfers (`send` / `recv`)
+
+- **Directed sequence spaces:** Each ordered pair `(src_rank, dst_rank)` maintains its own independent sequence counter (`send_seq`, `recv_seq`, `next_seq`), disjoint from `Group.seq`, so point-to-point transfers can interleave freely with in-progress collectives on other ranks. `send(0 -> 1)` matches only `recv(1 <- 0)` on the same pair sequence; opposite-direction same-opcode pairs (`send`/`send` or `recv`/`recv`) do not match.
+- **Peer validation:** `dist.send` and `dist.recv` reject `peer >= g.world` or `peer == g.rank` before computing a deadline, updating `g.last_error` to `Error.configuration` on a healthy group without faulting or invoking transport callbacks (and returning `Error.faulted` without overwriting `g.last_error` on a faulted group).
+- **Raw byte-preserving transfer and chunking:** All 7 backend dtypes (`double`, `single`, `half`, `bfloat`, `int32`, `int8`, `uint8`) are copied bit-for-bit (preserving `-0.0` and sNaN payloads) in chunks of at most `rendezvous.P2P_CHUNK_BYTES` (65536 bytes). Transfers record zero autograd edges and leave `src.store.version` untouched.
+- **Pool and on-demand counters:** `rendezvous.init` allocates a `world`-sized in-flight pool (`nil` when `world == 1`). Directed pair counters live in an open-addressed hash table allocated and grown on demand under `r.lock`, keeping memory zero when point-to-point is unused.
+- **Receiver scratch and synchronized preflight OOM:** The receiver allocates the single host staging buffer (`recv_scratch`) under `r.lock` during preflight only when local checks pass and the sender has not already failed preflight. Local failures (including `nil` tensors, wrong device, borrowed `dst`, producer `sync` failure, receiver scratch OOM, or single-side counter allocation failure) vote recoverably: the failing endpoint gets its local error, the healthy peer gets `Error.peer_rejected`, the pair counter advances by one, `dst` stays untouched, and neither group faults. If both endpoints fail counter allocation before a counter exists, both fault with `Error.allocation`.
+- **Deadlines, handoff gap, and upload cleanup drain:** The earliest deadline across the two endpoints governs the transfer across preflight, streaming download, the streaming-to-upload handoff, chunked upload, and draining `sync`. If the handoff check fails before the first upload chunk begins (deadline expired, cross-fault, close, or incomplete staging), `dst` and its severed views remain untouched and usable. Once the first upload chunk starts, any failure skips version publication, marks `dst.store`, its root, and every `.severed` view `unloaded`, and — when no normal drain was attempted and `g.device.pending != 0` — runs one best-effort cleanup `sync` outside `r.lock` while still holding the transfer reference (discarding the cleanup status so the original fault error is preserved).
 
 ### Collective dtype support and aliasing
 
@@ -69,14 +83,14 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 
 `smll.dist.rendezvous` separates recoverable preflight rejections from fatal errors:
 
-- **Recoverable preflight failure:** Descriptor count and dtype agreement are checked only after every rank passes local preflight. If any rank passes invalid tensors (`configuration`, `shape`, `dtype`, `alias`, `device`), agrees on an out-of-range `broadcast` `root >= world`, or fails pre-vote device sync, staging allocation, or download (`backend`, `allocation`), that rank receives its local error and healthy peers receive `Error.peer_rejected` (even when tensor counts differ). Every rank advances `seq`, `dst` is left untouched, neither `Group` nor `Rendezvous` is faulted, and subsequent collectives can continue.
-- **Fatal failure:** Descriptor, op, reduction kind, or `broadcast` `root` disagreement (`mismatch`), deadline expiry (`timeout`), peer departure (`peer_lost`), or output upload/drain failure (`backend`) permanently latches `faulted` on the rendezvous and participating groups. The earliest participating rank's deadline governs the generation across rejection, reduction, output writes, and completion drain, so an expired deadline faults with `Error.timeout` even when a rank hit a local rejection or a draining sync succeeded late. Later calls on a faulted group return `Error.faulted` without consuming `seq`.
-- **Unusable output after writes begin:** Once reduction completes and the output-write phase begins, any fatal failure skips version publication and marks `dst.store`, `dst.store.root.store`, and every `.severed` view chained off the root as `unloaded` (never `released`). Those tensors must not be read again.
+- **Recoverable preflight failure:** Descriptor count and dtype agreement are checked only after all participating ranks pass local preflight. If any rank passes invalid tensors (`configuration`, `shape`, `dtype`, `alias`, `device`), agrees on an out-of-range `broadcast` `root >= world`, or fails pre-vote device sync, staging allocation, or download (`backend`, `allocation`), that rank receives its local error and healthy peers receive `Error.peer_rejected` (even when tensor counts differ). Every participating rank advances its collective or pair sequence, `dst` is left untouched, neither `Group` nor `Rendezvous` is faulted, and subsequent operations can continue.
+- **Fatal failure and two-way cross-faulting:** Descriptor, op, reduction kind, or `broadcast` `root` disagreement (`mismatch`), deadline expiry (`timeout`), peer departure (`peer_lost`), or transfer/upload/drain failure (`backend`) permanently latches `faulted` on the rendezvous and participating groups. Faulting a collective or a point-to-point transfer cross-faults every other active pending collective generation and point-to-point transfer with `Error.faulted` (or `Error.peer_lost` on departure/close) without mutating already-settled `OUTCOME_OK`/`OUTCOME_REJECTED` slots; unrelated late callers also see `Error.faulted` rather than another operation's `mismatch`. The earliest participating rank's deadline governs each operation across rejection, compute/streaming, output writes, and completion drain, so an expired deadline faults with `Error.timeout` even when a rank hit a local rejection or a draining sync succeeded late. Later calls on a faulted group return `Error.faulted` without consuming `seq` or pair counters.
+- **Unusable output after writes begin:** Once output writes begin on a collective or point-to-point destination, any fatal failure skips version publication and marks `dst.store`, `dst.store.root.store`, and every `.severed` view chained off the root as `unloaded` (never `released`). Those tensors must not be read again.
 
 ## Teardown
 
-1. Call `dist.dnit(?g)` on every joined group. Leaving detaches the group's device, marks the rendezvous closed to new joins, and wakes any active pending collective with `Error.peer_lost`.
+1. Call `dist.dnit(?g)` on every joined group. Leaving detaches the group's device, marks the rendezvous closed to new joins, and wakes all active pending collectives and point-to-point transfers with `Error.peer_lost`.
 2. Join or stop every worker thread that may touch `rv`.
-3. Call `rendezvous.close(?rv)`. It returns `0` while groups remain active or any generation still holds references, and returns `1` once it frees internal buffers and zeroes `rv`.
+3. Call `rendezvous.close(?rv)`. It returns `0` while groups remain active or any collective generation or point-to-point transfer still holds references (including during a post-failure cleanup drain), and returns `1` once it frees internal buffers (including `p2p_pool` and `p2p_counters`) and zeroes `rv`.
 
 Because `close` zeroes `rv` without keeping a separate lifetime guard, all worker threads touching `rv` must have exited before the final `close`.

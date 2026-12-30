@@ -2,12 +2,14 @@
 
 # smll.dist
 
-synchronous collective communication contract over device-resident tensors. backend transports implement Group callbacks
+synchronous collective and directed point-to-point communication contract over device-resident tensors. backend
+transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
 with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
-explicit root) are synchronous over transport-validated tensors, with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
-ReduceOp.max reductions; fatal errors latch faulted and leave the group permanently unusable
+explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
+send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
+sequence spaces disjoint from Group.seq; fatal errors latch faulted and leave the group permanently unusable
 
 Source: [`src/dist.mach`](../../src/dist.mach)
 
@@ -16,8 +18,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | Type | | |
 | :--- | :--- | :--- |
 | [`ReduceOp`](#reduceop) | `tag` | elementwise reduction applied across every rank in a collective call |
-| [`Error`](#error) | `tag` | outcome of group lifecycle and collective calls |
-| [`Group`](#group) | `rec` | one rank's handle into a collective group |
+| [`Error`](#error) | `tag` | outcome of group lifecycle, collective, and point-to-point calls |
+| [`Group`](#group) | `rec` | one rank's handle into a communication group |
 
 | Functions | |
 | :--- | :--- |
@@ -25,6 +27,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`all_gather`](#all_gather) | gather src from every rank of g and concatenate into dst in rank order |
 | [`reduce_scatter`](#reduce_scatter) | reduce src across every rank of g and scatter each rank's slice into dst |
 | [`broadcast`](#broadcast) | broadcast src from root across every rank of g and write the result into dst |
+| [`send`](#send) | send src directly to dst_rank on a per-pair sequence space disjoint from g.seq |
+| [`recv`](#recv) | receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq |
 | [`dnit`](#dnit) | detach g from its transport via leave and zero every field |
 | [`faulted`](#faulted) | whether a group is permanently faulted |
 | [`name`](#name) | static lowercase name of a collective error |
@@ -79,7 +83,7 @@ pub tag Error: u8 {
 }
 ```
 
-outcome of group lifecycle and collective calls
+outcome of group lifecycle, collective, and point-to-point calls
 
 | Case | Payload | |
 | :--- | :--- | :--- |
@@ -90,9 +94,9 @@ outcome of group lifecycle and collective calls
 | `alias` |  | partial or overlapping source and destination storage |
 | `device` |  | tensor does not reside on the group's device |
 | `peer_rejected` |  | this rank passed preflight, but another rank failed preflight |
-| `mismatch` |  | ranks disagreed on the collective operation, reduction or tensor descriptor |
-| `timeout` |  | deadline expired before the required collective phase completed |
-| `peer_lost` |  | a peer departed the rendezvous before the collective completed |
+| `mismatch` |  | ranks disagreed on the collective operation, reduction, root, or tensor descriptor |
+| `timeout` |  | deadline expired before the required phase completed |
+| `peer_lost` |  | a peer departed the rendezvous before the operation completed |
 | `faulted` |  | group or rendezvous is permanently faulted from an earlier fatal error |
 | `backend` |  | device synchronization or transfer failed |
 | `allocation` |  | host staging or metadata allocation failed |
@@ -114,11 +118,13 @@ pub rec Group {
     all_gather:     fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error;
     reduce_scatter: fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error;
     broadcast:      fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
+    send:           fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
+    recv:           fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
     leave:          fun(ptr, *Group);
 }
 ```
 
-one rank's handle into a collective group. keep its address stable and use it from one thread
+one rank's handle into a communication group. keep its address stable and use it from one thread
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -128,13 +134,15 @@ one rank's handle into a collective group. keep its address stable and use it fr
 | `rank` | `usize` | zero-based rank index within 0..world |
 | `timeout_ms` | `u64` | per-call deadline budget in milliseconds, in 1..=MAX_TIMEOUT_MS |
 | `seq` | `u64` | number of collectives completed or cleanly rejected on this group |
-| `faulted` | `u1` | set once a fatal collective error leaves the group unusable |
-| `last_error` | `Error` | outcome of the most recent collective call |
-| `busy` | `u32` | re-entrancy guard held while a collective callback runs |
+| `faulted` | `u1` | set once a fatal collective or point-to-point error leaves the group unusable |
+| `last_error` | `Error` | outcome of the most recent collective or point-to-point call |
+| `busy` | `u32` | re-entrancy guard held while a group callback runs |
 | `all_reduce` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, op, deadline) |
 | `all_gather` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, deadline) |
 | `reduce_scatter` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, op, deadline) |
 | `broadcast` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, root, deadline) |
+| `send` | `fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst_rank, deadline) |
+| `recv` | `fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, dst, src_rank, deadline) |
 | `leave` | `fun(ptr, *Group)` | transport teardown hook taking (context, group), nil for none |
 
 ## Functions
@@ -223,6 +231,46 @@ allowed on root), and root is part of the collective operation identity agreed u
 | `src` | input tensor on g.device read only on rank == root (ignored on non-root ranks, which may pass nil), forwarded unmodified |
 | `dst` | output tensor on g.device defining the common dtype and element count on every rank, forwarded even when nil |
 | `root` | source rank index forming part of the collective operation identity, forwarded unmodified even when out of range |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### send
+
+```mach
+pub fun send(g: *Group, src: *smll.tensor.Tensor, dst_rank: usize) Error
+```
+
+send src directly to dst_rank on a per-pair sequence space disjoint from g.seq
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without modifying g.last_error,
+validates dst_rank != g.rank and dst_rank \< g.world (updating g.last_error to configuration on invalid peer without
+faulting or computing a deadline), computes a checked monotonic deadline from g.timeout_ms, and invokes g.send
+forwarding src even when nil
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `src` | input tensor on g.device, forwarded to transport preflight even when nil |
+| `dst_rank` | destination rank index in 0..g.world distinct from g.rank |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### recv
+
+```mach
+pub fun recv(g: *Group, dst: *smll.tensor.Tensor, src_rank: usize) Error
+```
+
+receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without modifying g.last_error,
+validates src_rank != g.rank and src_rank \< g.world (updating g.last_error to configuration on invalid peer without
+faulting or computing a deadline), computes a checked monotonic deadline from g.timeout_ms, and invokes g.recv
+forwarding dst even when nil
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `dst` | output tensor on g.device backed by owned storage, forwarded to transport preflight even when nil |
+| `src_rank` | source rank index in 0..g.world distinct from g.rank |
 | **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
 
 ### dnit
