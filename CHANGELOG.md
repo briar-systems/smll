@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-30
+
+### Added
+
+- `smll.dist.all_reduce` computes a blocking sum or mean across threads in one process. The CPU rendezvous stages full dense `single` tensors and accumulates in rank order in `f64`. Each rank can use a separate destination or reduce in place. See the [two-rank example](https://github.com/briar-systems/smll/tree/v0.23.0/demo/dist) ([#293](https://github.com/briar-systems/smll/issues/293)).
+- A rejected preflight leaves destinations untouched and lets the group try again. A timeout faults the group. If a failure occurs after writes begin, the affected destinations become unusable and their versions do not advance.
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.22.1](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.22.1) or a later compatible release.
+
 ## [0.22.0] - 2026-12-30
 
 ### Added
