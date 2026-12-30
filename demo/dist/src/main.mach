@@ -1,9 +1,11 @@
-# run two CPU ranks through sum and mean all_reduce collectives
+# run two CPU ranks through all four collectives and a row-parallel linear layer
 
 use B: smll.backend;
 use smll.backend.cpu;
 use D: smll.dist;
 use R: smll.dist.rendezvous;
+use smll.nn;
+use O: smll.ops;
 use T: smll.tensor;
 use A: std.allocator;
 use std.allocator.page;
@@ -15,21 +17,157 @@ use std.types.size.usize;
 
 val WORLD:      usize = 2;
 val COUNT:      usize = 4;
+val SHARD:      usize = 2;
+val GATHER:     usize = 8;
+val BCAST_ROOT: usize = 1;
+val LIN_ROWS:   usize = 2;
+val LIN_IN:     usize = 4;
+val LIN_SHARD:  usize = 2;
+val LIN_OUT:    usize = 3;
+val LIN_ELEMS:  usize = 6;
 val TIMEOUT_MS: u64   = 5000;
 
 rec Worker {
-    g:      D.Group;
-    input:  [4]f64;
-    status: i32;
+    g:       D.Group;
+    input:   [4]f64;
+    x_shard: [4]f64;
+    w_shard: [6]f64;
+    bias:    [3]f64;
+    ref_out: [6]f64;
+    status:  i32;
 }
 
-fun check_values(x: *T.Tensor, expected: *f64) u1 {
+fun check_values(x: *T.Tensor, expected: *f64, n: usize) u1 {
     var i: usize = 0;
-    for (i < COUNT) {
+    for (i < n) {
         if (T.get(x, i) != expected[i]) { ret 0; }
         i = i + 1;
     }
     ret 1;
+}
+
+# run a row-parallel linear layer using a two-round rejection vote without downloading flags
+#
+# preconditions: out is non-nil (returns configuration locally) and layer.bias != nil matches across all ranks.
+# when bias is present, a one-element zero int32 ack tensor is preallocated before round 1 so round 2 can signal a
+# local bias-add failure by passing nil instead of downloading a flag from the device
+# ---
+# g:       active collective group handle
+# t:       tape owning the local partial, ack, and output tensors
+# layer:   linear layer holding this rank's [outputs, inputs / world] weight shard and replicated optional bias
+# x_shard: input activation shard shaped [..., rows, inputs / world]
+# out:     destination receiving the output tensor on success, or nil on error
+# ret:     ok on success, configuration on invalid local out, backend on local bias-add failure, or collective error
+fun row_parallel_linear(g: *D.Group, t: *T.Tape, layer: *nn.Linear, x_shard: *T.Tensor, out: **T.Tensor) D.Error {
+    if (out == nil) { ret D.Error.configuration{}; }
+    @out = nil;
+    if (g == nil)       { ret D.Error.configuration{}; }
+    if (g.faulted != 0) { ret D.Error.faulted{}; }
+
+    var ack: *T.Tensor = nil;
+    if (t != nil && layer != nil && layer.bias != nil) {
+        var one: [1]usize = [1]usize{1};
+        ack = T.zeros_as(t, ?one[0], 1, 0, B.DType.int32{});
+    }
+
+    var partial: *T.Tensor = nil;
+    if (t != nil && layer != nil && layer.weight != nil && x_shard != nil &&
+        (layer.bias == nil || ack != nil)) {
+        val wt: *T.Tensor = T.transpose(t, T.bind(t, layer.weight.value), 0, 1);
+        partial = O.matmul(t, x_shard, wt);
+    }
+
+    val r_err: D.Error = D.all_reduce(g, partial, partial, D.ReduceOp.sum{});
+    if (!sel r_err.ok) { ret r_err; }
+
+    if (layer.bias == nil) {
+        @out = partial;
+        ret D.Error.ok{};
+    }
+
+    val y:    *T.Tensor = O.add(t, partial, T.bind(t, layer.bias.value));
+    var vote: *T.Tensor = ack;
+    if (y == nil) { vote = nil; }
+    val v_err: D.Error = D.all_reduce(g, vote, vote, D.ReduceOp.sum{});
+    if (!sel v_err.ok) {
+        if (y == nil && sel v_err.configuration) { ret D.Error.backend{}; }
+        ret v_err;
+    }
+
+    @out = y;
+    ret D.Error.ok{};
+}
+
+fun run_collectives(g: *D.Group, tape: *T.Tape, w: *Worker) i32 {
+    var dims:        [1]usize = [1]usize{COUNT};
+    var g_dims:      [1]usize = [1]usize{GATHER};
+    var s_dims:      [1]usize = [1]usize{SHARD};
+    var want_sum:    [4]f64   = [4]f64{11.0, 22.0, 33.0, 44.0};
+    var want_avg:    [4]f64   = [4]f64{5.5, 11.0, 16.5, 22.0};
+    var want_min:    [4]f64   = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var want_max:    [4]f64   = [4]f64{10.0, 20.0, 30.0, 40.0};
+    var want_gather: [8]f64   = [8]f64{1.0, 20.0, 3.0, 40.0, 10.0, 2.0, 30.0, 4.0};
+    var want_bcast:  [4]f64   = [4]f64{10.0, 2.0, 30.0, 4.0};
+    var want_scat:   [2]f64   = [2]f64{11.0, 22.0};
+    if (g.rank == 1) {
+        want_scat = [2]f64{33.0, 44.0};
+    }
+
+    val src:       *T.Tensor = T.from(tape, ?dims[0], 1, ?w.input[0], COUNT, 0);
+    val dst:       *T.Tensor = T.zeros(tape, ?dims[0], 1, 0);
+    val gathered:  *T.Tensor = T.zeros(tape, ?g_dims[0], 1, 0);
+    val scattered: *T.Tensor = T.zeros(tape, ?s_dims[0], 1, 0);
+    if (src == nil || dst == nil || gathered == nil || scattered == nil) { ret 2; }
+
+    val sum_err: D.Error = D.all_reduce(g, src, dst, D.ReduceOp.sum{});
+    if (!sel sum_err.ok || !check_values(dst, ?want_sum[0], COUNT)) { ret 3; }
+
+    val mean_err: D.Error = D.all_reduce(g, src, dst, D.ReduceOp.mean{});
+    if (!sel mean_err.ok || !check_values(dst, ?want_avg[0], COUNT)) { ret 4; }
+
+    val min_err: D.Error = D.all_reduce(g, src, dst, D.ReduceOp.min{});
+    if (!sel min_err.ok || !check_values(dst, ?want_min[0], COUNT)) { ret 5; }
+
+    val max_err: D.Error = D.all_reduce(g, src, dst, D.ReduceOp.max{});
+    if (!sel max_err.ok || !check_values(dst, ?want_max[0], COUNT)) { ret 6; }
+
+    val gather_err: D.Error = D.all_gather(g, src, gathered);
+    if (!sel gather_err.ok || !check_values(gathered, ?want_gather[0], GATHER)) { ret 7; }
+
+    val scatter_err: D.Error = D.reduce_scatter(g, src, scattered, D.ReduceOp.sum{});
+    if (!sel scatter_err.ok || !check_values(scattered, ?want_scat[0], SHARD)) { ret 8; }
+
+    var bcast_src: *T.Tensor = nil;
+    if (g.rank == BCAST_ROOT) { bcast_src = src; }
+    val bcast_err: D.Error = D.broadcast(g, bcast_src, dst, BCAST_ROOT);
+    if (!sel bcast_err.ok || !check_values(dst, ?want_bcast[0], COUNT)) { ret 9; }
+    ret 0;
+}
+
+fun run_row_parallel(g: *D.Group, w: *Worker) i32 {
+    var model: nn.Model;
+    if (!nn.init(?model, 1)) { ret 10; }
+    fin { nn.dnit(?model); }
+    if (!nn.place(?model, ?cpu.HOST, B.DType.single{})) { ret 11; }
+
+    val layer: *nn.Linear = nn.linear(?model, "proj", LIN_SHARD, LIN_OUT, 1);
+    if (layer == nil || layer.weight == nil || layer.bias == nil)          { ret 12; }
+    if (!T.upload(layer.weight.value, ?w.w_shard[0], LIN_OUT * LIN_SHARD)) { ret 13; }
+    if (!T.upload(layer.bias.value, ?w.bias[0], LIN_OUT))                  { ret 14; }
+
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 15; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var x_dims:  [2]usize  = [2]usize{LIN_ROWS, LIN_SHARD};
+    val x_shard: *T.Tensor = T.from(?tape, ?x_dims[0], 2, ?w.x_shard[0], LIN_ROWS * LIN_SHARD, 0);
+    if (x_shard == nil) { ret 16; }
+
+    var y:      *T.Tensor = nil;
+    val rp_err: D.Error   = row_parallel_linear(g, ?tape, layer, x_shard, ?y);
+    if (!sel rp_err.ok || y == nil || !check_values(y, ?w.ref_out[0], LIN_ELEMS)) { ret 17; }
+    ret 0;
 }
 
 fun run_worker(arg: *u8) {
@@ -44,31 +182,51 @@ fun run_worker(arg: *u8) {
     fin { T.dnit(?tape); }
     tape.dtype = B.DType.single{};
 
-    var dims:     [1]usize  = [1]usize{COUNT};
-    var want_sum: [4]f64    = [4]f64{11.0, 22.0, 33.0, 44.0};
-    var want_avg: [4]f64    = [4]f64{5.5, 11.0, 16.5, 22.0};
-    val src:      *T.Tensor = T.from(?tape, ?dims[0], 1, ?w.input[0], COUNT, 0);
-    val dst:      *T.Tensor = T.zeros(?tape, ?dims[0], 1, 0);
-    if (src == nil || dst == nil) {
-        w.status = 2;
+    val c_status: i32 = run_collectives(?w.g, ?tape, w);
+    if (c_status != 0) {
+        w.status = c_status;
         ret;
     }
 
-    val sum_err: D.Error = D.all_reduce(?w.g, src, dst, D.ReduceOp.sum{});
-    if (!sel sum_err.ok || !check_values(dst, ?want_sum[0])) {
-        w.status = 3;
-        ret;
-    }
+    w.status = run_row_parallel(?w.g, w);
+}
 
-    val mean_err: D.Error = D.all_reduce(?w.g, src, dst, D.ReduceOp.mean{});
-    if (!sel mean_err.ok || !check_values(dst, ?want_avg[0])) {
-        w.status = 4;
-        ret;
-    }
+fun compute_reference(full_x: *f64, full_w: *f64, bias: *f64, out: *f64) u1 {
+    var model: nn.Model;
+    if (!nn.init(?model, 1)) { ret 0; }
+    fin { nn.dnit(?model); }
+    if (!nn.place(?model, ?cpu.HOST, B.DType.single{})) { ret 0; }
+
+    val layer: *nn.Linear = nn.linear(?model, "proj", LIN_IN, LIN_OUT, 1);
+    if (layer == nil || layer.weight == nil || layer.bias == nil) { ret 0; }
+    if (!T.upload(layer.weight.value, full_w, LIN_OUT * LIN_IN))  { ret 0; }
+    if (!T.upload(layer.bias.value, bias, LIN_OUT))               { ret 0; }
+
+    var tape: T.Tape;
+    if (!T.init(?tape, 0)) { ret 0; }
+    fin { T.dnit(?tape); }
+    tape.dtype = B.DType.single{};
+
+    var x_dims: [2]usize  = [2]usize{LIN_ROWS, LIN_IN};
+    val x:      *T.Tensor = T.from(?tape, ?x_dims[0], 2, full_x, LIN_ROWS * LIN_IN, 0);
+    if (x == nil) { ret 0; }
+    val y: *T.Tensor = nn.forward(?tape, layer, x);
+    if (y == nil) { ret 0; }
+    ret T.download(y, out, LIN_ELEMS);
 }
 
 #[symbol("main")]
 fun main(argc: i64, argv: **u8) i64 {
+    var full_x: [8]f64  = [8]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+    var full_w: [12]f64 = [12]f64{
+        1.0, 0.5, -1.0, 2.0,
+        -0.5, 1.5, 0.25, -1.0,
+        2.0, -1.0, 0.5, 0.5,
+    };
+    var bias:    [3]f64 = [3]f64{0.5, -1.0, 2.0};
+    var ref_out: [6]f64;
+    if (!compute_reference(?full_x[0], ?full_w[0], ?bias[0], ?ref_out[0])) { ret 8; }
+
     var alloc: A.Allocator;
     val made:  err[A.Error] = page.make(?alloc);
     if (sel made.err) { ret 1; }
@@ -78,8 +236,20 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!sel init_err.ok) { ret 2; }
 
     var workers: [2]Worker = [2]Worker{
-        Worker{input: [4]f64{1.0, 2.0, 3.0, 4.0}},
-        Worker{input: [4]f64{10.0, 20.0, 30.0, 40.0}},
+        Worker{
+            input:   [4]f64{1.0, 20.0, 3.0, 40.0},
+            x_shard: [4]f64{1.0, 2.0, 5.0, 6.0},
+            w_shard: [6]f64{1.0, 0.5, -0.5, 1.5, 2.0, -1.0},
+            bias:    bias,
+            ref_out: ref_out,
+        },
+        Worker{
+            input:   [4]f64{10.0, 2.0, 30.0, 4.0},
+            x_shard: [4]f64{3.0, 4.0, 7.0, 8.0},
+            w_shard: [6]f64{-1.0, 2.0, 0.25, -1.0, 0.5, 0.5},
+            bias:    bias,
+            ref_out: ref_out,
+        },
     };
     var joined: usize = 0;
     for (joined < WORLD) {
@@ -118,6 +288,6 @@ fun main(argc: i64, argv: **u8) i64 {
     if (!R.close(?rv))                                    { ret 6; }
     if (workers[0].status != 0 || workers[1].status != 0) { ret 7; }
 
-    print.println("dist demo ok: 2 ranks sum=[11,22,33,44] mean=[5.5,11,16.5,22]");
+    print.println("dist demo ok: 2 ranks all_reduce(sum/mean/min/max) all_gather reduce_scatter(sum) broadcast(root=1) row_parallel_linear");
     ret 0;
 }

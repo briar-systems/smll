@@ -1,11 +1,13 @@
 # in-process host-staged rendezvous transport implementing smll.dist collective groups across threads
 #
 # initialize one Rendezvous with init, attach one Group per rank with join (exclusive rank ownership, unique non-HOST
-# device per rank), run synchronous all_reduce calls (sum or mean over full dense single-precision tensors), call
-# smll.dist.dnit on every group, wait for all worker threads touching the rendezvous to exit, and then release it with
-# close. recoverable preflight errors return peer_rejected to healthy peers without faulting; fatal errors (mismatch,
-# timeout, peer_lost, backend write/drain failures) latch permanently and mark dst and its severed views unloaded if
-# output writes have begun
+# device per rank), run synchronous all_reduce, all_gather, reduce_scatter, and broadcast calls (sum, mean, min, or max
+# over double, single, half, bfloat, and int32 for reductions; all seven backend dtypes including int8 and uint8 for
+# all_gather and broadcast; broadcast ignores non-root src and validates root collectively), call smll.dist.dnit on
+# every group, wait for all worker threads touching the rendezvous to exit, and then release it with close. recoverable
+# preflight errors (including agreed out-of-range broadcast root) return peer_rejected to healthy peers without
+# faulting; fatal errors (mismatch, timeout, peer_lost, backend write/drain failures) latch permanently and mark dst
+# and its severed views unloaded if output writes have begun
 
 use B: smll.backend;
 use smll.backend.cpu;
@@ -13,6 +15,7 @@ use D:     smll.dist;
 use T:     smll.tensor;
 use A:     std.allocator;
 use clock: std.chrono.time;
+use F:     std.math.float;
 use std.memory;
 use std.sync.condition;
 use std.sync.condition.Condition;
@@ -21,6 +24,10 @@ use std.sync.mutex.Mutex;
 use std.types.result.res;
 use std.types.size.usize;
 
+#[testing]
+use smll.nn;
+#[testing]
+use O: smll.ops;
 #[testing]
 use std.allocator.testing;
 #[testing]
@@ -43,18 +50,19 @@ rec RankSlot {
 }
 
 rec RankEntry {
-    entered:      u1;
-    op:           u8;
-    reduce_op:    u8;
-    meta_valid:   u1;
-    src_dtype:    B.DType;
-    dst_dtype:    B.DType;
-    count:        usize;
-    local_error:  D.Error;
-    staged:       *f32;
-    staged_count: usize;
-    wrote:        u1;
-    write_error:  u1;
+    entered:        u1;
+    op:             u8;
+    reduce_op:      u8;
+    root:           usize;
+    meta_valid:     u1;
+    src_dtype:      B.DType;
+    dst_dtype:      B.DType;
+    per_rank_count: usize;
+    local_error:    D.Error;
+    staged:         *u64;
+    staged_words:   usize;
+    wrote:          u1;
+    write_error:    u1;
 }
 
 rec Generation {
@@ -66,12 +74,13 @@ rec Generation {
     writes_started: u1;
     op:             u8;
     reduce_op:      u8;
+    root:           usize;
     has_deadline:   u1;
     deadline:       clock.Instant;
     arrived:        usize;
     completed:      usize;
     refs:           usize;
-    result:         *f32;
+    result:         *u64;
     entries:        *RankEntry;
 }
 
@@ -122,9 +131,25 @@ val OUTCOME_OK:       u8 = 1;
 val OUTCOME_REJECTED: u8 = 2;
 val OUTCOME_FAULT:    u8 = 3;
 
-val OP_ALL_REDUCE: u8 = 1;
-val REDUCE_SUM:    u8 = 0;
-val REDUCE_MEAN:   u8 = 1;
+val OP_ALL_REDUCE:     u8 = 1;
+val OP_ALL_GATHER:     u8 = 2;
+val OP_REDUCE_SCATTER: u8 = 3;
+val OP_BROADCAST:      u8 = 4;
+
+val REDUCE_SUM:  u8 = 0;
+val REDUCE_MEAN: u8 = 1;
+val REDUCE_MIN:  u8 = 2;
+val REDUCE_MAX:  u8 = 3;
+
+val I32_MIN_128:    i128 = (-2147483648i64)::i128;
+val I32_MAX_128:    i128 = 2147483647i128;
+val BFLOAT_SHIFT:   u32  = 16;
+val BFLOAT_HALF:    u32  = 0x7fff;
+val BFLOAT_QUIET:   u32  = 0x40;
+val FLOAT_EXPONENT: u32  = 0x7f800000;
+val FLOAT_MANTISSA: u32  = 0x007fffff;
+val F64_QUIET_NAN:  u64  = 0x7ff8000000000000u64;
+val F32_QUIET_NAN:  u32  = 0x7fc00000u32;
 
 val DEADLINE_OK:        u8 = 0;
 val DEADLINE_EXPIRED:   u8 = 1;
@@ -193,6 +218,9 @@ fun group_is_empty(g: *D.Group) u1 {
         sel g.last_error.ok &&
         g.busy == 0 &&
         g.all_reduce == nil &&
+        g.all_gather == nil &&
+        g.reduce_scatter == nil &&
+        g.broadcast == nil &&
         g.leave == nil;
 }
 
@@ -200,9 +228,11 @@ fun group_is_empty(g: *D.Group) u1 {
 #
 # each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
 # empty/zeroed D.Group (or one already released via smll.dist.dnit); a non-empty g is rejected with configuration
-# without modifying g. non-HOST devices cannot be bound to more than one active rank simultaneously; ranks sharing
-# cpu.HOST must pass disjoint dst buffers across ranks. dst must be backed by owned storage (borrowed T.bind or
-# cross-tape T.gradient_view storage is rejected with shape). call smll.dist.dnit on g before closing r or device
+# without modifying g. attaches all_reduce, all_gather, reduce_scatter, broadcast, and leave. non-HOST devices cannot
+# be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst buffers across
+# ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is rejected with
+# shape). all_gather and reduce_scatter disallow same-buffer aliasing; all_reduce and broadcast allow exact full-dense
+# in-place operation, and broadcast ignores non-root src. call smll.dist.dnit on g before closing r or device
 # ---
 # r:          initialized open rendezvous
 # g:          empty/zeroed destination group handle at a stable address, left untouched on refusal
@@ -252,13 +282,16 @@ pub fun join(r: *Rendezvous, g: *D.Group, rank: usize, device: *B.Device, timeou
     mutex.unlock(?r.lock);
 
     @g = D.Group{
-        context:    r,
-        device:     device,
-        world:      w,
-        rank:       rank,
-        timeout_ms: timeout_ms,
-        all_reduce: rendezvous_all_reduce,
-        leave:      rendezvous_leave,
+        context:        r,
+        device:         device,
+        world:          w,
+        rank:           rank,
+        timeout_ms:     timeout_ms,
+        all_reduce:     rendezvous_all_reduce,
+        all_gather:     rendezvous_all_gather,
+        reduce_scatter: rendezvous_reduce_scatter,
+        broadcast:      rendezvous_broadcast,
+        leave:          rendezvous_leave,
     };
     ret D.Error.ok{};
 }
@@ -378,7 +411,7 @@ fun release_gen(r: *Rendezvous, gen: *Generation) {
     for (i < r.world) {
         val e: *RankEntry = ?gen.entries[i];
         if (e.staged != nil) {
-            A.deallocate[f32](?r.alloc, e.staged, e.staged_count);
+            A.deallocate[u64](?r.alloc, e.staged, e.staged_words);
         }
         i = i + 1;
     }
@@ -388,9 +421,9 @@ fun release_gen(r: *Rendezvous, gen: *Generation) {
 }
 
 # free a rank-local staging buffer that was never deposited into a generation (caller holds r.lock)
-fun free_staged(r: *Rendezvous, staged: *f32, staged_count: usize) {
+fun free_staged(r: *Rendezvous, staged: *u64, staged_words: usize) {
     if (staged != nil) {
-        A.deallocate[f32](?r.alloc, staged, staged_count);
+        A.deallocate[u64](?r.alloc, staged, staged_words);
     }
 }
 
@@ -453,32 +486,84 @@ fun check_tensor_desc(x: *T.Tensor, device: *B.Device, out: *TensorDesc) D.Error
     ret D.Error.ok{};
 }
 
-# validate src and dst locally without returning early so every rank still joins the preflight vote
-fun preflight_local(src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
-    src_desc: *TensorDesc, dst_desc: *TensorDesc) D.Error {
-    if (src == nil || dst == nil) { ret D.Error.configuration{}; }
+# number of 8-byte u64 words required to hold bytes (caller bounds bytes <= MAX_USIZE - 7)
+fun bytes_to_words(bytes: usize) usize {
+    ret bytes / 8 + ((bytes & 7) != 0)::usize;
+}
 
-    val src_err: D.Error = check_tensor_desc(src, device, src_desc);
-    if (!sel src_err.ok) { ret src_err; }
+# widen a stored bfloat16 bit pattern into binary32
+fun bfloat_to_f32(v: u16) f32 {
+    ret (v::u32 << BFLOAT_SHIFT):~f32;
+}
+
+# round a binary32 value to bfloat16 (ties to even), preserving and quieting NaNs before applying bias
+fun f32_to_bfloat(x: f32) u16 {
+    val bits: u32 = x:~u32;
+    if ((bits & FLOAT_EXPONENT) == FLOAT_EXPONENT && (bits & FLOAT_MANTISSA) != 0) {
+        ret ((bits >> BFLOAT_SHIFT) | BFLOAT_QUIET)::u16;
+    }
+    val bias: u32 = BFLOAT_HALF + ((bits >> BFLOAT_SHIFT) & 1);
+    ret ((bits + bias) >> BFLOAT_SHIFT)::u16;
+}
+
+# encode a public ReduceOp tag into its generation wire code
+fun reduce_op_code(op: D.ReduceOp) u8 {
+    if (sel op.mean) { ret REDUCE_MEAN; }
+    if (sel op.min)  { ret REDUCE_MIN; }
+    if (sel op.max)  { ret REDUCE_MAX; }
+    ret REDUCE_SUM;
+}
+
+# whether dt participates in arithmetic reductions (all backend dtypes except int8 and uint8)
+fun is_arith_dtype(dt: B.DType) u1 {
+    ret !(sel dt.int8 || sel dt.uint8);
+}
+
+# validate op arguments, src, and dst locally without returning early so every rank still joins the preflight vote
+fun preflight_local(op: u8, rank: usize, world: usize, root: usize,
+    src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
+    src_desc: *TensorDesc, dst_desc: *TensorDesc, per_rank_count: *usize) D.Error {
+    if (world == 0 || (op == OP_BROADCAST && root >= world)) { ret D.Error.configuration{}; }
+    val needs_src: u1 = op != OP_BROADCAST || rank == root;
+    if ((needs_src != 0 && src == nil) || dst == nil) { ret D.Error.configuration{}; }
+
+    if (needs_src != 0) {
+        val src_err: D.Error = check_tensor_desc(src, device, src_desc);
+        if (!sel src_err.ok) { ret src_err; }
+    }
     val dst_err: D.Error = check_tensor_desc(dst, device, dst_desc);
-    if (!sel dst_err.ok)                                          { ret dst_err; }
-    if (!sel src_desc.dtype.single || !sel dst_desc.dtype.single) { ret D.Error.dtype{}; }
+    if (!sel dst_err.ok) { ret dst_err; }
+    if (needs_src == 0)  { @src_desc = @dst_desc; }
 
-    val src_buf: *B.Buffer = src.store.buffer;
-    val dst_buf: *B.Buffer = dst.store.buffer;
-    if (src_buf != dst_buf) {
-        if (src_buf.mapped != nil && dst_buf.mapped != nil &&
-            memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
-            ret D.Error.alias{};
+    if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
+        if (!is_arith_dtype(dst_desc.dtype) || (needs_src != 0 && !is_arith_dtype(src_desc.dtype))) {
+            ret D.Error.dtype{};
         }
     }
-    or {
-        val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
-            T.dense(src) && T.dense(dst);
-        if (!exact_in_place) {
-            val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
-            val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
-            if (overlaps && !same_span) { ret D.Error.alias{}; }
+    if (needs_src != 0 && !B.same(src_desc.dtype, dst_desc.dtype)) {
+        ret D.Error.dtype{};
+    }
+
+    if (needs_src != 0) {
+        val src_buf: *B.Buffer = src.store.buffer;
+        val dst_buf: *B.Buffer = dst.store.buffer;
+        if (src_buf != dst_buf) {
+            if (src_buf.mapped != nil && dst_buf.mapped != nil &&
+                memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
+                ret D.Error.alias{};
+            }
+        }
+        or (op == OP_ALL_GATHER || op == OP_REDUCE_SCATTER) {
+            ret D.Error.alias{};
+        }
+        or {
+            val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
+                T.dense(src) && T.dense(dst);
+            if (!exact_in_place) {
+                val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
+                val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
+                if (overlaps && !same_span) { ret D.Error.alias{}; }
+            }
         }
     }
 
@@ -487,9 +572,23 @@ fun preflight_local(src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
         ret D.Error.shape{};
     }
 
-    if (!T.dense(src) || !T.dense(dst) || src.count != dst.count ||
-        src_desc.bytes > src_buf.bytes || dst_desc.bytes > dst_buf.bytes) {
+    if (needs_src != 0 && (!T.dense(src) || src_desc.bytes > src.store.buffer.bytes)) { ret D.Error.shape{}; }
+    if (!T.dense(dst) || dst_desc.bytes > dst.store.buffer.bytes)                     { ret D.Error.shape{}; }
+    if ((needs_src != 0 && src_desc.bytes > MAX_USIZE - 7) || dst_desc.bytes > MAX_USIZE - 7) {
         ret D.Error.shape{};
+    }
+
+    if (op == OP_ALL_REDUCE || op == OP_BROADCAST) {
+        if (needs_src != 0 && src.count != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    or (op == OP_ALL_GATHER) {
+        if (src.count > MAX_USIZE / world || src.count * world != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = src.count;
+    }
+    or {
+        if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
     }
     ret D.Error.ok{};
 }
@@ -517,20 +616,184 @@ fun bump_storage_version(s: *T.Storage) {
     }
 }
 
-# reduce staged rank buffers in fixed rank order using f64 accumulation so -0.0f32 signs remain exact
-fun reduce_staged(entries: *RankEntry, world: usize, count: usize, is_mean: u1) {
-    var j: usize = 0;
+# reduce staged double buffers in fixed rank order with IEEE min/max and canonical quiet NaNs
+fun reduce_f64(entries: *RankEntry, world: usize, count: usize, rop: u8) {
+    val p0: *f64  = (entries[0].staged)::*f64;
+    var j:  usize = 0;
     for (j < count) {
-        var acc: f64   = entries[0].staged[j]::f64;
-        var k:   usize = 1;
-        for (k < world) {
-            acc = acc + entries[k].staged[j]::f64;
-            k   = k + 1;
+        var acc: f64 = p0[j];
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f64 = (entries[k].staged)::*f64;
+                acc = acc + pk[j];
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
         }
-        if (is_mean) { acc = acc / world::f64; }
-        entries[0].staged[j] = acc::f32;
-        j                    = j + 1;
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, acc); }
+            or                     { acc = F.maximum_f64(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f64 = (entries[k].staged)::*f64;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, pk[j]); }
+                or                     { acc = F.maximum_f64(acc, pk[j]); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F64_QUIET_NAN:~f64; }
+        }
+        p0[j] = acc;
+        j     = j + 1;
     }
+}
+
+# reduce staged single buffers in fixed rank order using f64 sum/mean and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_f32(entries: *RankEntry, world: usize, count: usize, rop: u8) {
+    val p0: *f32  = (entries[0].staged)::*f32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var acc: f64   = p0[j]::f64;
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *f32 = (entries[k].staged)::*f32;
+                acc = acc + pk[j]::f64;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
+            p0[j] = acc::f32;
+        }
+        or {
+            var acc: f32 = p0[j];
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f32 = (entries[k].staged)::*f32;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]); }
+                or                     { acc = F.maximum_f32(acc, pk[j]); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
+
+# reduce staged half buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_f16(entries: *RankEntry, world: usize, count: usize, rop: u8) {
+    val p0: *f16  = (entries[0].staged)::*f16;
+    var j:  usize = 0;
+    for (j < count) {
+        var acc: f32 = p0[j]::f32;
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f16 = (entries[k].staged)::*f16;
+                acc = acc + pk[j]::f32;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+        }
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f16 = (entries[k].staged)::*f16;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]::f32); }
+                or                     { acc = F.maximum_f32(acc, pk[j]::f32); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+        }
+        p0[j] = acc::f16;
+        j     = j + 1;
+    }
+}
+
+# reduce staged bfloat buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_bf16(entries: *RankEntry, world: usize, count: usize, rop: u8) {
+    val p0: *u16  = (entries[0].staged)::*u16;
+    var j:  usize = 0;
+    for (j < count) {
+        var acc: f32 = bfloat_to_f32(p0[j]);
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *u16 = (entries[k].staged)::*u16;
+                acc = acc + bfloat_to_f32(pk[j]);
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+        }
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *u16 = (entries[k].staged)::*u16;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, bfloat_to_f32(pk[j])); }
+                or                     { acc = F.maximum_f32(acc, bfloat_to_f32(pk[j])); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+        }
+        p0[j] = f32_to_bfloat(acc);
+        j     = j + 1;
+    }
+}
+
+# reduce staged int32 buffers in fixed rank order using i128 sum/mean (clamped once on sum) and signed min/max
+fun reduce_i32(entries: *RankEntry, world: usize, count: usize, rop: u8) {
+    val p0: *i32  = (entries[0].staged)::*i32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var acc: i128  = p0[j]::i128;
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *i32 = (entries[k].staged)::*i32;
+                acc = acc + pk[j]::i128;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) {
+                acc = acc / world::i128;
+            }
+            or {
+                if (acc > I32_MAX_128) { acc = I32_MAX_128; }
+                or (acc < I32_MIN_128) { acc = I32_MIN_128; }
+            }
+            p0[j] = acc::i32;
+        }
+        or {
+            var acc: i32   = p0[j];
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *i32 = (entries[k].staged)::*i32;
+                if (rop == REDUCE_MIN) {
+                    if (pk[j] < acc) { acc = pk[j]; }
+                }
+                or {
+                    if (pk[j] > acc) { acc = pk[j]; }
+                }
+                k = k + 1;
+            }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
+
+# reduce staged rank buffers in fixed rank order into rank 0's staging buffer
+fun reduce_staged(entries: *RankEntry, world: usize, count: usize, dtype: B.DType, rop: u8) {
+    if (sel dtype.double) { reduce_f64(entries, world, count, rop); }
+    or (sel dtype.single) { reduce_f32(entries, world, count, rop); }
+    or (sel dtype.half)   { reduce_f16(entries, world, count, rop); }
+    or (sel dtype.bfloat) { reduce_bf16(entries, world, count, rop); }
+    or                    { reduce_i32(entries, world, count, rop); }
 }
 
 # determine whether any arrived rank failed local preflight (caller holds r.lock)
@@ -543,16 +806,16 @@ fun any_local_rejection(gen: *Generation, world: usize) u1 {
     ret 0;
 }
 
-# verify all arrived locally-valid ranks agree on src/dst dtype and element count (caller holds r.lock)
+# verify all arrived locally-valid ranks agree on src/dst dtype and per-rank element count (caller holds r.lock)
 fun metadata_agrees(gen: *Generation, world: usize) u1 {
     val s0: B.DType = gen.entries[0].src_dtype;
     val d0: B.DType = gen.entries[0].dst_dtype;
-    val c0: usize   = gen.entries[0].count;
+    val c0: usize   = gen.entries[0].per_rank_count;
     var i:  usize   = 1;
     for (i < world) {
         if (!B.same(s0, gen.entries[i].src_dtype) ||
             !B.same(d0, gen.entries[i].dst_dtype) ||
-            c0 != gen.entries[i].count) {
+            c0 != gen.entries[i].per_rank_count) {
             ret 0;
         }
         i = i + 1;
@@ -641,50 +904,65 @@ fun finish_early_exit(r: *Rendezvous, gen: *Generation, g: *D.Group, dst: *T.Ten
     ret ferr;
 }
 
-# host-staged four-stage collective all_reduce transport callback
-fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
-    op: D.ReduceOp, deadline: clock.Instant) D.Error {
-    val r:    *Rendezvous = ctx;
-    val rank: usize       = g.rank;
-    val seq:  u64         = g.seq;
-    var rop:  u8          = REDUCE_SUM;
-    if (sel op.mean) { rop = REDUCE_MEAN; }
+# unified host-staged four-stage collective transport for all_reduce, all_gather, reduce_scatter, and broadcast
+fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    op: u8, rop: u8, root: usize, deadline: clock.Instant) D.Error {
+    val r:         *Rendezvous = ctx;
+    val rank:      usize       = g.rank;
+    val seq:       u64         = g.seq;
+    val needs_src: u1          = op != OP_BROADCAST || rank == root;
 
-    # stage 1: local preflight and device-to-host staging without early returns
+    # stage 1: local preflight and device-to-host staging without early returns (zero stage-3 allocations)
     var src_desc:     TensorDesc;
     var dst_desc:     TensorDesc;
-    var local_error:  D.Error = preflight_local(src, dst, g.device, ?src_desc, ?dst_desc);
+    var per_rank:     usize   = 0;
+    var local_error:  D.Error = preflight_local(op, rank, g.world, root, src, dst, g.device, ?src_desc, ?dst_desc, ?per_rank);
     val meta_valid:   u1      = sel local_error.ok;
     var stage_ok:     u1      = meta_valid;
-    var staged:       *f32    = nil;
-    var staged_count: usize   = 0;
+    var staged:       *u64    = nil;
+    var staged_words: usize   = 0;
 
     if (stage_ok != 0 && !B.sync(g.device)) {
         local_error = D.Error.backend{};
         stage_ok    = 0;
     }
+
+    var alloc_bytes: usize = 0;
     if (stage_ok != 0) {
+        if (op == OP_ALL_GATHER && rank == 0) {
+            alloc_bytes = dst_desc.bytes;
+        }
+        or (op == OP_BROADCAST && rank != root) {
+            alloc_bytes = 0;
+        }
+        or {
+            alloc_bytes = src_desc.bytes;
+        }
+    }
+
+    if (stage_ok != 0 && alloc_bytes != 0) {
         mutex.lock(?r.lock);
         if (r.initialized != 0 && r.faulted == 0 && r.closed == 0) {
-            val sres: res[*f32, A.Error] = A.allocate[f32](?r.alloc, src.count);
+            val want_words: usize              = bytes_to_words(alloc_bytes);
+            val sres:       res[*u64, A.Error] = A.allocate[u64](?r.alloc, want_words);
             if (sel sres.err) {
                 local_error = D.Error.allocation{};
                 stage_ok    = 0;
             }
             or {
                 staged       = sres.ok;
-                staged_count = src.count;
+                staged_words = want_words;
             }
         }
         mutex.unlock(?r.lock);
     }
-    if (stage_ok != 0 && staged != nil) {
+    if (stage_ok != 0 && needs_src != 0 && staged != nil) {
         if (!B.transfer(src.store.buffer, 0, staged::ptr, src_desc.bytes, 0)) {
             mutex.lock(?r.lock);
-            free_staged(r, staged, staged_count);
+            free_staged(r, staged, staged_words);
             mutex.unlock(?r.lock);
             staged       = nil;
-            staged_count = 0;
+            staged_words = 0;
             local_error  = D.Error.backend{};
         }
     }
@@ -693,21 +971,21 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     mutex.lock(?r.lock);
     if (r.initialized == 0 || g.world != r.world || rank >= r.world ||
         r.ranks[rank].active == 0 || r.ranks[rank].device != g.device) {
-        if (r.initialized != 0) { free_staged(r, staged, staged_count); }
+        if (r.initialized != 0) { free_staged(r, staged, staged_words); }
         mutex.unlock(?r.lock);
         g.last_error = D.Error.configuration{};
         ret D.Error.configuration{};
     }
     if (r.faulted != 0) {
         val ret_err: D.Error = arrival_fault_error(r, seq);
-        free_staged(r, staged, staged_count);
+        free_staged(r, staged, staged_words);
         mutex.unlock(?r.lock);
         g.faulted    = 1;
         g.last_error = ret_err;
         ret ret_err;
     }
     if (r.closed != 0) {
-        free_staged(r, staged, staged_count);
+        free_staged(r, staged, staged_words);
         r.faulted     = 1;
         r.fault_error = D.Error.peer_lost{};
         r.fault_seq   = seq;
@@ -720,7 +998,7 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     val gen: *Generation = ?r.gens[(seq & 1)::usize];
     if (gen.phase == PHASE_IDLE) {
         if (seq != r.next_seq) {
-            free_staged(r, staged, staged_count);
+            free_staged(r, staged, staged_words);
             r.faulted     = 1;
             r.fault_error = D.Error.mismatch{};
             r.fault_seq   = seq;
@@ -737,7 +1015,7 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     }
     or (gen.seq != seq || gen.phase != PHASE_PREFLIGHT || gen.retired != 0 || gen.entries[rank].entered != 0) {
         fault_generation(r, gen, D.Error.mismatch{});
-        free_staged(r, staged, staged_count);
+        free_staged(r, staged, staged_words);
         mutex.unlock(?r.lock);
         g.faulted    = 1;
         g.last_error = D.Error.mismatch{};
@@ -746,20 +1024,21 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
 
     gen.refs          = gen.refs + 1;
     gen.entries[rank] = RankEntry{
-        entered:      1,
-        op:           OP_ALL_REDUCE,
-        reduce_op:    rop,
-        meta_valid:   meta_valid,
-        src_dtype:    src_desc.dtype,
-        dst_dtype:    dst_desc.dtype,
-        count:        0,
-        local_error:  local_error,
-        staged:       staged,
-        staged_count: staged_count,
+        entered:        1,
+        op:             op,
+        reduce_op:      rop,
+        root:           root,
+        meta_valid:     meta_valid,
+        src_dtype:      src_desc.dtype,
+        dst_dtype:      dst_desc.dtype,
+        per_rank_count: 0,
+        local_error:    local_error,
+        staged:         staged,
+        staged_words:   staged_words,
     };
-    if (meta_valid != 0) { gen.entries[rank].count = src.count; }
+    if (meta_valid != 0) { gen.entries[rank].per_rank_count = per_rank; }
     staged       = nil;
-    staged_count = 0;
+    staged_words = 0;
     gen.arrived  = gen.arrived + 1;
 
     if (gen.has_deadline == 0 || clock.instant_before(deadline, gen.deadline)) {
@@ -770,14 +1049,15 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     }
 
     if (gen.op == 0) {
-        gen.op        = OP_ALL_REDUCE;
+        gen.op        = op;
         gen.reduce_op = rop;
+        gen.root      = root;
     }
-    or (gen.op != OP_ALL_REDUCE || gen.reduce_op != rop) {
+    or (gen.op != op || gen.reduce_op != rop || gen.root != root) {
         fault_generation(r, gen, D.Error.mismatch{});
     }
 
-    # stage 3: check shared deadline, release rejected generations, verify descriptors, or reduce
+    # stage 3: check shared deadline, release rejected generations, verify descriptors, or combine without allocating
     if (gen.outcome == OUTCOME_PENDING && gen.arrived == r.world) {
         val dl_pre: u8 = check_deadline(gen.deadline);
         if (dl_pre == DEADLINE_EXPIRED) {
@@ -796,14 +1076,35 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         or (!metadata_agrees(gen, r.world)) {
             fault_generation(r, gen, D.Error.mismatch{});
         }
+        or (op == OP_BROADCAST) {
+            gen.result         = gen.entries[gen.root].staged;
+            gen.phase          = PHASE_WRITING;
+            gen.writes_started = 1;
+            condition.broadcast(?r.changed);
+        }
         or {
             gen.phase = PHASE_REDUCING;
             val red_entries: *RankEntry = gen.entries;
             val red_world:   usize      = r.world;
-            val red_count:   usize      = gen.entries[0].count;
-            val is_mean:     u1         = rop == REDUCE_MEAN;
+            val red_dtype:   B.DType    = gen.entries[0].dst_dtype;
+            val per_count:   usize      = gen.entries[0].per_rank_count;
             mutex.unlock(?r.lock);
-            reduce_staged(red_entries, red_world, red_count, is_mean);
+            if (op == OP_ALL_GATHER) {
+                val shard_bytes: usize = per_count * B.size(red_dtype);
+                val out_bytes:   *u8   = (red_entries[0].staged)::*u8;
+                var k:           usize = 1;
+                for (k < red_world) {
+                    memory.raw_copy(?out_bytes[k * shard_bytes], (red_entries[k].staged)::*u8, shard_bytes);
+                    k = k + 1;
+                }
+            }
+            or {
+                var total_count: usize = per_count;
+                if (op == OP_REDUCE_SCATTER) {
+                    total_count = per_count * red_world;
+                }
+                reduce_staged(red_entries, red_world, total_count, red_dtype, rop);
+            }
             mutex.lock(?r.lock);
             if (gen.retired == 0 && r.faulted == 0 && r.closed == 0) {
                 val dl_post: u8 = check_deadline(gen.deadline);
@@ -831,7 +1132,7 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         ret finish_early_exit(r, gen, g, dst, local_error);
     }
 
-    # stage 4: upload reduced buffer, drain device, latch collective completion and publish
+    # stage 4: upload combined buffer slice, drain device, latch collective completion and publish
     if (gen.outcome == OUTCOME_PENDING && (r.faulted != 0 || r.closed != 0)) {
         fault_generation(r, gen, fault_or_lost(r));
     }
@@ -845,9 +1146,17 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         }
     }
     if (gen.outcome == OUTCOME_PENDING) {
-        val result_ptr: *f32 = gen.result;
+        val result_ptr: *u64 = gen.result;
         mutex.unlock(?r.lock);
-        var write_ok: u1 = B.transfer(dst.store.buffer, 0, result_ptr::ptr, dst_desc.bytes, 1);
+        var write_ok: u1 = 0;
+        if (result_ptr != nil) {
+            val base_bytes: *u8 = result_ptr::*u8;
+            var upload_ptr: ptr = result_ptr::ptr;
+            if (op == OP_REDUCE_SCATTER) {
+                upload_ptr = ?base_bytes[rank * dst_desc.bytes];
+            }
+            write_ok = B.transfer(dst.store.buffer, 0, upload_ptr, dst_desc.bytes, 1);
+        }
         if (write_ok) { write_ok = B.sync(g.device); }
         mutex.lock(?r.lock);
         gen.entries[rank].wrote = 1;
@@ -901,6 +1210,30 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     g.faulted    = 1;
     g.last_error = final_err;
     ret final_err;
+}
+
+# host-staged collective all_reduce transport callback
+fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    op: D.ReduceOp, deadline: clock.Instant) D.Error {
+    ret rendezvous_collective(ctx, g, src, dst, OP_ALL_REDUCE, reduce_op_code(op), 0, deadline);
+}
+
+# host-staged collective all_gather transport callback
+fun rendezvous_all_gather(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    deadline: clock.Instant) D.Error {
+    ret rendezvous_collective(ctx, g, src, dst, OP_ALL_GATHER, 0, 0, deadline);
+}
+
+# host-staged collective reduce_scatter transport callback
+fun rendezvous_reduce_scatter(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    op: D.ReduceOp, deadline: clock.Instant) D.Error {
+    ret rendezvous_collective(ctx, g, src, dst, OP_REDUCE_SCATTER, reduce_op_code(op), 0, deadline);
+}
+
+# host-staged collective broadcast transport callback
+fun rendezvous_broadcast(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
+    root: usize, deadline: clock.Instant) D.Error {
+    ret rendezvous_collective(ctx, g, src, dst, OP_BROADCAST, 0, root, deadline);
 }
 
 #[testing]
@@ -1242,7 +1575,9 @@ rec RankJob {
     g:          *D.Group;
     src:        *T.Tensor;
     dst:        *T.Tensor;
+    kind:       u8;
     op:         D.ReduceOp;
+    root:       usize;
     start_gate: *TestGate;
     done_gate:  *TestGate;
     err:        D.Error;
@@ -1252,7 +1587,18 @@ rec RankJob {
 fun run_rank_job(arg: *u8) {
     val j: *RankJob = arg::*RankJob;
     if (j.start_gate != nil) { gate_wait_ms(j.start_gate, 2000); }
-    j.err = D.all_reduce(j.g, j.src, j.dst, j.op);
+    if (j.kind == 0) {
+        j.err = D.all_reduce(j.g, j.src, j.dst, j.op);
+    }
+    or (j.kind == 1) {
+        j.err = D.all_gather(j.g, j.src, j.dst);
+    }
+    or (j.kind == 2) {
+        j.err = D.reduce_scatter(j.g, j.src, j.dst, j.op);
+    }
+    or {
+        j.err = D.broadcast(j.g, j.src, j.dst, j.root);
+    }
     if (j.done_gate != nil) { gate_bump(j.done_gate); }
 }
 
@@ -1871,6 +2217,16 @@ test dist_rv__preflight_validation_and_synchronized_recovery {
     if (tr_base.store.version != tr_d_snap_ver || tr_base.store.buffer.writes != tr_d_snap_wr)       { ret 111; }
     if (!check_recovery_sum(?g0, ?t0, ?g1, ?t1))                                                     { ret 112; }
 
+    # 8c. identical non-dense column slice (src == dst, !T.dense) rejects with shape (not alias)
+    var snap1_nd: RankSnapshot;
+    snapshot_tensor(d1, ?snap1_nd);
+    if (!run_pair(?g0, nd_s, nd_s, D.ReduceOp.sum{}, ?g1, s1, d1, D.ReduceOp.sum{}, ?e0_nd, ?e1_nd))    { ret 170; }
+    if (!err_eq(e0_nd, D.Error.shape{}) || !err_eq(e1_nd, D.Error.peer_rejected{}) || faulted(?r) != 0) { ret 171; }
+    if (mat.store.version != nd_d_snap_ver || mat.store.buffer.writes != nd_d_snap_wr ||
+        mat.store.unloaded != 0) { ret 172; }
+    if (!verify_untouched(d1, ?snap1_nd, ?sent[0], 4)) { ret 173; }
+    if (!check_recovery_sum(?g0, ?t0, ?g1, ?t1))       { ret 174; }
+
     # 9. src.count != dst.count
     var short_v: [2]f64    = [2]f64{1.0, 2.0};
     val short_s: *T.Tensor = make_f32_vec(?t0, ?short_v[0], 2);
@@ -1884,17 +2240,13 @@ test dist_rv__preflight_validation_and_synchronized_recovery {
     val wrong_s: *T.Tensor = make_f32_vec(?host_t, ?v0[0], 4);
     if (!assert_preflight_case(?r, ?g0, ?t0, wrong_s, d0, 1, ?sent[0], 4, ?g1, ?t1, s1, d1, ?sent[0], D.Error.device{}, nil)) { ret 20; }
 
-    # 11. all 6 unsupported dtypes
-    val bad_dts: [6]B.DType = [6]B.DType{
-        B.DType.double{},
-        B.DType.half{},
-        B.DType.bfloat{},
-        B.DType.int32{},
+    # 11. unsupported dtypes (int8 and uint8)
+    val bad_dts: [2]B.DType = [2]B.DType{
         B.DType.int8{},
         B.DType.uint8{},
     };
     var di: usize = 0;
-    for (di < 6) {
+    for (di < 2) {
         var dt_dims: [1]usize  = [1]usize{4};
         val ds:      *T.Tensor = T.blank_as(?t0, ?dt_dims[0], 1, 0, bad_dts[di]);
         val dd:      *T.Tensor = T.blank_as(?t0, ?dt_dims[0], 1, 0, bad_dts[di]);
@@ -2785,6 +3137,21 @@ test dist_rv__three_rank_rejected_vote_conflicting_counts {
     if (!close(?r) || !B.close(?dev0) || !B.close(?dev1) || !B.close(?dev2) || !testing.clean(?chk)) { ret 28; }
 }
 
+#[testing]
+fun dummy_ag(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, dl: time.Instant) D.Error {
+    ret D.Error.ok{};
+}
+
+#[testing]
+fun dummy_rs(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, op: D.ReduceOp, dl: time.Instant) D.Error {
+    ret D.Error.ok{};
+}
+
+#[testing]
+fun dummy_bc(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, root: usize, dl: time.Instant) D.Error {
+    ret D.Error.ok{};
+}
+
 test dist_rv__join_rejects_nonempty_group_without_clobber {
     var chk: testing.Testing;
     if (!chk_init(?chk)) { ret 1; }
@@ -2810,24 +3177,44 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     val orig_ctx:   ptr                                                                        = g0.context;
     val orig_dev:   *B.Device                                                                  = g0.device;
     val orig_ar:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, D.ReduceOp, time.Instant) D.Error = g0.all_reduce;
+    val orig_ag:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, time.Instant) D.Error             = g0.all_gather;
+    val orig_rs:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, D.ReduceOp, time.Instant) D.Error = g0.reduce_scatter;
+    val orig_bc:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, usize, time.Instant) D.Error      = g0.broadcast;
     val orig_leave: fun(ptr, *D.Group)                                                         = g0.leave;
     if (orig_leave == nil || orig_ar == nil || orig_ctx != ?r || orig_dev != ?dev0) { ret 5; }
+    if (orig_ag == nil || orig_rs == nil || orig_bc == nil)                         { ret 21; }
 
     # re-joining the same live Group on its own rank fails without mutating g0
     if (!err_eq(join(?r, ?g0, 0, ?dev0, 500), D.Error.configuration{})) { ret 6; }
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev0.users != 1) { ret 7; }
+    if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 22; }
 
     # re-joining the live Group on an unclaimed rank fails without clobbering g0 or attaching dev1
     if (!err_eq(join(?r, ?g0, 1, ?dev1, 500), D.Error.configuration{})) { ret 8; }
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev1.users != 0) { ret 9; }
+    if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 23; }
 
     # partially dirty Group (no leave) fails before touching the handle or attaching dev1
     var dirty_g: D.Group = D.Group{last_error: D.Error.timeout{}};
     if (!err_eq(join(?r, ?dirty_g, 1, ?dev1, 500), D.Error.configuration{})) { ret 10; }
     if (!err_eq(dirty_g.last_error, D.Error.timeout{}) || dirty_g.leave != nil ||
         dirty_g.all_reduce != nil || dev1.users != 0) { ret 11; }
+
+    # dirty Groups with only one of all_gather, reduce_scatter, or broadcast set fail without clobber or attach
+    var dirty_ag: D.Group = D.Group{all_gather: dummy_ag};
+    if (!err_eq(join(?r, ?dirty_ag, 1, ?dev1, 500), D.Error.configuration{})) { ret 25; }
+    if (dirty_ag.all_gather != dummy_ag || dirty_ag.all_reduce != nil || dirty_ag.reduce_scatter != nil ||
+        dirty_ag.broadcast != nil || dirty_ag.leave != nil || dev1.users != 0) { ret 26; }
+    var dirty_rs: D.Group = D.Group{reduce_scatter: dummy_rs};
+    if (!err_eq(join(?r, ?dirty_rs, 1, ?dev1, 500), D.Error.configuration{})) { ret 27; }
+    if (dirty_rs.reduce_scatter != dummy_rs || dirty_rs.all_reduce != nil || dirty_rs.all_gather != nil ||
+        dirty_rs.broadcast != nil || dirty_rs.leave != nil || dev1.users != 0) { ret 28; }
+    var dirty_bc: D.Group = D.Group{broadcast: dummy_bc};
+    if (!err_eq(join(?r, ?dirty_bc, 1, ?dev1, 500), D.Error.configuration{})) { ret 29; }
+    if (dirty_bc.broadcast != dummy_bc || dirty_bc.all_reduce != nil || dirty_bc.all_gather != nil ||
+        dirty_bc.reduce_scatter != nil || dirty_bc.leave != nil || dev1.users != 0) { ret 30; }
 
     # rank 1 remained unclaimed and accepts a fresh zeroed Group
     if (!err_eq(join(?r, ?g1, 1, ?dev1, 500), D.Error.ok{}) || dev1.users != 1) { ret 12; }
@@ -2839,6 +3226,7 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     if (!err_eq(join(?fault_r, ?g0, 1, ?dev1, 500), D.Error.configuration{}))                                { ret 16; }
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev1.users != 1) { ret 17; }
+    if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 24; }
 
     D.dnit(?fg);
     D.dnit(?g0);
@@ -2846,4 +3234,2013 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     if (dev0.users != 0 || dev1.users != 0 || fdev0.users != 0)                         { ret 18; }
     if (!close(?r) || !close(?fault_r))                                                 { ret 19; }
     if (!B.close(?dev0) || !B.close(?dev1) || !B.close(?fdev0) || !testing.clean(?chk)) { ret 20; }
+}
+
+#[testing]
+fun run_jobs(jobs: *RankJob, n: usize) u1 {
+    if (n == 1) {
+        run_rank_job((?jobs[0])::*u8);
+        ret 1;
+    }
+    var ths: [3]thread.Thread;
+    var i:   usize = 0;
+    for (i < n) {
+        if (!spawn_job(?jobs[i], ?ths[i])) {
+            var k: usize = 0;
+            for (k < i) {
+                if (jobs[k].start_gate != nil) { gate_signal(jobs[k].start_gate); }
+                thread.join(?ths[k]);
+                k = k + 1;
+            }
+            ret 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < n) {
+        thread.join(?ths[i]);
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+rec TestCluster {
+    ctxs:   [3]SpyCtx;
+    devs:   [3]B.Device;
+    r:      Rendezvous;
+    groups: [3]D.Group;
+    tapes:  [3]T.Tape;
+    world:  usize;
+}
+
+#[testing]
+fun cluster_open(c: *TestCluster, alloc: *A.Allocator, world: usize, timeout_ms: u64) u1 {
+    @c = TestCluster{world: world};
+    var i: usize = 0;
+    for (i < world) {
+        c.ctxs[i] = SpyCtx{rank: i};
+        c.devs[i] = spy_device(?c.ctxs[i]);
+        i         = i + 1;
+    }
+    if (!err_eq(init(?c.r, alloc, world), D.Error.ok{})) { ret 0; }
+    i = 0;
+    for (i < world) {
+        if (!err_eq(join(?c.r, ?c.groups[i], i, ?c.devs[i], timeout_ms), D.Error.ok{})) {
+            var k: usize = 0;
+            for (k < i) {
+                D.dnit(?c.groups[k]);
+                k = k + 1;
+            }
+            close(?c.r);
+            ret 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < world) {
+        if (!make_placed_tape(?c.tapes[i], ?c.devs[i])) {
+            var k: usize = 0;
+            for (k < i) {
+                T.dnit(?c.tapes[k]);
+                k = k + 1;
+            }
+            k = 0;
+            for (k < world) {
+                D.dnit(?c.groups[k]);
+                k = k + 1;
+            }
+            close(?c.r);
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun cluster_close(c: *TestCluster, chk: *testing.Testing) u1 {
+    var i: usize = 0;
+    for (i < c.world) {
+        T.dnit(?c.tapes[i]);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < c.world) {
+        D.dnit(?c.groups[i]);
+        i = i + 1;
+    }
+    if (!close(?c.r)) { ret 0; }
+    i = 0;
+    for (i < c.world) {
+        if (c.devs[i].users != 0 || !B.close(?c.devs[i])) { ret 0; }
+        i = i + 1;
+    }
+    if (chk != nil && !testing.clean(chk)) { ret 0; }
+    ret 1;
+}
+
+#[testing]
+fun cluster_reset_tapes(c: *TestCluster) {
+    var i: usize = 0;
+    for (i < c.world) {
+        T.reset(?c.tapes[i]);
+        c.tapes[i].failure = T.Error.ok{};
+        i                  = i + 1;
+    }
+}
+
+#[testing]
+fun raw_tensor(t: *T.Tape, dtype: B.DType, dims: *usize, rank: usize, data: ptr, count: usize) *T.Tensor {
+    val x: *T.Tensor = T.blank_as(t, dims, rank, 0, dtype);
+    if (x == nil)                         { ret nil; }
+    if (!T.unpack(x, dtype, data, count)) { ret nil; }
+    ret x;
+}
+
+#[testing]
+fun raw_vec(t: *T.Tape, dtype: B.DType, data: ptr, count: usize) *T.Tensor {
+    var dims: [1]usize = [1]usize{count};
+    ret raw_tensor(t, dtype, ?dims[0], 1, data, count);
+}
+
+#[testing]
+fun fill_bytes(buf: *u8, n: usize, seed: u8) {
+    var i: usize = 0;
+    for (i < n) {
+        buf[i] = (seed + i::u8);
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun verify_raw_bytes(x: *T.Tensor, expected: ptr, bytes: usize) u1 {
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret 0; }
+    if (!B.sync(x.store.buffer.device))                                                      { ret 0; }
+    val off: usize = x.offset * B.size(x.store.buffer.dtype);
+    val got: *u8   = x.store.buffer.mapped;
+    val exp: *u8   = expected;
+    var i:   usize = 0;
+    for (i < bytes) {
+        if (got[off + i] != exp[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun verify_untouched_raw(x: *T.Tensor, snap: *RankSnapshot, expected: ptr, bytes: usize) u1 {
+    if (x.store.version != snap.version)      { ret 0; }
+    if (x.store.buffer.writes != snap.writes) { ret 0; }
+    if (x.store.unloaded != 0)                { ret 0; }
+    ret verify_raw_bytes(x, expected, bytes);
+}
+
+#[testing]
+fun verify_unusable_any(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, n: usize) u1 {
+    var tmp: [16]f64;
+    if (n > 16) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.valid(tape, x) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.valid(tape, sev) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.download(x, ?tmp[0], n) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.download(sev, ?tmp[0], n) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    ret 1;
+}
+
+#[testing]
+fun all_7_dts() [7]B.DType {
+    ret [7]B.DType{
+        B.DType.double{},
+        B.DType.single{},
+        B.DType.half{},
+        B.DType.bfloat{},
+        B.DType.int32{},
+        B.DType.int8{},
+        B.DType.uint8{},
+    };
+}
+
+#[testing]
+fun arith_5_dts() [5]B.DType {
+    ret [5]B.DType{
+        B.DType.double{},
+        B.DType.single{},
+        B.DType.half{},
+        B.DType.bfloat{},
+        B.DType.int32{},
+    };
+}
+
+#[testing]
+fun all_4_ops() [4]D.ReduceOp {
+    ret [4]D.ReduceOp{
+        D.ReduceOp.sum{},
+        D.ReduceOp.mean{},
+        D.ReduceOp.min{},
+        D.ReduceOp.max{},
+    };
+}
+
+# encode a small exact binary64 value (integers or halves in -128..128) into element idx of out
+#[testing]
+fun pack_exact_into(dtype: B.DType, v: f64, out: *u8, idx: usize) {
+    if (sel dtype.double) {
+        val bits: u64 = v:~u64;
+        memory.raw_copy(?out[idx * 8], ?bits, 8);
+    }
+    or (sel dtype.single) {
+        val bits: u32 = v::f32:~u32;
+        memory.raw_copy(?out[idx * 4], ?bits, 4);
+    }
+    or (sel dtype.half) {
+        val bits: u16 = v::f16:~u16;
+        memory.raw_copy(?out[idx * 2], ?bits, 2);
+    }
+    or (sel dtype.bfloat) {
+        val bits: u16 = (v::f32:~u32 >> 16)::u16;
+        memory.raw_copy(?out[idx * 2], ?bits, 2);
+    }
+    or {
+        val iv: i32 = v::i32;
+        memory.raw_copy(?out[idx * 4], ?iv, 4);
+    }
+}
+
+# encode 3 rank-distinct elements per dtype, keeping sNaN payloads and -0.0 bit-exact for real dtypes
+#[testing]
+fun pack_payload3(dtype: B.DType, tag: usize, out: *u8) {
+    if (sel dtype.double) {
+        var vals: [3]u64 = [3]u64{0x7ff0000000000001u64 + tag::u64, 0x8000000000000000u64, (tag + 1)::f64:~u64};
+        memory.raw_copy(out, ?vals[0], 24);
+    }
+    or (sel dtype.single) {
+        var vals: [3]u32 = [3]u32{0x7f800001u32 + tag::u32, 0x80000000u32, (tag + 1)::f32:~u32};
+        memory.raw_copy(out, ?vals[0], 12);
+    }
+    or (sel dtype.half) {
+        var vals: [3]u16 = [3]u16{0x7c01u16 + tag::u16, 0x8000u16, (tag + 1)::f16:~u16};
+        memory.raw_copy(out, ?vals[0], 6);
+    }
+    or (sel dtype.bfloat) {
+        var vals: [3]u16 = [3]u16{0x7f81u16 + tag::u16, 0x8000u16, (((tag + 1)::f32):~u32 >> 16)::u16};
+        memory.raw_copy(out, ?vals[0], 6);
+    }
+    or (sel dtype.int32) {
+        val i32_min: i32    = (-2147483648i64)::i32;
+        var vals:    [3]i32 = [3]i32{i32_min + tag::i32, -1i32 - tag::i32, 2147483647i32 - tag::i32};
+        memory.raw_copy(out, ?vals[0], 12);
+    }
+    or (sel dtype.int8) {
+        var vals: [3]i8 = [3]i8{(-128i64 + tag::i64)::i8, (0i64 - tag::i64)::i8, (127i64 - tag::i64)::i8};
+        memory.raw_copy(out, ?vals[0], 3);
+    }
+    or {
+        var vals: [3]u8 = [3]u8{tag::u8, (128 + tag)::u8, (255 - tag)::u8};
+        memory.raw_copy(out, ?vals[0], 3);
+    }
+}
+
+#[testing]
+fun check_matrix_reduce_val(dtype: B.DType, op: D.ReduceOp, vals: *[3]f64, world: usize) f64 {
+    var acc: f64   = vals[0][0];
+    var k:   usize = 1;
+    for (k < world) {
+        val v: f64 = vals[0][k];
+        if (sel op.sum || sel op.mean) { acc = acc + v; }
+        or (sel op.min) {
+            if (v < acc) { acc = v; }
+        }
+        or {
+            if (v > acc) { acc = v; }
+        }
+        k = k + 1;
+    }
+    if (sel op.mean) {
+        if (sel dtype.int32) { acc = (acc::i64 / world::i64)::f64; }
+        or                   { acc = acc / world::f64; }
+    }
+    ret acc;
+}
+
+test dist_rv__all_reduce_dtypes_and_boundaries {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    val dts: [5]B.DType    = arith_5_dts();
+    val ops: [4]D.ReduceOp = all_4_ops();
+    var m:   [3][4]f64     = [3][4]f64{
+        [4]f64{1.0, 4.0, -2.0, 8.0},
+        [4]f64{3.0, 2.0, 5.0, -4.0},
+        [4]f64{2.0, 6.0, 3.0, 2.0},
+    };
+
+    # 1. full 5-dtype x 4-op matrix across world == 1, 2, 3
+    var w: usize = 1;
+    for (w <= 3) {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, w, 2000)) { ret (2 + w)::i32; }
+        var di: usize = 0;
+        for (di < 5) {
+            val dt:    B.DType = dts[di];
+            val bytes: usize   = 4 * B.size(dt);
+            var oi:    usize   = 0;
+            for (oi < 4) {
+                cluster_reset_tapes(?c);
+                var sent: [32]u8;
+                fill_bytes(?sent[0], bytes, 0x5au8);
+                var want: [32]u8;
+                var col:  usize = 0;
+                for (col < 4) {
+                    var lane: [3]f64 = [3]f64{m[0][col], m[1][col], m[2][col]};
+                    pack_exact_into(dt, check_matrix_reduce_val(dt, ops[oi], ?lane, w), ?want[0], col);
+                    col = col + 1;
+                }
+                var jobs:  [3]RankJob;
+                var snaps: [3]RankSnapshot;
+                var r:     usize = 0;
+                for (r < w) {
+                    var in_buf: [32]u8;
+                    col = 0;
+                    for (col < 4) {
+                        pack_exact_into(dt, m[r][col], ?in_buf[0], col);
+                        col = col + 1;
+                    }
+                    val src: *T.Tensor = raw_vec(?c.tapes[r], dt, ?in_buf[0], 4);
+                    val dst: *T.Tensor = raw_vec(?c.tapes[r], dt, ?sent[0], 4);
+                    if (src == nil || dst == nil) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                    }
+                    snapshot_tensor(dst, ?snaps[r]);
+                    jobs[r] = RankJob{g: ?c.groups[r], src: src, dst: dst, kind: 0, op: ops[oi]};
+                    r       = r + 1;
+                }
+                if (!run_jobs(?jobs[0], w)) {
+                    cluster_close(?c, ?chk);
+                    ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                }
+                r = 0;
+                for (r < w) {
+                    if (!err_eq(jobs[r].err, D.Error.ok{}) ||
+                        !verify_raw_bytes(jobs[r].dst, ?want[0], bytes) ||
+                        jobs[r].dst.store.version != snaps[r].version + 1) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                    }
+                    r = r + 1;
+                }
+                oi = oi + 1;
+            }
+            di = di + 1;
+        }
+        if (!cluster_close(?c, ?chk)) { ret (70 + w)::i32; }
+        w = w + 1;
+    }
+
+    # 2. int32 i128 accumulation, clamping, truncation toward zero, and signed min/max
+    val i32_min: i32 = (-2147483648i64)::i32;
+    val i32_max: i32 = 2147483647i32;
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 80; }
+        var a_mean: [6]i32 = [6]i32{i32_max, i32_min, -3, -1, 3, 1};
+        var b_mean: [6]i32 = [6]i32{i32_max, i32_min, 0, 0, 0, 0};
+        var w_mean: [6]i32 = [6]i32{i32_max, i32_min, -1, 0, 1, 0};
+        var a_sum:  [2]i32 = [2]i32{i32_max, i32_min};
+        var b_sum:  [2]i32 = [2]i32{1, -1};
+        var w_sum:  [2]i32 = [2]i32{i32_max, i32_min};
+        var a_ord:  [5]i32 = [5]i32{i32_min, -1, 0, 1, i32_max};
+        var b_ord:  [5]i32 = [5]i32{i32_max, 1, 0, -1, i32_min};
+        var w_min:  [5]i32 = [5]i32{i32_min, -1, 0, -1, i32_min};
+        var w_max:  [5]i32 = [5]i32{i32_max, 1, 0, 1, i32_max};
+        var sent:   [24]u8;
+        fill_bytes(?sent[0], 24, 0x33u8);
+        var ci: usize = 0;
+        for (ci < 4) {
+            cluster_reset_tapes(?c2);
+            var n:   usize      = 6;
+            var ap:  ptr        = ?a_mean[0];
+            var bp:  ptr        = ?b_mean[0];
+            var wp:  ptr        = ?w_mean[0];
+            var rop: D.ReduceOp = D.ReduceOp.mean{};
+            if (ci == 1) {
+                n   = 2;
+                ap  = ?a_sum[0];
+                bp  = ?b_sum[0];
+                wp  = ?w_sum[0];
+                rop = D.ReduceOp.sum{};
+            }
+            or (ci == 2) {
+                n   = 5;
+                ap  = ?a_ord[0];
+                bp  = ?b_ord[0];
+                wp  = ?w_min[0];
+                rop = D.ReduceOp.min{};
+            }
+            or (ci == 3) {
+                n   = 5;
+                ap  = ?a_ord[0];
+                bp  = ?b_ord[0];
+                wp  = ?w_max[0];
+                rop = D.ReduceOp.max{};
+            }
+            val s0: *T.Tensor  = raw_vec(?c2.tapes[0], B.DType.int32{}, ap, n);
+            val d0: *T.Tensor  = raw_vec(?c2.tapes[0], B.DType.int32{}, ?sent[0], n);
+            val s1: *T.Tensor  = raw_vec(?c2.tapes[1], B.DType.int32{}, bp, n);
+            val d1: *T.Tensor  = raw_vec(?c2.tapes[1], B.DType.int32{}, ?sent[0], n);
+            var js: [3]RankJob = [3]RankJob{
+                RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 0, op: rop},
+                RankJob{g: ?c2.groups[1], src: s1, dst: d1, kind: 0, op: rop},
+                RankJob{},
+            };
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+                !verify_raw_bytes(d0, wp, n * 4) || !verify_raw_bytes(d1, wp, n * 4)) {
+                cluster_close(?c2, ?chk);
+                ret (81 + ci)::i32;
+            }
+            ci = ci + 1;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 85; }
+    }
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 86; }
+        var r0m: [3]i32 = [3]i32{i32_max, -4, -2};
+        var r1m: [3]i32 = [3]i32{i32_max, 0, 0};
+        var r2m: [3]i32 = [3]i32{i32_max, 0, 0};
+        var wm3: [3]i32 = [3]i32{i32_max, -1, 0};
+        var r0s: [2]i32 = [2]i32{i32_max, i32_min};
+        var r1s: [2]i32 = [2]i32{10, -10};
+        var r2s: [2]i32 = [2]i32{-20, 20};
+        var ws3: [2]i32 = [2]i32{i32_max - 10, i32_min + 10};
+        var snt: [12]u8;
+        fill_bytes(?snt[0], 12, 0x41u8);
+        var ci: usize = 0;
+        for (ci < 2) {
+            cluster_reset_tapes(?c3);
+            var n:   usize      = 3;
+            var p0:  ptr        = ?r0m[0];
+            var p1:  ptr        = ?r1m[0];
+            var p2:  ptr        = ?r2m[0];
+            var wp:  ptr        = ?wm3[0];
+            var rop: D.ReduceOp = D.ReduceOp.mean{};
+            if (ci == 1) {
+                n   = 2;
+                p0  = ?r0s[0];
+                p1  = ?r1s[0];
+                p2  = ?r2s[0];
+                wp  = ?ws3[0];
+                rop = D.ReduceOp.sum{};
+            }
+            val t0s: *T.Tensor  = raw_vec(?c3.tapes[0], B.DType.int32{}, p0, n);
+            val t0d: *T.Tensor  = raw_vec(?c3.tapes[0], B.DType.int32{}, ?snt[0], n);
+            val t1s: *T.Tensor  = raw_vec(?c3.tapes[1], B.DType.int32{}, p1, n);
+            val t1d: *T.Tensor  = raw_vec(?c3.tapes[1], B.DType.int32{}, ?snt[0], n);
+            val t2s: *T.Tensor  = raw_vec(?c3.tapes[2], B.DType.int32{}, p2, n);
+            val t2d: *T.Tensor  = raw_vec(?c3.tapes[2], B.DType.int32{}, ?snt[0], n);
+            var js:  [3]RankJob = [3]RankJob{
+                RankJob{g: ?c3.groups[0], src: t0s, dst: t0d, kind: 0, op: rop},
+                RankJob{g: ?c3.groups[1], src: t1s, dst: t1d, kind: 0, op: rop},
+                RankJob{g: ?c3.groups[2], src: t2s, dst: t2d, kind: 0, op: rop},
+            };
+            if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+                !err_eq(js[2].err, D.Error.ok{}) || !verify_raw_bytes(t0d, wp, n * 4) ||
+                !verify_raw_bytes(t1d, wp, n * 4) || !verify_raw_bytes(t2d, wp, n * 4)) {
+                cluster_close(?c3, ?chk);
+                ret (87 + ci)::i32;
+            }
+            ci = ci + 1;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 89; }
+    }
+
+    # 3. half, bfloat, single, double rounding-once & overflow witnesses
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 100; }
+        var sent2: [2]u8;
+        fill_bytes(?sent2[0], 2, 0x22u8);
+        # half: 1.0 + 2^-11 + 2^-11 == 0x3c01
+        var h0: [1]u16     = [1]u16{0x3c00u16};
+        var h1: [1]u16     = [1]u16{0x1000u16};
+        var hw: [1]u16     = [1]u16{0x3c01u16};
+        var js: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c3.groups[0], src: raw_vec(?c3.tapes[0], B.DType.half{}, ?h0[0], 1), dst: raw_vec(?c3.tapes[0], B.DType.half{}, ?sent2[0], 1), kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[1], src: raw_vec(?c3.tapes[1], B.DType.half{}, ?h1[0], 1), dst: raw_vec(?c3.tapes[1], B.DType.half{}, ?sent2[0], 1), kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[2], src: raw_vec(?c3.tapes[2], B.DType.half{}, ?h1[0], 1), dst: raw_vec(?c3.tapes[2], B.DType.half{}, ?sent2[0], 1), kind: 0, op: D.ReduceOp.sum{}},
+        };
+        if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !err_eq(js[2].err, D.Error.ok{}) || !verify_raw_bytes(js[0].dst, ?hw[0], 2) ||
+            !verify_raw_bytes(js[1].dst, ?hw[0], 2) || !verify_raw_bytes(js[2].dst, ?hw[0], 2)) {
+            cluster_close(?c3, ?chk);
+            ret 101;
+        }
+        # bfloat: 1.0 + 2^-8 + 2^-8 == 0x3f81
+        cluster_reset_tapes(?c3);
+        var b0: [1]u16 = [1]u16{0x3f80u16};
+        var b1: [1]u16 = [1]u16{0x3b80u16};
+        var bw: [1]u16 = [1]u16{0x3f81u16};
+        js[0].src = raw_vec(?c3.tapes[0], B.DType.bfloat{}, ?b0[0], 1);
+        js[0].dst = raw_vec(?c3.tapes[0], B.DType.bfloat{}, ?sent2[0], 1);
+        js[1].src = raw_vec(?c3.tapes[1], B.DType.bfloat{}, ?b1[0], 1);
+        js[1].dst = raw_vec(?c3.tapes[1], B.DType.bfloat{}, ?sent2[0], 1);
+        js[2].src = raw_vec(?c3.tapes[2], B.DType.bfloat{}, ?b1[0], 1);
+        js[2].dst = raw_vec(?c3.tapes[2], B.DType.bfloat{}, ?sent2[0], 1);
+        if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !err_eq(js[2].err, D.Error.ok{}) || !verify_raw_bytes(js[0].dst, ?bw[0], 2) ||
+            !verify_raw_bytes(js[1].dst, ?bw[0], 2) || !verify_raw_bytes(js[2].dst, ?bw[0], 2)) {
+            cluster_close(?c3, ?chk);
+            ret 102;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 103; }
+    }
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 104; }
+        var snt: [8]u8;
+        fill_bytes(?snt[0], 8, 0x19u8);
+        # half: mean(49152, 49152) == 49152; sum(49152, 49152) == +inf; sum(-49152, -49152) == -inf
+        var h_in: [2]u16     = [2]u16{0x7a00u16, 0xfa00u16};
+        var h_sm: [2]u16     = [2]u16{0x7c00u16, 0xfc00u16};
+        var h_mn: [2]u16     = [2]u16{0x7a00u16, 0xfa00u16};
+        var js:   [3]RankJob = [3]RankJob{
+            RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.half{}, ?h_in[0], 2), dst: raw_vec(?c2.tapes[0], B.DType.half{}, ?snt[0], 2), kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.half{}, ?h_in[0], 2), dst: raw_vec(?c2.tapes[1], B.DType.half{}, ?snt[0], 2), kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{},
+        };
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?h_sm[0], 4) || !verify_raw_bytes(js[1].dst, ?h_sm[0], 4)) {
+            cluster_close(?c2, ?chk);
+            ret 105;
+        }
+        js[0].dst = raw_vec(?c2.tapes[0], B.DType.half{}, ?snt[0], 2);
+        js[1].dst = raw_vec(?c2.tapes[1], B.DType.half{}, ?snt[0], 2);
+        js[0].op  = D.ReduceOp.mean{};
+        js[1].op  = D.ReduceOp.mean{};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?h_mn[0], 4) || !verify_raw_bytes(js[1].dst, ?h_mn[0], 4)) {
+            cluster_close(?c2, ?chk);
+            ret 106;
+        }
+        # bfloat: mean(BF16_MAX, BF16_MAX) == +inf and RNE tie-to-even witnesses
+        cluster_reset_tapes(?c2);
+        var b_a: [3]u16 = [3]u16{0x7f7fu16, 0x3f80u16, 0x3f81u16};
+        var b_b: [3]u16 = [3]u16{0x7f7fu16, 0x3b80u16, 0x3b80u16};
+        var b_w: [3]u16 = [3]u16{0x7f80u16, 0x3f80u16, 0x3f82u16};
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?b_a[0], 3), dst: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?snt[0], 3), kind: 0, op: D.ReduceOp.sum{}};
+        js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?b_b[0], 3), dst: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?snt[0], 3), kind: 0, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?b_w[0], 6) || !verify_raw_bytes(js[1].dst, ?b_w[0], 6)) {
+            cluster_close(?c2, ?chk);
+            ret 107;
+        }
+        var bmax: [1]u16 = [1]u16{0x7f7fu16};
+        var binf: [1]u16 = [1]u16{0x7f80u16};
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?bmax[0], 1), dst: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?bmax[0], 1), dst: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?binf[0], 2) || !verify_raw_bytes(js[1].dst, ?binf[0], 2)) {
+            cluster_close(?c2, ?chk);
+            ret 108;
+        }
+        # bfloat NaN-branch-before-rounding-bias: 0x7fff (odd-LSB qNaN) + 0x0000 -> 0x7fff on sum/mean; 0x7f81 + 0x0000 -> quiet NaN
+        var b_qnan: [1]u16 = [1]u16{0x7fffu16};
+        var b_snan: [1]u16 = [1]u16{0x7f81u16};
+        var b_zero: [1]u16 = [1]u16{0x0000u16};
+        var qi:     usize  = 0;
+        for (qi < 2) {
+            var qop: D.ReduceOp = D.ReduceOp.sum{};
+            if (qi == 1) { qop = D.ReduceOp.mean{}; }
+            cluster_reset_tapes(?c2);
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?b_qnan[0], 1), dst: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: qop};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?b_zero[0], 1), dst: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: qop};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+                !verify_raw_bytes(js[0].dst, ?b_qnan[0], 2) || !verify_raw_bytes(js[1].dst, ?b_qnan[0], 2)) {
+                cluster_close(?c2, ?chk);
+                ret (111 + qi)::i32;
+            }
+            qi = qi + 1;
+        }
+        cluster_reset_tapes(?c2);
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?b_snan[0], 1), dst: raw_vec(?c2.tapes[0], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.sum{}};
+        js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?b_zero[0], 1), dst: raw_vec(?c2.tapes[1], B.DType.bfloat{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{})) {
+            cluster_close(?c2, ?chk);
+            ret 113;
+        }
+        var kr: usize = 0;
+        for (kr < 2) {
+            if (!B.sync(js[kr].dst.store.buffer.device)) {
+                cluster_close(?c2, ?chk);
+                ret 114;
+            }
+            val got_p: *u16 = js[kr].dst.store.buffer.mapped;
+            val got_u: u16  = got_p[0];
+            val got_f: f32  = (got_u::u32 << 16):~f32;
+            if ((got_u & 0x7fc0u16) != 0x7fc0u16 || !(got_f != got_f)) {
+                cluster_close(?c2, ?chk);
+                ret 115;
+            }
+            kr = kr + 1;
+        }
+        # single: mean(FLT_MAX, FLT_MAX) == FLT_MAX
+        cluster_reset_tapes(?c2);
+        var fmax: [1]u32 = [1]u32{0x7f7fffffu32};
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?fmax[0], 1), dst: raw_vec(?c2.tapes[0], B.DType.single{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?fmax[0], 1), dst: raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?fmax[0], 4) || !verify_raw_bytes(js[1].dst, ?fmax[0], 4)) {
+            cluster_close(?c2, ?chk);
+            ret 109;
+        }
+        # double: mean(DBL_MAX, DBL_MAX) == +inf
+        var dmax: [1]u64 = [1]u64{0x7fefffffffffffffu64};
+        var dinf: [1]u64 = [1]u64{0x7ff0000000000000u64};
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.double{}, ?dmax[0], 1), dst: raw_vec(?c2.tapes[0], B.DType.double{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.double{}, ?dmax[0], 1), dst: raw_vec(?c2.tapes[1], B.DType.double{}, ?snt[0], 1), kind: 0, op: D.ReduceOp.mean{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+            !verify_raw_bytes(js[0].dst, ?dinf[0], 8) || !verify_raw_bytes(js[1].dst, ?dinf[0], 8)) {
+            cluster_close(?c2, ?chk);
+            ret 110;
+        }
+
+        # 4. signed-zero sum/mean on double, half, bfloat
+        var z_dts: [3]B.DType = [3]B.DType{B.DType.double{}, B.DType.half{}, B.DType.bfloat{}};
+        var z_d0:  [4]u64     = [4]u64{0x8000000000000000u64, 0x8000000000000000u64, 0x0000000000000000u64, 0x3ff8000000000000u64};
+        var z_d1:  [4]u64     = [4]u64{0x8000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0xbff8000000000000u64};
+        var z_dw:  [4]u64     = [4]u64{0x8000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64};
+        var z_h0:  [4]u16     = [4]u16{0x8000u16, 0x8000u16, 0x0000u16, 0x3e00u16};
+        var z_h1:  [4]u16     = [4]u16{0x8000u16, 0x0000u16, 0x8000u16, 0xbe00u16};
+        var z_hw:  [4]u16     = [4]u16{0x8000u16, 0x0000u16, 0x0000u16, 0x0000u16};
+        var z_b0:  [4]u16     = [4]u16{0x8000u16, 0x8000u16, 0x0000u16, 0x3fc0u16};
+        var z_b1:  [4]u16     = [4]u16{0x8000u16, 0x0000u16, 0x8000u16, 0xbfc0u16};
+        var z_snt: [32]u8;
+        fill_bytes(?z_snt[0], 32, 0x67u8);
+        var zi: usize = 0;
+        for (zi < 3) {
+            cluster_reset_tapes(?c2);
+            val dt: B.DType = z_dts[zi];
+            var p0: ptr     = ?z_d0[0];
+            var p1: ptr     = ?z_d1[0];
+            var pw: ptr     = ?z_dw[0];
+            if (zi == 1) {
+                p0 = ?z_h0[0];
+                p1 = ?z_h1[0];
+                pw = ?z_hw[0];
+            }
+            or (zi == 2) {
+                p0 = ?z_b0[0];
+                p1 = ?z_b1[0];
+                pw = ?z_hw[0];
+            }
+            val nb: usize = 4 * B.size(dt);
+            var oi: usize = 0;
+            for (oi < 2) {
+                var rop: D.ReduceOp = D.ReduceOp.sum{};
+                if (oi == 1) { rop = D.ReduceOp.mean{}; }
+                js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], dt, p0, 4), dst: raw_vec(?c2.tapes[0], dt, ?z_snt[0], 4), kind: 0, op: rop};
+                js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], dt, p1, 4), dst: raw_vec(?c2.tapes[1], dt, ?z_snt[0], 4), kind: 0, op: rop};
+                if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) ||
+                    !verify_raw_bytes(js[0].dst, pw, nb) || !verify_raw_bytes(js[1].dst, pw, nb)) {
+                    cluster_close(?c2, ?chk);
+                    ret (120 + zi * 2 + oi)::i32;
+                }
+                oi = oi + 1;
+            }
+            zi = zi + 1;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 129; }
+    }
+
+    # 5. min/max singleton world == 1 sNaN quiet-bit + 3-rank NaN/signed-zero/inf/finite bit-exactness across all 4 real dtypes
+    var rdts: [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var c1:   TestCluster;
+    if (!cluster_open(?c1, ?alloc, 1, 2000)) { ret 140; }
+    var c3: TestCluster;
+    if (!cluster_open(?c3, ?alloc, 3, 2000)) {
+        cluster_close(?c1, ?chk);
+        ret 141;
+    }
+
+    # 10-lane tables per dtype: [sNaN,1,2], [1,sNaN,2], [1,2,sNaN], [-0,+0,+0], [+0,-0,+0], [-0,-0,-0], [+inf,+inf,-inf], [-inf,-inf,-inf], [1.5,1.5,1.5], [+0,+0,-0]
+    var d_r0: [10]u64 = [10]u64{0x7ff0000000000001u64, 0x3ff0000000000000u64, 0x3ff0000000000000u64, 0x8000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0x7ff0000000000000u64, 0xfff0000000000000u64, 0x3ff8000000000000u64, 0x0000000000000000u64};
+    var d_r1: [10]u64 = [10]u64{0x3ff0000000000000u64, 0x7ff0000000000001u64, 0x4000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x7ff0000000000000u64, 0xfff0000000000000u64, 0x3ff8000000000000u64, 0x0000000000000000u64};
+    var d_r2: [10]u64 = [10]u64{0x4000000000000000u64, 0x4000000000000000u64, 0x7ff0000000000001u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0xfff0000000000000u64, 0xfff0000000000000u64, 0x3ff8000000000000u64, 0x8000000000000000u64};
+    var d_mn: [10]u64 = [10]u64{0x7ff8000000000000u64, 0x7ff8000000000000u64, 0x7ff8000000000000u64, 0x8000000000000000u64, 0x8000000000000000u64, 0x8000000000000000u64, 0xfff0000000000000u64, 0xfff0000000000000u64, 0x3ff8000000000000u64, 0x8000000000000000u64};
+    var d_mx: [10]u64 = [10]u64{0x7ff8000000000000u64, 0x7ff8000000000000u64, 0x7ff8000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x8000000000000000u64, 0x7ff0000000000000u64, 0xfff0000000000000u64, 0x3ff8000000000000u64, 0x0000000000000000u64};
+    var d_1w: [1]u64  = [1]u64{0x7ff8000000000000u64};
+
+    var f_r0: [10]u32 = [10]u32{0x7f800001u32, 0x3f800000u32, 0x3f800000u32, 0x80000000u32, 0x00000000u32, 0x80000000u32, 0x7f800000u32, 0xff800000u32, 0x3fc00000u32, 0x00000000u32};
+    var f_r1: [10]u32 = [10]u32{0x3f800000u32, 0x7f800001u32, 0x40000000u32, 0x00000000u32, 0x80000000u32, 0x80000000u32, 0x7f800000u32, 0xff800000u32, 0x3fc00000u32, 0x00000000u32};
+    var f_r2: [10]u32 = [10]u32{0x40000000u32, 0x40000000u32, 0x7f800001u32, 0x00000000u32, 0x00000000u32, 0x80000000u32, 0xff800000u32, 0xff800000u32, 0x3fc00000u32, 0x80000000u32};
+    var f_mn: [10]u32 = [10]u32{0x7fc00000u32, 0x7fc00000u32, 0x7fc00000u32, 0x80000000u32, 0x80000000u32, 0x80000000u32, 0xff800000u32, 0xff800000u32, 0x3fc00000u32, 0x80000000u32};
+    var f_mx: [10]u32 = [10]u32{0x7fc00000u32, 0x7fc00000u32, 0x7fc00000u32, 0x00000000u32, 0x00000000u32, 0x80000000u32, 0x7f800000u32, 0xff800000u32, 0x3fc00000u32, 0x00000000u32};
+    var f_1w: [1]u32  = [1]u32{0x7fc00000u32};
+
+    var h_r0: [10]u16 = [10]u16{0x7c01u16, 0x3c00u16, 0x3c00u16, 0x8000u16, 0x0000u16, 0x8000u16, 0x7c00u16, 0xfc00u16, 0x3e00u16, 0x0000u16};
+    var h_r1: [10]u16 = [10]u16{0x3c00u16, 0x7c01u16, 0x4000u16, 0x0000u16, 0x8000u16, 0x8000u16, 0x7c00u16, 0xfc00u16, 0x3e00u16, 0x0000u16};
+    var h_r2: [10]u16 = [10]u16{0x4000u16, 0x4000u16, 0x7c01u16, 0x0000u16, 0x0000u16, 0x8000u16, 0xfc00u16, 0xfc00u16, 0x3e00u16, 0x8000u16};
+    var h_mn: [10]u16 = [10]u16{0x7e00u16, 0x7e00u16, 0x7e00u16, 0x8000u16, 0x8000u16, 0x8000u16, 0xfc00u16, 0xfc00u16, 0x3e00u16, 0x8000u16};
+    var h_mx: [10]u16 = [10]u16{0x7e00u16, 0x7e00u16, 0x7e00u16, 0x0000u16, 0x0000u16, 0x8000u16, 0x7c00u16, 0xfc00u16, 0x3e00u16, 0x0000u16};
+    var h_1w: [1]u16  = [1]u16{0x7e00u16};
+
+    var b_r0: [10]u16 = [10]u16{0x7f81u16, 0x3f80u16, 0x3f80u16, 0x8000u16, 0x0000u16, 0x8000u16, 0x7f80u16, 0xff80u16, 0x3fc0u16, 0x0000u16};
+    var b_r1: [10]u16 = [10]u16{0x3f80u16, 0x7f81u16, 0x4000u16, 0x0000u16, 0x8000u16, 0x8000u16, 0x7f80u16, 0xff80u16, 0x3fc0u16, 0x0000u16};
+    var b_r2: [10]u16 = [10]u16{0x4000u16, 0x4000u16, 0x7f81u16, 0x0000u16, 0x0000u16, 0x8000u16, 0xff80u16, 0xff80u16, 0x3fc0u16, 0x8000u16};
+    var b_mn: [10]u16 = [10]u16{0x7fc0u16, 0x7fc0u16, 0x7fc0u16, 0x8000u16, 0x8000u16, 0x8000u16, 0xff80u16, 0xff80u16, 0x3fc0u16, 0x8000u16};
+    var b_mx: [10]u16 = [10]u16{0x7fc0u16, 0x7fc0u16, 0x7fc0u16, 0x0000u16, 0x0000u16, 0x8000u16, 0x7f80u16, 0xff80u16, 0x3fc0u16, 0x0000u16};
+    var b_1w: [1]u16  = [1]u16{0x7fc0u16};
+
+    var n_snt: [80]u8;
+    fill_bytes(?n_snt[0], 80, 0x52u8);
+    var ri: usize = 0;
+    for (ri < 4) {
+        val dt: B.DType = rdts[ri];
+        val es: usize   = B.size(dt);
+        var p0: ptr     = ?d_r0[0];
+        var p1: ptr     = ?d_r1[0];
+        var p2: ptr     = ?d_r2[0];
+        var pm: ptr     = ?d_mn[0];
+        var px: ptr     = ?d_mx[0];
+        var pq: ptr     = ?d_1w[0];
+        if (ri == 1) {
+            p0 = ?f_r0[0];
+            p1 = ?f_r1[0];
+            p2 = ?f_r2[0];
+            pm = ?f_mn[0];
+            px = ?f_mx[0];
+            pq = ?f_1w[0];
+        }
+        or (ri == 2) {
+            p0 = ?h_r0[0];
+            p1 = ?h_r1[0];
+            p2 = ?h_r2[0];
+            pm = ?h_mn[0];
+            px = ?h_mx[0];
+            pq = ?h_1w[0];
+        }
+        or (ri == 3) {
+            p0 = ?b_r0[0];
+            p1 = ?b_r1[0];
+            p2 = ?b_r2[0];
+            pm = ?b_mn[0];
+            px = ?b_mx[0];
+            pq = ?b_1w[0];
+        }
+        var oi: usize = 0;
+        for (oi < 2) {
+            var rop: D.ReduceOp = D.ReduceOp.min{};
+            var pw:  ptr        = pm;
+            if (oi == 1) {
+                rop = D.ReduceOp.max{};
+                pw  = px;
+            }
+            cluster_reset_tapes(?c1);
+            val s1_in:  *T.Tensor = raw_vec(?c1.tapes[0], dt, p0, 1);
+            val s1_out: *T.Tensor = raw_vec(?c1.tapes[0], dt, ?n_snt[0], 1);
+            if (!err_eq(D.all_reduce(?c1.groups[0], s1_in, s1_out, rop), D.Error.ok{}) ||
+                !verify_raw_bytes(s1_out, pq, es)) {
+                cluster_close(?c3, nil);
+                cluster_close(?c1, ?chk);
+                ret (142 + ri * 4 + oi)::i32;
+            }
+            cluster_reset_tapes(?c3);
+            var js: [3]RankJob = [3]RankJob{
+                RankJob{g: ?c3.groups[0], src: raw_vec(?c3.tapes[0], dt, p0, 10), dst: raw_vec(?c3.tapes[0], dt, ?n_snt[0], 10), kind: 0, op: rop},
+                RankJob{g: ?c3.groups[1], src: raw_vec(?c3.tapes[1], dt, p1, 10), dst: raw_vec(?c3.tapes[1], dt, ?n_snt[0], 10), kind: 0, op: rop},
+                RankJob{g: ?c3.groups[2], src: raw_vec(?c3.tapes[2], dt, p2, 10), dst: raw_vec(?c3.tapes[2], dt, ?n_snt[0], 10), kind: 0, op: rop},
+            };
+            if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) || !err_eq(js[1].err, D.Error.ok{}) ||
+                !err_eq(js[2].err, D.Error.ok{}) || !verify_raw_bytes(js[0].dst, pw, 10 * es) ||
+                !verify_raw_bytes(js[1].dst, pw, 10 * es) || !verify_raw_bytes(js[2].dst, pw, 10 * es)) {
+                cluster_close(?c3, nil);
+                cluster_close(?c1, ?chk);
+                ret (144 + ri * 4 + oi)::i32;
+            }
+            oi = oi + 1;
+        }
+        ri = ri + 1;
+    }
+    if (!cluster_close(?c3, nil)) {
+        cluster_close(?c1, ?chk);
+        ret 170;
+    }
+    if (!cluster_close(?c1, ?chk)) { ret 171; }
+}
+
+test dist_rv__all_gather_dtypes_layouts_and_errors {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+    val dts:   [7]B.DType  = all_7_dts();
+
+    # 1. positive matrix: world == 1, 2, 3 x all 7 dtypes, odd/unaligned shard bytes (count=3) & bit-exact sNaN/-0.0
+    var w: usize = 1;
+    for (w <= 3) {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, w, 2000)) { ret (2 + w)::i32; }
+        var di: usize = 0;
+        for (di < 7) {
+            cluster_reset_tapes(?c);
+            val dt:    B.DType = dts[di];
+            val shard: usize   = 3 * B.size(dt);
+            val total: usize   = shard * w;
+            var want:  [72]u8;
+            var sent:  [72]u8;
+            fill_bytes(?sent[0], total, 0x71u8);
+            var jobs:  [3]RankJob;
+            var snaps: [3]RankSnapshot;
+            var r:     usize = 0;
+            for (r < w) {
+                var in_b: [24]u8;
+                pack_payload3(dt, r, ?in_b[0]);
+                memory.raw_copy(?want[r * shard], ?in_b[0], shard);
+                val src: *T.Tensor = raw_vec(?c.tapes[r], dt, ?in_b[0], 3);
+                val dst: *T.Tensor = raw_vec(?c.tapes[r], dt, ?sent[0], 3 * w);
+                if (src == nil || dst == nil) {
+                    cluster_close(?c, ?chk);
+                    ret (10 + (w - 1) * 7 + di)::i32;
+                }
+                snapshot_tensor(dst, ?snaps[r]);
+                jobs[r] = RankJob{g: ?c.groups[r], src: src, dst: dst, kind: 1};
+                r       = r + 1;
+            }
+            if (!run_jobs(?jobs[0], w)) {
+                cluster_close(?c, ?chk);
+                ret (10 + (w - 1) * 7 + di)::i32;
+            }
+            r = 0;
+            for (r < w) {
+                if (!err_eq(jobs[r].err, D.Error.ok{}) || !verify_raw_bytes(jobs[r].dst, ?want[0], total) ||
+                    jobs[r].dst.store.version != snaps[r].version + 1) {
+                    cluster_close(?c, ?chk);
+                    ret (10 + (w - 1) * 7 + di)::i32;
+                }
+                r = r + 1;
+            }
+            di = di + 1;
+        }
+        if (w == 3) {
+            # multi-dim [2,3] -> [6,3] and scalar -> [3]
+            cluster_reset_tapes(?c);
+            var sd2:  [2]usize  = [2]usize{2, 3};
+            var dd2:  [2]usize  = [2]usize{6, 3};
+            var d_in: [3][6]i32 = [3][6]i32{
+                [6]i32{1, 2, 3, 4, 5, 6},
+                [6]i32{11, 12, 13, 14, 15, 16},
+                [6]i32{21, 22, 23, 24, 25, 26},
+            };
+            var snt72: [72]u8;
+            fill_bytes(?snt72[0], 72, 0x3cu8);
+            var js: [3]RankJob;
+            var r:  usize = 0;
+            for (r < 3) {
+                js[r] = RankJob{
+                    g:    ?c.groups[r],
+                    src:  raw_tensor(?c.tapes[r], B.DType.int32{}, ?sd2[0], 2, ?d_in[r][0], 6),
+                    dst:  raw_tensor(?c.tapes[r], B.DType.int32{}, ?dd2[0], 2, ?snt72[0], 18),
+                    kind: 1,
+                };
+                r = r + 1;
+            }
+            if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) ||
+                !verify_raw_bytes(js[0].dst, ?d_in[0][0], 72) || !verify_raw_bytes(js[2].dst, ?d_in[0][0], 72)) {
+                cluster_close(?c, ?chk);
+                ret 40;
+            }
+            cluster_reset_tapes(?c);
+            var sc_v: [3]u32 = [3]u32{0x7f800001u32, 0x80000000u32, 0x3fc00000u32};
+            r = 0;
+            for (r < 3) {
+                js[r] = RankJob{
+                    g:    ?c.groups[r],
+                    src:  raw_tensor(?c.tapes[r], B.DType.single{}, nil, 0, ?sc_v[r], 1),
+                    dst:  raw_vec(?c.tapes[r], B.DType.single{}, ?snt72[0], 3),
+                    kind: 1,
+                };
+                r = r + 1;
+            }
+            if (!run_jobs(?js[0], 3) || !err_eq(js[0].err, D.Error.ok{}) ||
+                !verify_raw_bytes(js[1].dst, ?sc_v[0], 12)) {
+                cluster_close(?c, ?chk);
+                ret 41;
+            }
+        }
+        if (!cluster_close(?c, ?chk)) { ret (42 + w)::i32; }
+        w = w + 1;
+    }
+
+    # 2. world == 1 same-buffer alias -> alias
+    {
+        var c1: TestCluster;
+        if (!cluster_open(?c1, ?alloc, 1, 2000)) { ret 50; }
+        var vals: [2]f32    = [2]f32{1.0, 2.0};
+        val x:    *T.Tensor = raw_vec(?c1.tapes[0], B.DType.single{}, ?vals[0], 2);
+        var snap: RankSnapshot;
+        snapshot_tensor(x, ?snap);
+        val ae: D.Error = D.all_gather(?c1.groups[0], x, x);
+        if (!err_eq(ae, D.Error.alias{}) || !verify_untouched_raw(x, ?snap, ?vals[0], 8) ||
+            faulted(?c1.r) != 0 || c1.groups[0].seq != 1) {
+            cluster_close(?c1, ?chk);
+            ret 51;
+        }
+        if (!cluster_close(?c1, ?chk)) { ret 52; }
+    }
+
+    # 3. world == 2 recoverable negative arms (alias, overlap, shape, overflow, dtype, rank-0 OOM, rank-1 OOM)
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 53; }
+        var a2:   [2]f32    = [2]f32{1.0, 2.0};
+        var b2:   [2]f32    = [2]f32{3.0, 4.0};
+        var s4:   [4]f32    = [4]f32{-1.0, -2.0, -3.0, -4.0};
+        var want: [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?a2[0], 2);
+        val d0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?s4[0], 4);
+        val s1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?b2[0], 2);
+        val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?s4[0], 4);
+
+        var js: [3]RankJob;
+        # same-buffer alias
+        var base_vals: [4]f32    = [4]f32{5.0, 6.0, 7.0, 8.0};
+        val base:      *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?base_vals[0], 4);
+        val al_src:    *T.Tensor = T.slice(?c2.tapes[0], base, 0, 0, 2);
+        js[0] = RankJob{g: ?c2.groups[0], src: al_src, dst: base, kind: 1};
+        js[1] = RankJob{g: ?c2.groups[1], src: s1, dst: d1, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.alias{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 54;
+        }
+        # distinct-buffer mapped overlap
+        var raw_ov: [8]f32;
+        fill_bytes((?raw_ov[0])::*u8, 32, 0x11u8);
+        var buf_a:  B.Buffer  = B.Buffer{device: ?c2.devs[0], dtype: B.DType.single{}, bytes: 8, mapped: ?raw_ov[0]};
+        var buf_b:  B.Buffer  = B.Buffer{device: ?c2.devs[0], dtype: B.DType.single{}, bytes: 16, mapped: ?raw_ov[1]};
+        var st_a:   T.Storage = T.Storage{buffer: ?buf_a};
+        var st_b:   T.Storage = T.Storage{buffer: ?buf_b, owner: d0.store.root.store.owner, slot: d0.store.root.store.slot};
+        var d2_arr: [1]usize  = [1]usize{2};
+        var d4_arr: [1]usize  = [1]usize{4};
+        var st_one: [1]usize  = [1]usize{1};
+        var ov_s:   T.Tensor  = T.Tensor{tape: ?c2.tapes[0], store: ?st_a, rank: 1, dims: ?d2_arr[0], strides: ?st_one[0], count: 2};
+        var ov_d:   T.Tensor  = T.Tensor{tape: ?c2.tapes[0], store: ?st_b, rank: 1, dims: ?d4_arr[0], strides: ?st_one[0], count: 4};
+        st_a.root = ?ov_s;
+        st_b.root = ?ov_d;
+        js[0]     = RankJob{g: ?c2.groups[0], src: ?ov_s, dst: ?ov_d, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.alias{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 55;
+        }
+        # dst.count != src.count * world
+        val bad_d: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?s4[0], 3);
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: bad_d, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.shape{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 56;
+        }
+        # synthetic src.count * world overflow (wraps mod 2^64 to 2 == dst.count)
+        val ov_cnt:  usize     = (MAX_USIZE / 2) + 2;
+        var ov_buf:  B.Buffer  = B.Buffer{device: ?c2.devs[0], dtype: B.DType.int8{}, bytes: MAX_USIZE};
+        var ov_st:   T.Storage = T.Storage{buffer: ?ov_buf};
+        var ov_dims: [1]usize  = [1]usize{ov_cnt};
+        var ov_s2:   T.Tensor  = T.Tensor{tape: ?c2.tapes[0], store: ?ov_st, rank: 1, dims: ?ov_dims[0], strides: ?st_one[0], count: ov_cnt};
+        ov_st.root = ?ov_s2;
+        var i8_snt: [2]u8     = [2]u8{0x5au8, 0x5bu8};
+        val i8_dst: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.int8{}, ?i8_snt[0], 2);
+        js[0] = RankJob{g: ?c2.groups[0], src: ?ov_s2, dst: i8_dst, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.shape{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 57;
+        }
+        # mixed src/dst dtype
+        var dd_snt: [4]f64    = [4]f64{-1.0, -1.0, -1.0, -1.0};
+        val mix_d:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.double{}, ?dd_snt[0], 4);
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: mix_d, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.dtype{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 58;
+        }
+        # rank-0 OOM and rank-1 OOM (deterministic via refused_gate)
+        var oom_rank: usize = 0;
+        for (oom_rank < 2) {
+            gate_init(?lt.refused_gate);
+            val base_att: usize = testing.attempt_count(?chk);
+            val base_ref: usize = testing.refused_count(?chk);
+            testing.fail_at_ordinal(?chk, base_att + 1);
+            js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 1};
+            js[1] = RankJob{g: ?c2.groups[1], src: s1, dst: d1, kind: 1};
+            if (oom_rank == 0) { js[1].start_gate = ?lt.refused_gate; }
+            or                 { js[0].start_gate = ?lt.refused_gate; }
+            if (!run_jobs(?js[0], 2)) {
+                testing.clear_failure(?chk);
+                cluster_close(?c2, ?chk);
+                ret (59 + oom_rank)::i32;
+            }
+            testing.clear_failure(?chk);
+            val peer: usize = 1 - oom_rank;
+            if (!err_eq(js[oom_rank].err, D.Error.allocation{}) ||
+                !err_eq(js[peer].err, D.Error.peer_rejected{}) ||
+                testing.refused_count(?chk) != base_ref + 1 || faulted(?c2.r) != 0) {
+                cluster_close(?c2, ?chk);
+                ret (59 + oom_rank)::i32;
+            }
+            oom_rank = oom_rank + 1;
+        }
+        # recovery all_gather succeeds
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 1};
+        js[1] = RankJob{g: ?c2.groups[1], src: s1, dst: d1, kind: 1};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) ||
+            !verify_raw_bytes(d0, ?want[0], 16) || !verify_raw_bytes(d1, ?want[0], 16)) {
+            cluster_close(?c2, ?chk);
+            ret 61;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 62; }
+    }
+
+    # 4. fatal count mismatch, dtype mismatch (int8 vs uint8), and post-write upload failure
+    var fi: usize = 0;
+    for (fi < 3) {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (63 + fi)::i32; }
+        var js: [3]RankJob;
+        if (fi == 0) {
+            var v2: [2]f32 = [2]f32{1.0, 2.0};
+            var v3: [3]f32 = [3]f32{3.0, 4.0, 5.0};
+            var z6: [6]f32;
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v2[0], 2), dst: raw_vec(?c2.tapes[0], B.DType.single{}, ?z6[0], 4), kind: 1};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?v3[0], 3), dst: raw_vec(?c2.tapes[1], B.DType.single{}, ?z6[0], 6), kind: 1};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) ||
+                !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 66;
+            }
+        }
+        or (fi == 1) {
+            var x0: [2]u8 = [2]u8{1, 2};
+            var z4: [4]u8;
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.int8{}, ?x0[0], 2), dst: raw_vec(?c2.tapes[0], B.DType.int8{}, ?z4[0], 4), kind: 1};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.uint8{}, ?x0[0], 2), dst: raw_vec(?c2.tapes[1], B.DType.uint8{}, ?z4[0], 4), kind: 1};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) ||
+                !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 67;
+            }
+        }
+        or {
+            var x0:     [2]f32    = [2]f32{1.0, 2.0};
+            var z4:     [4]f32;
+            val d0:     *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?z4[0], 4);
+            val d0_sev: *T.Tensor = T.sever(?c2.tapes[0], d0);
+            val d1:     *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?z4[0], 4);
+            val d1_sev: *T.Tensor = T.sever(?c2.tapes[1], d1);
+            c2.ctxs[0].uploads        = 0;
+            c2.ctxs[0].fail_upload_on = 1;
+            js[0]                     = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?x0[0], 2), dst: d0, kind: 1};
+            js[1]                     = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?x0[0], 2), dst: d1, kind: 1};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.backend{}) ||
+                !verify_unusable_any(?c2.tapes[0], d0, d0_sev, 4) ||
+                !verify_unusable_any(?c2.tapes[1], d1, d1_sev, 4) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 68;
+            }
+        }
+        if (!cluster_close(?c2, ?chk)) { ret (69 + fi)::i32; }
+        fi = fi + 1;
+    }
+}
+
+test dist_rv__reduce_scatter_dtypes_ops_and_errors {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator   = locked_alloc(?lt, ?chk);
+    val dts:   [5]B.DType    = arith_5_dts();
+    val ops:   [4]D.ReduceOp = all_4_ops();
+    # inputs [rank][shard][elem] with per_rank_count == 3 (half/bfloat dst_desc.bytes == 6, rank 1 at byte offset 6)
+    var m: [3][3][3]f64 = [3][3][3]f64{
+        [3][3]f64{[3]f64{1.0, 4.0, -2.0}, [3]f64{5.0, 1.0, 0.0}, [3]f64{-1.0, 2.0, 4.0}},
+        [3][3]f64{[3]f64{3.0, 2.0, 5.0}, [3]f64{1.0, 5.0, -3.0}, [3]f64{4.0, -5.0, 2.0}},
+        [3][3]f64{[3]f64{2.0, 6.0, 3.0}, [3]f64{3.0, 3.0, 9.0}, [3]f64{0.0, 6.0, 0.0}},
+    };
+
+    # 1. world == 1, 2, 3 x 5 arithmetic dtypes x 4 ops
+    var w: usize = 1;
+    for (w <= 3) {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, w, 2000)) { ret (2 + w)::i32; }
+        var di: usize = 0;
+        for (di < 5) {
+            val dt:      B.DType = dts[di];
+            val shard_b: usize   = 3 * B.size(dt);
+            var oi:      usize   = 0;
+            for (oi < 4) {
+                cluster_reset_tapes(?c);
+                var sent: [24]u8;
+                fill_bytes(?sent[0], shard_b, 0x47u8);
+                var jobs:  [3]RankJob;
+                var snaps: [3]RankSnapshot;
+                var r:     usize = 0;
+                for (r < w) {
+                    var in_b: [72]u8;
+                    var sh:   usize = 0;
+                    for (sh < w) {
+                        var el: usize = 0;
+                        for (el < 3) {
+                            pack_exact_into(dt, m[r][sh][el], ?in_b[0], sh * 3 + el);
+                            el = el + 1;
+                        }
+                        sh = sh + 1;
+                    }
+                    val src: *T.Tensor = raw_vec(?c.tapes[r], dt, ?in_b[0], 3 * w);
+                    val dst: *T.Tensor = raw_vec(?c.tapes[r], dt, ?sent[0], 3);
+                    if (src == nil || dst == nil) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                    }
+                    snapshot_tensor(dst, ?snaps[r]);
+                    jobs[r] = RankJob{g: ?c.groups[r], src: src, dst: dst, kind: 2, op: ops[oi]};
+                    r       = r + 1;
+                }
+                if (!run_jobs(?jobs[0], w)) {
+                    cluster_close(?c, ?chk);
+                    ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                }
+                r = 0;
+                for (r < w) {
+                    var want: [24]u8;
+                    var el:   usize = 0;
+                    for (el < 3) {
+                        var lane: [3]f64 = [3]f64{m[0][r][el], m[1][r][el], m[2][r][el]};
+                        pack_exact_into(dt, check_matrix_reduce_val(dt, ops[oi], ?lane, w), ?want[0], el);
+                        el = el + 1;
+                    }
+                    if (!err_eq(jobs[r].err, D.Error.ok{}) || !verify_raw_bytes(jobs[r].dst, ?want[0], shard_b) ||
+                        jobs[r].dst.store.version != snaps[r].version + 1) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 20 + di * 4 + oi)::i32;
+                    }
+                    r = r + 1;
+                }
+                oi = oi + 1;
+            }
+            di = di + 1;
+        }
+        if (!cluster_close(?c, ?chk)) { ret (70 + w)::i32; }
+        w = w + 1;
+    }
+
+    # 2. world == 1 same-buffer alias -> alias
+    {
+        var c1: TestCluster;
+        if (!cluster_open(?c1, ?alloc, 1, 2000)) { ret 80; }
+        var vals: [2]f32    = [2]f32{1.0, 2.0};
+        val x:    *T.Tensor = raw_vec(?c1.tapes[0], B.DType.single{}, ?vals[0], 2);
+        var snap: RankSnapshot;
+        snapshot_tensor(x, ?snap);
+        val ae: D.Error = D.reduce_scatter(?c1.groups[0], x, x, D.ReduceOp.sum{});
+        if (!err_eq(ae, D.Error.alias{}) || !verify_untouched_raw(x, ?snap, ?vals[0], 8) ||
+            faulted(?c1.r) != 0 || c1.groups[0].seq != 1) {
+            cluster_close(?c1, ?chk);
+            ret 81;
+        }
+        if (!cluster_close(?c1, ?chk)) { ret 82; }
+    }
+
+    # 3. world == 2 recoverable negative arms (int8, uint8, mixed dtype, alias, overlap, shape, overflow)
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 83; }
+        var v4: [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var s2: [2]f32    = [2]f32{-5.0, -5.0};
+        val s0: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val d0: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?s2[0], 2);
+        val s1: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?v4[0], 4);
+        val d1: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?s2[0], 2);
+        var js: [3]RankJob;
+        js[1] = RankJob{g: ?c2.groups[1], src: s1, dst: d1, kind: 2, op: D.ReduceOp.sum{}};
+
+        # int8 and uint8 rejected with dtype
+        var bad_b: [2]B.DType = [2]B.DType{B.DType.int8{}, B.DType.uint8{}};
+        var z4:    [4]u8;
+        var bi:    usize      = 0;
+        for (bi < 2) {
+            js[0] = RankJob{
+                g:    ?c2.groups[0],
+                src:  raw_vec(?c2.tapes[0], bad_b[bi], ?z4[0], 4),
+                dst:  raw_vec(?c2.tapes[0], bad_b[bi], ?z4[0], 2),
+                kind: 2,
+                op:   D.ReduceOp.sum{},
+            };
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.dtype{}) ||
+                !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+                cluster_close(?c2, ?chk);
+                ret (84 + bi)::i32;
+            }
+            bi = bi + 1;
+        }
+        # mixed src/dst dtype
+        var dd_snt: [2]f64 = [2]f64{-1.0, -1.0};
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: raw_vec(?c2.tapes[0], B.DType.double{}, ?dd_snt[0], 2), kind: 2, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.dtype{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 86;
+        }
+        # same-buffer alias
+        val al_base: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val al_dst:  *T.Tensor = T.slice(?c2.tapes[0], al_base, 0, 0, 2);
+        js[0] = RankJob{g: ?c2.groups[0], src: al_base, dst: al_dst, kind: 2, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.alias{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 87;
+        }
+        # distinct-buffer mapped overlap
+        var raw_ov: [8]f32;
+        var buf_a:  B.Buffer  = B.Buffer{device: ?c2.devs[0], dtype: B.DType.single{}, bytes: 16, mapped: ?raw_ov[0]};
+        var buf_b:  B.Buffer  = B.Buffer{device: ?c2.devs[0], dtype: B.DType.single{}, bytes: 8, mapped: ?raw_ov[1]};
+        var st_a:   T.Storage = T.Storage{buffer: ?buf_a};
+        var st_b:   T.Storage = T.Storage{buffer: ?buf_b, owner: d0.store.root.store.owner, slot: d0.store.root.store.slot};
+        var d4_arr: [1]usize  = [1]usize{4};
+        var d2_arr: [1]usize  = [1]usize{2};
+        var st_one: [1]usize  = [1]usize{1};
+        var ov_s:   T.Tensor  = T.Tensor{tape: ?c2.tapes[0], store: ?st_a, rank: 1, dims: ?d4_arr[0], strides: ?st_one[0], count: 4};
+        var ov_d:   T.Tensor  = T.Tensor{tape: ?c2.tapes[0], store: ?st_b, rank: 1, dims: ?d2_arr[0], strides: ?st_one[0], count: 2};
+        st_a.root = ?ov_s;
+        st_b.root = ?ov_d;
+        js[0]     = RankJob{g: ?c2.groups[0], src: ?ov_s, dst: ?ov_d, kind: 2, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.alias{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 88;
+        }
+        # src.count != dst.count * world
+        js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 3), dst: d0, kind: 2, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.shape{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 89;
+        }
+        # recovery reduce_scatter succeeds
+        var want0: [2]f32 = [2]f32{2.0, 4.0};
+        var want1: [2]f32 = [2]f32{6.0, 8.0};
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 2, op: D.ReduceOp.sum{}};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) ||
+            !verify_raw_bytes(d0, ?want0[0], 8) || !verify_raw_bytes(d1, ?want1[0], 8)) {
+            cluster_close(?c2, ?chk);
+            ret 91;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 92; }
+    }
+
+    # 3b. world == 3 synthetic half dst.count * world overflow (wraps mod 2^64 to 5 == src.count)
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 105; }
+        var h6:      [6]u16;
+        var h2:      [2]u16;
+        val s_ok:    *T.Tensor = raw_vec(?c3.tapes[0], B.DType.half{}, ?h6[0], 5);
+        val d_ref:   *T.Tensor = raw_vec(?c3.tapes[0], B.DType.half{}, ?h2[0], 2);
+        val ov_cnt:  usize     = (MAX_USIZE / 3) + 2;
+        var ov_buf:  B.Buffer  = B.Buffer{device: ?c3.devs[0], dtype: B.DType.half{}, bytes: MAX_USIZE};
+        var ov_st:   T.Storage = T.Storage{buffer: ?ov_buf, owner: d_ref.store.root.store.owner, slot: d_ref.store.root.store.slot};
+        var ov_dims: [1]usize  = [1]usize{ov_cnt};
+        var st_one:  [1]usize  = [1]usize{1};
+        var ov_d2:   T.Tensor  = T.Tensor{tape: ?c3.tapes[0], store: ?ov_st, rank: 1, dims: ?ov_dims[0], strides: ?st_one[0], count: ov_cnt};
+        ov_st.root = ?ov_d2;
+        var js3: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c3.groups[0], src: s_ok, dst: ?ov_d2, kind: 2, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[1], src: raw_vec(?c3.tapes[1], B.DType.half{}, ?h6[0], 6), dst: raw_vec(?c3.tapes[1], B.DType.half{}, ?h2[0], 2), kind: 2, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[2], src: raw_vec(?c3.tapes[2], B.DType.half{}, ?h6[0], 6), dst: raw_vec(?c3.tapes[2], B.DType.half{}, ?h2[0], 2), kind: 2, op: D.ReduceOp.sum{}},
+        };
+        if (!run_jobs(?js3[0], 3) || !err_eq(js3[0].err, D.Error.shape{}) ||
+            !err_eq(js3[1].err, D.Error.peer_rejected{}) || !err_eq(js3[2].err, D.Error.peer_rejected{}) ||
+            faulted(?c3.r) != 0) {
+            cluster_close(?c3, ?chk);
+            ret 90;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 106; }
+    }
+
+    # 4. fatal op/count/dtype mismatches and post-write upload failure
+    var fi: usize = 0;
+    for (fi < 4) {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (93 + fi)::i32; }
+        var v6: [6]f32;
+        var z4: [4]f32;
+        var js: [3]RankJob;
+        if (fi == 0) {
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v6[0], 4), dst: raw_vec(?c2.tapes[0], B.DType.single{}, ?z4[0], 2), kind: 2, op: D.ReduceOp.sum{}};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?v6[0], 4), dst: raw_vec(?c2.tapes[1], B.DType.single{}, ?z4[0], 2), kind: 2, op: D.ReduceOp.max{}};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) || !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 97;
+            }
+        }
+        or (fi == 1) {
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v6[0], 4), dst: raw_vec(?c2.tapes[0], B.DType.single{}, ?z4[0], 2), kind: 2, op: D.ReduceOp.sum{}};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?v6[0], 6), dst: raw_vec(?c2.tapes[1], B.DType.single{}, ?z4[0], 3), kind: 2, op: D.ReduceOp.sum{}};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) || !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 98;
+            }
+        }
+        or (fi == 2) {
+            var vd: [4]f64;
+            var zd: [2]f64;
+            js[0] = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v6[0], 4), dst: raw_vec(?c2.tapes[0], B.DType.single{}, ?z4[0], 2), kind: 2, op: D.ReduceOp.sum{}};
+            js[1] = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.double{}, ?vd[0], 4), dst: raw_vec(?c2.tapes[1], B.DType.double{}, ?zd[0], 2), kind: 2, op: D.ReduceOp.sum{}};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) || !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 99;
+            }
+        }
+        or {
+            val d0:     *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?z4[0], 2);
+            val d0_sev: *T.Tensor = T.sever(?c2.tapes[0], d0);
+            val d1:     *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?z4[0], 2);
+            val d1_sev: *T.Tensor = T.sever(?c2.tapes[1], d1);
+            c2.ctxs[0].uploads        = 0;
+            c2.ctxs[0].fail_upload_on = 1;
+            js[0]                     = RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v6[0], 4), dst: d0, kind: 2, op: D.ReduceOp.sum{}};
+            js[1]                     = RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?v6[0], 4), dst: d1, kind: 2, op: D.ReduceOp.sum{}};
+            if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.backend{}) ||
+                !verify_unusable_any(?c2.tapes[0], d0, d0_sev, 2) ||
+                !verify_unusable_any(?c2.tapes[1], d1, d1_sev, 2) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret 100;
+            }
+        }
+        if (!cluster_close(?c2, ?chk)) { ret (101 + fi)::i32; }
+        fi = fi + 1;
+    }
+}
+
+test dist_rv__broadcast_dtypes_roots_and_errors {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+    val dts:   [7]B.DType  = all_7_dts();
+
+    # 1. world == 1, 2, 3 x all 7 dtypes x every root, testing disjoint, exact in-place, and ignored non-root src variants
+    var bogus: T.Tensor = T.Tensor{rank: 99, count: 999};
+    var w:     usize    = 1;
+    for (w <= 3) {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, w, 2000)) { ret (2 + w)::i32; }
+        var di: usize = 0;
+        for (di < 7) {
+            val dt:    B.DType = dts[di];
+            val bytes: usize   = 3 * B.size(dt);
+            var root:  usize   = 0;
+            for (root < w) {
+                var mode: usize = 0;
+                for (mode < 2) {
+                    cluster_reset_tapes(?c);
+                    var payload: [24]u8;
+                    pack_payload3(dt, root, ?payload[0]);
+                    var sent: [24]u8;
+                    fill_bytes(?sent[0], bytes, 0x62u8);
+                    var jobs:      [3]RankJob;
+                    var dst_snaps: [3]RankSnapshot;
+                    var root_snap: RankSnapshot;
+                    var r:         usize = 0;
+                    for (r < w) {
+                        var dst: *T.Tensor = raw_vec(?c.tapes[r], dt, ?sent[0], 3);
+                        var src: *T.Tensor = nil;
+                        if (r == root) {
+                            if (mode == 0) {
+                                src = raw_vec(?c.tapes[r], dt, ?payload[0], 3);
+                                snapshot_tensor(src, ?root_snap);
+                            }
+                            or {
+                                dst = raw_vec(?c.tapes[r], dt, ?payload[0], 3);
+                                src = dst;
+                            }
+                        }
+                        or {
+                            # rotate non-root src across nil, dst, and invalid bogus struct (store == nil)
+                            val nr_mode: usize = (r + root + mode) % 3;
+                            if (nr_mode == 1) { src = dst; }
+                            or (nr_mode == 2) { src = ?bogus; }
+                        }
+                        snapshot_tensor(dst, ?dst_snaps[r]);
+                        jobs[r] = RankJob{g: ?c.groups[r], src: src, dst: dst, kind: 3, root: root};
+                        r       = r + 1;
+                    }
+                    if (!run_jobs(?jobs[0], w)) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 21 + di * 3 + root)::i32;
+                    }
+                    r = 0;
+                    for (r < w) {
+                        if (!err_eq(jobs[r].err, D.Error.ok{}) || !verify_raw_bytes(jobs[r].dst, ?payload[0], bytes) ||
+                            jobs[r].dst.store.version != dst_snaps[r].version + 1) {
+                            cluster_close(?c, ?chk);
+                            ret (10 + (w - 1) * 21 + di * 3 + root)::i32;
+                        }
+                        r = r + 1;
+                    }
+                    if (mode == 0 && !verify_untouched_raw(jobs[root].src, ?root_snap, ?payload[0], bytes)) {
+                        cluster_close(?c, ?chk);
+                        ret (10 + (w - 1) * 21 + di * 3 + root)::i32;
+                    }
+                    mode = mode + 1;
+                }
+                root = root + 1;
+            }
+            di = di + 1;
+        }
+        if (!cluster_close(?c, ?chk)) { ret (73 + w)::i32; }
+        w = w + 1;
+    }
+
+    # 2. world == 2 recoverable negative arms
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 80; }
+        var p0:  [3]f32    = [3]f32{1.0, 2.0, 3.0};
+        var snt: [3]f32    = [3]f32{-8.0, -8.0, -8.0};
+        val s0:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?p0[0], 3);
+        val d0:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?snt[0], 3);
+        val d1:  *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 3);
+        var js:  [3]RankJob;
+        # root src == nil
+        js[0] = RankJob{g: ?c2.groups[0], src: nil, dst: d0, kind: 3, root: 0};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.configuration{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 81;
+        }
+        # non-root producer B.sync failure
+        c2.devs[1].pending      = 1;
+        c2.ctxs[1].syncs        = 0;
+        c2.ctxs[1].fail_sync_on = 1;
+        js[0]                   = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 3, root: 0};
+        js[1]                   = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.peer_rejected{}) ||
+            !err_eq(js[1].err, D.Error.backend{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 82;
+        }
+        c2.ctxs[1].fail_sync_on = 0;
+        c2.devs[1].pending      = 0;
+        # root mixed src/dst dtype
+        var dd_snt: [3]f64 = [3]f64{-1.0, -1.0, -1.0};
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: raw_vec(?c2.tapes[0], B.DType.double{}, ?dd_snt[0], 3), kind: 3, root: 0};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.dtype{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 83;
+        }
+        # root partial-alias
+        var ov_v:    [6]f32    = [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        val ov_base: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?ov_v[0], 6);
+        val ov_s:    *T.Tensor = T.slice(?c2.tapes[0], ov_base, 0, 0, 4);
+        val ov_d:    *T.Tensor = T.slice(?c2.tapes[0], ov_base, 0, 2, 4);
+        js[0] = RankJob{g: ?c2.groups[0], src: ov_s, dst: ov_d, kind: 3, root: 0};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.alias{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 84;
+        }
+        # root identical non-dense column slice (src == dst, !T.dense) rejects with shape (not alias)
+        var mv:     [8]f32    = [8]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+        var md:     [2]usize  = [2]usize{2, 4};
+        val mat:    *T.Tensor = raw_tensor(?c2.tapes[0], B.DType.single{}, ?md[0], 2, ?mv[0], 8);
+        val col_sl: *T.Tensor = T.slice(?c2.tapes[0], mat, 1, 0, 2);
+        var m_sn:   RankSnapshot;
+        var d1_sn:  RankSnapshot;
+        snapshot_tensor(mat, ?m_sn);
+        snapshot_tensor(d1, ?d1_sn);
+        js[0] = RankJob{g: ?c2.groups[0], src: col_sl, dst: col_sl, kind: 3, root: 0};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.shape{}) ||
+            !err_eq(js[1].err, D.Error.peer_rejected{}) || faulted(?c2.r) != 0 ||
+            mat.store.version != m_sn.version || mat.store.buffer.writes != m_sn.writes ||
+            mat.store.unloaded != 0 || !verify_untouched_raw(d1, ?d1_sn, ?snt[0], 12)) {
+            cluster_close(?c2, ?chk);
+            ret 88;
+        }
+        # agreed root = 99 >= world is a recoverable configuration vote on all ranks
+        var sn0: RankSnapshot;
+        var sn1: RankSnapshot;
+        snapshot_tensor(d0, ?sn0);
+        snapshot_tensor(d1, ?sn1);
+        val seq0: u64 = c2.groups[0].seq;
+        val seq1: u64 = c2.groups[1].seq;
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 3, root: 99};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 99};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.configuration{}) ||
+            !err_eq(js[1].err, D.Error.configuration{}) || faulted(?c2.r) != 0 ||
+            c2.groups[0].seq != seq0 + 1 || c2.groups[1].seq != seq1 + 1 ||
+            !verify_untouched_raw(d0, ?sn0, ?snt[0], 12) || !verify_untouched_raw(d1, ?sn1, ?snt[0], 12)) {
+            cluster_close(?c2, ?chk);
+            ret 85;
+        }
+        # next collective succeeds
+        js[0] = RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 3, root: 0};
+        js[1] = RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0};
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.ok{}) ||
+            !verify_raw_bytes(d0, ?p0[0], 12) || !verify_raw_bytes(d1, ?p0[0], 12)) {
+            cluster_close(?c2, ?chk);
+            ret 86;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 87; }
+    }
+
+    # 3. 3-rank root disagreement early wake (0 vs 1, and 0 vs 99 with nil dst on rank 1)
+    var ri: usize = 0;
+    for (ri < 2) {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret (90 + ri)::i32; }
+        var p0:      [3]f32    = [3]f32{4.0, 5.0, 6.0};
+        var snt:     [3]f32    = [3]f32{-2.0, -2.0, -2.0};
+        val s0:      *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?p0[0], 3);
+        val d0:      *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?snt[0], 3);
+        val s1:      *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?p0[0], 3);
+        var d1:      *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?snt[0], 3);
+        val d2:      *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?snt[0], 3);
+        var r1_root: usize     = 1;
+        if (ri == 1) {
+            d1      = nil;
+            r1_root = 99;
+        }
+        var done01: TestGate;
+        var go2:    TestGate;
+        gate_init(?done01);
+        gate_init(?go2);
+        var j0:  RankJob = RankJob{g: ?c3.groups[0], src: s0, dst: d0, kind: 3, root: 0, done_gate: ?done01};
+        var j1:  RankJob = RankJob{g: ?c3.groups[1], src: s1, dst: d1, kind: 3, root: r1_root, done_gate: ?done01};
+        var j2:  RankJob = RankJob{g: ?c3.groups[2], src: nil, dst: d2, kind: 3, root: 0, start_gate: ?go2};
+        var th0: thread.Thread;
+        var th1: thread.Thread;
+        var th2: thread.Thread;
+        if (!spawn_job(?j0, ?th0)) {
+            cluster_close(?c3, ?chk);
+            ret (92 + ri)::i32;
+        }
+        if (!spawn_job(?j1, ?th1)) {
+            thread.join(?th0);
+            cluster_close(?c3, ?chk);
+            ret (92 + ri)::i32;
+        }
+        if (!spawn_job(?j2, ?th2)) {
+            gate_signal(?go2);
+            thread.join(?th0);
+            thread.join(?th1);
+            cluster_close(?c3, ?chk);
+            ret (92 + ri)::i32;
+        }
+        val woke: u1 = gate_wait_count_ms(?done01, 2, 1000);
+        gate_signal(?go2);
+        thread.join(?th0);
+        thread.join(?th1);
+        thread.join(?th2);
+        if (!woke || !err_eq(j0.err, D.Error.mismatch{}) || !err_eq(j1.err, D.Error.mismatch{}) ||
+            !err_eq(j2.err, D.Error.mismatch{}) || faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret (94 + ri)::i32;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret (96 + ri)::i32; }
+        ri = ri + 1;
+    }
+
+    # 4. fatal cross-rank int8 vs uint8 mismatch and post-write drain failure
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 100; }
+        var x:  [3]u8      = [3]u8{1, 2, 3};
+        var z:  [3]u8;
+        var js: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.int8{}, ?x[0], 3), dst: raw_vec(?c2.tapes[0], B.DType.int8{}, ?z[0], 3), kind: 3, root: 0},
+            RankJob{g: ?c2.groups[1], src: nil, dst: raw_vec(?c2.tapes[1], B.DType.uint8{}, ?z[0], 3), kind: 3, root: 0},
+            RankJob{},
+        };
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) ||
+            !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1) {
+            cluster_close(?c2, ?chk);
+            ret 101;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 102; }
+    }
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 103; }
+        var p0:     [3]f32    = [3]f32{1.0, 2.0, 3.0};
+        var z3:     [3]f32;
+        val s0:     *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?p0[0], 3);
+        val d0:     *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?z3[0], 3);
+        val d0_sev: *T.Tensor = T.sever(?c2.tapes[0], d0);
+        val d1:     *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?z3[0], 3);
+        val d1_sev: *T.Tensor = T.sever(?c2.tapes[1], d1);
+        c2.ctxs[0].syncs        = 0;
+        c2.ctxs[0].fail_sync_on = 1;
+        var js: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c2.groups[0], src: s0, dst: d0, kind: 3, root: 0},
+            RankJob{g: ?c2.groups[1], src: nil, dst: d1, kind: 3, root: 0},
+            RankJob{},
+        };
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.backend{}) ||
+            !verify_unusable_any(?c2.tapes[0], d0, d0_sev, 3) ||
+            !verify_unusable_any(?c2.tapes[1], d1, d1_sev, 3) || faulted(?c2.r) != 1) {
+            cluster_close(?c2, ?chk);
+            ret 104;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 105; }
+    }
+}
+
+test dist_rv__cross_collective_mismatch_and_rejected_vote {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    # 1. cross-collective and min vs max fatal mismatches
+    var mm_k0: [3]u8         = [3]u8{0, 2, 0};
+    var mm_k1: [3]u8         = [3]u8{1, 3, 0};
+    var mm_o0: [3]D.ReduceOp = [3]D.ReduceOp{D.ReduceOp.sum{}, D.ReduceOp.sum{}, D.ReduceOp.min{}};
+    var mm_o1: [3]D.ReduceOp = [3]D.ReduceOp{D.ReduceOp.sum{}, D.ReduceOp.sum{}, D.ReduceOp.max{}};
+    var mi:    usize         = 0;
+    for (mi < 3) {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (2 + mi)::i32; }
+        var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var snt: [4]f32    = [4]f32{-5.0, -5.0, -5.0, -5.0};
+        val d0:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?snt[0], 4);
+        val d1:  *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 4);
+        var sn0: RankSnapshot;
+        var sn1: RankSnapshot;
+        snapshot_tensor(d0, ?sn0);
+        snapshot_tensor(d1, ?sn1);
+        var js: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c2.groups[0], src: raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 4), dst: d0, kind: mm_k0[mi], op: mm_o0[mi]},
+            RankJob{g: ?c2.groups[1], src: raw_vec(?c2.tapes[1], B.DType.single{}, ?v4[0], 4), dst: d1, kind: mm_k1[mi], op: mm_o1[mi]},
+            RankJob{},
+        };
+        if (!run_jobs(?js[0], 2) || !err_eq(js[0].err, D.Error.mismatch{}) ||
+            !err_eq(js[1].err, D.Error.mismatch{}) || faulted(?c2.r) != 1 ||
+            !verify_untouched_raw(d0, ?sn0, ?snt[0], 16) || !verify_untouched_raw(d1, ?sn1, ?snt[0], 16)) {
+            cluster_close(?c2, ?chk);
+            ret (5 + mi)::i32;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret (8 + mi)::i32; }
+        mi = mi + 1;
+    }
+
+    # 2. 3-rank rejected vote with conflicting locally valid counts across all_gather, reduce_scatter, broadcast
+    var ki: usize = 1;
+    for (ki <= 3) {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret (20 + ki)::i32; }
+        var v12:  [12]f32 = [12]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0};
+        var snt:  [12]f32 = [12]f32{-9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0};
+        var s0_n: usize   = 2;
+        var d0_n: usize   = 6;
+        var s1_n: usize   = 4;
+        var d1_n: usize   = 12;
+        if (ki == 2) {
+            s0_n = 6;
+            d0_n = 2;
+            s1_n = 12;
+            d1_n = 4;
+        }
+        or (ki == 3) {
+            s0_n = 2;
+            d0_n = 2;
+            s1_n = 4;
+            d1_n = 4;
+        }
+        val d0:  *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?snt[0], d0_n);
+        val d1:  *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?snt[0], d1_n);
+        val d2:  *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?snt[0], d0_n);
+        var sn0: RankSnapshot;
+        var sn1: RankSnapshot;
+        snapshot_tensor(d0, ?sn0);
+        snapshot_tensor(d1, ?sn1);
+        var j0: RankJob = RankJob{g: ?c3.groups[0], src: raw_vec(?c3.tapes[0], B.DType.single{}, ?v12[0], s0_n), dst: d0, kind: ki::u8, op: D.ReduceOp.sum{}};
+        var j1: RankJob = RankJob{g: ?c3.groups[1], src: raw_vec(?c3.tapes[1], B.DType.single{}, ?v12[0], s1_n), dst: d1, kind: ki::u8, op: D.ReduceOp.sum{}};
+        var j2: RankJob = RankJob{g: ?c3.groups[2], src: nil, dst: d2, kind: ki::u8, op: D.ReduceOp.sum{}};
+        if (ki == 3) { j2.dst = nil; }
+        var th0: thread.Thread;
+        var th1: thread.Thread;
+        var th2: thread.Thread;
+        if (!spawn_job(?j0, ?th0)) {
+            cluster_close(?c3, ?chk);
+            ret (24 + ki)::i32;
+        }
+        if (!spawn_job(?j1, ?th1)) {
+            thread.join(?th0);
+            cluster_close(?c3, ?chk);
+            ret (24 + ki)::i32;
+        }
+        val r01_in: u1 = wait_arrived_ms(?c3.r, 2, 1000);
+        if (!spawn_job(?j2, ?th2)) {
+            thread.join(?th0);
+            thread.join(?th1);
+            cluster_close(?c3, ?chk);
+            ret (24 + ki)::i32;
+        }
+        thread.join(?th0);
+        thread.join(?th1);
+        thread.join(?th2);
+        if (!r01_in || !err_eq(j0.err, D.Error.peer_rejected{}) || !err_eq(j1.err, D.Error.peer_rejected{}) ||
+            !err_eq(j2.err, D.Error.configuration{}) || faulted(?c3.r) != 0 ||
+            c3.groups[0].seq != 1 || c3.groups[1].seq != 1 || c3.groups[2].seq != 1 ||
+            !verify_untouched_raw(d0, ?sn0, ?snt[0], d0_n * 4) || !verify_untouched_raw(d1, ?sn1, ?snt[0], d1_n * 4)) {
+            cluster_close(?c3, ?chk);
+            ret (28 + ki)::i32;
+        }
+        # recovery call of the same collective succeeds
+        var r0:  [6]f32     = [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+        var r1:  [6]f32     = [6]f32{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+        var r2:  [6]f32     = [6]f32{100.0, 200.0, 300.0, 400.0, 500.0, 600.0};
+        var rjs: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c3.groups[0], src: raw_vec(?c3.tapes[0], B.DType.single{}, ?r0[0], s0_n), dst: raw_vec(?c3.tapes[0], B.DType.single{}, ?snt[0], d0_n), kind: ki::u8, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[1], src: raw_vec(?c3.tapes[1], B.DType.single{}, ?r1[0], s0_n), dst: raw_vec(?c3.tapes[1], B.DType.single{}, ?snt[0], d0_n), kind: ki::u8, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[2], src: raw_vec(?c3.tapes[2], B.DType.single{}, ?r2[0], s0_n), dst: raw_vec(?c3.tapes[2], B.DType.single{}, ?snt[0], d0_n), kind: ki::u8, op: D.ReduceOp.sum{}},
+        };
+        if (ki == 3) {
+            rjs[1].src = nil;
+            rjs[2].src = nil;
+        }
+        if (!run_jobs(?rjs[0], 3) || !err_eq(rjs[0].err, D.Error.ok{}) || !err_eq(rjs[1].err, D.Error.ok{}) ||
+            !err_eq(rjs[2].err, D.Error.ok{}) || c3.groups[0].seq != 2 || c3.groups[1].seq != 2 ||
+            c3.groups[2].seq != 2 || faulted(?c3.r) != 0) {
+            cluster_close(?c3, ?chk);
+            ret (32 + ki)::i32;
+        }
+        if (ki == 1) {
+            var want_g: [6]f32 = [6]f32{1.0, 2.0, 10.0, 20.0, 100.0, 200.0};
+            if (!verify_raw_bytes(rjs[2].dst, ?want_g[0], 24)) {
+                cluster_close(?c3, ?chk);
+                ret 36;
+            }
+        }
+        or (ki == 2) {
+            var want_s: [2]f32 = [2]f32{111.0, 222.0};
+            if (!verify_raw_bytes(rjs[0].dst, ?want_s[0], 8)) {
+                cluster_close(?c3, ?chk);
+                ret 37;
+            }
+        }
+        or {
+            if (!verify_raw_bytes(rjs[2].dst, ?r0[0], 8)) {
+                cluster_close(?c3, ?chk);
+                ret 38;
+            }
+        }
+        if (!cluster_close(?c3, ?chk)) { ret (39 + ki)::i32; }
+        ki = ki + 1;
+    }
+}
+
+#[testing]
+fun row_parallel_linear(g: *D.Group, t: *T.Tape, layer: *nn.Linear, x_shard: *T.Tensor, out: **T.Tensor) D.Error {
+    if (out == nil) { ret D.Error.configuration{}; }
+    @out = nil;
+    if (g == nil)       { ret D.Error.configuration{}; }
+    if (g.faulted != 0) { ret D.Error.faulted{}; }
+
+    var ack: *T.Tensor = nil;
+    if (t != nil && layer != nil && layer.bias != nil) {
+        var one: [1]usize = [1]usize{1};
+        ack = T.zeros_as(t, ?one[0], 1, 0, B.DType.int32{});
+    }
+
+    var partial: *T.Tensor = nil;
+    if (t != nil && layer != nil && layer.weight != nil && x_shard != nil &&
+        (layer.bias == nil || ack != nil)) {
+        partial = O.matmul(t, x_shard, T.transpose(t, T.bind(t, layer.weight.value), 0, 1));
+    }
+
+    val r_err: D.Error = D.all_reduce(g, partial, partial, D.ReduceOp.sum{});
+    if (!sel r_err.ok) { ret r_err; }
+
+    if (layer.bias == nil) {
+        @out = partial;
+        ret D.Error.ok{};
+    }
+
+    val y:    *T.Tensor = O.add(t, partial, T.bind(t, layer.bias.value));
+    var vote: *T.Tensor = ack;
+    if (y == nil) { vote = nil; }
+    val v_err: D.Error = D.all_reduce(g, vote, vote, D.ReduceOp.sum{});
+    if (!sel v_err.ok) {
+        if (y == nil && sel v_err.configuration) { ret D.Error.backend{}; }
+        ret v_err;
+    }
+
+    @out = y;
+    ret D.Error.ok{};
+}
+
+#[testing]
+rec RowLinJob {
+    g:     *D.Group;
+    t:     *T.Tape;
+    layer: *nn.Linear;
+    x:     *T.Tensor;
+    out:   *T.Tensor;
+    err:   D.Error;
+}
+
+#[testing]
+fun run_row_lin_job(arg: *u8) {
+    val j: *RowLinJob = arg::*RowLinJob;
+    j.err = row_parallel_linear(j.g, j.t, j.layer, j.x, ?j.out);
+}
+
+#[testing]
+fun run_row_lin_pair(j0: *RowLinJob, j1: *RowLinJob) u1 {
+    var th0: thread.Thread;
+    var th1: thread.Thread;
+    val s0:  thread.Operation = thread.spawn_with(run_row_lin_job, j0::*u8, ?th0);
+    if (sel s0.err) { ret 0; }
+    val s1: thread.Operation = thread.spawn_with(run_row_lin_job, j1::*u8, ?th1);
+    if (sel s1.err) {
+        thread.join(?th0);
+        ret 0;
+    }
+    thread.join(?th0);
+    thread.join(?th1);
+    ret 1;
+}
+
+test dist_rv__row_parallel_linear_happy_and_bias_failure {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    var c2: TestCluster;
+    if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 2; }
+
+    # (a) out == nil returns configuration without advancing g.seq
+    val seq_before: u64 = c2.groups[0].seq;
+    if (!err_eq(row_parallel_linear(?c2.groups[0], ?c2.tapes[0], nil, nil, nil), D.Error.configuration{}) ||
+        c2.groups[0].seq != seq_before || faulted(?c2.r) != 0) {
+        cluster_close(?c2, ?chk);
+        ret 3;
+    }
+
+    var w_full: [8]f64   = [8]f64{1.0, -2.0, 0.5, 3.0, -1.0, 4.0, 2.0, -0.5};
+    var w0:     [4]f64   = [4]f64{1.0, -2.0, -1.0, 4.0};
+    var w1:     [4]f64   = [4]f64{0.5, 3.0, 2.0, -0.5};
+    var x_full: [12]f64  = [12]f64{1.0, 2.0, -1.0, 0.5, 3.0, -1.0, 2.0, 1.0, -2.0, 0.5, 4.0, -1.0};
+    var x0:     [6]f64   = [6]f64{1.0, 2.0, 3.0, -1.0, -2.0, 0.5};
+    var x1:     [6]f64   = [6]f64{-1.0, 0.5, 2.0, 1.0, 4.0, -1.0};
+    var bias:   [2]f64   = [2]f64{0.25, -1.5};
+    var xf_d:   [2]usize = [2]usize{3, 4};
+    var xs_d:   [2]usize = [2]usize{3, 2};
+
+    # (b) 2-rank happy path matches single-rank nn.forward both without bias (mode 0) and with bias (mode 1)
+    var mode: usize = 0;
+    for (mode < 2) {
+        val use_bias: u1 = mode == 1;
+        var m_ref:    nn.Model;
+        var m0:       nn.Model;
+        var m1:       nn.Model;
+        var t_ref:    T.Tape;
+        if (!nn.init(?m_ref, 1) || !nn.init(?m0, 2) || !nn.init(?m1, 3) || !T.init(?t_ref, 0)) {
+            cluster_close(?c2, ?chk);
+            ret (10 + mode)::i32;
+        }
+        t_ref.dtype = B.DType.single{};
+        if (!nn.place(?m0, ?c2.devs[0], B.DType.single{}) || !nn.place(?m1, ?c2.devs[1], B.DType.single{})) {
+            T.dnit(?t_ref);
+            nn.dnit(?m_ref);
+            nn.dnit(?m0);
+            nn.dnit(?m1);
+            cluster_close(?c2, ?chk);
+            ret (12 + mode)::i32;
+        }
+        val l_ref: *nn.Linear = nn.linear(?m_ref, "fc", 4, 2, use_bias);
+        val l0:    *nn.Linear = nn.linear(?m0, "fc", 2, 2, use_bias);
+        val l1:    *nn.Linear = nn.linear(?m1, "fc", 2, 2, use_bias);
+        if (l_ref == nil || l0 == nil || l1 == nil ||
+            !T.upload(l_ref.weight.value, ?w_full[0], 8) ||
+            !T.upload(l0.weight.value, ?w0[0], 4) ||
+            !T.upload(l1.weight.value, ?w1[0], 4) ||
+            (use_bias && (!T.upload(l_ref.bias.value, ?bias[0], 2) ||
+            !T.upload(l0.bias.value, ?bias[0], 2) ||
+            !T.upload(l1.bias.value, ?bias[0], 2)))) {
+            T.dnit(?t_ref);
+            nn.dnit(?m_ref);
+            nn.dnit(?m0);
+            nn.dnit(?m1);
+            cluster_close(?c2, ?chk);
+            ret (14 + mode)::i32;
+        }
+        cluster_reset_tapes(?c2);
+        val ref_y: *T.Tensor = nn.forward(?t_ref, l_ref, T.from(?t_ref, ?xf_d[0], 2, ?x_full[0], 12, 0));
+        val xs0:   *T.Tensor = T.from(?c2.tapes[0], ?xs_d[0], 2, ?x0[0], 6, 0);
+        val xs1:   *T.Tensor = T.from(?c2.tapes[1], ?xs_d[0], 2, ?x1[0], 6, 0);
+        var want:  [6]f64;
+        if (ref_y == nil || !T.download(ref_y, ?want[0], 6)) {
+            T.dnit(?t_ref);
+            nn.dnit(?m_ref);
+            nn.dnit(?m0);
+            nn.dnit(?m1);
+            cluster_close(?c2, ?chk);
+            ret (16 + mode)::i32;
+        }
+        val s0_b:       u64       = c2.groups[0].seq;
+        val s1_b:       u64       = c2.groups[1].seq;
+        var j0:         RowLinJob = RowLinJob{g: ?c2.groups[0], t: ?c2.tapes[0], layer: l0, x: xs0};
+        var j1:         RowLinJob = RowLinJob{g: ?c2.groups[1], t: ?c2.tapes[1], layer: l1, x: xs1};
+        val ok_run:     u1        = run_row_lin_pair(?j0, ?j1);
+        var want_delta: u64       = 1;
+        if (use_bias) { want_delta = 2; }
+        val ok_res: u1 = ok_run && err_eq(j0.err, D.Error.ok{}) && err_eq(j1.err, D.Error.ok{}) &&
+            c2.groups[0].seq == s0_b + want_delta && c2.groups[1].seq == s1_b + want_delta &&
+            j0.out != nil && j1.out != nil &&
+            verify_tensor_values(j0.out, ?want[0], 6) && verify_tensor_values(j1.out, ?want[0], 6);
+        T.dnit(?t_ref);
+        nn.dnit(?m_ref);
+        nn.dnit(?m0);
+        nn.dnit(?m1);
+        if (!ok_res) {
+            cluster_close(?c2, ?chk);
+            ret (18 + mode)::i32;
+        }
+        mode = mode + 1;
+    }
+
+    # (c) 1-rank bias failure after Round 1 returns backend on failing rank, peer_rejected on peer, out == nil, faulted == 0
+    {
+        var m0: nn.Model;
+        var m1: nn.Model;
+        if (!nn.init(?m0, 4) || !nn.init(?m1, 5) ||
+            !nn.place(?m0, ?c2.devs[0], B.DType.single{}) ||
+            !nn.place(?m1, ?c2.devs[1], B.DType.single{})) {
+            nn.dnit(?m0);
+            nn.dnit(?m1);
+            cluster_close(?c2, ?chk);
+            ret 22;
+        }
+        val l0:         *nn.Linear = nn.linear(?m0, "fc", 2, 2, 1);
+        val l1:         *nn.Linear = nn.linear(?m1, "fc", 2, 2, 1);
+        var bad_bias_d: [1]usize   = [1]usize{3};
+        var bad_bias_v: [3]f64     = [3]f64{1.0, 2.0, 3.0};
+        val bad_bias:   *T.Tensor  = T.from(?m1.memory, ?bad_bias_d[0], 1, ?bad_bias_v[0], 3, 0);
+        if (l0 == nil || l1 == nil || bad_bias == nil ||
+            !T.upload(l0.weight.value, ?w0[0], 4) || !T.upload(l1.weight.value, ?w1[0], 4) ||
+            !T.upload(l0.bias.value, ?bias[0], 2)) {
+            nn.dnit(?m0);
+            nn.dnit(?m1);
+            cluster_close(?c2, ?chk);
+            ret 23;
+        }
+        # incompatible bias shape [3] against [3,2] forces O.add to fail cleanly after Round 1
+        l1.bias.value = bad_bias;
+        cluster_reset_tapes(?c2);
+        val xs0:    *T.Tensor = T.from(?c2.tapes[0], ?xs_d[0], 2, ?x0[0], 6, 0);
+        val xs1:    *T.Tensor = T.from(?c2.tapes[1], ?xs_d[0], 2, ?x1[0], 6, 0);
+        val s0_b:   u64       = c2.groups[0].seq;
+        val s1_b:   u64       = c2.groups[1].seq;
+        var j0:     RowLinJob = RowLinJob{g: ?c2.groups[0], t: ?c2.tapes[0], layer: l0, x: xs0};
+        var j1:     RowLinJob = RowLinJob{g: ?c2.groups[1], t: ?c2.tapes[1], layer: l1, x: xs1};
+        val ok_run: u1        = run_row_lin_pair(?j0, ?j1);
+        val ok_err: u1        = ok_run && err_eq(j0.err, D.Error.peer_rejected{}) && err_eq(j1.err, D.Error.backend{}) &&
+            j0.out == nil && j1.out == nil &&
+            faulted(?c2.r) == 0 && D.faulted(?c2.groups[0]) == 0 && D.faulted(?c2.groups[1]) == 0 &&
+            c2.groups[0].seq == s0_b + 2 && c2.groups[1].seq == s1_b + 2;
+        nn.dnit(?m0);
+        nn.dnit(?m1);
+        if (!ok_err) {
+            cluster_close(?c2, ?chk);
+            ret 24;
+        }
+        cluster_reset_tapes(?c2);
+        if (!check_recovery_sum(?c2.groups[0], ?c2.tapes[0], ?c2.groups[1], ?c2.tapes[1])) {
+            cluster_close(?c2, ?chk);
+            ret 25;
+        }
+    }
+    if (!cluster_close(?c2, ?chk)) { ret 26; }
 }

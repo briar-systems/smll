@@ -5,8 +5,9 @@
 synchronous collective communication contract over device-resident tensors. backend transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
-with dnit before the backing device or transport closes. all_reduce is synchronous and supports ReduceOp.sum and
-ReduceOp.mean over transport-validated tensors; fatal errors latch faulted and leave the group permanently unusable
+with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
+explicit root) are synchronous over transport-validated tensors, with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
+ReduceOp.max reductions; fatal errors latch faulted and leave the group permanently unusable
 
 The directory's root module is [`smll.dist`](../dist.md).
 
