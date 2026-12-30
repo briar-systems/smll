@@ -1,0 +1,477 @@
+# synchronous collective communication contract over device-resident tensors. backend transports implement Group callbacks
+#
+# groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
+# with dnit before the backing device or transport closes. all_reduce is synchronous and supports ReduceOp.sum and
+# ReduceOp.mean over transport-validated tensors; fatal errors latch faulted and leave the group permanently unusable
+
+use B: smll.backend;
+use T: smll.tensor;
+use std.chrono.time;
+use std.sync.atomic;
+use std.types.size.usize;
+
+#[testing]
+use std.chrono.duration;
+#[testing]
+use std.types.string.str_equals;
+
+# largest timeout in milliseconds that fits in i64 milliseconds (Timespec.sec * 1000) without overflowing
+pub val MAX_TIMEOUT_MS: u64 = 0x7fffffffffffffff / 1000;
+
+# elementwise reduction applied across every rank in a collective call
+# ---
+# sum:  sum of each element across all ranks
+# mean: arithmetic mean of each element across all ranks
+pub tag ReduceOp: u8 {
+    sum;
+    mean;
+}
+
+# outcome of group lifecycle and collective calls
+# ---
+# ok:            call succeeded
+# configuration: invalid group, rendezvous, argument, timeout or re-entrant call
+# shape:         invalid, non-dense, mismatched, overflowing or unavailable tensor storage
+# dtype:         unsupported tensor element representation
+# alias:         partial or overlapping source and destination storage
+# device:        tensor does not reside on the group's device
+# peer_rejected: this rank passed preflight, but another rank failed preflight
+# mismatch:      ranks disagreed on the collective operation, reduction or tensor descriptor
+# timeout:       deadline expired before the required collective phase completed
+# peer_lost:     a peer departed the rendezvous before the collective completed
+# faulted:       group or rendezvous is permanently faulted from an earlier fatal error
+# backend:       device synchronization or transfer failed
+# allocation:    host staging or metadata allocation failed
+pub tag Error: u8 {
+    ok;
+    configuration;
+    shape;
+    dtype;
+    alias;
+    device;
+    peer_rejected;
+    mismatch;
+    timeout;
+    peer_lost;
+    faulted;
+    backend;
+    allocation;
+}
+
+# one rank's handle into a collective group. keep its address stable and use it from one thread
+# ---
+# context:    transport-owned state passed to callbacks
+# device:     device bound to this rank for the lifetime of the group
+# world:      total number of ranks in the group
+# rank:       zero-based rank index within 0..world
+# timeout_ms: per-call deadline budget in milliseconds, in 1..=MAX_TIMEOUT_MS
+# seq:        number of collectives completed or cleanly rejected on this group
+# faulted:    set once a fatal collective error leaves the group unusable
+# last_error: outcome of the most recent collective call
+# busy:       re-entrancy guard held while a collective callback runs
+# all_reduce: transport implementation taking (context, group, src, dst, op, deadline)
+# leave:      transport teardown hook taking (context, group), nil for none
+pub rec Group {
+    context:    ptr;
+    device:     *B.Device;
+    world:      usize;
+    rank:       usize;
+    timeout_ms: u64;
+    seq:        u64;
+    faulted:    u1;
+    last_error: Error;
+    busy:       u32;
+    all_reduce: fun(ptr, *Group, *T.Tensor, *T.Tensor, ReduceOp, time.Instant) Error;
+    leave:      fun(ptr, *Group);
+}
+
+# reduce src across every rank of g and write the result into dst
+#
+# validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+# computes a checked monotonic deadline from g.timeout_ms before invoking g.all_reduce. updates g.last_error to the
+# returned outcome on deadline failure or callback return
+# ---
+# g:   active group handle owned exclusively by the calling thread at a stable address
+# src: input tensor on g.device, forwarded to transport preflight even when nil
+# dst: output tensor on g.device, may match src exactly when the transport allows in-place reduction
+# op:  reduction operation (sum or mean) agreed upon by every rank
+# ret: ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome
+pub fun all_reduce(g: *Group, src: *T.Tensor, dst: *T.Tensor, op: ReduceOp) Error {
+    if (g == nil) { ret Error.configuration{}; }
+    var expected: u32 = 0;
+    if (!atomic.cas_u32(?g.busy, ?expected, 1)) { ret Error.configuration{}; }
+    fin { atomic.store_u32(?g.busy, 0); }
+
+    if (g.device == nil || g.device.transfer == nil ||
+        (g.device.pending != 0 && g.device.synchronize == nil) ||
+        g.all_reduce == nil || g.world == 0 || g.rank >= g.world ||
+        g.timeout_ms == 0 || g.timeout_ms > MAX_TIMEOUT_MS) {
+        ret Error.configuration{};
+    }
+    if (g.faulted != 0) { ret Error.faulted{}; }
+
+    var deadline: time.Instant;
+    val dl_err:   Error = make_deadline(g.timeout_ms, ?deadline);
+    if (!sel dl_err.ok) {
+        g.last_error = dl_err;
+        ret dl_err;
+    }
+
+    val result: Error = g.all_reduce(g.context, g, src, dst, op, deadline);
+    g.last_error = result;
+    ret result;
+}
+
+# convert timeout_ms into a normalized monotonic deadline without multiplying milliseconds into i64 nanoseconds
+fun make_deadline(timeout_ms: u64, out: *time.Instant) Error {
+    val now: time.InstantClock = time.instant();
+    if (sel now.err)                                                    { ret Error.backend{}; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= 1000000000) { ret Error.backend{}; }
+
+    val add_sec:  u64 = timeout_ms / 1000;
+    val add_nsec: i64 = (timeout_ms % 1000)::i64 * 1000000;
+    var nsec:     i64 = now.ok.nsec + add_nsec;
+    var carry:    u64 = 0;
+    if (nsec >= 1000000000) {
+        nsec  = nsec - 1000000000;
+        carry = 1;
+    }
+
+    val avail: u64 = (0x7fffffffffffffffi64 - now.ok.sec)::u64;
+    if (add_sec > avail || carry > avail - add_sec) { ret Error.configuration{}; }
+
+    @out = time.Instant{sec: now.ok.sec + (add_sec + carry)::i64, nsec: nsec};
+    ret Error.ok{};
+}
+
+# detach g from its transport via leave and zero every field
+# ---
+# g: group handle to release, safe when nil or already zeroed
+pub fun dnit(g: *Group) {
+    if (g == nil)       { ret; }
+    if (g.leave != nil) { g.leave(g.context, g); }
+    @g = Group{};
+}
+
+# whether a group is permanently faulted
+# ---
+# g:   group handle to inspect, nil reports zero
+# ret: one when g is non-nil and faulted, zero otherwise
+pub fun faulted(g: *Group) u1 {
+    if (g == nil) { ret 0; }
+    ret g.faulted;
+}
+
+# static lowercase name of a collective error
+# ---
+# e:   error case to name
+# ret: case name as declared on Error
+pub fun name(e: Error) *u8 {
+    if (sel e.ok)            { ret "ok"; }
+    if (sel e.configuration) { ret "configuration"; }
+    if (sel e.shape)         { ret "shape"; }
+    if (sel e.dtype)         { ret "dtype"; }
+    if (sel e.alias)         { ret "alias"; }
+    if (sel e.device)        { ret "device"; }
+    if (sel e.peer_rejected) { ret "peer_rejected"; }
+    if (sel e.mismatch)      { ret "mismatch"; }
+    if (sel e.timeout)       { ret "timeout"; }
+    if (sel e.peer_lost)     { ret "peer_lost"; }
+    if (sel e.faulted)       { ret "faulted"; }
+    if (sel e.backend)       { ret "backend"; }
+    ret "allocation";
+}
+
+#[testing]
+fun err_eq(a: Error, b: Error) u1 {
+    ret (sel a.ok && sel b.ok) ||
+        (sel a.configuration && sel b.configuration) ||
+        (sel a.shape && sel b.shape) ||
+        (sel a.dtype && sel b.dtype) ||
+        (sel a.alias && sel b.alias) ||
+        (sel a.device && sel b.device) ||
+        (sel a.peer_rejected && sel b.peer_rejected) ||
+        (sel a.mismatch && sel b.mismatch) ||
+        (sel a.timeout && sel b.timeout) ||
+        (sel a.peer_lost && sel b.peer_lost) ||
+        (sel a.faulted && sel b.faulted) ||
+        (sel a.backend && sel b.backend) ||
+        (sel a.allocation && sel b.allocation);
+}
+
+#[testing]
+rec MockGroupState {
+    reduce_calls:  usize;
+    leave_calls:   usize;
+    last_ctx:      ptr;
+    last_group:    *Group;
+    last_src:      *T.Tensor;
+    last_dst:      *T.Tensor;
+    last_op:       ReduceOp;
+    last_deadline: time.Instant;
+    seen_busy:     u32;
+    do_nested:     u1;
+    nested_err:    Error;
+    return_err:    Error;
+    set_fault:     u1;
+    leave_ctx:     ptr;
+    leave_group:   *Group;
+}
+
+#[testing]
+fun mock_all_reduce(ctx: ptr, g: *Group, src: *T.Tensor, dst: *T.Tensor, op: ReduceOp, deadline: time.Instant) Error {
+    val s: *MockGroupState = ctx;
+    s.reduce_calls  = s.reduce_calls + 1;
+    s.last_ctx      = ctx;
+    s.last_group    = g;
+    s.last_src      = src;
+    s.last_dst      = dst;
+    s.last_op       = op;
+    s.last_deadline = deadline;
+    s.seen_busy     = g.busy;
+    if (s.do_nested) {
+        s.do_nested  = 0;
+        s.nested_err = all_reduce(g, src, dst, ReduceOp.sum{});
+    }
+    if (s.set_fault) { g.faulted = 1; }
+    ret s.return_err;
+}
+
+#[testing]
+fun mock_leave(ctx: ptr, g: *Group) {
+    val s: *MockGroupState = ctx;
+    s.leave_calls = s.leave_calls + 1;
+    s.leave_ctx   = ctx;
+    s.leave_group = g;
+}
+
+#[testing]
+fun mock_transfer(ctx: ptr, buf: *B.Buffer, off: usize, host: ptr, size: usize, upload: u1) u1 {
+    ret 1;
+}
+
+test dist_name__covers_all_error_variants {
+    val errs: [13]Error = [13]Error{
+        Error.ok{},
+        Error.configuration{},
+        Error.shape{},
+        Error.dtype{},
+        Error.alias{},
+        Error.device{},
+        Error.peer_rejected{},
+        Error.mismatch{},
+        Error.timeout{},
+        Error.peer_lost{},
+        Error.faulted{},
+        Error.backend{},
+        Error.allocation{},
+    };
+    val wants: [13]*u8 = [13]*u8{
+        "ok",
+        "configuration",
+        "shape",
+        "dtype",
+        "alias",
+        "device",
+        "peer_rejected",
+        "mismatch",
+        "timeout",
+        "peer_lost",
+        "faulted",
+        "backend",
+        "allocation",
+    };
+
+    var i: usize = 0;
+    for (i < 13) {
+        if (!str_equals(name(errs[i]), wants[i])) { ret (i + 1)::i32; }
+        i = i + 1;
+    }
+}
+
+test dist_all_reduce__rejects_invalid_and_faulted_groups {
+    if (faulted(nil) != 0)                                                         { ret 1; }
+    if (!err_eq(all_reduce(nil, nil, nil, ReduceOp.sum{}), Error.configuration{})) { ret 2; }
+
+    var dev:   B.Device = B.Device{transfer: mock_transfer};
+    var state: MockGroupState;
+    val base:  Group    = Group{
+        context:    ?state,
+        device:     ?dev,
+        world:      2,
+        rank:       0,
+        timeout_ms: 100,
+        all_reduce: mock_all_reduce,
+        leave:      mock_leave,
+    };
+
+    var g: Group = base;
+    g.world = 0;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 3; }
+
+    g      = base;
+    g.rank = 2;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 4; }
+
+    g        = base;
+    g.device = nil;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 5; }
+
+    g            = base;
+    g.all_reduce = nil;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 6; }
+
+    g            = base;
+    g.timeout_ms = 0;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 7; }
+
+    g            = base;
+    g.timeout_ms = MAX_TIMEOUT_MS + 1;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 8; }
+
+    g      = base;
+    g.busy = 1;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 9; }
+    if (g.busy != 1)                                                                                         { ret 10; }
+
+    g         = base;
+    g.faulted = 1;
+    if (faulted(?g) != 1)                                                                              { ret 11; }
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.faulted{}) || state.reduce_calls != 0) { ret 12; }
+    if (faulted(?g) != 1)                                                                              { ret 13; }
+
+    var no_xfer: B.Device;
+    g        = base;
+    g.device = ?no_xfer;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 14; }
+
+    var bad_dev: B.Device = B.Device{transfer: mock_transfer, pending: 1};
+    g        = base;
+    g.device = ?bad_dev;
+    if (!err_eq(all_reduce(?g, nil, nil, ReduceOp.sum{}), Error.configuration{}) || state.reduce_calls != 0) { ret 15; }
+}
+
+test dist_all_reduce__forwards_deadline_op_and_guards_reentrancy {
+    var dev:   B.Device = B.Device{transfer: mock_transfer};
+    var src:   T.Tensor;
+    var dst:   T.Tensor;
+    var state: MockGroupState;
+    var g:     Group    = Group{
+        context:    ?state,
+        device:     ?dev,
+        world:      2,
+        rank:       1,
+        timeout_ms: 250,
+        all_reduce: mock_all_reduce,
+        leave:      mock_leave,
+    };
+
+    val before: time.InstantClock = time.instant();
+    if (sel before.err) { ret 1; }
+    state.do_nested = 1;
+    val got_ok: Error             = all_reduce(?g, ?src, ?dst, ReduceOp.mean{});
+    val after:  time.InstantClock = time.instant();
+    if (sel after.err) { ret 2; }
+
+    if (!err_eq(got_ok, Error.ok{}))                        { ret 3; }
+    if (!err_eq(g.last_error, Error.ok{}))                  { ret 4; }
+    if (state.reduce_calls != 1)                            { ret 5; }
+    if (state.last_ctx != ?state || state.last_group != ?g) { ret 6; }
+    if (state.last_src != ?src || state.last_dst != ?dst)   { ret 7; }
+    if (!sel state.last_op.mean)                            { ret 8; }
+    if (state.seen_busy != 1 || g.busy != 0)                { ret 9; }
+    if (!err_eq(state.nested_err, Error.configuration{}))   { ret 10; }
+
+    val lo: time.Instant = time.instant_add(before.ok, 250 * duration.MILLISECOND);
+    val hi: time.Instant = time.instant_add(after.ok, 250 * duration.MILLISECOND);
+    if (time.instant_before(state.last_deadline, lo) || time.instant_after(state.last_deadline, hi)) { ret 11; }
+
+    # nil tensors still forward so rendezvous preflight can participate
+    state.return_err = Error.peer_rejected{};
+    val got_peer: Error = all_reduce(?g, nil, nil, ReduceOp.sum{});
+    if (!err_eq(got_peer, Error.peer_rejected{}) || !err_eq(g.last_error, Error.peer_rejected{})) { ret 12; }
+    if (state.reduce_calls != 2 || state.last_src != nil || state.last_dst != nil)                { ret 13; }
+    if (!sel state.last_op.sum || g.busy != 0 || faulted(?g) != 0)                                { ret 14; }
+
+    # fault raised inside transport sticks and clears busy
+    state.return_err = Error.mismatch{};
+    state.set_fault  = 1;
+    val got_fault: Error = all_reduce(?g, ?src, ?dst, ReduceOp.sum{});
+    if (!err_eq(got_fault, Error.mismatch{}) || !err_eq(g.last_error, Error.mismatch{})) { ret 15; }
+    if (g.busy != 0 || faulted(?g) != 1)                                                 { ret 16; }
+
+    # MAX_TIMEOUT_MS is accepted and yields a normalized non-wrapping deadline
+    var state_max: MockGroupState;
+    g.context    = ?state_max;
+    g.faulted    = 0;
+    g.timeout_ms = MAX_TIMEOUT_MS;
+    val max_before: time.InstantClock = time.instant();
+    if (sel max_before.err) { ret 17; }
+    val got_max:   Error             = all_reduce(?g, ?src, ?dst, ReduceOp.sum{});
+    val max_after: time.InstantClock = time.instant();
+    if (sel max_after.err)                                           { ret 18; }
+    if (!err_eq(got_max, Error.ok{}) || state_max.reduce_calls != 1) { ret 19; }
+    val max_sec:  i64          = (MAX_TIMEOUT_MS / 1000)::i64;
+    val max_nsec: i64          = ((MAX_TIMEOUT_MS % 1000) * 1000000)::i64;
+    var max_lo:   time.Instant = time.Instant{sec: max_before.ok.sec + max_sec, nsec: max_before.ok.nsec + max_nsec};
+    if (max_lo.nsec >= 1000000000) {
+        max_lo.sec  = max_lo.sec + 1;
+        max_lo.nsec = max_lo.nsec - 1000000000;
+    }
+    var max_hi: time.Instant = time.Instant{sec: max_after.ok.sec + max_sec, nsec: max_after.ok.nsec + max_nsec};
+    if (max_hi.nsec >= 1000000000) {
+        max_hi.sec  = max_hi.sec + 1;
+        max_hi.nsec = max_hi.nsec - 1000000000;
+    }
+    if (state_max.last_deadline.sec < max_before.ok.sec + max_sec || state_max.last_deadline.nsec < 0 ||
+        state_max.last_deadline.nsec >= 1000000000 ||
+        time.instant_before(state_max.last_deadline, max_lo) ||
+        time.instant_after(state_max.last_deadline, max_hi)) { ret 20; }
+}
+
+test dist_dnit__calls_leave_once_and_zeroes_group {
+    dnit(nil);
+
+    var empty: Group;
+    dnit(?empty);
+
+    var dev:   B.Device = B.Device{transfer: mock_transfer};
+    var state: MockGroupState;
+    var g:     Group    = Group{
+        context:    ?state,
+        device:     ?dev,
+        world:      4,
+        rank:       2,
+        timeout_ms: 500,
+        seq:        7,
+        faulted:    1,
+        last_error: Error.timeout{},
+        busy:       1,
+        all_reduce: mock_all_reduce,
+        leave:      mock_leave,
+    };
+
+    dnit(?g);
+    if (state.leave_calls != 1 || state.leave_ctx != ?state || state.leave_group != ?g) { ret 1; }
+    if (g.context != nil || g.device != nil || g.world != 0 || g.rank != 0)             { ret 2; }
+    if (g.timeout_ms != 0 || g.seq != 0 || g.faulted != 0 || g.busy != 0)               { ret 3; }
+    if (!err_eq(g.last_error, Error.ok{}) || g.all_reduce != nil || g.leave != nil)     { ret 4; }
+
+    # second dnit is a no-op
+    dnit(?g);
+    if (state.leave_calls != 1) { ret 5; }
+
+    # group without leave still zeroes cleanly
+    var g2: Group = Group{
+        device:     ?dev,
+        world:      1,
+        rank:       0,
+        timeout_ms: 100,
+        seq:        3,
+        last_error: Error.shape{},
+        all_reduce: mock_all_reduce,
+    };
+    dnit(?g2);
+    if (g2.device != nil || g2.world != 0 || g2.timeout_ms != 0 || g2.seq != 0) { ret 6; }
+    if (!err_eq(g2.last_error, Error.ok{}) || g2.all_reduce != nil)             { ret 7; }
+}
