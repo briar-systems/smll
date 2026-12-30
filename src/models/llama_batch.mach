@@ -16,14 +16,18 @@ use smll.nn.sample;
 use smll.ops;
 use T: smll.tensor;
 use A: std.allocator;
-use std.allocator.page;
-use std.types.error.err;
+use std.collections.vector;
+use std.collections.vector.Vector;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 
 #[testing]
 use smll.backend.cpu;
+#[testing]
+use std.allocator.testing;
+#[testing]
+use std.types.error.err;
 
 # most rows of a pass
 val PASS_ROWS: usize = 512;
@@ -83,19 +87,23 @@ pub rec Turn {
 
 # one sequence of a batch
 # ---
-# ids:   token ids held at positions 0..seen
-# table: blocks held, in order of position
-# held:  number of those
-# whole: how many of them are in the tree, which nobody writes to again
-# seen:  positions held
-# next:  position the next pass begins at
+# ids:    token ids held at positions 0..seen
+# table:  blocks held, in order of position
+# held:   number of those
+# whole:  how many of them are in the tree, which nobody writes to again
+# seen:   positions held
+# next:   position the next pass begins at
+# id_off: first staged id for a turn requesting selection
+# sc_off: first staged score for a turn requesting winning scores
 rec Sequence {
-    ids:   *usize;
-    table: *usize;
-    held:  usize;
-    whole: usize;
-    seen:  usize;
-    next:  usize;
+    ids:    *usize;
+    table:  *usize;
+    held:   usize;
+    whole:  usize;
+    seen:   usize;
+    next:   usize;
+    id_off: usize;
+    sc_off: usize;
 }
 
 # the rows one sequence has in a pass
@@ -153,6 +161,15 @@ rec Pass {
     paged:  u1;
 }
 
+# packed selections kept across pass resets and reused by later feeds
+# ---
+# ids:    winning token ids in turn order
+# scores: winning scores in turn order, omitting turns that only want ids
+rec FeedStage {
+    ids:    Vector[usize];
+    scores: Vector[f64];
+}
+
 # the state of several generations
 # ---
 # model:     model they run
@@ -172,6 +189,7 @@ rec Pass {
 # spare:     number of those
 # scores:    space callers can use for Turn.scores, one vocabulary-sized row per sequence
 # decode:    optional custom paged-KV decode attention hook; when unset or declined, falls back to read + llama.mix
+# stage:     scratch space for selections, grown on demand and retained until close
 pub rec Batch {
     model:     *llama.Llama;
     kept:      T.Tape;
@@ -190,6 +208,7 @@ pub rec Batch {
     spare:     usize;
     scores:    *f64;
     decode:    DecodeAttention;
+    stage:     FeedStage;
 }
 
 # blocks that a number of positions takes
@@ -222,6 +241,9 @@ pub fun open(b: *Batch, l: *llama.Llama, dtype: B.DType, sequences: usize, capac
     b.blocks     = blocks;
     b.kept.dtype = dtype;
     b.work.dtype = dtype;
+
+    b.stage.ids    = vector.init[usize](?b.kept.keep);
+    b.stage.scores = vector.init[f64](?b.kept.keep);
 
     val device: *B.Device = l.embed.table.value.store.buffer.device;
     if (T.place(?b.kept, device) && T.place(?b.work, device) && stores(b)) { ret 1; }
@@ -264,6 +286,8 @@ fun stores(b: *Batch) u1 {
 # b: batch open succeeded on, or failed on
 pub fun close(b: *Batch) {
     if (b == nil) { ret; }
+    vector.dnit[usize](?b.stage.ids);
+    vector.dnit[f64](?b.stage.scores);
     T.dnit(?b.work);
     T.dnit(?b.kept);
     @b = Batch{};
@@ -442,12 +466,10 @@ pub fun feed(b: *Batch, turns: *Turn, count: usize) u1 {
     }
     b.products = products;
 
-    var stage: FeedStage;
-    if (!init_stage(?stage, turns, count)) {
+    if (!reserve_stage(b, turns, count)) {
         T.fail(?b.work, T.Error.allocation{});
         ret 0;
     }
-    fin { dnit_stage(?stage); }
 
     var wanted: usize = 0;
     var i:      usize = 0;
@@ -469,7 +491,7 @@ pub fun feed(b: *Batch, turns: *Turn, count: usize) u1 {
         i = i + 1;
     }
 
-    val done: u1 = run(b, turns, count, ?stage);
+    val done: u1 = run(b, turns, count);
     i = 0;
     for (i < count) {
         val s: *Sequence = ?b.sequences[turns[i].sequence];
@@ -477,12 +499,19 @@ pub fun feed(b: *Batch, turns: *Turn, count: usize) u1 {
         or        { trim(b, s, s.seen); }
         i = i + 1;
     }
-    if (done) { publish_stage(?stage, turns, count); }
+
+    # winning ids can alias inputs of other turns, so settle all sequences first
+    if (done) { publish_stage(b, turns, count); }
     ret done;
 }
 
-# every pass the turns need
-fun run(b: *Batch, turns: *Turn, count: usize, stage: *FeedStage) u1 {
+# run every pass the turns need
+# ---
+# b:     batch with blocks and selection buffers reserved
+# turns: validated turns
+# count: number of turns
+# ret:   one when all passes succeed, zero with the failure on b.work
+fun run(b: *Batch, turns: *Turn, count: usize) u1 {
     val t:     *T.Tape = ?b.work;
     val saved: *u8     = B.profile_current(t.device);
     fin { B.profile_label(t.device, saved); }
@@ -495,8 +524,8 @@ fun run(b: *Batch, turns: *Turn, count: usize, stage: *FeedStage) u1 {
         val pieces: *Piece = T.reserve[Piece](t, count);
         if (pieces == nil) { ret 0; }
         val rows: usize = cut(b, turns, count, pieces, ?n);
-        if (rows == 0)                               { brk; }
-        if (!pass(b, pieces, n, rows, ?read, stage)) { ret 0; }
+        if (rows == 0)                        { brk; }
+        if (!pass(b, pieces, n, rows, ?read)) { ret 0; }
     }
 
     # reading scores reports what failed on the device before them. without any the device is asked
@@ -547,111 +576,56 @@ fun use_paged(b: *Batch) u1 {
     ret b.decode.accepts(b.decode.context, b.kept.device, b.kept.dtype, c.heads, c.shared, llama.head_depth(@c));
 }
 
-rec FeedStage {
-    turns:        *Turn;
-    count:        usize;
-    alloc:        A.Allocator;
-    has_alloc:    u1;
-    ids:          *usize;
-    scores:       *f64;
-    id_off:       *usize;
-    sc_off:       *usize;
-    total_ids:    usize;
-    total_scores: usize;
-}
-
-fun turn_index(stage: *FeedStage, turn: *Turn) usize {
-    ret (turn::usize - stage.turns::usize) / $size_of(Turn);
-}
-
-fun dnit_stage(stage: *FeedStage) {
-    if (stage.has_alloc != 0) {
-        if (stage.id_off != nil) { A.deallocate[usize](?stage.alloc, stage.id_off, stage.count); }
-        if (stage.sc_off != nil) { A.deallocate[usize](?stage.alloc, stage.sc_off, stage.count); }
-        if (stage.ids != nil)    { A.deallocate[usize](?stage.alloc, stage.ids, stage.total_ids); }
-        if (stage.scores != nil) { A.deallocate[f64](?stage.alloc, stage.scores, stage.total_scores); }
-    }
-    @stage = FeedStage{};
-}
-
-fun init_stage(stage: *FeedStage, turns: *Turn, count: usize) u1 {
-    @stage = FeedStage{turns: turns, count: count};
-    var i: usize = 0;
+# each validated turn has a distinct sequence, so its offsets survive bucketing and pass resets
+# ---
+# b:     batch holding the reusable buffers
+# turns: validated turns in publication order
+# count: number of turns
+# ret:   one if all requested selections fit, zero on overflow or allocation failure
+fun reserve_stage(b: *Batch, turns: *Turn, count: usize) u1 {
+    var ids:    usize = 0;
+    var scores: usize = 0;
+    var i:      usize = 0;
     for (i < count) {
         val k: usize = turns[i].top_k;
         if (k > 0) {
-            if (stage.total_ids > ~(0::usize) - k) { ret 0; }
-            stage.total_ids = stage.total_ids + k;
+            # scores only count a subset of these ids
+            if (ids > ~(0::usize) - k) { ret 0; }
+            val s: *Sequence = ?b.sequences[turns[i].sequence];
+            s.id_off = ids;
+            ids      = ids + k;
             if (turns[i].top_scores != nil) {
-                if (stage.total_scores > ~(0::usize) - k) { ret 0; }
-                stage.total_scores = stage.total_scores + k;
+                s.sc_off = scores;
+                scores   = scores + k;
             }
         }
         i = i + 1;
     }
-    if (stage.total_ids == 0) { ret 1; }
 
-    val made: err[A.Error] = page.make(?stage.alloc);
-    if (sel made.err) { ret 0; }
-    stage.has_alloc = 1;
-
-    val id_off: res[*usize, A.Error] = A.allocate[usize](?stage.alloc, count);
-    if (sel id_off.err) {
-        dnit_stage(stage);
-        ret 0;
-    }
-    stage.id_off = id_off.ok;
-
-    val sc_off: res[*usize, A.Error] = A.allocate[usize](?stage.alloc, count);
-    if (sel sc_off.err) {
-        dnit_stage(stage);
-        ret 0;
-    }
-    stage.sc_off = sc_off.ok;
-
-    val ids: res[*usize, A.Error] = A.allocate[usize](?stage.alloc, stage.total_ids);
-    if (sel ids.err) {
-        dnit_stage(stage);
-        ret 0;
-    }
-    stage.ids = ids.ok;
-
-    if (stage.total_scores > 0) {
-        val scores: res[*f64, A.Error] = A.allocate[f64](?stage.alloc, stage.total_scores);
-        if (sel scores.err) {
-            dnit_stage(stage);
-            ret 0;
-        }
-        stage.scores = scores.ok;
-    }
-
-    var id_at: usize = 0;
-    var sc_at: usize = 0;
-    i = 0;
-    for (i < count) {
-        val k: usize = turns[i].top_k;
-        if (k > 0) {
-            stage.id_off[i] = id_at;
-            id_at           = id_at + k;
-            if (turns[i].top_scores != nil) {
-                stage.sc_off[i] = sc_at;
-                sc_at           = sc_at + k;
-            }
-        }
-        i = i + 1;
-    }
+    val id_room: res[usize, A.Error] = vector.ensure[usize](?b.stage.ids, ids);
+    if (sel id_room.err) { ret 0; }
+    val sc_room: res[usize, A.Error] = vector.ensure[f64](?b.stage.scores, scores);
+    if (sel sc_room.err) { ret 0; }
+    b.stage.ids.len    = ids;
+    b.stage.scores.len = scores;
     ret 1;
 }
 
-fun publish_stage(stage: *FeedStage, turns: *Turn, count: usize) {
-    if (stage.total_ids == 0) { ret; }
+# copy the selections of a successful feed to the caller
+# ---
+# b:     batch with all turns settled
+# turns: turns in the order used to reserve the stage
+# count: number of turns
+fun publish_stage(b: *Batch, turns: *Turn, count: usize) {
+    if (b.stage.ids.len == 0) { ret; }
     var i: usize = 0;
     for (i < count) {
         val k: usize = turns[i].top_k;
         if (k > 0) {
-            val id_s: *usize = ?stage.ids[stage.id_off[i]];
-            var sc_s: *f64   = nil;
-            if (turns[i].top_scores != nil) { sc_s = ?stage.scores[stage.sc_off[i]]; }
+            val s:    *Sequence = ?b.sequences[turns[i].sequence];
+            val id_s: *usize    = ?b.stage.ids.data[s.id_off];
+            var sc_s: *f64      = nil;
+            if (turns[i].top_scores != nil) { sc_s = ?b.stage.scores.data[s.sc_off]; }
             var j: usize = 0;
             for (j < k) {
                 turns[i].top_ids[j] = id_s[j];
@@ -787,7 +761,16 @@ fun download_host_scores(t: *T.Tape, x: *T.Tensor, dest: **f64, done: usize, voc
 }
 
 # execute or host-select one contiguous top-k bucket into stage without touching caller outputs or b.scores
-fun stage_bucket(t: *T.Tape, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, dest: **f64, vocab: usize, stage: *FeedStage) u1 {
+# ---
+# b:         batch owning the pass and selection buffers
+# bk:        rows sharing one selection mode and k
+# xb:        logits of the bucket
+# out_turns: turns in output row order
+# dest:      host score rows for fallback selection
+# vocab:     vocabulary size
+# ret:       one on success, zero with the failure on b.work
+fun stage_bucket(b: *Batch, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, dest: **f64, vocab: usize) u1 {
+    val t: *T.Tape = ?b.work;
     if (bk.mode != 0) {
         val axis: usize = xb.rank - 1;
         B.profile_label(t.device, "sample");
@@ -818,12 +801,12 @@ fun stage_bucket(t: *T.Tape, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, dest
         }
         var r: usize = 0;
         for (r < bk.len) {
-            val turn: *Turn  = out_turns[bk.start + r];
-            val ti:   usize  = turn_index(stage, turn);
-            val base: usize  = r * bk.k;
-            val id_d: *usize = ?stage.ids[stage.id_off[ti]];
-            var sc_d: *f64   = nil;
-            if (turn.top_scores != nil) { sc_d = ?stage.scores[stage.sc_off[ti]]; }
+            val turn: *Turn     = out_turns[bk.start + r];
+            val s:    *Sequence = ?b.sequences[turn.sequence];
+            val base: usize     = r * bk.k;
+            val id_d: *usize    = ?b.stage.ids.data[s.id_off];
+            var sc_d: *f64      = nil;
+            if (turn.top_scores != nil) { sc_d = ?b.stage.scores.data[s.sc_off]; }
             var j: usize = 0;
             for (j < bk.k) {
                 id_d[j] = raw_ids[base + j]::i64::usize;
@@ -837,11 +820,11 @@ fun stage_bucket(t: *T.Tape, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, dest
 
     var r: usize = 0;
     for (r < bk.len) {
-        val turn:   *Turn = out_turns[bk.start + r];
-        val ti:     usize = turn_index(stage, turn);
-        var sc_dst: *f64  = nil;
-        if (turn.top_scores != nil) { sc_dst = ?stage.scores[stage.sc_off[ti]]; }
-        if (!sample.topk(dest[bk.start + r], vocab, bk.k, ?stage.ids[stage.id_off[ti]], sc_dst)) {
+        val turn:   *Turn     = out_turns[bk.start + r];
+        val s:      *Sequence = ?b.sequences[turn.sequence];
+        var sc_dst: *f64      = nil;
+        if (turn.top_scores != nil) { sc_dst = ?b.stage.scores.data[s.sc_off]; }
+        if (!sample.topk(dest[bk.start + r], vocab, bk.k, ?b.stage.ids.data[s.id_off], sc_dst)) {
             T.fail(t, T.Error.bounds{});
             ret 0;
         }
@@ -852,8 +835,13 @@ fun stage_bucket(t: *T.Tape, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, dest
 
 # compute some rows, keep their keys and values and report the scores of the turns they complete
 # ---
-# read: receives whether the pass ended by reading from the device
-fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1, stage: *FeedStage) u1 {
+# b:      batch holding the block pool and staged selections
+# pieces: token ranges to process together
+# n:      number of pieces
+# rows:   total tokens in the pieces
+# read:   receives whether the pass ended by reading from the device
+# ret:    one on success, zero with the failure on b.work
+fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
     val t:         *T.Tape = ?b.work;
     val ids:       *usize  = T.reserve[usize](t, rows);
     val positions: *usize  = T.reserve[usize](t, rows);
@@ -980,7 +968,7 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1, stage: *Fe
     for (bi < nb) {
         val bk: *Bucket   = ?buckets[bi];
         val xb: *T.Tensor = T.slice(t, x, 1, bk.start, bk.len);
-        if (xb == nil || !stage_bucket(t, bk, xb, out_turns, dest, vocab, stage)) { ret 0; }
+        if (xb == nil || !stage_bucket(b, bk, xb, out_turns, dest, vocab)) { ret 0; }
         bi = bi + 1;
     }
     ret 1;
@@ -1771,6 +1759,56 @@ fun batch_spy_dispatch(context: ptr, c: *B.Command) u1 {
         m = m + 1;
     }
     ret ok;
+}
+
+test batched_selection_reuses_staging {
+    var check: testing.Testing;
+    val made:  err[A.Error] = testing.init(?check);
+    if (sel made.err) { ret 1; }
+    fin { testing.dnit(?check); }
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 2; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 2, 16, 2)) { ret 3; }
+    {
+        fin { close(?b); }
+
+        # count just the staging buffers, not the model or the pass tape
+        b.stage.ids.a    = testing.allocator_of(?check);
+        b.stage.scores.a = testing.allocator_of(?check);
+        var tokens: [2]usize = [2]usize{1, 2};
+        var ids:    [WORDS + 1]usize;
+        var scores: [WORDS]f64;
+        var turns:  [2]Turn;
+        turns[0] = Turn{sequence: 1, ids: ?tokens[0], count: 1};
+        turns[1] = Turn{sequence: 0, ids: ?tokens[1], count: 1};
+        if (!feed(?b, ?turns[0], 2) || testing.attempt_count(?check) != 0) { ret 4; }
+
+        turns[0].top_k   = 1;
+        turns[0].top_ids = ?ids[0];
+        turns[1].top_k   = 1;
+        turns[1].top_ids = ?ids[1];
+        if (!feed(?b, ?turns[0], 2) || !feed(?b, ?turns[0], 2))            { ret 5; }
+        if (testing.attempt_count(?check) != 1 || b.stage.scores.cap != 0) { ret 6; }
+
+        # grow ids, refuse scores, then retry with the larger id buffer still held
+        turns[1].top_k      = WORDS;
+        turns[1].top_scores = ?scores[0];
+        ids[0]              = WORDS;
+        scores[0]           = 123.0;
+        tokens[1]           = 3;
+        testing.fail_at_ordinal(?check, 3);
+        if (feed(?b, ?turns[0], 2) || !sel b.work.failure.allocation)            { ret 7; }
+        if (ids[0] != WORDS || scores[0] != 123.0 || b.sequences[0].ids[0] != 2) { ret 8; }
+        if (!feed(?b, ?turns[0], 2) || testing.attempt_count(?check) != 4)       { ret 9; }
+        if (testing.live_count(?check) != 2 || ids[0] >= WORDS)                  { ret 10; }
+
+        turns[1].top_k = 3;
+        if (!feed(?b, ?turns[0], 2) || testing.attempt_count(?check) != 4) { ret 11; }
+    }
+    if (!testing.clean(?check)) { ret 12; }
 }
 
 test batched_top_k_mixed_cached_and_bounds {
