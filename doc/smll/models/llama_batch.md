@@ -24,7 +24,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.llama`](llama.md)
 | [`open`](#open) | start with empty sequences on the device the model's parameters live on |
 | [`close`](#close) | release the tapes of a batch |
 | [`forget`](#forget) | forget a sequence, so its number can stand for another one |
-| [`feed`](#feed) | extend sequences together, each reusing the prefix it holds or another one left, and report the scores that follow them |
+| [`feed`](#feed) | extend sequences together, each reusing the prefix it holds or another one left, and report the scores or top-k selections that follow them |
 
 ---
 
@@ -78,10 +78,13 @@ optional custom paged-KV decode attention plugged into a Batch
 
 ```mach
 pub rec Turn {
-    sequence: usize;
-    ids:      *usize;
-    count:    usize;
-    scores:   *f64;
+    sequence:   usize;
+    ids:        *usize;
+    count:      usize;
+    scores:     *f64;
+    top_k:      usize;
+    top_ids:    *usize;
+    top_scores: *f64;
 }
 ```
 
@@ -92,7 +95,10 @@ the tokens one sequence is to hold after a feed
 | `sequence` | `usize` | number of the sequence, below the sequences of the batch |
 | `ids` | `*usize` | count token ids below the vocabulary, from the start of the sequence |
 | `count` | `usize` | length of the sequence, from 1 to the capacity of the batch |
-| `scores` | `*f64` | receives one score per vocabulary entry for the token after the sequence, nil to only take the tokens in |
+| `scores` | `*f64` | receives one score per vocabulary entry for the token after the sequence, nil to skip full scores |
+| `top_k` | `usize` | number of highest-scoring entries to select, zero to skip selection |
+| `top_ids` | `*usize` | receives top_k winning token ids when top_k is positive, must be nil when top_k is zero |
+| `top_scores` | `*f64` | optionally receives top_k winning scores when top_k is positive, must be nil when top_k is zero |
 
 ### Batch
 
@@ -193,11 +199,11 @@ its whole blocks stay for sequences that begin alike, until the pool needs them
 pub fun feed(b: *Batch, turns: *Turn, count: usize) u1
 ```
 
-extend sequences together, each reusing the prefix it holds or another one left, and report the scores that follow them
+extend sequences together, each reusing the prefix it holds or another one left, and report the scores or top-k selections that follow them
 
-a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are. changing product precision while the pool holds blocks, even of forgotten sequences, fails with T.Error.configuration
+a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are. each turn may request full scores (scores), top-k selection (top_k, top_ids and optional top_scores), or both; matching top_k requests share a device selection when supported and fall back to host sample.topk without modifying b.scores otherwise. changing product precision while the pool holds blocks, even of forgotten sequences, fails with T.Error.configuration
 
-turns that are empty, too long, name a sequence twice or hold an id outside the vocabulary fail with T.Error.bounds and change nothing. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
+turns that are empty, too long, name a sequence twice, hold an id outside the vocabulary, or pass inconsistent Turn.{top_k, top_ids, top_scores} fields fail with T.Error.bounds and change nothing. invalid selection indices returned by the device fail with T.Error.backend, leaving top_ids and top_scores unchanged while turn.scores may already have been written for turns that requested full scores. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
 
 | Parameter | |
 | :--- | :--- |

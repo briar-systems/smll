@@ -43,6 +43,8 @@ Uses types from [`smll.backend`](backend.md).
 | [`scatter`](#scatter) | add slices of a source into distinct destination slices along one axis following a segment plan |
 | [`adam`](#adam) | submit a fused Adam/AdamW update or check over dense equal-count tensors |
 | [`custom`](#custom) | validate tensor bindings, submit a custom compute kernel, and bump versions on non-zero-grid writes |
+| [`argmax`](#argmax) | submit argmax along one axis, writing winning values and int32 indices and bumping output versions on success |
+| [`topk`](#topk) | submit top-k selection along one axis, writing descending values and int32 indices and bumping output versions on success |
 
 ---
 
@@ -663,4 +665,36 @@ write-access non-injective views are checked for zero strides, not overlapping n
 | `params` | raw parameter bytes, nil only when param_len is zero |
 | `param_len` | byte length of params, equal to k.param_len |
 | **returns** | one on submission, zero on invalid arguments, overlap, unsupported device or dispatch failure |
+
+### argmax
+
+```mach
+pub fun argmax(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize) u1
+```
+
+submit argmax along one axis, writing winning values and int32 indices and bumping output versions on success
+
+| Parameter | |
+| :--- | :--- |
+| `values` | real destination view shaped like x with extent one along axis, apart and injective |
+| `indices` | int32 destination view matching values in shape, apart and injective |
+| `x` | real input view with rank at least one and axis extent in 1..=0x80000000 |
+| `axis` | axis to reduce |
+| **returns** | one on submission, zero on invalid views, overlaps, incompatible dtypes or backend failure |
+
+### topk
+
+```mach
+pub fun topk(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize) u1
+```
+
+submit top-k selection along one axis, writing descending values and int32 indices and bumping output versions on success
+
+| Parameter | |
+| :--- | :--- |
+| `values` | real destination view shaped like x with extent k in 1..=x.dims[axis] along axis, apart and injective |
+| `indices` | int32 destination view matching values in shape, apart and injective |
+| `x` | real input view with rank at least one and axis extent in 1..=0x80000000 |
+| `axis` | axis to search |
+| **returns** | one on submission, zero on invalid views, overlaps, incompatible dtypes or backend failure |
 

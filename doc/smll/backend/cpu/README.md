@@ -29,6 +29,7 @@ The directory's root module is [`smll.backend.cpu`](../cpu.md).
 | [`rotate`](rotate.md) | paired rotary turns of (u, v) by (cos, sin), in vector lanes over any strides |
 | [`rule`](rule.md) | scalar rules of the elementwise operations in binary64, the one definition the reference path and the typed rows share |
 | [`sdpa`](sdpa.md) | reference of scaled dot-product attention (sdpa) on the CPU, in binary64 over any strides and precisions |
+| [`select`](select.md) | vectorized and reference argmax and topk row selection on the CPU |
 | [`sliding`](sliding.md) | maxima and sums over windows that slide over every channel of an image, and their gradients, in vector lanes |
 | [`softmax`](softmax.md) | rows of probabilities, their gradient and the sparse cross-entropy built on them, in vector lanes |
 | [`stage`](stage.md) | elements of a command between storage and the precision a CPU kernel computes in, a stage at a time |

@@ -10,10 +10,11 @@ mach run demo/chat --profile release -- vulkan
 mach run demo/chat --profile release -- vulkan "Why is the sky blue?"
 mach run demo/chat --profile release -- vulkan --model 1.7B --compact --pack int4
 mach run demo/chat --profile release -- vulkan --model 360M --compact --profile
+mach run demo/chat --profile release -- vulkan --top-k 40 "Why is the sky blue?"
 mach run demo/chat --profile release -- vulkan --check
 ```
 
-The first argument is `host` or `vulkan`. With no question the program reads one turn per line from standard input and keeps the conversation until an empty line or the end of input. With a question it answers once and prints the token rate. Answers are sampled at temperature 0.2 from the top 0.9 of the probability mass, the settings the model card of SmolLM2 recommends, and stop at 256 tokens.
+The first argument is `host` or `vulkan`. With no question the program reads one turn per line from standard input and keeps the conversation until an empty line or the end of input. With a question it answers once and prints the token rate. Answers are sampled at temperature 0.2 from the top 0.9 of the probability mass, the settings the model card of SmolLM2 recommends, and stop at 256 tokens; `--top-k n` additionally restricts each draw to the top `n` tokens.
 
 | Flag | Meaning |
 | --- | --- |
@@ -23,6 +24,7 @@ The first argument is `host` or `vulkan`. With no question the program reads one
 | `--compact` | Keep the weights in the 16 bits they are published in |
 | `--narrow`, `--no-narrow` | With `--compact`, multiply in the 16 bits of the weights or in `single`. Vulkan narrows by default, the CPU and `--check` do not |
 | `--pack int8\|int4\|int4-min` | Pack the projections of every block to eight, four, or asymmetric four bits |
+| `--top-k n` | Restrict sampling to the top `n` tokens (`0` keeps all, default). Non-zero `n` uses `llama.feed_sample` (or `llama.feed_topk` + `sample.pick_top` under `--profile`), which probe on-device selection and fall back to the host when unsupported; `--top-k` (including `0`) is refused with `--check` |
 
 The published weights are `bfloat`, so `--compact` loses nothing: the logits are the same to the last digit. It halves the model's memory, which the 1.7B size needs on a GPU with 8 GB. On Vulkan it costs no speed. The host widens the weights as it reads them, so it costs little speed there either.
 

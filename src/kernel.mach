@@ -1584,15 +1584,18 @@ fun validate_bindings(bindings: *Binding, count: usize, d: *B.Device) u1 {
     ret check_binding_overlaps(bindings, count);
 }
 
+fun bump_storage_version(s: *T.Storage) {
+    s.version = s.version + 1;
+    if (s.root != nil && s.root.store != nil && s.root.store != s) {
+        s.root.store.version = s.root.store.version + 1;
+    }
+}
+
 fun bump_versions(bindings: *Binding, count: usize) {
     var i: usize = 0;
     for (i < count) {
         if (writes(bindings[i].access)) {
-            val s: *T.Storage = bindings[i].tensor.store;
-            s.version = s.version + 1;
-            if (s.root != nil && s.root.store != nil && s.root.store != s) {
-                s.root.store.version = s.root.store.version + 1;
-            }
+            bump_storage_version(bindings[i].tensor.store);
         }
         i = i + 1;
     }
@@ -1630,6 +1633,184 @@ pub fun custom(k: *B.Kernel, bindings: *Binding, count: usize, grid: [3]u32, par
     if (!B.submit(?c))                                { ret 0; }
     if (grid[0] != 0 && grid[1] != 0 && grid[2] != 0) { bump_versions(bindings, count); }
     ret 1;
+}
+
+rec SelectLayout {
+    rank: usize;
+    dims: [T.MAX_RANK]usize;
+    y:    [T.MAX_RANK]usize;
+    idx:  [T.MAX_RANK]usize;
+    a:    [T.MAX_RANK]usize;
+}
+
+fun valid_select(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize, is_topk: u1) u1 {
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.device == nil) { ret 0; }
+    val d: *B.Device = x.store.buffer.device;
+    if (!valid_view(x, d) || !valid_view(values, d) || !valid_view(indices, d))          { ret 0; }
+    if (x.rank == 0 || axis >= x.rank || x.dims[axis] == 0 || x.dims[axis] > 0x80000000) { ret 0; }
+    if (values.rank != x.rank || indices.rank != x.rank)                                 { ret 0; }
+
+    var i: usize = 0;
+    for (i < x.rank) {
+        if (i != axis && (values.dims[i] != x.dims[i] || indices.dims[i] != x.dims[i])) { ret 0; }
+        i = i + 1;
+    }
+
+    val k: usize = values.dims[axis];
+    if (indices.dims[axis] != k) { ret 0; }
+    if (is_topk) {
+        if (k == 0 || k > x.dims[axis]) { ret 0; }
+    }
+    or {
+        if (k != 1) { ret 0; }
+    }
+
+    if (!B.real(x.store.buffer.dtype) || !B.real(values.store.buffer.dtype) || !sel indices.store.buffer.dtype.int32) {
+        ret 0;
+    }
+    if (!apart(values, x) || !apart(indices, x) || !apart(values, indices)) { ret 0; }
+    ret injective_view(values) && injective_view(indices);
+}
+
+fun select_layout(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize) SelectLayout {
+    var l: SelectLayout;
+    var n: usize = 0;
+    var i: usize = 0;
+    for (i < x.rank) {
+        if (i != axis && x.dims[i] != 1) {
+            l.dims[n] = x.dims[i];
+            l.y[n]    = values.strides[i];
+            l.idx[n]  = indices.strides[i];
+            l.a[n]    = x.strides[i];
+            n         = n + 1;
+        }
+        i = i + 1;
+    }
+    l.rank = n;
+    if (n < 2) { ret l; }
+
+    var m: usize = 0;
+    i = 1;
+    for (i < l.rank) {
+        val d:        usize = l.dims[i];
+        val max_step: usize = (~(0::usize)) / d;
+        if (l.y[i] <= max_step && l.idx[i] <= max_step && l.a[i] <= max_step &&
+            l.y[m] == l.y[i] * d && l.idx[m] == l.idx[i] * d && l.a[m] == l.a[i] * d) {
+            l.dims[m] = l.dims[m] * d;
+            l.y[m]    = l.y[i];
+            l.idx[m]  = l.idx[i];
+            l.a[m]    = l.a[i];
+        }
+        or {
+            m         = m + 1;
+            l.dims[m] = d;
+            l.y[m]    = l.y[i];
+            l.idx[m]  = l.idx[i];
+            l.a[m]    = l.a[i];
+        }
+        i = i + 1;
+    }
+    l.rank = m + 1;
+    ret l;
+}
+
+fun emit_select(kind: B.Kind, values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize, is_topk: u1) u1 {
+    if (!valid_select(values, indices, x, axis, is_topk)) { ret 0; }
+
+    var l: SelectLayout = select_layout(values, indices, x, axis);
+    var c: B.Command    = B.command(kind);
+    c.y       = operand(values);
+    c.more[0] = operand(indices);
+    c.a       = operand(x);
+    c.inner   = x.dims[axis];
+    c.a.step  = x.strides[axis];
+    c.alpha   = 1.0;
+    c.beta    = 0.0;
+
+    var slots: usize = B.RANK;
+    if (is_topk) { slots = B.RANK - 1; }
+
+    var lead: usize = 0;
+    if (l.rank > slots) { lead = l.rank - slots; }
+    val used: usize = l.rank - lead;
+
+    var k: usize = 0;
+    for (k < slots) {
+        c.dims[k]            = 1;
+        c.y.strides[k]       = 0;
+        c.more[0].strides[k] = 0;
+        c.a.strides[k]       = 0;
+        if (k + used >= slots) {
+            val src: usize = lead + k + used - slots;
+            c.dims[k]            = l.dims[src];
+            c.y.strides[k]       = l.y[src];
+            c.more[0].strides[k] = l.idx[src];
+            c.a.strides[k]       = l.a[src];
+        }
+        k = k + 1;
+    }
+    if (is_topk) {
+        c.dims[3]            = values.dims[axis];
+        c.a.strides[3]       = 0;
+        c.y.strides[3]       = values.strides[axis];
+        c.more[0].strides[3] = indices.strides[axis];
+    }
+
+    var total: usize = 1;
+    var i:     usize = 0;
+    for (i < lead) {
+        total = total * l.dims[i];
+        i     = i + 1;
+    }
+
+    val base_y:   usize = c.y.offset;
+    val base_idx: usize = c.more[0].offset;
+    val base_a:   usize = c.a.offset;
+    var index:    usize = 0;
+    for (index < total) {
+        var rest: usize = index;
+        c.y.offset       = base_y;
+        c.more[0].offset = base_idx;
+        c.a.offset       = base_a;
+
+        var j: usize = lead;
+        for (j > 0) {
+            j = j - 1;
+            val coordinate: usize = rest % l.dims[j];
+            rest             = rest / l.dims[j];
+            c.y.offset       = c.y.offset + coordinate * l.y[j];
+            c.more[0].offset = c.more[0].offset + coordinate * l.idx[j];
+            c.a.offset       = c.a.offset + coordinate * l.a[j];
+        }
+        if (!B.submit(?c)) { ret 0; }
+        index = index + 1;
+    }
+
+    bump_storage_version(values.store);
+    bump_storage_version(indices.store);
+    ret 1;
+}
+
+# submit argmax along one axis, writing winning values and int32 indices and bumping output versions on success
+# ---
+# values:  real destination view shaped like x with extent one along axis, apart and injective
+# indices: int32 destination view matching values in shape, apart and injective
+# x:       real input view with rank at least one and axis extent in 1..=0x80000000
+# axis:    axis to reduce
+# ret:     one on submission, zero on invalid views, overlaps, incompatible dtypes or backend failure
+pub fun argmax(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize) u1 {
+    ret emit_select(B.Kind.argmax{}, values, indices, x, axis, 0);
+}
+
+# submit top-k selection along one axis, writing descending values and int32 indices and bumping output versions on success
+# ---
+# values:  real destination view shaped like x with extent k in 1..=x.dims[axis] along axis, apart and injective
+# indices: int32 destination view matching values in shape, apart and injective
+# x:       real input view with rank at least one and axis extent in 1..=0x80000000
+# axis:    axis to search
+# ret:     one on submission, zero on invalid views, overlaps, incompatible dtypes or backend failure
+pub fun topk(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize) u1 {
+    ret emit_select(B.Kind.topk{}, values, indices, x, axis, 1);
 }
 
 test adam_refusals {
@@ -2342,4 +2523,512 @@ test dropout_preserves_logical_coordinates_across_rank5_transposed_views {
         if (T.get(y5, i) != T.get(y1, i)) { ret 5; }
         i = i + 1;
     }
+}
+
+#[testing]
+rec SelectBad {
+    values:  *Tensor;
+    indices: *Tensor;
+    x:       *Tensor;
+    axis:    usize;
+    is_topk: u1;
+    check_v: u1;
+    check_i: u1;
+}
+
+#[testing]
+fun select_before(va: f64, ia: usize, vb: f64, ib: usize) u1 {
+    val a_ok: u1 = va == va;
+    val b_ok: u1 = vb == vb;
+    if (a_ok != b_ok) { ret a_ok; }
+    if (!a_ok)        { ret ia < ib; }
+    ret va > vb || (va == vb && ia < ib);
+}
+
+#[testing]
+fun same_f64(got: f64, want: f64) u1 {
+    if (want != want) { ret got != got; }
+    if (want == 0.0)  { ret got:~u64 == want:~u64; }
+    ret got == want;
+}
+
+#[testing]
+fun fill_sentinel(t: *Tensor, v: f64) {
+    var i: usize = 0;
+    for (i < t.count) {
+        T.write(t, T.position(t, i), v);
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun check_all_sentinel(t: *Tensor, v: f64) u1 {
+    var i: usize = 0;
+    for (i < t.count) {
+        if (!same_f64(T.read(t, T.position(t, i)), v)) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun check_untouched(root: *Tensor, view: *Tensor, sentinel: f64) u1 {
+    var p: usize = 0;
+    for (p < root.count) {
+        var hit: u1    = 0;
+        var i:   usize = 0;
+        for (i < view.count) {
+            if (T.position(view, i) == p) {
+                hit = 1;
+                brk;
+            }
+            i = i + 1;
+        }
+        if (!hit && !same_f64(T.read(root, p), sentinel)) { ret 0; }
+        p = p + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun verify_select(values: *Tensor, indices: *Tensor, x: *Tensor, axis: usize, is_topk: u1) u1 {
+    if (values == nil || indices == nil || x == nil)     { ret 0; }
+    if (values.rank != x.rank || indices.rank != x.rank) { ret 0; }
+    if (axis >= x.rank || x.dims[axis] == 0)             { ret 0; }
+    val k: usize = values.dims[axis];
+    val n: usize = x.dims[axis];
+    if (indices.dims[axis] != k)      { ret 0; }
+    if (!is_topk && k != 1)           { ret 0; }
+    if (is_topk && (k == 0 || k > n)) { ret 0; }
+
+    var d: usize = 0;
+    for (d < x.rank) {
+        if (d != axis && (values.dims[d] != x.dims[d] || indices.dims[d] != x.dims[d])) { ret 0; }
+        d = d + 1;
+    }
+
+    var coord:   [T.MAX_RANK]usize;
+    var out_idx: usize = 0;
+    for (out_idx < values.count) {
+        var rem: usize = out_idx;
+        d = values.rank;
+        for (d > 0) {
+            d        = d - 1;
+            coord[d] = rem % values.dims[d];
+            rem      = rem / values.dims[d];
+        }
+        if (coord[axis] != 0) {
+            out_idx = out_idx + 1;
+            cnt;
+        }
+
+        var x_base: usize = x.offset;
+        var v_base: usize = values.offset;
+        var i_base: usize = indices.offset;
+        d = 0;
+        for (d < x.rank) {
+            if (d != axis) {
+                x_base = x_base + coord[d] * x.strides[d];
+                v_base = v_base + coord[d] * values.strides[d];
+                i_base = i_base + coord[d] * indices.strides[d];
+            }
+            d = d + 1;
+        }
+
+        var prev_v: f64   = 0.0;
+        var prev_i: usize = 0;
+        var r:      usize = 0;
+        for (r < k) {
+            var have:   u1    = 0;
+            var best_v: f64   = 0.0;
+            var best_i: usize = 0;
+            var j:      usize = 0;
+            for (j < n) {
+                val cand_v: f64 = T.read(x, x_base + j * x.strides[axis]);
+                if (r > 0 && !select_before(prev_v, prev_i, cand_v, j)) {
+                    j = j + 1;
+                    cnt;
+                }
+                if (!have || select_before(cand_v, j, best_v, best_i)) {
+                    best_v = cand_v;
+                    best_i = j;
+                    have   = 1;
+                }
+                j = j + 1;
+            }
+            if (!have) { ret 0; }
+            val got_v: f64 = T.read(values, v_base + r * values.strides[axis]);
+            val got_i: f64 = T.read(indices, i_base + r * indices.strides[axis]);
+            if (!same_f64(got_v, best_v) || got_i != best_i::f64) { ret 0; }
+            prev_v = best_v;
+            prev_i = best_i;
+            r      = r + 1;
+        }
+        out_idx = out_idx + 1;
+    }
+    ret 1;
+}
+
+test select_lowers_arbitrary_rank_axes_and_rejects_bad_views {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    val nan:      f64 = (0x7ff8000000000000u64):~f64;
+    val neg_inf:  f64 = (0xfff0000000000000u64):~f64;
+    val neg_zero: f64 = (0x8000000000000000u64):~f64;
+    val sent_v:   f64 = -999.0;
+    val sent_i:   f64 = -77.0;
+
+    # edge rank-1: [NaN, -inf] -> (1, -inf), then (0, NaN)
+    var d_e1:  [1]usize = [1]usize{2};
+    var d_e1o: [1]usize = [1]usize{1};
+    var v_e1:  [2]f64   = [2]f64{nan, neg_inf};
+    val x_e1:  *Tensor  = T.from(?t, ?d_e1[0], 1, ?v_e1[0], 2, 0);
+    val ev_am: *Tensor  = T.blank(?t, ?d_e1o[0], 1, 0);
+    val ei_am: *Tensor  = T.blank_as(?t, ?d_e1o[0], 1, 0, B.DType.int32{});
+    val ev_tk: *Tensor  = T.blank(?t, ?d_e1[0], 1, 0);
+    val ei_tk: *Tensor  = T.blank_as(?t, ?d_e1[0], 1, 0, B.DType.int32{});
+    if (x_e1 == nil || ev_am == nil || ei_am == nil || ev_tk == nil || ei_tk == nil) { ret 2; }
+    val ev0: u64 = ev_am.store.version;
+    val ei0: u64 = ei_am.store.version;
+    if (!argmax(ev_am, ei_am, x_e1, 0))                                   { ret 3; }
+    if (T.get(ei_am, 0) != 1.0 || T.get(ev_am, 0) != neg_inf)             { ret 4; }
+    if (ev_am.store.version != ev0 + 1 || ei_am.store.version != ei0 + 1) { ret 5; }
+    val tv0: u64 = ev_tk.store.version;
+    val ti0: u64 = ei_tk.store.version;
+    if (!topk(ev_tk, ei_tk, x_e1, 0) || !verify_select(ev_tk, ei_tk, x_e1, 0, 1)) { ret 6; }
+    if (ev_tk.store.version != tv0 + 1 || ei_tk.store.version != ti0 + 1)         { ret 7; }
+
+    # rank-1 signed zeros and ties: [-0.0, +0.0, -0.0] keeps index 0 and exact sign bits for argmax and topk
+    var d_z:  [1]usize = [1]usize{3};
+    var v_z:  [3]f64   = [3]f64{neg_zero, 0.0, neg_zero};
+    val x_z:  *Tensor  = T.from(?t, ?d_z[0], 1, ?v_z[0], 3, 0);
+    val zv_a: *Tensor  = T.blank(?t, ?d_e1o[0], 1, 0);
+    val zi_a: *Tensor  = T.blank_as(?t, ?d_e1o[0], 1, 0, B.DType.int32{});
+    val zv_t: *Tensor  = T.blank(?t, ?d_z[0], 1, 0);
+    val zi_t: *Tensor  = T.blank_as(?t, ?d_z[0], 1, 0, B.DType.int32{});
+    if (x_z == nil || zv_a == nil || zi_a == nil || zv_t == nil || zi_t == nil) { ret 8; }
+    if (!argmax(zv_a, zi_a, x_z, 0) || T.get(zi_a, 0) != 0.0 || T.get(zv_a, 0):~u64 != neg_zero:~u64) {
+        ret 9;
+    }
+    if (!topk(zv_t, zi_t, x_z, 0) || !verify_select(zv_t, zi_t, x_z, 0, 1)) { ret 37; }
+    if (T.get(zi_t, 0) != 0.0 || T.get(zv_t, 0):~u64 != neg_zero:~u64 ||
+        T.get(zi_t, 1) != 1.0 || T.get(zv_t, 1):~u64 != 0u64 ||
+        T.get(zi_t, 2) != 2.0 || T.get(zv_t, 2):~u64 != neg_zero:~u64) {
+        ret 38;
+    }
+
+    # rank-1 general (axis = 0) with ties, NaN, and k = 3
+    var d_r1:   [1]usize = [1]usize{5};
+    var d_r1t:  [1]usize = [1]usize{3};
+    var v_r1:   [5]f64   = [5]f64{3.0, 7.0, 7.0, nan, -2.0};
+    val x_r1:   *Tensor  = T.from(?t, ?d_r1[0], 1, ?v_r1[0], 5, 0);
+    val r1v_am: *Tensor  = T.blank(?t, ?d_e1o[0], 1, 0);
+    val r1i_am: *Tensor  = T.blank_as(?t, ?d_e1o[0], 1, 0, B.DType.int32{});
+    val r1v_tk: *Tensor  = T.blank(?t, ?d_r1t[0], 1, 0);
+    val r1i_tk: *Tensor  = T.blank_as(?t, ?d_r1t[0], 1, 0, B.DType.int32{});
+    if (x_r1 == nil || r1v_am == nil || r1i_am == nil || r1v_tk == nil || r1i_tk == nil) { ret 10; }
+    if (!argmax(r1v_am, r1i_am, x_r1, 0) || !verify_select(r1v_am, r1i_am, x_r1, 0, 0))  { ret 11; }
+    if (!topk(r1v_tk, r1i_tk, x_r1, 0) || !verify_select(r1v_tk, r1i_tk, x_r1, 0, 1))    { ret 12; }
+
+    # rank-3 across axes 0, 1, 2 for argmax and topk (k = 2) with ties, NaN, and -inf
+    var d3: [3]usize = [3]usize{2, 3, 4};
+    var v3: [24]f64;
+    var i:  usize    = 0;
+    for (i < 24) {
+        if (i % 7 == 0)  { v3[i] = nan; }
+        or (i % 11 == 0) { v3[i] = neg_inf; }
+        or               { v3[i] = ((i * 5 + 3) % 7)::f64 - 3.0; }
+        i = i + 1;
+    }
+    val x3: *Tensor = T.from(?t, ?d3[0], 3, ?v3[0], 24, 0);
+    if (x3 == nil) { ret 13; }
+    var axis: usize = 0;
+    for (axis < 3) {
+        var od_am: [3]usize = d3;
+        var od_tk: [3]usize = d3;
+        od_am[axis] = 1;
+        od_tk[axis] = 2;
+        val va: *Tensor = T.blank(?t, ?od_am[0], 3, 0);
+        val ia: *Tensor = T.blank_as(?t, ?od_am[0], 3, 0, B.DType.int32{});
+        val vt: *Tensor = T.blank(?t, ?od_tk[0], 3, 0);
+        val it: *Tensor = T.blank_as(?t, ?od_tk[0], 3, 0, B.DType.int32{});
+        if (va == nil || ia == nil || vt == nil || it == nil)                 { ret (14 + axis)::i32; }
+        if (!argmax(va, ia, x3, axis) || !verify_select(va, ia, x3, axis, 0)) { ret (17 + axis)::i32; }
+        if (!topk(vt, it, x3, axis) || !verify_select(vt, it, x3, axis, 1))   { ret (20 + axis)::i32; }
+        axis = axis + 1;
+    }
+
+    # transposed rank-5 argmax (axis = 2) and rank-6 argmax (axis = 3, > 4 non-coalescable outer dims)
+    var d5a: [5]usize = [5]usize{2, 2, 3, 2, 2};
+    var v5:  [48]f64;
+    i = 0;
+    for (i < 48) {
+        v5[i] = ((i * 7 + 1) % 13)::f64 - 5.0;
+        i     = i + 1;
+    }
+    val x5a: *Tensor  = T.transpose(?t, T.transpose(?t, T.from(?t, ?d5a[0], 5, ?v5[0], 48, 0), 0, 1), 3, 4);
+    var o5a: [5]usize = [5]usize{2, 2, 1, 2, 2};
+    val v5a: *Tensor  = T.blank(?t, ?o5a[0], 5, 0);
+    val i5a: *Tensor  = T.blank_as(?t, ?o5a[0], 5, 0, B.DType.int32{});
+    if (x5a == nil || v5a == nil || i5a == nil)                           { ret 23; }
+    if (!argmax(v5a, i5a, x5a, 2) || !verify_select(v5a, i5a, x5a, 2, 0)) { ret 24; }
+
+    var d6a: [6]usize = [6]usize{2, 2, 2, 3, 2, 2};
+    var v6:  [96]f64;
+    i = 0;
+    for (i < 96) {
+        v6[i] = ((i * 11 + 2) % 17)::f64 - 7.0;
+        i     = i + 1;
+    }
+    val x6a: *Tensor  = T.transpose(?t, T.transpose(?t, T.from(?t, ?d6a[0], 6, ?v6[0], 96, 0), 0, 1), 4, 5);
+    var o6a: [6]usize = [6]usize{2, 2, 2, 1, 2, 2};
+    val v6a: *Tensor  = T.blank(?t, ?o6a[0], 6, 0);
+    val i6a: *Tensor  = T.blank_as(?t, ?o6a[0], 6, 0, B.DType.int32{});
+    if (x6a == nil || v6a == nil || i6a == nil)                           { ret 25; }
+    if (!argmax(v6a, i6a, x6a, 3) || !verify_select(v6a, i6a, x6a, 3, 0)) { ret 26; }
+
+    # transposed rank-5 topk (axis = 1, k = 2, 4 non-coalescable outer dims exceeding 3 inner slots)
+    var d5t: [5]usize = [5]usize{2, 3, 2, 2, 2};
+    val x5t: *Tensor  = T.transpose(?t, T.transpose(?t, T.from(?t, ?d5t[0], 5, ?v5[0], 48, 0), 0, 2), 3, 4);
+    var o5t: [5]usize = [5]usize{2, 2, 2, 2, 2};
+    val v5t: *Tensor  = T.blank(?t, ?o5t[0], 5, 0);
+    val i5t: *Tensor  = T.blank_as(?t, ?o5t[0], 5, 0, B.DType.int32{});
+    if (x5t == nil || v5t == nil || i5t == nil)                         { ret 27; }
+    if (!topk(v5t, i5t, x5t, 1) || !verify_select(v5t, i5t, x5t, 1, 1)) { ret 28; }
+
+    # non-contiguous sliced views with non-zero offsets, strided outputs, untouched sentinels, and root version bumps
+    var dx_root: [2]usize = [2]usize{4, 6};
+    var vx_root: [24]f64;
+    i = 0;
+    for (i < 24) {
+        if (i == 3)  { vx_root[i] = nan; }
+        or (i == 13) { vx_root[i] = neg_inf; }
+        or           { vx_root[i] = ((i * 3 + 4) % 9)::f64 - 2.0; }
+        i = i + 1;
+    }
+    var dx_v: [2]usize = [2]usize{2, 3};
+    var sx_v: [2]usize = [2]usize{12, 2};
+    val x_rt: *Tensor  = T.from(?t, ?dx_root[0], 2, ?vx_root[0], 24, 0);
+    val x_sv: *Tensor  = T.strided(?t, x_rt, ?dx_v[0], ?sx_v[0], 2, 1);
+
+    var do_rt: [2]usize = [2]usize{5, 4};
+    val vr_am: *Tensor  = T.zeros(?t, ?do_rt[0], 2, 0);
+    val ir_am: *Tensor  = T.zeros_as(?t, ?do_rt[0], 2, 0, B.DType.int32{});
+    val vr_tk: *Tensor  = T.zeros(?t, ?do_rt[0], 2, 0);
+    val ir_tk: *Tensor  = T.zeros_as(?t, ?do_rt[0], 2, 0, B.DType.int32{});
+    if (x_sv == nil || vr_am == nil || ir_am == nil || vr_tk == nil || ir_tk == nil) { ret 29; }
+    fill_sentinel(vr_am, sent_v);
+    fill_sentinel(ir_am, sent_i);
+    fill_sentinel(vr_tk, sent_v);
+    fill_sentinel(ir_tk, sent_i);
+
+    var dam_v: [2]usize = [2]usize{2, 1};
+    var sam_v: [2]usize = [2]usize{8, 1};
+    var dtk_v: [2]usize = [2]usize{2, 2};
+    var stk_v: [2]usize = [2]usize{8, 2};
+    val sv_am: *Tensor  = T.sever(?t, T.strided(?t, vr_am, ?dam_v[0], ?sam_v[0], 2, 5));
+    val si_am: *Tensor  = T.sever(?t, T.strided(?t, ir_am, ?dam_v[0], ?sam_v[0], 2, 6));
+    val sv_tk: *Tensor  = T.sever(?t, T.strided(?t, vr_tk, ?dtk_v[0], ?stk_v[0], 2, 5));
+    val si_tk: *Tensor  = T.sever(?t, T.strided(?t, ir_tk, ?dtk_v[0], ?stk_v[0], 2, 4));
+    if (sv_am == nil || si_am == nil || sv_tk == nil || si_tk == nil) { ret 30; }
+
+    val rva0: u64 = vr_am.store.version;
+    val sva0: u64 = sv_am.store.version;
+    val ria0: u64 = ir_am.store.version;
+    val sia0: u64 = si_am.store.version;
+    if (!argmax(sv_am, si_am, x_sv, 1) || !verify_select(sv_am, si_am, x_sv, 1, 0))       { ret 31; }
+    if (!check_untouched(vr_am, sv_am, sent_v) || !check_untouched(ir_am, si_am, sent_i)) { ret 32; }
+    if (vr_am.store.version != rva0 + 1 || sv_am.store.version != sva0 + 1 ||
+        ir_am.store.version != ria0 + 1 || si_am.store.version != sia0 + 1) {
+        ret 33;
+    }
+
+    val rvt0: u64 = vr_tk.store.version;
+    val svt0: u64 = sv_tk.store.version;
+    val rit0: u64 = ir_tk.store.version;
+    val sit0: u64 = si_tk.store.version;
+    if (!topk(sv_tk, si_tk, x_sv, 1) || !verify_select(sv_tk, si_tk, x_sv, 1, 1))         { ret 34; }
+    if (!check_untouched(vr_tk, sv_tk, sent_v) || !check_untouched(ir_tk, si_tk, sent_i)) { ret 35; }
+    if (vr_tk.store.version != rvt0 + 1 || sv_tk.store.version != svt0 + 1 ||
+        ir_tk.store.version != rit0 + 1 || si_tk.store.version != sit0 + 1) {
+        ret 36;
+    }
+
+    # negative / fail-closed cases: nil, bad axis, bad k, shape/rank/dtype mismatch, aliases, broadcast, wrong device
+    var drv:       B.Driver = cpu.driver();
+    var other_dev: B.Device;
+    if (!drv.open(drv.context, 0, ?other_dev)) { ret 50; }
+    fin { B.close(?other_dev); }
+    var other_t: T.Tape;
+    if (!T.init(?other_t, 0)) { ret 51; }
+    fin { T.dnit(?other_t); }
+    if (!T.place(?other_t, ?other_dev)) { ret 52; }
+
+    var d24:    [2]usize = [2]usize{2, 4};
+    var d21:    [2]usize = [2]usize{2, 1};
+    var d22:    [2]usize = [2]usize{2, 2};
+    var d25:    [2]usize = [2]usize{2, 5};
+    var d31:    [2]usize = [2]usize{3, 1};
+    var d32:    [2]usize = [2]usize{3, 2};
+    var d_r1m:  [1]usize = [1]usize{2};
+    var v24:    [8]f64   = [8]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+    val bx:     *Tensor  = T.from(?t, ?d24[0], 2, ?v24[0], 8, 0);
+    val bv_am:  *Tensor  = T.zeros(?t, ?d21[0], 2, 0);
+    val bi_am:  *Tensor  = T.zeros_as(?t, ?d21[0], 2, 0, B.DType.int32{});
+    val bv_tk:  *Tensor  = T.zeros(?t, ?d22[0], 2, 0);
+    val bi_tk:  *Tensor  = T.zeros_as(?t, ?d22[0], 2, 0, B.DType.int32{});
+    val bv_big: *Tensor  = T.zeros(?t, ?d25[0], 2, 0);
+    val bi_big: *Tensor  = T.zeros_as(?t, ?d25[0], 2, 0, B.DType.int32{});
+    val bv_dm:  *Tensor  = T.zeros(?t, ?d31[0], 2, 0);
+    val bi_dm:  *Tensor  = T.zeros_as(?t, ?d31[0], 2, 0, B.DType.int32{});
+    val bv_dmt: *Tensor  = T.zeros(?t, ?d32[0], 2, 0);
+    val bi_dmt: *Tensor  = T.zeros_as(?t, ?d32[0], 2, 0, B.DType.int32{});
+    val bv_rm:  *Tensor  = T.zeros(?t, ?d_r1m[0], 1, 0);
+    val bi_rm:  *Tensor  = T.zeros_as(?t, ?d_r1m[0], 1, 0, B.DType.int32{});
+    val bi_f32: *Tensor  = T.zeros_as(?t, ?d21[0], 2, 0, B.DType.single{});
+    val bi_f3t: *Tensor  = T.zeros_as(?t, ?d22[0], 2, 0, B.DType.single{});
+    val bx_i32: *Tensor  = T.zeros_as(?t, ?d24[0], 2, 0, B.DType.int32{});
+    val bv_i32: *Tensor  = T.zeros_as(?t, ?d21[0], 2, 0, B.DType.int32{});
+    val bv_i3t: *Tensor  = T.zeros_as(?t, ?d22[0], 2, 0, B.DType.int32{});
+    val bx_0d:  *Tensor  = T.scalar(?t, 1.0);
+    val bv_0d:  *Tensor  = T.zeros(?t, nil, 0, 0);
+    val bi_0d:  *Tensor  = T.zeros_as(?t, nil, 0, 0, B.DType.int32{});
+    val ov_rt:  *Tensor  = T.from(?t, ?d24[0], 2, ?v24[0], 8, 0);
+    val ox:     *Tensor  = T.from(?other_t, ?d24[0], 2, ?v24[0], 8, 0);
+    val ov_am:  *Tensor  = T.zeros(?other_t, ?d21[0], 2, 0);
+    val oi_am:  *Tensor  = T.zeros_as(?other_t, ?d21[0], 2, 0, B.DType.int32{});
+    val ov_tk:  *Tensor  = T.zeros(?other_t, ?d22[0], 2, 0);
+    val oi_tk:  *Tensor  = T.zeros_as(?other_t, ?d22[0], 2, 0, B.DType.int32{});
+    if (bx == nil || bv_am == nil || bi_am == nil || bv_tk == nil || bi_tk == nil ||
+        bv_big == nil || bi_big == nil || bv_dm == nil || bi_dm == nil ||
+        bv_dmt == nil || bi_dmt == nil ||
+        bv_rm == nil || bi_rm == nil || bi_f32 == nil || bi_f3t == nil ||
+        bx_i32 == nil || bv_i32 == nil || bv_i3t == nil ||
+        bx_0d == nil || bv_0d == nil || bi_0d == nil || ov_rt == nil ||
+        ox == nil || ov_am == nil || oi_am == nil || ov_tk == nil || oi_tk == nil) {
+        ret 53;
+    }
+
+    val ov_x:   *Tensor  = T.slice(?t, ov_rt, 1, 0, 4);
+    val ov_va:  *Tensor  = T.slice(?t, ov_rt, 1, 2, 1);
+    val ov_vt:  *Tensor  = T.slice(?t, ov_rt, 1, 2, 2);
+    var zero_s: [2]usize = [2]usize{0, 1};
+    val bv_bca: *Tensor  = T.strided(?t, bv_am, ?d21[0], ?zero_s[0], 2, 0);
+    val bi_bca: *Tensor  = T.strided(?t, bi_am, ?d21[0], ?zero_s[0], 2, 0);
+    val bv_bct: *Tensor  = T.strided(?t, bv_tk, ?d22[0], ?zero_s[0], 2, 0);
+    val bi_bct: *Tensor  = T.strided(?t, bi_tk, ?d22[0], ?zero_s[0], 2, 0);
+    if (ov_x == nil || ov_va == nil || ov_vt == nil ||
+        bv_bca == nil || bi_bca == nil || bv_bct == nil || bi_bct == nil) {
+        ret 54;
+    }
+
+    var d20:   [2]usize = [2]usize{2, 0};
+    var bv_z0: Tensor   = @bv_tk;
+    var bi_z0: Tensor   = @bi_tk;
+    bv_z0.dims  = ?d20[0];
+    bv_z0.count = 0;
+    bi_z0.dims  = ?d20[0];
+    bi_z0.count = 0;
+
+    fill_sentinel(bv_am, sent_v);
+    fill_sentinel(bi_am, sent_i);
+    fill_sentinel(bv_tk, sent_v);
+    fill_sentinel(bi_tk, sent_i);
+    fill_sentinel(bv_big, sent_v);
+    fill_sentinel(bi_big, sent_i);
+    fill_sentinel(bv_dm, sent_v);
+    fill_sentinel(bi_dm, sent_i);
+    fill_sentinel(bv_dmt, sent_v);
+    fill_sentinel(bi_dmt, sent_i);
+    fill_sentinel(bv_rm, sent_v);
+    fill_sentinel(bi_rm, sent_i);
+    fill_sentinel(bi_f32, sent_i);
+    fill_sentinel(bi_f3t, sent_i);
+    fill_sentinel(bv_i32, sent_v);
+    fill_sentinel(bv_i3t, sent_v);
+    fill_sentinel(bv_0d, sent_v);
+    fill_sentinel(bi_0d, sent_i);
+    fill_sentinel(ov_am, sent_v);
+    fill_sentinel(oi_am, sent_i);
+    fill_sentinel(ov_tk, sent_v);
+    fill_sentinel(oi_tk, sent_i);
+
+    val bx_v0: u64           = bx.store.version;
+    var bad:   [46]SelectBad = [46]SelectBad{
+        SelectBad{values: bv_am, indices: bi_am, x: nil, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: nil, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 0, check_i: 1},
+        SelectBad{values: bv_am, indices: nil, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 0},
+        SelectBad{values: bv_tk, indices: bi_tk, x: nil, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: nil, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 0, check_i: 1},
+        SelectBad{values: bv_tk, indices: nil, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 0},
+        SelectBad{values: bv_am, indices: bi_am, x: bx, axis: 2, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_tk, x: bx, axis: 2, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_0d, indices: bi_0d, x: bx_0d, axis: 0, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_0d, indices: bi_0d, x: bx_0d, axis: 0, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_tk, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_tk, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: ?bv_z0, indices: ?bi_z0, x: bx, axis: 1, is_topk: 1, check_v: 0, check_i: 0},
+        SelectBad{values: bv_big, indices: bi_big, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_am, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_dm, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_dm, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_rm, indices: bi_rm, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_dmt, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_dmt, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_rm, indices: bi_rm, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_f32, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_f3t, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_am, x: bx_i32, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_i32, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_tk, x: bx_i32, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_i3t, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bx, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 0, check_i: 1},
+        SelectBad{values: bv_am, indices: bx, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 0},
+        SelectBad{values: bv_am, indices: bv_am, x: bx, axis: 1, is_topk: 0, check_v: 0, check_i: 0},
+        SelectBad{values: bx, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 0, check_i: 1},
+        SelectBad{values: bv_tk, indices: bx, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 0},
+        SelectBad{values: bv_tk, indices: bv_tk, x: bx, axis: 1, is_topk: 1, check_v: 0, check_i: 0},
+        SelectBad{values: ov_va, indices: bi_am, x: ov_x, axis: 1, is_topk: 0, check_v: 0, check_i: 1},
+        SelectBad{values: ov_vt, indices: bi_tk, x: ov_x, axis: 1, is_topk: 1, check_v: 0, check_i: 1},
+        SelectBad{values: bv_bca, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_bca, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_bct, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_bct, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: bi_am, x: ox, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: ov_am, indices: bi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_am, indices: oi_am, x: bx, axis: 1, is_topk: 0, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: bi_tk, x: ox, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: ov_tk, indices: bi_tk, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+        SelectBad{values: bv_tk, indices: oi_tk, x: bx, axis: 1, is_topk: 1, check_v: 1, check_i: 1},
+    };
+    i = 0;
+    for (i < 46) {
+        val c:   SelectBad = bad[i];
+        var vv0: u64       = 0;
+        var iv0: u64       = 0;
+        if (c.values != nil)  { vv0 = c.values.store.version; }
+        if (c.indices != nil) { iv0 = c.indices.store.version; }
+        var ok: u1 = 0;
+        if (c.is_topk)                                           { ok = topk(c.values, c.indices, c.x, c.axis); }
+        or                                                       { ok = argmax(c.values, c.indices, c.x, c.axis); }
+        if (ok)                                                  { ret (100 + i)::i32; }
+        if (c.values != nil && c.values.store.version != vv0)    { ret (150 + i)::i32; }
+        if (c.indices != nil && c.indices.store.version != iv0)  { ret (150 + i)::i32; }
+        if (c.check_v && !check_all_sentinel(c.values, sent_v))  { ret (200 + i)::i32; }
+        if (c.check_i && !check_all_sentinel(c.indices, sent_i)) { ret (200 + i)::i32; }
+        i = i + 1;
+    }
+
+    # overlapping and aliased source views stayed untouched too
+    var idx_ov: usize = 0;
+    for (idx_ov < 8) {
+        if (T.get(ov_rt, idx_ov) != v24[idx_ov] || T.get(bx, idx_ov) != v24[idx_ov]) { ret 246; }
+        idx_ov = idx_ov + 1;
+    }
+    if (bx.store.version != bx_v0)                                                { ret 249; }
+    if (!check_all_sentinel(bv_tk, sent_v) || !check_all_sentinel(bi_tk, sent_i)) { ret 247; }
+    if (!check_all_sentinel(bv_am, sent_v) || !check_all_sentinel(bi_am, sent_i)) { ret 248; }
 }

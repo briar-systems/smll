@@ -12,9 +12,18 @@ use smll.models.prefix.BLOCK;
 use smll.models.prefix.Node;
 use smll.nn;
 use smll.nn.cache;
+use smll.nn.sample;
 use smll.ops;
 use T: smll.tensor;
+use std.types.option.opt;
 use std.types.size.usize;
+
+#[testing]
+use smll.backend.cpu;
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.types.result.res;
 
 # most rows of a pass
 val PASS_ROWS: usize = 512;
@@ -55,15 +64,21 @@ pub rec DecodeAttention {
 
 # the tokens one sequence is to hold after a feed
 # ---
-# sequence: number of the sequence, below the sequences of the batch
-# ids:      count token ids below the vocabulary, from the start of the sequence
-# count:    length of the sequence, from 1 to the capacity of the batch
-# scores:   receives one score per vocabulary entry for the token after the sequence, nil to only take the tokens in
+# sequence:   number of the sequence, below the sequences of the batch
+# ids:        count token ids below the vocabulary, from the start of the sequence
+# count:      length of the sequence, from 1 to the capacity of the batch
+# scores:     receives one score per vocabulary entry for the token after the sequence, nil to skip full scores
+# top_k:      number of highest-scoring entries to select, zero to skip selection
+# top_ids:    receives top_k winning token ids when top_k is positive, must be nil when top_k is zero
+# top_scores: optionally receives top_k winning scores when top_k is positive, must be nil when top_k is zero
 pub rec Turn {
-    sequence: usize;
-    ids:      *usize;
-    count:    usize;
-    scores:   *f64;
+    sequence:   usize;
+    ids:        *usize;
+    count:      usize;
+    scores:     *f64;
+    top_k:      usize;
+    top_ids:    *usize;
+    top_scores: *f64;
 }
 
 # one sequence of a batch
@@ -329,6 +344,8 @@ fun accepts(b: *Batch, turns: *Turn, count: usize) u1 {
     for (i < count) {
         val a: *Turn = ?turns[i];
         if (a.sequence >= b.most || a.ids == nil || a.count == 0 || a.count > b.capacity) { ret 0; }
+        if (a.top_k == 0 && (a.top_ids != nil || a.top_scores != nil))                    { ret 0; }
+        if (a.top_k > 0 && (a.top_k > b.model.config.vocabulary || a.top_ids == nil))     { ret 0; }
         var j: usize = 0;
         for (j < i) {
             if (turns[j].sequence == a.sequence) { ret 0; }
@@ -352,7 +369,7 @@ fun prepare(b: *Batch, a: *Turn) usize {
 
     # the scores come from the last token, which is always computed for them
     var most: usize = a.count;
-    if (a.scores != nil) { most = most - 1; }
+    if (a.scores != nil || a.top_k > 0) { most = most - 1; }
     var shared: usize = 0;
     for (shared < s.seen && shared < most && s.ids[shared] == a.ids[shared]) { shared = shared + 1; }
     trim(b, s, shared);
@@ -400,11 +417,11 @@ fun settle(b: *Batch, a: *Turn) {
     }
 }
 
-# extend sequences together, each reusing the prefix it holds or another one left, and report the scores that follow them
+# extend sequences together, each reusing the prefix it holds or another one left, and report the scores or top-k selections that follow them
 #
-# a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are. changing product precision while the pool holds blocks, even of forgotten sequences, fails with T.Error.configuration
+# a turn compares its ids with the tokens its sequence holds and computes only what follows their shared prefix, so an edited, shortened or new sequence needs no special handling. new tokens of all turns share passes of up to 512, in the order of the turns, so a long prompt fed in parts, without scores until the last, holds the others up less. sequences without a turn stay as they are. each turn may request full scores (scores), top-k selection (top_k, top_ids and optional top_scores), or both; matching top_k requests share a device selection when supported and fall back to host sample.topk without modifying b.scores otherwise. changing product precision while the pool holds blocks, even of forgotten sequences, fails with T.Error.configuration
 #
-# turns that are empty, too long, name a sequence twice or hold an id outside the vocabulary fail with T.Error.bounds and change nothing. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
+# turns that are empty, too long, name a sequence twice, hold an id outside the vocabulary, or pass inconsistent Turn.{top_k, top_ids, top_scores} fields fail with T.Error.bounds and change nothing. invalid selection indices returned by the device fail with T.Error.backend, leaving top_ids and top_scores unchanged while turn.scores may already have been written for turns that requested full scores. when the pool has too few blocks for all of them the feed fails with T.Error.allocation, and forgetting a sequence makes room. that and a failed pass leave every sequence with the prefix it shares with its turn
 # ---
 # b:     open batch
 # turns: count turns of different sequences
@@ -522,6 +539,264 @@ fun use_paged(b: *Batch) u1 {
     ret b.decode.accepts(b.decode.context, b.kept.device, b.kept.dtype, c.heads, c.shared, llama.head_depth(@c));
 }
 
+rec Bucket {
+    k:          usize;
+    start:      usize;
+    len:        usize;
+    need_score: u1;
+    on_device:  u1;
+    raw_ids:    *f64;
+    raw_scores: *f64;
+    host_ids:   *usize;
+    host_sc:    *f64;
+}
+
+fun valid_index(raw: f64, vocab: usize) u1 {
+    ret raw >= 0.0 && raw < vocab::f64 && raw::i64::f64 == raw;
+}
+
+fun select_supports(d: *B.Device, op: B.Operation, dt: B.DType, k: usize) u1 {
+    var q: B.Query = B.Query{op: op, y: opt[B.DType].some{dt}, a: opt[B.DType].some{dt}, b: opt[B.DType].none{}, topk: k};
+    q.more[0] = opt[B.DType].some{B.DType.int32{}};
+    ret B.supports(d, ?q);
+}
+
+# order completed turns into full-score, k == 1, and contiguous distinct-k buckets
+fun group_outputs(
+    raw_ends: *usize,
+    raw_turns: **Turn,
+    done: usize,
+    placed: *u1,
+    ends: *usize,
+    out_turns: **Turn,
+    buckets: *Bucket,
+) usize {
+    var j: usize = 0;
+    for (j < done) {
+        placed[j] = 0;
+        j         = j + 1;
+    }
+
+    var ord: usize = 0;
+    j = 0;
+    for (j < done) {
+        if (raw_turns[j].top_k == 0) {
+            ends[ord]      = raw_ends[j];
+            out_turns[ord] = raw_turns[j];
+            placed[j]      = 1;
+            ord            = ord + 1;
+        }
+        j = j + 1;
+    }
+
+    var nb: usize = 0;
+    j = 0;
+    for (j < done) {
+        if (raw_turns[j].top_k == 1) {
+            if (nb == 0) {
+                buckets[0] = Bucket{k: 1, start: ord};
+                nb         = 1;
+            }
+            if (raw_turns[j].top_scores != nil) { buckets[0].need_score = 1; }
+            ends[ord]      = raw_ends[j];
+            out_turns[ord] = raw_turns[j];
+            placed[j]      = 1;
+            ord            = ord + 1;
+            buckets[0].len = buckets[0].len + 1;
+        }
+        j = j + 1;
+    }
+
+    var s: usize = 0;
+    for (s < done) {
+        if (!placed[s]) {
+            val kv: usize   = raw_turns[s].top_k;
+            val bk: *Bucket = ?buckets[nb];
+            @bk = Bucket{k: kv, start: ord};
+            j   = s;
+            for (j < done) {
+                if (!placed[j] && raw_turns[j].top_k == kv) {
+                    if (raw_turns[j].top_scores != nil) { bk.need_score = 1; }
+                    ends[ord]      = raw_ends[j];
+                    out_turns[ord] = raw_turns[j];
+                    placed[j]      = 1;
+                    ord            = ord + 1;
+                    bk.len         = bk.len + 1;
+                }
+                j = j + 1;
+            }
+            nb = nb + 1;
+        }
+        s = s + 1;
+    }
+    ret nb;
+}
+
+# download every turn that requested full vocabulary scores
+fun download_full_scores(t: *T.Tape, x: *T.Tensor, out_turns: **Turn, done: usize, vocab: usize) u1 {
+    var full_count: usize = 0;
+    var r:          usize = 0;
+    for (r < done) {
+        if (out_turns[r].scores != nil) { full_count = full_count + 1; }
+        r = r + 1;
+    }
+    if (full_count == 0) { ret 1; }
+
+    val full_ptrs: **f64 = T.reserve[*f64](t, full_count);
+    if (full_ptrs == nil) { ret 0; }
+
+    B.profile_label(t.device, "logits");
+    if (full_count == done) {
+        r = 0;
+        for (r < done) {
+            full_ptrs[r] = out_turns[r].scores;
+            r            = r + 1;
+        }
+        ret T.download_rows(x, full_ptrs, done, vocab);
+    }
+
+    r = 0;
+    for (r < done) {
+        if (out_turns[r].scores == nil) {
+            r = r + 1;
+            cnt;
+        }
+        val run_start: usize = r;
+        var run_len:   usize = 0;
+        for (r < done && out_turns[r].scores != nil) {
+            full_ptrs[run_len] = out_turns[r].scores;
+            run_len            = run_len + 1;
+            r                  = r + 1;
+        }
+        val sub: *T.Tensor = T.slice(t, x, 1, run_start, run_len);
+        if (sub == nil || !T.download_rows(sub, full_ptrs, run_len, vocab)) { ret 0; }
+    }
+    ret 1;
+}
+
+# execute or host-stage one contiguous top-k bucket into b.work without touching caller outputs or b.scores
+fun stage_bucket(t: *T.Tape, bk: *Bucket, xb: *T.Tensor, out_turns: **Turn, vocab: usize, dt: B.DType) u1 {
+    val axis:   usize = xb.rank - 1;
+    var picked: ops.Selection;
+    var used:   u1    = 0;
+
+    if (bk.k == 1) {
+        if (select_supports(t.device, B.Operation.argmax{}, dt, 0)) {
+            B.profile_label(t.device, "sample");
+            picked = ops.argmax(t, xb, axis);
+            used   = 1;
+        }
+        or (select_supports(t.device, B.Operation.topk{}, dt, 1)) {
+            B.profile_label(t.device, "sample");
+            picked = ops.topk(t, xb, axis, 1);
+            used   = 1;
+        }
+    }
+    or (select_supports(t.device, B.Operation.topk{}, dt, bk.k)) {
+        B.profile_label(t.device, "sample");
+        picked = ops.topk(t, xb, axis, bk.k);
+        used   = 1;
+    }
+
+    val total: usize = bk.len * bk.k;
+    if (used) {
+        if (picked.values == nil || picked.indices == nil) { ret 0; }
+        if (!sel picked.indices.store.buffer.dtype.int32) {
+            T.fail(t, T.Error.backend{});
+            ret 0;
+        }
+        bk.raw_ids = T.reserve[f64](t, total);
+        if (bk.raw_ids == nil || !T.download(picked.indices, bk.raw_ids, total)) { ret 0; }
+        if (bk.need_score) {
+            bk.raw_scores = T.reserve[f64](t, total);
+            if (bk.raw_scores == nil || !T.download(picked.values, bk.raw_scores, total)) { ret 0; }
+        }
+        var i: usize = 0;
+        for (i < total) {
+            if (!valid_index(bk.raw_ids[i], vocab)) {
+                T.fail(t, T.Error.backend{});
+                ret 0;
+            }
+            i = i + 1;
+        }
+        bk.on_device = 1;
+        ret 1;
+    }
+
+    bk.host_ids = T.reserve[usize](t, total);
+    if (bk.host_ids == nil) { ret 0; }
+    if (bk.need_score) {
+        bk.host_sc = T.reserve[f64](t, total);
+        if (bk.host_sc == nil) { ret 0; }
+    }
+    var missing: usize = 0;
+    var r:       usize = 0;
+    for (r < bk.len) {
+        if (out_turns[bk.start + r].scores == nil) { missing = missing + 1; }
+        r = r + 1;
+    }
+    var row_ptrs: **f64 = nil;
+    if (missing > 0) {
+        if (missing > ~(0::usize) / vocab) {
+            T.fail(t, T.Error.allocation{});
+            ret 0;
+        }
+        row_ptrs = T.reserve[*f64](t, bk.len);
+        val stage: *f64 = T.reserve[f64](t, missing * vocab);
+        if (row_ptrs == nil || stage == nil) { ret 0; }
+        var m: usize = 0;
+        r = 0;
+        for (r < bk.len) {
+            val turn: *Turn = out_turns[bk.start + r];
+            if (turn.scores != nil) { row_ptrs[r] = turn.scores; }
+            or {
+                row_ptrs[r] = ?stage[m * vocab];
+                m           = m + 1;
+            }
+            r = r + 1;
+        }
+        B.profile_label(t.device, "logits");
+        if (!T.download_rows(xb, row_ptrs, bk.len, vocab)) { ret 0; }
+    }
+    r = 0;
+    for (r < bk.len) {
+        val turn:       *Turn = out_turns[bk.start + r];
+        var row_scores: *f64  = turn.scores;
+        if (missing > 0) { row_scores = row_ptrs[r]; }
+        var sc_dst: *f64 = nil;
+        if (turn.top_scores != nil) { sc_dst = ?bk.host_sc[r * bk.k]; }
+        if (!sample.topk(row_scores, vocab, bk.k, ?bk.host_ids[r * bk.k], sc_dst)) {
+            T.fail(t, T.Error.bounds{});
+            ret 0;
+        }
+        r = r + 1;
+    }
+    bk.on_device = 0;
+    ret 1;
+}
+
+# copy validated staged results of one bucket to the callers' output buffers
+fun commit_bucket(bk: *Bucket, out_turns: **Turn) {
+    var r: usize = 0;
+    for (r < bk.len) {
+        val turn: *Turn = out_turns[bk.start + r];
+        val base: usize = r * bk.k;
+        var j:    usize = 0;
+        for (j < bk.k) {
+            if (bk.on_device) {
+                turn.top_ids[j] = bk.raw_ids[base + j]::i64::usize;
+                if (turn.top_scores != nil) { turn.top_scores[j] = bk.raw_scores[base + j]; }
+            }
+            or {
+                turn.top_ids[j] = bk.host_ids[base + j];
+                if (turn.top_scores != nil) { turn.top_scores[j] = bk.host_sc[base + j]; }
+            }
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+}
+
 # compute some rows, keep their keys and values and report the scores of the turns they complete
 # ---
 # read: receives whether the pass ended by reading from the device
@@ -530,9 +805,9 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
     val ids:       *usize  = T.reserve[usize](t, rows);
     val positions: *usize  = T.reserve[usize](t, rows);
     val places:    *usize  = T.reserve[usize](t, 3 * rows + 1);
-    val ends:      *usize  = T.reserve[usize](t, n);
-    val scores:    **f64   = T.reserve[*f64](t, n);
-    if (scores == nil) { ret 0; }
+    val raw_ends:  *usize  = T.reserve[usize](t, n);
+    val raw_turns: **Turn  = T.reserve[*Turn](t, n);
+    if (raw_turns == nil) { ret 0; }
 
     # each row is a segment of the plan on its own, written over what its position held
     var done: usize = 0;
@@ -551,10 +826,10 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
             j                          = j + 1;
         }
         p.owner.next = p.first + p.count;
-        if (p.owner.next == p.turn.count && p.turn.scores != nil) {
-            ends[done]   = p.row + p.count - 1;
-            scores[done] = p.turn.scores;
-            done         = done + 1;
+        if (p.owner.next == p.turn.count && (p.turn.scores != nil || p.turn.top_k > 0)) {
+            raw_ends[done]  = p.row + p.count - 1;
+            raw_turns[done] = p.turn;
+            done            = done + 1;
         }
         i = i + 1;
     }
@@ -570,11 +845,42 @@ fun pass(b: *Batch, pieces: *Piece, n: usize, rows: usize, read: *u1) u1 {
     @read = done > 0;
     if (done == 0) { ret 1; }
 
-    val each: usize     = b.model.config.vocabulary;
-    val x:    *T.Tensor = llama.score(t, b.model, ops.index_select(t, y, 1, T.indices(t, ends, done)));
+    val placed:    *u1     = T.reserve[u1](t, done);
+    val ends:      *usize  = T.reserve[usize](t, done);
+    val out_turns: **Turn  = T.reserve[*Turn](t, done);
+    val buckets:   *Bucket = T.reserve[Bucket](t, done);
+    if (placed == nil || ends == nil || out_turns == nil || buckets == nil) { ret 0; }
+    val nb: usize = group_outputs(raw_ends, raw_turns, done, placed, ends, out_turns, buckets);
+
+    var identity: u1    = done == rows;
+    var check:    usize = 0;
+    for (identity && check < done) {
+        if (ends[check] != check) { identity = 0; }
+        check = check + 1;
+    }
+    var picked: *T.Tensor = y;
+    if (!identity) { picked = ops.index_select(t, y, 1, T.indices(t, ends, done)); }
+    val x: *T.Tensor = llama.score(t, b.model, picked);
     if (x == nil) { ret 0; }
-    B.profile_label(t.device, "logits");
-    ret T.download_rows(x, scores, done, each);
+
+    val vocab: usize = b.model.config.vocabulary;
+    if (!download_full_scores(t, x, out_turns, done, vocab)) { ret 0; }
+    if (nb == 0)                                             { ret 1; }
+
+    val dt: B.DType = x.store.buffer.dtype;
+    var bi: usize   = 0;
+    for (bi < nb) {
+        val bk: *Bucket   = ?buckets[bi];
+        val xb: *T.Tensor = T.slice(t, x, 1, bk.start, bk.len);
+        if (xb == nil || !stage_bucket(t, bk, xb, out_turns, vocab, dt)) { ret 0; }
+        bi = bi + 1;
+    }
+    bi = 0;
+    for (bi < nb) {
+        commit_bucket(?buckets[bi], out_turns);
+        bi = bi + 1;
+    }
+    ret 1;
 }
 
 # decide which pieces attend together and where their keys lie
@@ -1061,4 +1367,598 @@ test decode_hook_dispatch_and_fallback {
     probe.fail_nil = 0;
     probe.calls    = 0;
     if (!agrees(?b, ?turns[0], 3) || probe.calls != 0) { ret 10; }
+}
+
+#[testing]
+val BATCH_NAN:            f64   = (0x7ff8000000000000u64):~f64;
+#[testing]
+val BATCH_SENTINEL_ID:    usize = 999999;
+#[testing]
+val BATCH_SENTINEL_SCORE: f64   = -77777.5;
+
+#[testing]
+fun fill_batch_sentinels(ids: *usize, scores: *f64, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        if (ids != nil)    { ids[i] = BATCH_SENTINEL_ID; }
+        if (scores != nil) { scores[i] = BATCH_SENTINEL_SCORE; }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun check_batch_sentinels(ids: *usize, scores: *f64, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (ids != nil && ids[i] != BATCH_SENTINEL_ID)          { ret 0; }
+        if (scores != nil && scores[i] != BATCH_SENTINEL_SCORE) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun fill_b_scores_sentinels(b: *Batch) {
+    val n: usize = b.most * b.model.config.vocabulary;
+    var i: usize = 0;
+    for (i < n) {
+        b.scores[i] = 1000.0 + i::f64;
+        i           = i + 1;
+    }
+}
+
+#[testing]
+fun check_b_scores_sentinels(b: *Batch) u1 {
+    val n: usize = b.most * b.model.config.vocabulary;
+    var i: usize = 0;
+    for (i < n) {
+        if (b.scores[i] != 1000.0 + i::f64) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun close_tol(a: f64, b: f64, tol: f64) u1 {
+    val gap: f64 = a - b;
+    ret gap <= tol && gap >= -tol;
+}
+
+#[testing]
+fun turns_match_alone(b: *Batch, turns: *Turn, count: usize, cast: T.Autocast, tol: f64) i32 {
+    var i: usize = 0;
+    for (i < count) {
+        val a: *Turn = ?turns[i];
+        if (b.sequences[a.sequence].seen != a.count) { ret 1 + i::i32 * 5; }
+        if (a.scores != nil || a.top_k > 0) {
+            var alone: llama.Session;
+            var want:  [WORDS]f64;
+            if (!llama.open(?alone, b.model, b.kept.dtype, a.count)) { ret 2 + i::i32 * 5; }
+            alone.work.autocast = cast;
+            val fed: u1 = llama.feed(?alone, a.ids, a.count, ?want[0]);
+            llama.close(?alone);
+            if (!fed) { ret 3 + i::i32 * 5; }
+
+            if (a.scores != nil) {
+                var j: usize = 0;
+                for (j < WORDS) {
+                    if (!close_tol(a.scores[j], want[j], tol)) { ret 4 + i::i32 * 5; }
+                    j = j + 1;
+                }
+            }
+            if (a.top_k > 0) {
+                var want_ids:    [WORDS]usize;
+                var want_scores: [WORDS]f64;
+                if (!sample.topk(?want[0], WORDS, a.top_k, ?want_ids[0], ?want_scores[0])) { ret 5 + i::i32 * 5; }
+                var j: usize = 0;
+                for (j < a.top_k) {
+                    if (a.top_ids[j] != want_ids[j])                                             { ret 100 + i::i32 * 3; }
+                    if (a.top_scores != nil && !close_tol(a.top_scores[j], want_scores[j], tol)) { ret 101 + i::i32 * 3; }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+rec BatchSpyBuf {
+    raw:   ptr;
+    alloc: *A.Allocator;
+    words: usize;
+}
+
+#[testing]
+rec BatchSelectSpy {
+    expect_dtype:      B.DType;
+    refuse_argmax:     u1;
+    refuse_topk:       u1;
+    topk_cap:          usize;
+    corrupt_mode:      u8;
+    corrupt_only_topk: u1;
+    argmax_queries:    usize;
+    topk_queries:      usize;
+    saw_query_dtype:   u1;
+    saw_wrong_dtype:   u1;
+    argmax_dispatches: usize;
+    topk_dispatches:   usize;
+    last_ib:           *B.Buffer;
+}
+
+#[testing]
+fun batch_spy_restore_ib(spy: *BatchSelectSpy) {
+    if (spy.last_ib != nil) {
+        spy.last_ib.dtype = B.DType.int32{};
+        spy.last_ib       = nil;
+    }
+}
+
+#[testing]
+fun batch_spy_reset(spy: *BatchSelectSpy) {
+    spy.argmax_queries    = 0;
+    spy.topk_queries      = 0;
+    spy.saw_query_dtype   = 0;
+    spy.saw_wrong_dtype   = 0;
+    spy.argmax_dispatches = 0;
+    spy.topk_dispatches   = 0;
+}
+
+#[testing]
+fun batch_spy_supports(context: ptr, q: *B.Query) u1 {
+    val spy: *BatchSelectSpy = context;
+    if (sel q.op.argmax || sel q.op.topk) {
+        if (sel q.op.argmax) { spy.argmax_queries = spy.argmax_queries + 1; }
+        or                   { spy.topk_queries = spy.topk_queries + 1; }
+        spy.saw_query_dtype = 1;
+        if (sel q.a.some) {
+            val adt: B.DType = q.a.some;
+            if (!B.same(adt, spy.expect_dtype)) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+        if (sel q.y.some) {
+            val ydt: B.DType = q.y.some;
+            if (!B.same(ydt, spy.expect_dtype)) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+        if (sel q.more[0].some) {
+            val mdt: B.DType = q.more[0].some;
+            if (!sel mdt.int32) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+
+        if (sel q.op.argmax && spy.refuse_argmax)                       { ret 0; }
+        if (sel q.op.topk && spy.refuse_topk)                           { ret 0; }
+        if (sel q.op.topk && spy.topk_cap > 0 && q.topk > spy.topk_cap) { ret 0; }
+    }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun batch_spy_allocate(context: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    if (b.bytes > ~(0::usize) - ($size_of(u64) - 1)) { ret 0; }
+    val words: usize                      = (b.bytes + $size_of(u64) - 1) / $size_of(u64);
+    val hdr:   res[*BatchSpyBuf, A.Error] = A.allocate[BatchSpyBuf](a, 1);
+    if (sel hdr.err) { ret 0; }
+    val mem: res[*u64, A.Error] = A.zallocate[u64](a, words);
+    if (sel mem.err) {
+        A.deallocate[BatchSpyBuf](a, hdr.ok, 1);
+        ret 0;
+    }
+    @hdr.ok  = BatchSpyBuf{raw: mem.ok, alloc: a, words: words};
+    b.mapped = nil;
+    b.handle = hdr.ok;
+    ret 1;
+}
+
+#[testing]
+fun batch_spy_release(context: ptr, b: *B.Buffer) {
+    val sb:  *BatchSpyBuf = b.handle;
+    val a:   *A.Allocator = sb.alloc;
+    val raw: *u64         = sb.raw;
+    val w:   usize        = sb.words;
+    A.deallocate[u64](a, raw, w);
+    A.deallocate[BatchSpyBuf](a, sb, 1);
+}
+
+#[testing]
+fun batch_spy_transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val sb: *BatchSpyBuf = b.handle;
+    b.mapped = sb.raw;
+    val ok: u1 = cpu.HOST.transfer(nil, b, offset, host, size, upload);
+    b.mapped = nil;
+    ret ok;
+}
+
+#[testing]
+fun batch_spy_map(b: *B.Buffer, on: u1) {
+    if (b == nil) { ret; }
+    if (on) {
+        val sb: *BatchSpyBuf = b.handle;
+        b.mapped = sb.raw;
+    }
+    or { b.mapped = nil; }
+}
+
+#[testing]
+fun batch_spy_corrupt(spy: *BatchSelectSpy, c: *B.Command, mode: u8) {
+    var d0: usize = c.dims[0];
+    var d1: usize = c.dims[1];
+    var d2: usize = c.dims[2];
+    var d3: usize = c.dims[3];
+    if (d0 == 0) { d0 = 1; }
+    if (d1 == 0) { d1 = 1; }
+    if (d2 == 0) { d2 = 1; }
+    if (d3 == 0) { d3 = 1; }
+    val ib:   *B.Buffer = c.more[0].buffer;
+    val i_at: usize     = c.more[0].offset + (d0 - 1) * c.more[0].strides[0] + (d1 - 1) * c.more[0].strides[1] + (d2 - 1) * c.more[0].strides[2] + (d3 - 1) * c.more[0].strides[3];
+    if (mode == 1) {
+        B.store(B.DType.int32{}, ib.mapped, i_at, -1.0);
+    }
+    or (mode == 2) {
+        B.store(B.DType.int32{}, ib.mapped, i_at, c.inner::f64);
+    }
+    or (mode == 3 || mode == 4) {
+        # single is 4 bytes, matching int32 allocation size, so decode yields NaN or 1.5
+        batch_spy_restore_ib(spy);
+        spy.last_ib = ib;
+        ib.dtype    = B.DType.single{};
+        var i0: usize = 0;
+        for (i0 < d0) {
+            var i1: usize = 0;
+            for (i1 < d1) {
+                var i2: usize = 0;
+                for (i2 < d2) {
+                    var i3: usize = 0;
+                    for (i3 < d3) {
+                        val pos: usize = c.more[0].offset + i0 * c.more[0].strides[0] + i1 * c.more[0].strides[1] + i2 * c.more[0].strides[2] + i3 * c.more[0].strides[3];
+                        B.store(B.DType.single{}, ib.mapped, pos, i3::f64);
+                        i3 = i3 + 1;
+                    }
+                    i2 = i2 + 1;
+                }
+                i1 = i1 + 1;
+            }
+            i0 = i0 + 1;
+        }
+        var bad: f64 = 1.5;
+        if (mode == 3) { bad = BATCH_NAN; }
+        B.store(B.DType.single{}, ib.mapped, i_at, bad);
+    }
+}
+
+#[testing]
+fun batch_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *BatchSelectSpy = context;
+    if (sel c.kind.argmax) { spy.argmax_dispatches = spy.argmax_dispatches + 1; }
+    if (sel c.kind.topk)   { spy.topk_dispatches = spy.topk_dispatches + 1; }
+
+    batch_spy_map(c.a.buffer, 1);
+    batch_spy_map(c.b.buffer, 1);
+    batch_spy_map(c.y.buffer, 1);
+    batch_spy_map(c.bias.buffer, 1);
+    var m: usize = 0;
+    for (m < B.MORE) {
+        batch_spy_map(c.more[m].buffer, 1);
+        m = m + 1;
+    }
+
+    val ok: u1 = cpu.HOST.dispatch(nil, c);
+    if (ok && spy.corrupt_mode != 0 && (sel c.kind.topk || (sel c.kind.argmax && !spy.corrupt_only_topk))) {
+        batch_spy_corrupt(spy, c, spy.corrupt_mode);
+    }
+
+    batch_spy_map(c.a.buffer, 0);
+    batch_spy_map(c.b.buffer, 0);
+    batch_spy_map(c.y.buffer, 0);
+    batch_spy_map(c.bias.buffer, 0);
+    m = 0;
+    for (m < B.MORE) {
+        batch_spy_map(c.more[m].buffer, 0);
+        m = m + 1;
+    }
+    ret ok;
+}
+
+test batched_top_k_mixed_cached_and_bounds {
+    var casts: [2]T.Autocast = [2]T.Autocast{T.Autocast.native{}, T.Autocast.bfloat{}};
+    var tols:  [2]f64        = [2]f64{0.0001, 0.001};
+    var mode:  usize         = 0;
+    for (mode < 2) {
+        val mb: i32 = 1 + mode::i32 * 30;
+        var m:  nn.Model;
+        if (!nn.init(?m, 7)) { ret mb; }
+        fin { nn.dnit(?m); }
+        val l: *llama.Llama = small(?m, 0);
+        var b: Batch;
+        if (l == nil || !open(?b, l, B.DType.single{}, 8, 80, 40)) { ret mb + 1; }
+        fin { close(?b); }
+        b.work.autocast = casts[mode];
+        fill_b_scores_sentinels(?b);
+
+        var ids:        [8 * 80]usize;
+        var scores_buf: [8 * WORDS]f64;
+        var top_ids:    [8 * WORDS]usize;
+        var top_scores: [8 * WORDS]f64;
+        var counts:     [8]usize = [8]usize{1, 16, 20, 37, 41, 19, 33, 25};
+        var seqs:       [8]usize = [8]usize{7, 2, 5, 0, 6, 1, 4, 3};
+        var turns:      [8]Turn;
+        var i:          usize    = 0;
+        for (i < 8) {
+            words(?ids[i * 80], 80, i + 1);
+            fill_batch_sentinels(?top_ids[i * WORDS], ?top_scores[i * WORDS], WORDS);
+            turns[i] = Turn{sequence: seqs[i], ids: ?ids[i * 80], count: counts[i]};
+            i        = i + 1;
+        }
+        # turn 0: prefill-only; turn 1: FULL; turn 2: ARGMAX w/ scores; turn 3: ARGMAX w/o scores
+        turns[1].scores     = ?scores_buf[WORDS];
+        turns[2].top_k      = 1;
+        turns[2].top_ids    = ?top_ids[2 * WORDS];
+        turns[2].top_scores = ?top_scores[2 * WORDS];
+        turns[3].top_k      = 1;
+        turns[3].top_ids    = ?top_ids[3 * WORDS];
+        # turn 4: TOPK(4) w/ scores; turn 5: TOPK(4) w/o scores; turn 6: TOPK(7) w/ scores; turn 7: dual FULL + TOPK(4)
+        turns[4].top_k      = 4;
+        turns[4].top_ids    = ?top_ids[4 * WORDS];
+        turns[4].top_scores = ?top_scores[4 * WORDS];
+        turns[5].top_k      = 4;
+        turns[5].top_ids    = ?top_ids[5 * WORDS];
+        turns[6].top_k      = 7;
+        turns[6].top_ids    = ?top_ids[6 * WORDS];
+        turns[6].top_scores = ?top_scores[6 * WORDS];
+        turns[7].scores     = ?scores_buf[7 * WORDS];
+        turns[7].top_k      = 4;
+        turns[7].top_ids    = ?top_ids[7 * WORDS];
+        turns[7].top_scores = ?top_scores[7 * WORDS];
+
+        if (!feed(?b, ?turns[0], 8)) { ret mb + 2; }
+        val diff: i32 = turns_match_alone(?b, ?turns[0], 8, casts[mode], tols[mode]);
+        if (diff != 0)                                                                                                                     { ret mb + 3; }
+        if (!check_b_scores_sentinels(?b))                                                                                                 { ret mb + 4; }
+        if (!check_batch_sentinels(?top_ids[0], ?top_scores[0], WORDS))                                                                    { ret mb + 5; }
+        if (!check_batch_sentinels(?top_ids[WORDS], ?top_scores[WORDS], WORDS))                                                            { ret mb + 6; }
+        if (!check_batch_sentinels(?top_ids[2 * WORDS + 1], ?top_scores[2 * WORDS + 1], WORDS - 1))                                        { ret mb + 7; }
+        if (!check_batch_sentinels(?top_ids[3 * WORDS + 1], nil, WORDS - 1) || !check_batch_sentinels(nil, ?top_scores[3 * WORDS], WORDS)) { ret mb + 8; }
+        if (!check_batch_sentinels(?top_ids[4 * WORDS + 4], ?top_scores[4 * WORDS + 4], WORDS - 4))                                        { ret mb + 9; }
+        if (!check_batch_sentinels(?top_ids[5 * WORDS + 4], nil, WORDS - 4) || !check_batch_sentinels(nil, ?top_scores[5 * WORDS], WORDS)) { ret mb + 10; }
+        if (!check_batch_sentinels(?top_ids[6 * WORDS + 7], ?top_scores[6 * WORDS + 7], WORDS - 7))                                        { ret mb + 11; }
+        if (!check_batch_sentinels(?top_ids[7 * WORDS + 4], ?top_scores[7 * WORDS + 4], WORDS - 4))                                        { ret mb + 12; }
+
+        # repeated cached turn with scores == nil && top_k == 1 must recompute and produce output
+        val saved_id:    usize = top_ids[2 * WORDS];
+        val saved_score: f64   = top_scores[2 * WORDS];
+        fill_batch_sentinels(?top_ids[2 * WORDS], ?top_scores[2 * WORDS], 1);
+        if (!feed(?b, ?turns[2], 1) || b.sequences[5].seen != counts[2])                           { ret mb + 13; }
+        if (top_ids[2 * WORDS] != saved_id || !close_tol(top_scores[2 * WORDS], saved_score, 0.0)) { ret mb + 14; }
+        if (!check_b_scores_sentinels(?b))                                                         { ret mb + 15; }
+        mode = mode + 1;
+    }
+
+    # fail-closed accepts checks without altering prior sequence seen
+    var m: nn.Model;
+    if (!nn.init(?m, 7)) { ret 80; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 2, 20, 4)) { ret 81; }
+    fin { close(?b); }
+
+    var ids:        [20]usize;
+    var scores:     [WORDS]f64;
+    var top_ids:    [WORDS]usize;
+    var top_scores: [WORDS]f64;
+    words(?ids[0], 20, 3);
+    var good: Turn = Turn{sequence: 0, ids: ?ids[0], count: 10, scores: ?scores[0]};
+    if (!agrees(?b, ?good, 1)) { ret 82; }
+
+    var k: usize = 0;
+    for (k < 5) {
+        var bad: Turn = Turn{sequence: 1, ids: ?ids[0], count: 5};
+        if (k == 0) { bad.top_ids = ?top_ids[0]; }
+        or (k == 1) { bad.top_scores = ?top_scores[0]; }
+        or (k == 2) {
+            bad.top_ids    = ?top_ids[0];
+            bad.top_scores = ?top_scores[0];
+        }
+        or (k == 3) { bad.top_k = 1; }
+        or {
+            bad.top_k   = WORDS + 1;
+            bad.top_ids = ?top_ids[0];
+        }
+        var pair: [2]Turn = [2]Turn{good, bad};
+        if (feed(?b, ?pair[0], 2) || !sel b.work.failure.bounds || b.sequences[0].seen != 10) { ret 90 + k::i32; }
+        k = k + 1;
+    }
+    if (!agrees(?b, ?good, 1)) { ret 96; }
+
+    fill_b_scores_sentinels(?b);
+    fill_batch_sentinels(?top_ids[0], ?top_scores[0], WORDS);
+    var full_k: Turn = Turn{sequence: 1, ids: ?ids[0], count: 10, top_k: WORDS, top_ids: ?top_ids[0], top_scores: ?top_scores[0]};
+    if (!feed(?b, ?full_k, 1))                                               { ret 97; }
+    if (turns_match_alone(?b, ?full_k, 1, T.Autocast.native{}, 0.0001) != 0) { ret 98; }
+    if (!check_b_scores_sentinels(?b))                                       { ret 99; }
+}
+
+test batched_top_k_spy_fallback_dtype_and_corrupt_indices {
+    var spy: BatchSelectSpy = BatchSelectSpy{expect_dtype: B.DType.bfloat{}};
+    var dev: B.Device       = B.Device{
+        context:  ?spy,
+        supports: batch_spy_supports,
+        allocate: batch_spy_allocate,
+        release:  batch_spy_release,
+        transfer: batch_spy_transfer,
+        dispatch: batch_spy_dispatch,
+    };
+    var m: nn.Model;
+    if (!nn.init(?m, 7) || !nn.place(?m, ?dev, B.DType.single{})) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *llama.Llama = small(?m, 0);
+    var b: Batch;
+    if (l == nil || !open(?b, l, B.DType.single{}, 4, 60, 20)) { ret 2; }
+    fin { close(?b); }
+    b.work.autocast = T.Autocast.bfloat{};
+    fill_b_scores_sentinels(?b);
+
+    var ids:        [4 * 60]usize;
+    var top_ids:    [4 * WORDS]usize;
+    var top_scores: [4 * WORDS]f64;
+    var turns:      [4]Turn;
+    var i:          usize = 0;
+    for (i < 4) {
+        words(?ids[i * 60], 60, i + 1);
+        fill_batch_sentinels(?top_ids[i * WORDS], ?top_scores[i * WORDS], WORDS);
+        turns[i] = Turn{sequence: i, ids: ?ids[i * 60], count: 14 + i * 3};
+        i        = i + 1;
+    }
+    turns[0].top_k      = 1;
+    turns[0].top_ids    = ?top_ids[0];
+    turns[0].top_scores = ?top_scores[0];
+    turns[1].top_k      = 4;
+    turns[1].top_ids    = ?top_ids[WORDS];
+    turns[1].top_scores = ?top_scores[WORDS];
+    turns[2].top_k      = 4;
+    turns[2].top_ids    = ?top_ids[2 * WORDS];
+    turns[3].top_k      = 7;
+    turns[3].top_ids    = ?top_ids[3 * WORDS];
+    turns[3].top_scores = ?top_scores[3 * WORDS];
+
+    # case A: full support probes bfloat, groups both TOPK(4) turns into one dispatch, leaves b.scores intact
+    batch_spy_reset(?spy);
+    if (!feed(?b, ?turns[0], 4))                                              { ret 3; }
+    if (turns_match_alone(?b, ?turns[0], 4, T.Autocast.bfloat{}, 0.001) != 0) { ret 4; }
+    if (spy.argmax_queries == 0 || spy.topk_queries == 0)                     { ret 5; }
+    if (!spy.saw_query_dtype || spy.saw_wrong_dtype)                          { ret 6; }
+    if (spy.argmax_dispatches != 1 || spy.topk_dispatches != 2)               { ret 7; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 8; }
+
+    # case B: topk cap <= 4 runs ARGMAX and grouped TOPK(4) on device, TOPK(7) via host staging without touching b.scores
+    spy.topk_cap = 4;
+    i            = 0;
+    for (i < 4) {
+        turns[i].count = turns[i].count + 1;
+        i              = i + 1;
+    }
+    batch_spy_reset(?spy);
+    if (!feed(?b, ?turns[0], 4))                                              { ret 9; }
+    if (turns_match_alone(?b, ?turns[0], 4, T.Autocast.bfloat{}, 0.001) != 0) { ret 10; }
+    if (!spy.saw_query_dtype || spy.saw_wrong_dtype)                          { ret 11; }
+    if (spy.argmax_dispatches != 1 || spy.topk_dispatches != 1)               { ret 12; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 13; }
+
+    # case C: refuse both argmax and topk -> full host fallback without touching b.scores
+    spy.refuse_argmax = 1;
+    spy.refuse_topk   = 1;
+    spy.topk_cap      = 0;
+    i                 = 0;
+    for (i < 4) {
+        turns[i].count = turns[i].count + 1;
+        i              = i + 1;
+    }
+    batch_spy_reset(?spy);
+    if (!feed(?b, ?turns[0], 4))                                              { ret 14; }
+    if (turns_match_alone(?b, ?turns[0], 4, T.Autocast.bfloat{}, 0.001) != 0) { ret 15; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 0)               { ret 16; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 17; }
+
+    # host fallback for TOPK(4) with 0 < missing < bk.len (one dual + one top_k-only) and missing == 0 (two dual)
+    var fb_scores: [2 * WORDS]f64;
+    turns[1].scores = ?fb_scores[0];
+    turns[2].scores = nil;
+    turns[1].count  = turns[1].count + 1;
+    turns[2].count  = turns[2].count + 1;
+    batch_spy_reset(?spy);
+    fill_batch_sentinels(?top_ids[WORDS], ?top_scores[WORDS], WORDS);
+    fill_batch_sentinels(?top_ids[2 * WORDS], ?top_scores[2 * WORDS], WORDS);
+    if (!feed(?b, ?turns[1], 2))                                              { ret 40; }
+    if (turns_match_alone(?b, ?turns[1], 2, T.Autocast.bfloat{}, 0.001) != 0) { ret 41; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 0)               { ret 42; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 43; }
+    if (!check_batch_sentinels(?top_ids[WORDS + 4], ?top_scores[WORDS + 4], WORDS - 4) ||
+        !check_batch_sentinels(?top_ids[2 * WORDS + 4], nil, WORDS - 4) ||
+        !check_batch_sentinels(nil, ?top_scores[2 * WORDS], WORDS)) { ret 48; }
+
+    turns[2].scores = ?fb_scores[WORDS];
+    turns[1].count  = turns[1].count + 1;
+    turns[2].count  = turns[2].count + 1;
+    batch_spy_reset(?spy);
+    fill_batch_sentinels(?top_ids[WORDS], ?top_scores[WORDS], WORDS);
+    fill_batch_sentinels(?top_ids[2 * WORDS], ?top_scores[2 * WORDS], WORDS);
+    if (!feed(?b, ?turns[1], 2))                                              { ret 44; }
+    if (turns_match_alone(?b, ?turns[1], 2, T.Autocast.bfloat{}, 0.001) != 0) { ret 45; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 0)               { ret 46; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 47; }
+    if (!check_batch_sentinels(?top_ids[WORDS + 4], ?top_scores[WORDS + 4], WORDS - 4) ||
+        !check_batch_sentinels(?top_ids[2 * WORDS + 4], nil, WORDS - 4) ||
+        !check_batch_sentinels(nil, ?top_scores[2 * WORDS], WORDS)) { ret 49; }
+    turns[1].scores = nil;
+    turns[2].scores = nil;
+
+    # case D: refuse argmax, allow topk <= 4 -> ARGMAX falls back to topk(1)
+    spy.refuse_argmax = 1;
+    spy.refuse_topk   = 0;
+    spy.topk_cap      = 4;
+    turns[0].count    = turns[0].count + 1;
+    turns[1].count    = turns[1].count + 1;
+    batch_spy_reset(?spy);
+    if (!feed(?b, ?turns[0], 2))                                              { ret 18; }
+    if (turns_match_alone(?b, ?turns[0], 2, T.Autocast.bfloat{}, 0.001) != 0) { ret 19; }
+    if (!spy.saw_query_dtype || spy.saw_wrong_dtype)                          { ret 20; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 2)               { ret 21; }
+    if (!check_b_scores_sentinels(?b))                                        { ret 22; }
+
+    # corrupt device indices (-1.0, vocab, NaN, 1.5) fail closed with T.Error.backend
+    var cb: Batch;
+    if (!open(?cb, l, B.DType.single{}, 3, 20, 8)) { ret 30; }
+    fin { close(?cb); }
+    spy.expect_dtype      = B.DType.single{};
+    spy.refuse_argmax     = 0;
+    spy.refuse_topk       = 0;
+    spy.topk_cap          = 0;
+    spy.corrupt_mode      = 0;
+    spy.corrupt_only_topk = 0;
+
+    var c_turns: [3]Turn;
+    c_turns[0] = Turn{sequence: 0, ids: ?ids[0], count: 10, top_k: 1, top_ids: ?top_ids[0], top_scores: ?top_scores[0]};
+    c_turns[1] = Turn{sequence: 1, ids: ?ids[60], count: 10, top_k: 4, top_ids: ?top_ids[WORDS], top_scores: ?top_scores[WORDS]};
+    c_turns[2] = Turn{sequence: 2, ids: ?ids[120], count: 10, top_k: 4, top_ids: ?top_ids[2 * WORDS], top_scores: ?top_scores[2 * WORDS]};
+    if (!feed(?cb, ?c_turns[0], 3) || cb.sequences[0].seen != 10 || cb.sequences[1].seen != 10 || cb.sequences[2].seen != 10) { ret 31; }
+
+    var cmode: u8 = 1;
+    for (cmode <= 4) {
+        val mb: i32 = 100 + cmode::i32 * 10;
+        spy.corrupt_mode      = cmode;
+        spy.refuse_argmax     = 0;
+        spy.corrupt_only_topk = 0;
+
+        c_turns[0].count = 11;
+        c_turns[1].count = 11;
+        c_turns[2].count = 11;
+        fill_batch_sentinels(?top_ids[0], ?top_scores[0], 1);
+        if (feed(?cb, ?c_turns[0], 1) || !sel cb.work.failure.backend || cb.sequences[0].seen != 10) { ret mb; }
+        batch_spy_restore_ib(?spy);
+        if (!check_batch_sentinels(?top_ids[0], ?top_scores[0], 1)) { ret mb + 1; }
+
+        spy.refuse_argmax = 1;
+        fill_batch_sentinels(?top_ids[0], ?top_scores[0], 1);
+        if (feed(?cb, ?c_turns[0], 1) || !sel cb.work.failure.backend || cb.sequences[0].seen != 10) { ret mb + 2; }
+        batch_spy_restore_ib(?spy);
+        if (!check_batch_sentinels(?top_ids[0], ?top_scores[0], 1)) { ret mb + 3; }
+
+        # grouped TOPK(4) fails atomically across all buckets when last row's last rank is corrupt
+        spy.refuse_argmax     = 0;
+        spy.corrupt_only_topk = 1;
+        fill_batch_sentinels(?top_ids[0], ?top_scores[0], 1);
+        fill_batch_sentinels(?top_ids[WORDS], ?top_scores[WORDS], 4);
+        fill_batch_sentinels(?top_ids[2 * WORDS], ?top_scores[2 * WORDS], 4);
+        if (feed(?cb, ?c_turns[0], 3) || !sel cb.work.failure.backend) { ret mb + 4; }
+        batch_spy_restore_ib(?spy);
+        if (cb.sequences[0].seen != 10 || cb.sequences[1].seen != 10 || cb.sequences[2].seen != 10) { ret mb + 5; }
+        if (!check_batch_sentinels(?top_ids[WORDS], ?top_scores[WORDS], 4))                         { ret mb + 6; }
+        if (!check_batch_sentinels(?top_ids[2 * WORDS], ?top_scores[2 * WORDS], 4))                 { ret mb + 7; }
+        if (!check_batch_sentinels(?top_ids[0], ?top_scores[0], 1))                                 { ret mb + 8; }
+        cmode = cmode + 1;
+    }
+    spy.corrupt_mode      = 0;
+    spy.corrupt_only_topk = 0;
 }
