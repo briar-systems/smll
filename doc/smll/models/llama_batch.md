@@ -121,6 +121,7 @@ pub rec Batch {
     spare:     usize;
     scores:    *f64;
     decode:    DecodeAttention;
+    stage:     FeedStage;
 }
 ```
 
@@ -145,6 +146,7 @@ the state of several generations
 | `spare` | `usize` | number of those |
 | `scores` | `*f64` | space callers can use for Turn.scores, one vocabulary-sized row per sequence |
 | `decode` | `DecodeAttention` | optional custom paged-KV decode attention hook; when unset or declined, falls back to read + llama.mix |
+| `stage` | `FeedStage` | scratch space for selections, grown on demand and retained until close |
 
 ## Functions
 
