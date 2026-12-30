@@ -26,6 +26,7 @@ use std.input;
 use std.print;
 use std.rand;
 use std.runtime;
+use std.text.parse;
 use std.types.bool.false;
 use std.types.error.err;
 use std.types.option.opt;
@@ -130,8 +131,11 @@ val NARROW: std_args.Flag = std_args.Flag{long: "narrow", short: 'n', value: nil
 val PROFILE: std_args.Flag = std_args.Flag{long: "profile", short: 0, value: nil, repeat: false, negatable: false,
     help: "print GPU kernel and idle breakdowns for one prompt pass and one token"};
 
-val FLAG_COUNT: usize                      = 6;
-val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK, ?NARROW, ?PROFILE};
+val TOP_K: std_args.Flag = std_args.Flag{long: "top-k", short: 0, value: "n", repeat: false, negatable: false,
+    help: "restrict sampling to the top n tokens (0 keeps all)"};
+
+val FLAG_COUNT: usize                      = 7;
+val FLAGS:      [FLAG_COUNT]*std_args.Flag = [FLAG_COUNT]*std_args.Flag{?SIZE, ?CHECK, ?COMPACT, ?PACK, ?NARROW, ?PROFILE, ?TOP_K};
 
 val ROOT: std_args.Command = std_args.Command{
     name:        "chat", aliases: Slice[str]{data: nil, size: 0}, help: "chat with a small published model", usage: "",
@@ -148,6 +152,7 @@ val ROOT: std_args.Command = std_args.Command{
 # session: keys and values of the conversation so far
 # words:   tokenizer
 # stop:    token that ends a turn
+# top_k:   top-k limit for sampling, zero keeps all
 # alloc:   allocator for host buffers
 # ids:     tokens of the conversation
 # logits:  scores of the next token
@@ -159,6 +164,7 @@ rec Chat {
     session: llama.Session;
     words:   tokenizer.Tokenizer;
     stop:    usize;
+    top_k:   usize;
     alloc:   *A.Allocator;
     ids:     Vector[usize];
     logits:  *f64;
@@ -258,20 +264,31 @@ fun answer(g: *Chat, question: *u8, out: *Answer) u1 {
 
     var how: sample.Settings = sample.tempered(TEMPERATURE);
     how.top_p = NUCLEUS;
+    how.top_k = g.top_k;
 
     var rng: rand.Rng = rand.make();
     @out = Answer{read: g.ids.len - before};
     val clock: time.InstantClock = time.instant();
     if (sel clock.err) { ret 0; }
     for (out.drawn < NEW_TOKENS) {
-        if (!advance(g)) { ret fail("forward pass"); }
-        if (out.drawn == 0) {
-            val took: time.Elapsed = time.elapsed(clock.ok);
-            if (sel took.err) { ret 0; }
-            out.reading = took.ok;
+        var id: usize = 0;
+        if (g.top_k > 0) {
+            if (!llama.feed_sample(?g.session, g.ids.data, g.ids.len, how, ?rng, ?id)) { ret fail("forward pass"); }
+            if (out.drawn == 0) {
+                val took: time.Elapsed = time.elapsed(clock.ok);
+                if (sel took.err) { ret 0; }
+                out.reading = took.ok;
+            }
         }
-
-        val id:    usize               = sample.pick(how, g.logits, g.net.config.vocabulary, ?rng, g.ranked);
+        or {
+            if (!advance(g)) { ret fail("forward pass"); }
+            if (out.drawn == 0) {
+                val took: time.Elapsed = time.elapsed(clock.ok);
+                if (sel took.err) { ret 0; }
+                out.reading = took.ok;
+            }
+            id = sample.pick(how, g.logits, g.net.config.vocabulary, ?rng, g.ranked);
+        }
         val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
         if (sel added.err) { ret 0; }
         out.drawn = out.drawn + 1;
@@ -386,9 +403,9 @@ fun compare(g: *Chat, prompt: *json.Value) u1 {
     val first: usize = g.ids.len;
     i = 0;
     for (i < steps) {
-        if (i > 0 && !advance(g)) { ret fail("forward pass"); }
-
-        val id: usize = sample.argmax(g.logits, g.net.config.vocabulary);
+        var id: usize = 0;
+        if (i == 0)                                                          { id = sample.argmax(g.logits, g.net.config.vocabulary); }
+        or (!llama.feed_argmax(?g.session, g.ids.data, g.ids.len, ?id, nil)) { ret fail("forward pass"); }
         if (id != json.value_number(element(greedy, i))::usize) {
             if (narrow) { brk; }
             ret fail("greedy continuation");
@@ -487,6 +504,7 @@ fun published(name: *u8) *Published {
 # pack:      whether to pack the projections
 # pack_name: requested packing format name, nil when unpacked
 # format:    packed code width
+# top_k:     top-k limit for sampling, zero keeps all
 rec Request {
     size:      *u8;
     question:  *u8;
@@ -497,6 +515,7 @@ rec Request {
     pack:      u1;
     pack_name: *u8;
     format:    quant.Format;
+    top_k:     usize;
 }
 
 fun print_profile(kind: *u8, count_note: usize, samples: *B.Sample, seen: usize, wall_ns: u64, sample_ns: u64) u1 {
@@ -540,11 +559,25 @@ fun print_profile(kind: *u8, count_note: usize, samples: *B.Sample, seen: usize,
     ret 1;
 }
 
-fun profile_one(g: *Chat, d: *B.Device, samples: *B.Sample, kind: *u8, count_note: usize, how: sample.Settings, rng: *rand.Rng, next_id: *usize) u1 {
+fun profile_one(
+    g: *Chat,
+    d: *B.Device,
+    samples: *B.Sample,
+    kind: *u8,
+    count_note: usize,
+    how: sample.Settings,
+    k: usize,
+    top_ids: *usize,
+    top_scores: *f64,
+    rng: *rand.Rng,
+    next_id: *usize,
+) u1 {
     val start: time.InstantClock = time.instant();
     if (sel start.err)                             { ret 0; }
     if (!B.profile_start(d, samples, PROFILE_CAP)) { ret fail("profile_start"); }
-    val ok_fwd: u1                = advance(g);
+    var ok_fwd: u1 = 0;
+    if (k > 0) { ok_fwd = llama.feed_topk(?g.session, g.ids.data, g.ids.len, k, top_ids, top_scores); }
+    or         { ok_fwd = advance(g); }
     var seen:   usize             = 0;
     val ok_stp: u1                = B.profile_stop(d, ?seen);
     val stop:   time.InstantClock = time.instant();
@@ -554,7 +587,9 @@ fun profile_one(g: *Chat, d: *B.Device, samples: *B.Sample, kind: *u8, count_not
 
     val s0: time.InstantClock = time.instant();
     if (sel s0.err) { ret 0; }
-    val id: usize             = sample.pick(how, g.logits, g.net.config.vocabulary, rng, g.ranked);
+    var id: usize = 0;
+    if (k > 0) { id = sample.pick_top(how, top_ids, top_scores, k, rng); }
+    or         { id = sample.pick(how, g.logits, g.net.config.vocabulary, rng, g.ranked); }
     val s1: time.InstantClock = time.instant();
     if (sel s1.err) { ret 0; }
 
@@ -579,12 +614,39 @@ fun profile(g: *Chat, d: *B.Device, question: *u8) u1 {
     if (g.ids.len + 2 > CONTEXT)                                  { ret fail("conversation length"); }
     val prompt_len: usize = g.ids.len;
 
+    var k: usize = g.top_k;
+    if (k > g.net.config.vocabulary) { k = g.net.config.vocabulary; }
+    var top_ids:    *usize = nil;
+    var top_scores: *f64   = nil;
+    fin {
+        if (top_ids != nil)    { A.deallocate[usize](g.alloc, top_ids, k); }
+        if (top_scores != nil) { A.deallocate[f64](g.alloc, top_scores, k); }
+    }
+    if (k > 0) {
+        val made_ids: res[*usize, A.Error] = A.allocate[usize](g.alloc, k);
+        if (sel made_ids.err) { ret fail("top-k id buffer"); }
+        top_ids = made_ids.ok;
+        val made_scores: res[*f64, A.Error] = A.allocate[f64](g.alloc, k);
+        if (sel made_scores.err) { ret fail("top-k score buffer"); }
+        top_scores = made_scores.ok;
+    }
+
     # warm up both prompt and single-token decode paths before timing
-    if (!advance(g)) { ret fail("warmup prompt"); }
-    val warm_id: usize               = sample.argmax(g.logits, g.net.config.vocabulary);
-    val wp:      res[usize, A.Error] = vector.push[usize](?g.ids, warm_id);
-    if (sel wp.err)  { ret 0; }
-    if (!advance(g)) { ret fail("warmup token"); }
+    var warm_id: usize = 0;
+    if (k > 0) {
+        if (!llama.feed_topk(?g.session, g.ids.data, g.ids.len, k, top_ids, top_scores)) { ret fail("warmup prompt"); }
+        warm_id = top_ids[0];
+    }
+    or {
+        if (!advance(g)) { ret fail("warmup prompt"); }
+        warm_id = sample.argmax(g.logits, g.net.config.vocabulary);
+    }
+    val wp: res[usize, A.Error] = vector.push[usize](?g.ids, warm_id);
+    if (sel wp.err) { ret 0; }
+    if (k > 0) {
+        if (!llama.feed_topk(?g.session, g.ids.data, g.ids.len, k, top_ids, top_scores)) { ret fail("warmup token"); }
+    }
+    or (!advance(g)) { ret fail("warmup token"); }
     if (!B.sync(d))  { ret fail("warmup sync"); }
     llama.restart(?g.session);
     g.ids.len = prompt_len;
@@ -595,13 +657,14 @@ fun profile(g: *Chat, d: *B.Device, question: *u8) u1 {
 
     var how: sample.Settings = sample.tempered(TEMPERATURE);
     how.top_p = NUCLEUS;
+    how.top_k = k;
     var rng: rand.Rng = rand.make();
 
     var id: usize = 0;
-    if (!profile_one(g, d, buf.ok, "prompt", prompt_len, how, ?rng, ?id)) { ret 0; }
+    if (!profile_one(g, d, buf.ok, "prompt", prompt_len, how, k, top_ids, top_scores, ?rng, ?id)) { ret 0; }
     val added: res[usize, A.Error] = vector.push[usize](?g.ids, id);
     if (sel added.err) { ret 0; }
-    ret profile_one(g, d, buf.ok, "token", g.ids.len, how, ?rng, ?id);
+    ret profile_one(g, d, buf.ok, "token", g.ids.len, how, k, top_ids, top_scores, ?rng, ?id);
 }
 
 fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
@@ -617,7 +680,8 @@ fun run(g: *Chat, d: *B.Device, r: *Request) u1 {
         ret 0;
     }
 
-    g.kind = published(size);
+    g.kind  = published(size);
+    g.top_k = r.top_k;
     if (!nn.init(?g.model, SEED)) { ret fail("model"); }
     fin { nn.dnit(?g.model); }
 
@@ -686,7 +750,7 @@ fun main(argc: i64, argv: **u8) i64 {
 
     var line: std_args.Parsed = std_args.parse(?ROOT, std_args.of(argc::usize, argv));
     if (sel line.refusal.some) {
-        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B|Qwen2.5-0.5B] [--check|--profile] [--compact [--[no-]narrow]] [--pack int8|int4|int4-min]");
+        print.eprintln("usage: chat [host|vulkan] [question] [--model 135M|360M|1.7B|Qwen2.5-0.5B] [--check|--profile] [--compact [--[no-]narrow]] [--pack int8|int4|int4-min] [--top-k n]");
         ret 2;
     }
 
@@ -696,6 +760,18 @@ fun main(argc: i64, argv: **u8) i64 {
     if (published(r.size) == nil) {
         print.eprintln("chat: --model takes 135M, 360M, 1.7B or Qwen2.5-0.5B");
         ret 2;
+    }
+    if (std_args.given(?line, ?TOP_K)) {
+        val parsed: res[u64, parse.ParseError] = parse.parse_u64_exact(std_args.value(?line, ?TOP_K), 10);
+        if (sel parsed.err) {
+            print.eprintln("chat: --top-k takes a non-negative integer");
+            ret 2;
+        }
+        if (r.checking) {
+            print.eprintln("chat: --top-k cannot be combined with --check");
+            ret 2;
+        }
+        r.top_k = parsed.ok::usize;
     }
     if (r.pack) {
         r.pack_name = std_args.value(?line, ?PACK);

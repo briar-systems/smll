@@ -10,6 +10,7 @@ use cfg: smll.models.config;
 use smll.models.rope;
 use smll.nn;
 use smll.nn.cache;
+use smll.nn.sample;
 use smll.ops;
 use smll.quant;
 use T: smll.tensor;
@@ -19,6 +20,7 @@ use std.collections.slice.Slice;
 use fs: std.filesystem;
 use F:  std.math.float;
 use std.memory;
+use std.rand;
 use std.types.option.opt;
 use std.types.path.Path;
 use std.types.result.res;
@@ -46,6 +48,7 @@ val MAX_ANGLE_PAIRS: usize = ~(0::usize) / $size_of(f64) / 2;
 val PREFILL_CHUNK:   usize = 512;
 val KV_MAX_CODE:     f64   = 127.0;
 val KV_MIN_AMAX:     f64   = 1.0e-30;
+val NEG_INF_F64:     f64   = (0xfff0000000000000u64):~f64;
 
 # where a checkpoint names its blocks, and where PEFT names the adapters of the same blocks
 val ACTIVATION:     *u8 = "silu";
@@ -1241,8 +1244,165 @@ pub fun restart(s: *Session) {
     s.seen = 0;
 }
 
-# run the tokens ids[s.seen, count) in chunks of up to chunk tokens and download the scores after the last of them
-fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 {
+tag OutputKind: u8 {
+    scores;
+    select;
+    sample;
+}
+
+rec Output {
+    kind:   OutputKind;
+    k:      usize;
+    scores: *f64;
+    ids:    *usize;
+    how:    sample.Settings;
+    rng:    *rand.Rng;
+    next:   *usize;
+}
+
+fun valid_index(raw: f64, vocab: usize) u1 {
+    ret raw >= 0.0 && raw < vocab::f64 && raw::i64::f64 == raw;
+}
+
+fun select_supports(d: *B.Device, op: B.Operation, dt: B.DType, k: usize) u1 {
+    var q: B.Query = B.Query{op: op, y: opt[B.DType].some{dt}, a: opt[B.DType].some{dt}, b: opt[B.DType].none{}, topk: k};
+    q.more[0] = opt[B.DType].some{B.DType.int32{}};
+    ret B.supports(d, ?q);
+}
+
+# read the top k indices and optionally their scores from the last-token logits, preferring device selection
+fun read_select(t: *T.Tape, last: *T.Tensor, vocab: usize, k: usize, out_ids: *usize, out_scores: *f64) u1 {
+    val dt:     B.DType = last.store.buffer.dtype;
+    val axis:   usize   = last.rank - 1;
+    var picked: ops.Selection;
+    var used:   u1      = 0;
+
+    if (k == 1) {
+        if (select_supports(t.device, B.Operation.argmax{}, dt, 0)) {
+            B.profile_label(t.device, "sample");
+            picked = ops.argmax(t, last, axis);
+            used   = 1;
+        }
+        or (select_supports(t.device, B.Operation.topk{}, dt, 1)) {
+            B.profile_label(t.device, "sample");
+            picked = ops.topk(t, last, axis, 1);
+            used   = 1;
+        }
+    }
+    or (select_supports(t.device, B.Operation.topk{}, dt, k)) {
+        B.profile_label(t.device, "sample");
+        picked = ops.topk(t, last, axis, k);
+        used   = 1;
+    }
+
+    if (!used) {
+        B.profile_label(t.device, "logits");
+        val scores: *f64 = T.reserve[f64](t, vocab);
+        if (scores == nil || !T.download(last, scores, vocab)) { ret 0; }
+        if (!sample.topk(scores, vocab, k, out_ids, out_scores)) {
+            T.fail(t, T.Error.bounds{});
+            ret 0;
+        }
+        ret 1;
+    }
+
+    if (picked.values == nil || picked.indices == nil) { ret 0; }
+    if (!sel picked.indices.store.buffer.dtype.int32) {
+        T.fail(t, T.Error.backend{});
+        ret 0;
+    }
+
+    val raw_ids: *f64 = T.reserve[f64](t, k);
+    if (raw_ids == nil || !T.download(picked.indices, raw_ids, k)) { ret 0; }
+    var raw_scores: *f64 = nil;
+    if (out_scores != nil) {
+        raw_scores = T.reserve[f64](t, k);
+        if (raw_scores == nil || !T.download(picked.values, raw_scores, k)) { ret 0; }
+    }
+
+    var i: usize = 0;
+    for (i < k) {
+        if (!valid_index(raw_ids[i], vocab)) {
+            T.fail(t, T.Error.backend{});
+            ret 0;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < k) {
+        out_ids[i] = raw_ids[i]::i64::usize;
+        if (out_scores != nil) { out_scores[i] = raw_scores[i]; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+# validate tokens and cache support, keep the shared prefix, and return one when ready to run
+fun prepare_feed(s: *Session, ids: *usize, count: usize) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        if (ids[i] >= s.model.config.vocabulary) {
+            T.fail(?s.work, T.Error.bounds{});
+            ret 0;
+        }
+        i = i + 1;
+    }
+
+    if (!cache_supports_with(s.work.device, s.kept.dtype, s.work.autocast, s.cache_dtype)) {
+        T.fail(?s.work, T.Error.backend{});
+        ret 0;
+    }
+
+    var limit: usize = s.seen;
+    if (!B.same(s.products, T.product_dtype(?s.work))) { limit = 0; }
+    if (count - 1 < limit)                             { limit = count - 1; }
+    var keep: usize = 0;
+    for (keep < limit && s.ids[keep] == ids[keep]) {
+        keep = keep + 1;
+    }
+    s.seen = keep;
+    ret 1;
+}
+
+# finalize the last token's logits according to out
+fun finish_pass(t: *T.Tape, last: *T.Tensor, vocab: usize, out: *Output) u1 {
+    if (sel out.kind.scores) {
+        B.profile_label(t.device, "logits");
+        ret T.download(last, out.scores, vocab);
+    }
+    if (sel out.kind.select) {
+        ret read_select(t, last, vocab, out.k, out.ids, out.scores);
+    }
+
+    if (!(out.how.temperature > 0.0)) {
+        var top_id:    usize;
+        var top_score: f64;
+        if (!read_select(t, last, vocab, 1, ?top_id, ?top_score)) { ret 0; }
+        if (top_score != top_score || top_score == NEG_INF_F64)   { @out.next = 0; }
+        or                                                        { @out.next = top_id; }
+        ret 1;
+    }
+    if (out.how.top_k > 0) {
+        var k: usize = out.how.top_k;
+        if (k > vocab) { k = vocab; }
+        val top_ids:    *usize = T.reserve[usize](t, k);
+        val top_scores: *f64   = T.reserve[f64](t, k);
+        if (top_ids == nil || top_scores == nil)                  { ret 0; }
+        if (!read_select(t, last, vocab, k, top_ids, top_scores)) { ret 0; }
+        @out.next = sample.pick_top(out.how, top_ids, top_scores, k, out.rng);
+        ret 1;
+    }
+
+    B.profile_label(t.device, "logits");
+    val scores:  *f64   = T.reserve[f64](t, vocab);
+    val scratch: *usize = T.reserve[usize](t, vocab);
+    if (scores == nil || scratch == nil || !T.download(last, scores, vocab)) { ret 0; }
+    @out.next = sample.pick(out.how, scores, vocab, out.rng, scratch);
+    ret 1;
+}
+
+# run the tokens ids[s.seen, count) in chunks of up to chunk tokens and emit the requested last-token output
+fun run_chunks(s: *Session, ids: *usize, count: usize, chunk: usize, out: *Output) u1 {
     val t:     *T.Tape = ?s.work;
     val l:     *Llama  = s.model;
     val saved: *u8     = B.profile_current(t.device);
@@ -1270,19 +1430,24 @@ fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 
         if (at + step == count) {
             val last: *T.Tensor = score(t, l, T.slice(t, y, 1, step - 1, 1));
             if (last == nil) { ret 0; }
-            B.profile_label(t.device, "logits");
-            if (!T.download(last, scores, l.config.vocabulary)) { ret 0; }
+            var j: usize = s.seen;
+            for (j < count) {
+                s.ids[j] = ids[j];
+                j        = j + 1;
+            }
+            if (!finish_pass(t, last, l.config.vocabulary, out)) { ret 0; }
         }
         at = at + step;
-    }
-    var j: usize = s.seen;
-    for (j < count) {
-        s.ids[j] = ids[j];
-        j        = j + 1;
     }
     s.products = T.product_dtype(t);
     s.seen     = count;
     ret 1;
+}
+
+# run the tokens ids[s.seen, count) in chunks of up to chunk tokens and download the scores after the last of them
+fun pass(s: *Session, ids: *usize, count: usize, scores: *f64, chunk: usize) u1 {
+    var out: Output = Output{kind: OutputKind.scores{}, scores: scores};
+    ret run_chunks(s, ids, count, chunk, ?out);
 }
 
 # feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it
@@ -1300,30 +1465,76 @@ pub fun feed(s: *Session, ids: *usize, count: usize, scores: *f64) u1 {
         T.fail(?s.work, T.Error.bounds{});
         ret 0;
     }
+    if (!prepare_feed(s, ids, count)) { ret 0; }
+    ret pass(s, ids, count, scores, PREFILL_CHUNK);
+}
 
-    var i: usize = 0;
-    for (i < count) {
-        if (ids[i] >= s.model.config.vocabulary) {
-            T.fail(?s.work, T.Error.bounds{});
-            ret 0;
-        }
-        i = i + 1;
-    }
-
-    if (!cache_supports_with(s.work.device, s.kept.dtype, s.work.autocast, s.cache_dtype)) {
-        T.fail(?s.work, T.Error.backend{});
+# feed a sequence, reusing any shared prefix held by the session, and report the highest-scoring next token
+#
+# selects on the device via argmax or topk(1) when supported and falls back to a host full-score download otherwise. invalid indices from the device fail closed with T.Error.backend without writing outputs or advancing s.seen
+# ---
+# s:         open session
+# ids:       count token ids below the vocabulary
+# count:     length of the sequence, from 1 to s.capacity
+# next:      receives the winning token id
+# score_out: optionally receives the winning score, nil to skip downloading values
+# ret:       one on success, zero with the failure on s.work
+pub fun feed_argmax(s: *Session, ids: *usize, count: usize, next: *usize, score_out: *f64) u1 {
+    if (s == nil || s.model == nil) { ret 0; }
+    s.work.failure = T.Error.ok{};
+    if (ids == nil || next == nil || count == 0 || count > s.capacity) {
+        T.fail(?s.work, T.Error.bounds{});
         ret 0;
     }
+    if (!prepare_feed(s, ids, count)) { ret 0; }
+    var out: Output = Output{kind: OutputKind.select{}, k: 1, ids: next, scores: score_out};
+    ret run_chunks(s, ids, count, PREFILL_CHUNK, ?out);
+}
 
-    var limit: usize = s.seen;
-    if (!B.same(s.products, T.product_dtype(?s.work))) { limit = 0; }
-    if (count - 1 < limit)                             { limit = count - 1; }
-    var keep: usize = 0;
-    for (keep < limit && s.ids[keep] == ids[keep]) {
-        keep = keep + 1;
+# feed a sequence, reusing any shared prefix held by the session, and report the top k next tokens
+#
+# selects on the device via topk (or argmax when k is one) when supported and falls back to a host full-score download otherwise. invalid indices from the device fail closed with T.Error.backend without writing outputs or advancing s.seen
+# ---
+# s:          open session
+# ids:        count token ids below the vocabulary
+# count:      length of the sequence, from 1 to s.capacity
+# k:          number of winning tokens to return, from 1 to the model vocabulary
+# out_ids:    receives k winning token ids in descending rank order
+# out_scores: optionally receives k winning scores in descending rank order, nil to skip downloading values
+# ret:        one on success, zero with the failure on s.work
+pub fun feed_topk(s: *Session, ids: *usize, count: usize, k: usize, out_ids: *usize, out_scores: *f64) u1 {
+    if (s == nil || s.model == nil) { ret 0; }
+    s.work.failure = T.Error.ok{};
+    if (ids == nil || out_ids == nil || count == 0 || count > s.capacity || k == 0 || k > s.model.config.vocabulary) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
     }
-    s.seen = keep;
-    ret pass(s, ids, count, scores, PREFILL_CHUNK);
+    if (!prepare_feed(s, ids, count)) { ret 0; }
+    var out: Output = Output{kind: OutputKind.select{}, k: k, ids: out_ids, scores: out_scores};
+    ret run_chunks(s, ids, count, PREFILL_CHUNK, ?out);
+}
+
+# feed a sequence, reusing any shared prefix held by the session, and sample the next token
+#
+# greedy settings (temperature not above zero) select the best token without advancing rng and allow a nil rng. nonzero top_k selects a shortlist on the device when supported before calling sample.pick_top; zero top_k downloads full scores and calls sample.pick. invalid indices from the device fail closed with T.Error.backend without writing next, advancing rng or advancing s.seen
+# ---
+# s:     open session
+# ids:   count token ids below the vocabulary
+# count: length of the sequence, from 1 to s.capacity
+# how:   sampling settings
+# rng:   random stream used when how.temperature is positive
+# next:  receives the sampled token id
+# ret:   one on success, zero with the failure on s.work
+pub fun feed_sample(s: *Session, ids: *usize, count: usize, how: sample.Settings, rng: *rand.Rng, next: *usize) u1 {
+    if (s == nil || s.model == nil) { ret 0; }
+    s.work.failure = T.Error.ok{};
+    if (ids == nil || next == nil || count == 0 || count > s.capacity || (how.temperature > 0.0 && rng == nil)) {
+        T.fail(?s.work, T.Error.bounds{});
+        ret 0;
+    }
+    if (!prepare_feed(s, ids, count)) { ret 0; }
+    var out: Output = Output{kind: OutputKind.sample{}, how: how, rng: rng, next: next};
+    ret run_chunks(s, ids, count, PREFILL_CHUNK, ?out);
 }
 
 # bytes of one position in the keys or the values of a block
@@ -3534,4 +3745,874 @@ test int8_session_matches_dense_and_saves {
     fin { close(?s_bf); }
     s_bf.work.autocast = T.Autocast.bfloat{};
     if (!feed(?s_bf, ?ids[0], 7, ?want_bf[0]) || !close_to(?mix_scores[0], ?want_bf[0], 23)) { ret 167; }
+}
+
+#[testing]
+val SELECT_NAN:            f64   = (0x7ff8000000000000u64):~f64;
+#[testing]
+val SELECT_SENTINEL_ID:    usize = 999999;
+#[testing]
+val SELECT_SENTINEL_SCORE: f64   = -77777.5;
+
+#[testing]
+fun same_rng(a: rand.Rng, b: rand.Rng) u1 {
+    ret a.s0 == b.s0 && a.s1 == b.s1 && a.s2 == b.s2 && a.s3 == b.s3;
+}
+
+#[testing]
+fun same_score(a: f64, b: f64) u1 {
+    if (a != a) { ret b != b; }
+    ret a == b;
+}
+
+#[testing]
+fun fill_select_sentinels(ids: *usize, scores: *f64, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        if (ids != nil)    { ids[i] = SELECT_SENTINEL_ID; }
+        if (scores != nil) { scores[i] = SELECT_SENTINEL_SCORE; }
+        i = i + 1;
+    }
+}
+
+#[testing]
+fun check_select_sentinels(ids: *usize, scores: *f64, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (ids != nil && ids[i] != SELECT_SENTINEL_ID)          { ret 0; }
+        if (scores != nil && scores[i] != SELECT_SENTINEL_SCORE) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+rec SpyBuf {
+    raw:   ptr;
+    alloc: *A.Allocator;
+    words: usize;
+}
+
+#[testing]
+rec SelectSpy {
+    expect_dtype:      B.DType;
+    refuse_argmax:     u1;
+    refuse_topk:       u1;
+    topk_cap:          usize;
+    corrupt_mode:      u8;
+    poison_nan_neginf: u1;
+    poison_count:      usize;
+    poison_bytes:      usize;
+    poison_hits:       usize;
+    argmax_queries:    usize;
+    topk_queries:      usize;
+    last_topk_query:   usize;
+    saw_query_dtype:   u1;
+    saw_wrong_dtype:   u1;
+    argmax_dispatches: usize;
+    topk_dispatches:   usize;
+    download_bytes:    usize;
+    saw_sample_label:  u1;
+    saw_logits_label:  u1;
+    last_ib:           *B.Buffer;
+}
+
+#[testing]
+fun select_spy_restore_ib(spy: *SelectSpy) {
+    if (spy.last_ib != nil) {
+        spy.last_ib.dtype = B.DType.int32{};
+        spy.last_ib       = nil;
+    }
+}
+
+#[testing]
+fun select_spy_reset(spy: *SelectSpy) {
+    spy.poison_hits       = 0;
+    spy.argmax_queries    = 0;
+    spy.topk_queries      = 0;
+    spy.last_topk_query   = 0;
+    spy.saw_query_dtype   = 0;
+    spy.saw_wrong_dtype   = 0;
+    spy.argmax_dispatches = 0;
+    spy.topk_dispatches   = 0;
+    spy.download_bytes    = 0;
+    spy.saw_sample_label  = 0;
+    spy.saw_logits_label  = 0;
+}
+
+#[testing]
+fun select_spy_supports(context: ptr, q: *B.Query) u1 {
+    val spy: *SelectSpy = context;
+    if (sel q.op.argmax || sel q.op.topk) {
+        if (sel q.op.argmax) { spy.argmax_queries = spy.argmax_queries + 1; }
+        or {
+            spy.topk_queries    = spy.topk_queries + 1;
+            spy.last_topk_query = q.topk;
+        }
+        spy.saw_query_dtype = 1;
+        if (sel q.a.some) {
+            val adt: B.DType = q.a.some;
+            if (!B.same(adt, spy.expect_dtype)) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+        if (sel q.y.some) {
+            val ydt: B.DType = q.y.some;
+            if (!B.same(ydt, spy.expect_dtype)) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+        if (sel q.more[0].some) {
+            val mdt: B.DType = q.more[0].some;
+            if (!sel mdt.int32) { spy.saw_wrong_dtype = 1; }
+        }
+        or { spy.saw_wrong_dtype = 1; }
+
+        if (sel q.op.argmax && spy.refuse_argmax)                       { ret 0; }
+        if (sel q.op.topk && spy.refuse_topk)                           { ret 0; }
+        if (sel q.op.topk && spy.topk_cap > 0 && q.topk > spy.topk_cap) { ret 0; }
+    }
+    ret cpu.HOST.supports(nil, q);
+}
+
+#[testing]
+fun select_spy_allocate(context: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    if (b.bytes > ~(0::usize) - ($size_of(u64) - 1)) { ret 0; }
+    val words: usize                 = (b.bytes + $size_of(u64) - 1) / $size_of(u64);
+    val hdr:   res[*SpyBuf, A.Error] = A.allocate[SpyBuf](a, 1);
+    if (sel hdr.err) { ret 0; }
+    val mem: res[*u64, A.Error] = A.zallocate[u64](a, words);
+    if (sel mem.err) {
+        A.deallocate[SpyBuf](a, hdr.ok, 1);
+        ret 0;
+    }
+    @hdr.ok  = SpyBuf{raw: mem.ok, alloc: a, words: words};
+    b.mapped = nil;
+    b.handle = hdr.ok;
+    ret 1;
+}
+
+#[testing]
+fun select_spy_release(context: ptr, b: *B.Buffer) {
+    val sb:  *SpyBuf      = b.handle;
+    val a:   *A.Allocator = sb.alloc;
+    val raw: *u64         = sb.raw;
+    val w:   usize        = sb.words;
+    A.deallocate[u64](a, raw, w);
+    A.deallocate[SpyBuf](a, sb, 1);
+}
+
+#[testing]
+fun select_spy_transfer(context: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+    val spy: *SelectSpy = context;
+    val sb:  *SpyBuf    = b.handle;
+    b.mapped = sb.raw;
+    val ok: u1 = cpu.HOST.transfer(nil, b, offset, host, size, upload);
+    b.mapped = nil;
+    if (ok && !upload) {
+        spy.download_bytes = spy.download_bytes + size;
+        if (spy.poison_nan_neginf && size == spy.poison_bytes && B.same(b.dtype, spy.expect_dtype)) {
+            spy.poison_hits = spy.poison_hits + 1;
+            var j: usize = 0;
+            for (j < spy.poison_count) {
+                var v: f64 = NEG_INF_F64;
+                if (j == 0) { v = SELECT_NAN; }
+                B.store(b.dtype, host, j, v);
+                j = j + 1;
+            }
+        }
+    }
+    ret ok;
+}
+
+#[testing]
+fun select_spy_map(b: *B.Buffer, on: u1) {
+    if (b == nil) { ret; }
+    if (on) {
+        val sb: *SpyBuf = b.handle;
+        b.mapped = sb.raw;
+    }
+    or { b.mapped = nil; }
+}
+
+#[testing]
+fun select_spy_corrupt(spy: *SelectSpy, c: *B.Command, mode: u8) {
+    var k: usize = 1;
+    if (sel c.kind.topk) { k = c.dims[3]; }
+    val last_k: usize     = k - 1;
+    val ib:     *B.Buffer = c.more[0].buffer;
+    val yb:     *B.Buffer = c.y.buffer;
+    val i_at:   usize     = c.more[0].offset + last_k * c.more[0].strides[3];
+    if (mode == 1) {
+        B.store(B.DType.int32{}, ib.mapped, i_at, -1.0);
+    }
+    or (mode == 2) {
+        B.store(B.DType.int32{}, ib.mapped, i_at, c.inner::f64);
+    }
+    or (mode == 3 || mode == 4) {
+        # single is 4 bytes, matching int32 allocation size, so decode yields NaN or 1.5
+        select_spy_restore_ib(spy);
+        spy.last_ib = ib;
+        ib.dtype    = B.DType.single{};
+        var j: usize = 0;
+        for (j < k) {
+            val pos: usize = c.more[0].offset + j * c.more[0].strides[3];
+            B.store(B.DType.single{}, ib.mapped, pos, j::f64);
+            j = j + 1;
+        }
+        var bad: f64 = 1.5;
+        if (mode == 3) { bad = SELECT_NAN; }
+        B.store(B.DType.single{}, ib.mapped, i_at, bad);
+    }
+    or (mode == 5) {
+        # emulate [NaN, -inf, ...] where argmax picks index 1 with value -inf
+        var j: usize = 0;
+        for (j < k) {
+            val y_pos: usize = c.y.offset + j * c.y.strides[3];
+            val i_pos: usize = c.more[0].offset + j * c.more[0].strides[3];
+            if (j == 0) {
+                B.store(yb.dtype, yb.mapped, y_pos, NEG_INF_F64);
+                B.store(B.DType.int32{}, ib.mapped, i_pos, 1.0);
+            }
+            or {
+                B.store(yb.dtype, yb.mapped, y_pos, SELECT_NAN);
+                B.store(B.DType.int32{}, ib.mapped, i_pos, 0.0);
+            }
+            j = j + 1;
+        }
+    }
+}
+
+#[testing]
+fun select_spy_dispatch(context: ptr, c: *B.Command) u1 {
+    val spy: *SelectSpy = context;
+    if (sel c.kind.argmax) { spy.argmax_dispatches = spy.argmax_dispatches + 1; }
+    if (sel c.kind.topk)   { spy.topk_dispatches = spy.topk_dispatches + 1; }
+
+    select_spy_map(c.a.buffer, 1);
+    select_spy_map(c.b.buffer, 1);
+    select_spy_map(c.y.buffer, 1);
+    select_spy_map(c.bias.buffer, 1);
+    var m: usize = 0;
+    for (m < B.MORE) {
+        select_spy_map(c.more[m].buffer, 1);
+        m = m + 1;
+    }
+
+    val ok: u1 = cpu.HOST.dispatch(nil, c);
+    if (ok && (sel c.kind.argmax || sel c.kind.topk) && spy.corrupt_mode != 0) {
+        select_spy_corrupt(spy, c, spy.corrupt_mode);
+    }
+
+    select_spy_map(c.a.buffer, 0);
+    select_spy_map(c.b.buffer, 0);
+    select_spy_map(c.y.buffer, 0);
+    select_spy_map(c.bias.buffer, 0);
+    m = 0;
+    for (m < B.MORE) {
+        select_spy_map(c.more[m].buffer, 0);
+        m = m + 1;
+    }
+    ret ok;
+}
+
+#[testing]
+fun select_spy_label(context: ptr, label: *u8) {
+    val spy: *SelectSpy = context;
+    if (label != nil && str_equals(label, "sample")) { spy.saw_sample_label = 1; }
+    if (label != nil && str_equals(label, "logits")) { spy.saw_logits_label = 1; }
+}
+
+test feed_select_matches_reference_and_validates {
+    val c:      Config        = tiny();
+    var dtypes: [3]B.DType    = [3]B.DType{B.DType.double{}, B.DType.single{}, B.DType.single{}};
+    var casts:  [3]T.Autocast = [3]T.Autocast{T.Autocast.native{}, T.Autocast.native{}, T.Autocast.bfloat{}};
+    var ids:    [SMALL_TOKENS]usize;
+    var i:      usize         = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    i = 0;
+    for (i < 3) {
+        val base: i32 = 1 + i::i32 * 25;
+        var m:    nn.Model;
+        if (!nn.init(?m, 7) || !nn.place(?m, ?cpu.HOST, dtypes[i])) { ret base; }
+        fin { nn.dnit(?m); }
+        val l: *Llama = build(?m, c);
+        if (l == nil) { ret base + 1; }
+
+        var s_ref: Session;
+        var s:     Session;
+        if (!open(?s_ref, l, dtypes[i], SMALL_TOKENS) || !open(?s, l, dtypes[i], SMALL_TOKENS)) { ret base + 2; }
+        fin { close(?s_ref); }
+        fin { close(?s); }
+        s_ref.work.autocast = casts[i];
+        s.work.autocast     = casts[i];
+
+        var want_scores:     [23]f64;
+        var want_top_ids:    [23]usize;
+        var want_top_scores: [23]f64;
+        var scratch:         [23]usize;
+        if (!feed(?s_ref, ?ids[0], 6, ?want_scores[0])) { ret base + 3; }
+        val want_arg: usize = sample.argmax(?want_scores[0], 23);
+        if (!sample.topk(?want_scores[0], 23, 23, ?want_top_ids[0], ?want_top_scores[0])) { ret base + 4; }
+
+        var got_id:     usize;
+        var got_score:  f64;
+        var got_ids:    [23]usize;
+        var got_scores: [23]f64;
+
+        fill_select_sentinels(?got_id, ?got_score, 1);
+        if (!feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score) || s.seen != 6)    { ret base + 5; }
+        if (got_id != want_arg || !same_score(got_score, want_scores[want_arg])) { ret base + 6; }
+
+        restart(?s);
+        fill_select_sentinels(?got_id, nil, 1);
+        if (!feed_argmax(?s, ?ids[0], 6, ?got_id, nil) || s.seen != 6 || got_id != want_arg) { ret base + 7; }
+
+        var ks: [3]usize = [3]usize{1, 4, 23};
+        var ki: usize    = 0;
+        for (ki < 3) {
+            val k: usize = ks[ki];
+            restart(?s);
+            fill_select_sentinels(?got_ids[0], ?got_scores[0], 23);
+            if (!feed_topk(?s, ?ids[0], 6, k, ?got_ids[0], ?got_scores[0]) || s.seen != 6) { ret base + 8; }
+            var j: usize = 0;
+            for (j < k) {
+                if (got_ids[j] != want_top_ids[j] || !same_score(got_scores[j], want_top_scores[j])) { ret base + 9; }
+                j = j + 1;
+            }
+            if (k < 23 && !check_select_sentinels(?got_ids[k], ?got_scores[k], 23 - k)) { ret base + 10; }
+            ki = ki + 1;
+        }
+
+        restart(?s);
+        fill_select_sentinels(?got_ids[0], ?got_scores[0], 23);
+        if (!feed_topk(?s, ?ids[0], 6, 4, ?got_ids[0], nil) || s.seen != 6) { ret base + 11; }
+        var j: usize = 0;
+        for (j < 4) {
+            if (got_ids[j] != want_top_ids[j]) { ret base + 12; }
+            j = j + 1;
+        }
+        if (!check_select_sentinels(?got_ids[4], nil, 23 - 4) || !check_select_sentinels(nil, ?got_scores[0], 23)) { ret base + 13; }
+
+        # greedy sampling leaves rng unchanged and also succeeds with nil rng
+        var rng:      rand.Rng = rand.seed(11, 22, 33, 44);
+        val rng_init: rand.Rng = rng;
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, sample.greedy(), ?rng, ?got_id) || got_id != want_arg || !same_rng(rng, rng_init)) { ret base + 14; }
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, sample.greedy(), nil, ?got_id) || got_id != want_arg) { ret base + 15; }
+        val gbase: i32 = 200 + i::i32 * 5;
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, sample.Settings{temperature: -1.0}, nil, ?got_id) || got_id != want_arg) { ret gbase; }
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, sample.Settings{temperature: SELECT_NAN}, nil, ?got_id) || got_id != want_arg) { ret gbase + 1; }
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, sample.Settings{temperature: NEG_INF_F64}, nil, ?got_id) || got_id != want_arg) { ret gbase + 2; }
+
+        # top_k == 1 with temperature > 0.0 advances rng once matching pick_top
+        var h1: sample.Settings = sample.tempered(1.0);
+        h1.top_k = 1;
+        var rng_ref: rand.Rng = rand.seed(101, 202, 303, 404);
+        rng = rand.seed(101, 202, 303, 404);
+        val want_h1: usize = sample.pick_top(h1, ?want_top_ids[0], ?want_top_scores[0], 1, ?rng_ref);
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, h1, ?rng, ?got_id))                                                                    { ret base + 16; }
+        if (got_id != want_h1 || got_id != want_arg || same_rng(rng, rand.seed(101, 202, 303, 404)) || !same_rng(rng, rng_ref)) { ret base + 17; }
+
+        # top_k == 4, top_k == vocab + 5 (clamped to vocab), and top_k == 0 match pick / pick_top bit-for-bit
+        var h4:       sample.Settings = sample.Settings{temperature: 0.9, top_k: 4, top_p: 0.9, min_p: 0.05};
+        var rng_pick: rand.Rng        = rand.seed(7, 8, 9, 10);
+        rng_ref = rand.seed(7, 8, 9, 10);
+        rng     = rand.seed(7, 8, 9, 10);
+        val want_h4_p: usize = sample.pick(h4, ?want_scores[0], 23, ?rng_pick, ?scratch[0]);
+        val want_h4_t: usize = sample.pick_top(h4, ?want_top_ids[0], ?want_top_scores[0], 4, ?rng_ref);
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, h4, ?rng, ?got_id))                                                   { ret base + 18; }
+        if (got_id != want_h4_p || got_id != want_h4_t || !same_rng(rng, rng_pick) || !same_rng(rng, rng_ref)) { ret base + 19; }
+
+        var h_clamp: sample.Settings = sample.Settings{temperature: 1.2, top_k: 28, top_p: 0.95, min_p: 0.02};
+        rng_pick = rand.seed(13, 14, 15, 16);
+        rng_ref  = rand.seed(13, 14, 15, 16);
+        rng      = rand.seed(13, 14, 15, 16);
+        val want_hc_p: usize = sample.pick(h_clamp, ?want_scores[0], 23, ?rng_pick, ?scratch[0]);
+        val want_hc_t: usize = sample.pick_top(h_clamp, ?want_top_ids[0], ?want_top_scores[0], 23, ?rng_ref);
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, h_clamp, ?rng, ?got_id))                                              { ret base + 20; }
+        if (got_id != want_hc_p || got_id != want_hc_t || !same_rng(rng, rng_pick) || !same_rng(rng, rng_ref)) { ret base + 21; }
+
+        var h0: sample.Settings = sample.Settings{temperature: 1.1, top_k: 0, top_p: 0.85, min_p: 0.05};
+        rng_pick = rand.seed(17, 18, 19, 20);
+        rng      = rand.seed(17, 18, 19, 20);
+        val want_h0: usize = sample.pick(h0, ?want_scores[0], 23, ?rng_pick, ?scratch[0]);
+        restart(?s);
+        if (!feed_sample(?s, ?ids[0], 6, h0, ?rng, ?got_id) || got_id != want_h0 || !same_rng(rng, rng_pick)) { ret base + 22; }
+        i = i + 1;
+    }
+
+    # prefix reuse and KV preservation across feed_argmax -> feed_topk
+    var m: nn.Model;
+    if (!nn.init(?m, 7) || !nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 80; }
+    fin { nn.dnit(?m); }
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 81; }
+
+    {
+        var a: [SMALL_TOKENS]usize;
+        var b: [SMALL_TOKENS]usize;
+        i = 0;
+        for (i < SMALL_TOKENS) {
+            a[i] = (5 * i + 2) % c.vocabulary;
+            b[i] = a[i];
+            if (i >= 3) { b[i] = (a[i] + 1) % c.vocabulary; }
+            i = i + 1;
+        }
+        var s:     Session;
+        var s_ref: Session;
+        if (!open(?s, l, B.DType.single{}, SMALL_TOKENS) || !open(?s_ref, l, B.DType.single{}, SMALL_TOKENS)) { ret 82; }
+        fin { close(?s); }
+        fin { close(?s_ref); }
+
+        var next_id:    usize;
+        var want_b:     [23]f64;
+        var want_b_ids: [4]usize;
+        var want_b_sc:  [4]f64;
+        var got_b_ids:  [4]usize;
+        var got_b_sc:   [4]f64;
+        # first verify unpoisoned prefix reuse matches a fresh 7-token prefill within single-precision tolerance
+        if (!feed_argmax(?s, ?a[0], 6, ?next_id, nil) || s.seen != 6)                { ret 83; }
+        if (!feed_topk(?s, ?b[0], 7, 4, ?got_b_ids[0], ?got_b_sc[0]) || s.seen != 7) { ret 84; }
+        if (!feed(?s_ref, ?b[0], 7, ?want_b[0]))                                     { ret 87; }
+        if (!sample.topk(?want_b[0], 23, 4, ?want_b_ids[0], ?want_b_sc[0]))          { ret 88; }
+        var j: usize = 0;
+        for (j < 4) {
+            if (got_b_ids[j] != want_b_ids[j] || !(F.abs_f64(got_b_sc[j] - want_b_sc[j]) <= 0.0001)) { ret 89; }
+            j = j + 1;
+        }
+
+        # then verify row 2 stays untouched while divergent row 3 is rewritten
+        restart(?s);
+        if (!feed_argmax(?s, ?a[0], 6, ?next_id, nil) || s.seen != 6) { ret 78; }
+        val row:    usize = head_depth(c) * c.shared;
+        var poison: f64   = 123.0;
+        if (T.get(s.held.keys[0], 3 * row) == 123.0) { poison = -123.0; }
+        T.write(s.held.keys[0], 2 * row, poison);
+        T.write(s.held.keys[0], 3 * row, poison);
+        if (!feed_topk(?s, ?b[0], 7, 4, ?got_b_ids[0], ?got_b_sc[0]) || s.seen != 7) { ret 79; }
+        if (T.get(s.held.keys[0], 2 * row) != poison)                                { ret 85; }
+        if (T.get(s.held.keys[0], 3 * row) == poison)                                { ret 86; }
+    }
+
+    # chunked prefill past PREFILL_CHUNK
+    {
+        val long_len: usize = PREFILL_CHUNK + 3;
+        var long_ids: [PREFILL_CHUNK + 3]usize;
+        i = 0;
+        for (i < long_len) {
+            long_ids[i] = (5 * i + 2) % c.vocabulary;
+            i           = i + 1;
+        }
+        var s_ref:  Session;
+        var s_long: Session;
+        if (!open(?s_ref, l, B.DType.single{}, long_len) || !open(?s_long, l, B.DType.single{}, long_len)) { ret 90; }
+        fin { close(?s_ref); }
+        fin { close(?s_long); }
+
+        var want_long:    [23]f64;
+        var want_top_ids: [4]usize;
+        var want_top_sc:  [4]f64;
+        var got_top_ids:  [4]usize;
+        var got_top_sc:   [4]f64;
+        var scratch:      [23]usize;
+        if (!feed(?s_ref, ?long_ids[0], long_len, ?want_long[0])) { ret 91; }
+        val want_arg: usize = sample.argmax(?want_long[0], 23);
+        if (!sample.topk(?want_long[0], 23, 4, ?want_top_ids[0], ?want_top_sc[0])) { ret 98; }
+
+        var got_id: usize;
+        var got_sc: f64;
+        if (!feed_argmax(?s_long, ?long_ids[0], long_len, ?got_id, ?got_sc) || s_long.seen != long_len) { ret 92; }
+        if (got_id != want_arg || !same_score(got_sc, want_long[want_arg]))                             { ret 93; }
+
+        restart(?s_long);
+        if (!feed_topk(?s_long, ?long_ids[0], long_len, 4, ?got_top_ids[0], ?got_top_sc[0]) || s_long.seen != long_len) { ret 94; }
+        var j: usize = 0;
+        for (j < 4) {
+            if (got_top_ids[j] != want_top_ids[j] || !same_score(got_top_sc[j], want_top_sc[j])) { ret 95; }
+            j = j + 1;
+        }
+
+        restart(?s_long);
+        var h_long:   sample.Settings = sample.Settings{temperature: 1.0, top_k: 4, top_p: 1.0};
+        var rng_ref:  rand.Rng        = rand.seed(31, 32, 33, 34);
+        var rng_long: rand.Rng        = rand.seed(31, 32, 33, 34);
+        val want_s:   usize           = sample.pick(h_long, ?want_long[0], 23, ?rng_ref, ?scratch[0]);
+        if (!feed_sample(?s_long, ?long_ids[0], long_len, h_long, ?rng_long, ?got_id) || s_long.seen != long_len) { ret 96; }
+        if (got_id != want_s || !same_rng(rng_long, rng_ref))                                                     { ret 97; }
+    }
+
+    # nil / closed session guards and bounds validation without advancing s.seen
+    {
+        var empty:      Session;
+        var out_id:     usize;
+        var out_score:  f64;
+        var out_ids:    [4]usize;
+        var out_scores: [4]f64;
+        var rng:        rand.Rng        = rand.seed(1, 2, 3, 4);
+        val hot:        sample.Settings = sample.tempered(1.0);
+
+        if (feed_argmax(nil, ?ids[0], 2, ?out_id, ?out_score))             { ret 100; }
+        if (feed_topk(nil, ?ids[0], 2, 2, ?out_ids[0], ?out_scores[0]))    { ret 101; }
+        if (feed_sample(nil, ?ids[0], 2, sample.greedy(), ?rng, ?out_id))  { ret 102; }
+        if (feed_argmax(?empty, ?ids[0], 2, ?out_id, ?out_score))          { ret 103; }
+        if (feed_topk(?empty, ?ids[0], 2, 2, ?out_ids[0], ?out_scores[0])) { ret 104; }
+        if (feed_sample(?empty, ?ids[0], 2, hot, ?rng, ?out_id))           { ret 105; }
+
+        var s: Session;
+        if (!open(?s, l, B.DType.single{}, SMALL_TOKENS)) { ret 106; }
+        fin { close(?s); }
+        if (!feed_argmax(?s, ?ids[0], 5, ?out_id, nil) || s.seen != 5) { ret 107; }
+
+        fill_select_sentinels(?out_id, ?out_score, 1);
+        if (feed_argmax(?s, nil, 5, ?out_id, ?out_score) || !sel s.work.failure.bounds || s.seen != 5 || !check_select_sentinels(?out_id, ?out_score, 1)) { ret 108; }
+        if (feed_argmax(?s, ?ids[0], 5, nil, ?out_score) || !sel s.work.failure.bounds || s.seen != 5)                                                    { ret 109; }
+        if (feed_argmax(?s, ?ids[0], 0, ?out_id, ?out_score) || !sel s.work.failure.bounds || s.seen != 5)                                                { ret 110; }
+        if (feed_argmax(?s, ?ids[0], SMALL_TOKENS + 1, ?out_id, ?out_score) || !sel s.work.failure.bounds || s.seen != 5)                                 { ret 111; }
+
+        fill_select_sentinels(?out_ids[0], ?out_scores[0], 4);
+        if (feed_topk(?s, nil, 5, 4, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5)                    { ret 112; }
+        if (feed_topk(?s, ?ids[0], 5, 4, nil, ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5)                        { ret 113; }
+        if (feed_topk(?s, ?ids[0], 5, 0, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5)                { ret 114; }
+        if (feed_topk(?s, ?ids[0], 5, 24, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5)               { ret 115; }
+        if (feed_topk(?s, ?ids[0], 0, 4, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5)                { ret 116; }
+        if (feed_topk(?s, ?ids[0], SMALL_TOKENS + 1, 4, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5) { ret 117; }
+        if (!check_select_sentinels(?out_ids[0], ?out_scores[0], 4))                                                               { ret 118; }
+
+        if (feed_sample(?s, nil, 5, hot, ?rng, ?out_id) || !sel s.work.failure.bounds || s.seen != 5)                    { ret 119; }
+        if (feed_sample(?s, ?ids[0], 5, hot, ?rng, nil) || !sel s.work.failure.bounds || s.seen != 5)                    { ret 120; }
+        if (feed_sample(?s, ?ids[0], 5, hot, nil, ?out_id) || !sel s.work.failure.bounds || s.seen != 5)                 { ret 121; }
+        if (feed_sample(?s, ?ids[0], 0, hot, ?rng, ?out_id) || !sel s.work.failure.bounds || s.seen != 5)                { ret 122; }
+        if (feed_sample(?s, ?ids[0], SMALL_TOKENS + 1, hot, ?rng, ?out_id) || !sel s.work.failure.bounds || s.seen != 5) { ret 123; }
+
+        val saved_tok: usize = ids[4];
+        ids[4] = c.vocabulary;
+        if (feed_argmax(?s, ?ids[0], 6, ?out_id, ?out_score) || !sel s.work.failure.bounds || s.seen != 5)          { ret 124; }
+        if (feed_topk(?s, ?ids[0], 6, 4, ?out_ids[0], ?out_scores[0]) || !sel s.work.failure.bounds || s.seen != 5) { ret 125; }
+        if (feed_sample(?s, ?ids[0], 6, hot, ?rng, ?out_id) || !sel s.work.failure.bounds || s.seen != 5)           { ret 126; }
+        ids[4] = saved_tok;
+        if (!check_select_sentinels(?out_id, ?out_score, 1) || !check_select_sentinels(?out_ids[0], ?out_scores[0], 4)) { ret 127; }
+    }
+
+    # output aliasing with input ids must preserve s.ids and not reuse the old KV prefix
+    {
+        var m_alias: nn.Model;
+        if (!nn.init(?m_alias, 7) || !nn.place(?m_alias, ?cpu.HOST, B.DType.double{})) { ret 130; }
+        fin { nn.dnit(?m_alias); }
+        val l_alias: *Llama = build(?m_alias, c);
+        if (l_alias == nil) { ret 131; }
+
+        var s_alias: Session;
+        if (!open(?s_alias, l_alias, B.DType.double{}, SMALL_TOKENS)) { ret 132; }
+        fin { close(?s_alias); }
+
+        var got_after:  [23]f64;
+        var want_after: [23]f64;
+
+        var token: usize = 14;
+        if (!feed_argmax(?s_alias, ?token, 1, ?token, nil)) { ret 133; }
+        if (token == 14)                                    { ret 134; }
+        if (s_alias.ids[0] != 14)                           { ret 135; }
+        {
+            var s_fresh: Session;
+            if (!open(?s_fresh, l_alias, B.DType.double{}, SMALL_TOKENS)) { ret 136; }
+            fin { close(?s_fresh); }
+            if (!feed(?s_alias, ?token, 1, ?got_after[0]))  { ret 137; }
+            if (!feed(?s_fresh, ?token, 1, ?want_after[0])) { ret 138; }
+            var j: usize = 0;
+            for (j < 23) {
+                if (!(F.abs_f64(got_after[j] - want_after[j]) <= 0.0001)) { ret 139; }
+                j = j + 1;
+            }
+        }
+
+        restart(?s_alias);
+        var alias_buf: [2]usize = [2]usize{14, 5};
+        if (!feed_topk(?s_alias, ?alias_buf[0], 2, 2, ?alias_buf[0], nil)) { ret 140; }
+        if (alias_buf[0] == 14 && alias_buf[1] == 5)                       { ret 141; }
+        if (s_alias.ids[0] != 14 || s_alias.ids[1] != 5)                   { ret 142; }
+        {
+            var s_fresh: Session;
+            if (!open(?s_fresh, l_alias, B.DType.double{}, SMALL_TOKENS)) { ret 143; }
+            fin { close(?s_fresh); }
+            if (!feed(?s_alias, ?alias_buf[0], 2, ?got_after[0]))  { ret 144; }
+            if (!feed(?s_fresh, ?alias_buf[0], 2, ?want_after[0])) { ret 145; }
+            var j: usize = 0;
+            for (j < 23) {
+                if (!(F.abs_f64(got_after[j] - want_after[j]) <= 0.0001)) { ret 146; }
+                j = j + 1;
+            }
+        }
+
+        restart(?s_alias);
+        var stok:  usize    = 14;
+        var s_rng: rand.Rng = rand.seed(1, 2, 3, 4);
+        if (!feed_sample(?s_alias, ?stok, 1, sample.greedy(), ?s_rng, ?stok)) { ret 147; }
+        if (stok == 14)                                                       { ret 148; }
+        if (s_alias.ids[0] != 14)                                             { ret 149; }
+        {
+            var s_fresh: Session;
+            if (!open(?s_fresh, l_alias, B.DType.double{}, SMALL_TOKENS)) { ret 150; }
+            fin { close(?s_fresh); }
+            if (!feed(?s_alias, ?stok, 1, ?got_after[0]))  { ret 151; }
+            if (!feed(?s_fresh, ?stok, 1, ?want_after[0])) { ret 152; }
+            var j: usize = 0;
+            for (j < 23) {
+                if (!(F.abs_f64(got_after[j] - want_after[j]) <= 0.0001)) { ret 153; }
+                j = j + 1;
+            }
+        }
+    }
+}
+
+test feed_select_spy_fallback_dtype_labels_and_corrupt_indices {
+    val c:   Config    = tiny();
+    var spy: SelectSpy = SelectSpy{expect_dtype: B.DType.bfloat{}};
+    var dev: B.Device  = B.Device{
+        context:  ?spy,
+        supports: select_spy_supports,
+        allocate: select_spy_allocate,
+        release:  select_spy_release,
+        transfer: select_spy_transfer,
+        dispatch: select_spy_dispatch,
+        profiler: B.Profiler{start: label_spy_start, label: select_spy_label, stop: label_spy_stop},
+    };
+    var m: nn.Model;
+    if (!nn.init(?m, 7) || !nn.place(?m, ?dev, B.DType.single{})) { ret 1; }
+    fin { nn.dnit(?m); }
+    val l: *Llama = build(?m, c);
+    if (l == nil) { ret 2; }
+
+    var s: Session;
+    if (!open(?s, l, B.DType.single{}, SMALL_TOKENS)) { ret 3; }
+    fin { close(?s); }
+    s.work.autocast = T.Autocast.bfloat{};
+
+    var ids: [SMALL_TOKENS]usize;
+    var i:   usize = 0;
+    for (i < SMALL_TOKENS) {
+        ids[i] = (5 * i + 2) % c.vocabulary;
+        i      = i + 1;
+    }
+
+    var want_scores:     [23]f64;
+    var want_top_ids:    [23]usize;
+    var want_top_scores: [23]f64;
+    var scratch:         [23]usize;
+    if (!feed(?s, ?ids[0], 6, ?want_scores[0])) { ret 4; }
+    val want_arg: usize = sample.argmax(?want_scores[0], 23);
+    if (!sample.topk(?want_scores[0], 23, 23, ?want_top_ids[0], ?want_top_scores[0])) { ret 47; }
+
+    val outer:      *u8   = "outer";
+    val bf_vocab:   usize = 23 * B.size(B.DType.bfloat{});
+    var got_id:     usize;
+    var got_score:  f64;
+    var got_ids:    [5]usize;
+    var got_scores: [5]f64;
+    if (!B.profile_start(?dev, nil, 0)) { ret 5; }
+    B.profile_label(?dev, outer);
+
+    # case A: full device support probes bfloat, uses "sample", and avoids full-vocab download
+    select_spy_reset(?spy);
+    if (!feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score))                                 { ret 6; }
+    if (got_id != want_arg || !same_score(got_score, want_scores[want_arg]))               { ret 7; }
+    if (spy.argmax_queries == 0 || !spy.saw_query_dtype || spy.saw_wrong_dtype)            { ret 8; }
+    if (spy.argmax_dispatches != 1 || spy.topk_dispatches != 0)                            { ret 9; }
+    if (spy.download_bytes == 0 || spy.download_bytes >= bf_vocab)                         { ret 10; }
+    if (!spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 11; }
+
+    select_spy_reset(?spy);
+    if (!feed_topk(?s, ?ids[0], 6, 4, ?got_ids[0], ?got_scores[0]))                                       { ret 12; }
+    if (spy.topk_queries == 0 || spy.last_topk_query != 4 || !spy.saw_query_dtype || spy.saw_wrong_dtype) { ret 13; }
+    if (spy.topk_dispatches != 1 || spy.download_bytes == 0 || spy.download_bytes >= bf_vocab)            { ret 14; }
+    if (!spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer)                { ret 15; }
+    var j: usize = 0;
+    for (j < 4) {
+        if (got_ids[j] != want_top_ids[j] || !same_score(got_scores[j], want_top_scores[j])) { ret 16; }
+        j = j + 1;
+    }
+
+    # case B: refuse argmax, allow topk(1)
+    spy.refuse_argmax = 1;
+    select_spy_reset(?spy);
+    if (!feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score))                                 { ret 17; }
+    if (got_id != want_arg || !same_score(got_score, want_scores[want_arg]))               { ret 18; }
+    if (spy.argmax_queries == 0 || spy.argmax_dispatches != 0)                             { ret 19; }
+    if (spy.topk_queries == 0 || spy.last_topk_query != 1 || spy.topk_dispatches != 1)     { ret 20; }
+    if (!spy.saw_query_dtype || spy.saw_wrong_dtype || spy.download_bytes >= bf_vocab)     { ret 21; }
+    if (!spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 22; }
+
+    var rng:     rand.Rng = rand.seed(41, 42, 43, 44);
+    var rng_ref: rand.Rng = rand.seed(41, 42, 43, 44);
+    select_spy_reset(?spy);
+    if (!feed_sample(?s, ?ids[0], 6, sample.greedy(), ?rng, ?got_id))                             { ret 23; }
+    if (got_id != want_arg || !same_rng(rng, rng_ref))                                            { ret 24; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 1 || spy.download_bytes >= bf_vocab) { ret 25; }
+    if (!spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer)        { ret 48; }
+
+    var h1: sample.Settings = sample.tempered(1.0);
+    h1.top_k = 1;
+    val want_h1: usize = sample.pick_top(h1, ?want_top_ids[0], ?want_top_scores[0], 1, ?rng_ref);
+    select_spy_reset(?spy);
+    if (!feed_sample(?s, ?ids[0], 6, h1, ?rng, ?got_id))                                   { ret 26; }
+    if (got_id != want_h1 || !same_rng(rng, rng_ref) || spy.topk_dispatches != 1)          { ret 27; }
+    if (spy.download_bytes == 0 || spy.download_bytes >= bf_vocab)                         { ret 28; }
+    if (!spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 49; }
+
+    # case C: topk cap <= 4 runs k = 4 on device and k = 5 via host fallback
+    spy.refuse_argmax = 0;
+    spy.topk_cap      = 4;
+    select_spy_reset(?spy);
+    if (!feed_topk(?s, ?ids[0], 6, 4, ?got_ids[0], ?got_scores[0]))                                                                                      { ret 29; }
+    if (spy.topk_dispatches != 1 || spy.download_bytes >= bf_vocab || !spy.saw_sample_label || spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 30; }
+
+    select_spy_reset(?spy);
+    if (!feed_topk(?s, ?ids[0], 6, 5, ?got_ids[0], ?got_scores[0]))                                 { ret 31; }
+    if (spy.topk_queries == 0 || spy.last_topk_query != 5 || spy.topk_dispatches != 0)              { ret 32; }
+    if (spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 33; }
+    j = 0;
+    for (j < 5) {
+        if (got_ids[j] != want_top_ids[j] || !same_score(got_scores[j], want_top_scores[j])) { ret 34; }
+        j = j + 1;
+    }
+
+    var h5: sample.Settings = sample.Settings{temperature: 0.9, top_k: 5, top_p: 0.95};
+    rng     = rand.seed(51, 52, 53, 54);
+    rng_ref = rand.seed(51, 52, 53, 54);
+    val want_h5: usize = sample.pick(h5, ?want_scores[0], 23, ?rng_ref, ?scratch[0]);
+    select_spy_reset(?spy);
+    if (!feed_sample(?s, ?ids[0], 6, h5, ?rng, ?got_id) || got_id != want_h5 || !same_rng(rng, rng_ref))                        { ret 35; }
+    if (spy.topk_dispatches != 0 || spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 36; }
+
+    # case D: refuse both argmax and topk -> host full-score fallback
+    spy.refuse_argmax = 1;
+    spy.refuse_topk   = 1;
+    spy.topk_cap      = 0;
+    select_spy_reset(?spy);
+    if (!feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score) || got_id != want_arg || !same_score(got_score, want_scores[want_arg]))                             { ret 37; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 0 || spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 38; }
+
+    select_spy_reset(?spy);
+    if (!feed_topk(?s, ?ids[0], 6, 4, ?got_ids[0], ?got_scores[0]))                                                             { ret 39; }
+    if (spy.topk_dispatches != 0 || spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 40; }
+    j = 0;
+    for (j < 4) {
+        if (got_ids[j] != want_top_ids[j] || !same_score(got_scores[j], want_top_scores[j])) { ret 41; }
+        j = j + 1;
+    }
+
+    var h4: sample.Settings = sample.Settings{temperature: 1.0, top_k: 4, top_p: 0.9};
+    rng     = rand.seed(61, 62, 63, 64);
+    rng_ref = rand.seed(61, 62, 63, 64);
+    val want_h4: usize = sample.pick(h4, ?want_scores[0], 23, ?rng_ref, ?scratch[0]);
+    select_spy_reset(?spy);
+    if (!feed_sample(?s, ?ids[0], 6, h4, ?rng, ?got_id) || got_id != want_h4 || !same_rng(rng, rng_ref))                                                      { ret 42; }
+    if (spy.argmax_dispatches != 0 || spy.topk_dispatches != 0 || spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer) { ret 43; }
+
+    rng     = rand.seed(71, 72, 73, 74);
+    rng_ref = rand.seed(71, 72, 73, 74);
+    val want_h1b: usize = sample.pick_top(h1, ?want_top_ids[0], ?want_top_scores[0], 1, ?rng_ref);
+    select_spy_reset(?spy);
+    if (!feed_sample(?s, ?ids[0], 6, h1, ?rng, ?got_id) || got_id != want_h1b || !same_rng(rng, rng_ref)) { ret 44; }
+    if (spy.download_bytes < bf_vocab || !spy.saw_logits_label || B.profile_current(?dev) != outer)       { ret 45; }
+
+    if (!B.profile_stop(?dev, nil) || B.profile_current(?dev) != nil) { ret 46; }
+
+    # [NaN, -inf] behavior on host fallback, device argmax, and device topk(1)
+    s.work.autocast  = T.Autocast.native{};
+    spy.expect_dtype = B.DType.single{};
+    spy.poison_count = 23;
+    spy.poison_bytes = 23 * B.size(B.DType.single{});
+
+    var path: usize = 0;
+    for (path < 3) {
+        val pb: i32 = 100 + path::i32 * 10;
+        if (path == 0) {
+            spy.refuse_argmax     = 1;
+            spy.refuse_topk       = 1;
+            spy.corrupt_mode      = 0;
+            spy.poison_nan_neginf = 1;
+        }
+        or (path == 1) {
+            spy.refuse_argmax     = 0;
+            spy.refuse_topk       = 0;
+            spy.corrupt_mode      = 5;
+            spy.poison_nan_neginf = 0;
+        }
+        or {
+            spy.refuse_argmax     = 1;
+            spy.refuse_topk       = 0;
+            spy.corrupt_mode      = 5;
+            spy.poison_nan_neginf = 0;
+        }
+
+        select_spy_reset(?spy);
+        if (!feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score))  { ret pb; }
+        if (path == 0 && spy.poison_hits == 0)                  { ret pb + 1; }
+        if (got_id != 1 || !same_score(got_score, NEG_INF_F64)) { ret pb + 2; }
+
+        val r0: rand.Rng = rand.seed(9, 8, 7, 6);
+        rng = r0;
+        if (!feed_sample(?s, ?ids[0], 6, sample.greedy(), ?rng, ?got_id)) { ret pb + 3; }
+        if (got_id != 0 || !same_rng(rng, r0))                            { ret pb + 4; }
+
+        if (path == 0) {
+            rng = r0;
+            if (!feed_sample(?s, ?ids[0], 6, sample.tempered(1.0), ?rng, ?got_id)) { ret pb + 5; }
+            if (got_id != 0 || !same_rng(rng, r0))                                 { ret pb + 6; }
+        }
+
+        rng = r0;
+        if (!feed_sample(?s, ?ids[0], 6, h1, ?rng, ?got_id)) { ret pb + 7; }
+        if (got_id != 0 || !same_rng(rng, r0))               { ret pb + 8; }
+        path = path + 1;
+    }
+
+    # corrupt device indices (-1.0, vocab, NaN, 1.5) fail closed with T.Error.backend
+    spy.poison_nan_neginf = 0;
+    spy.refuse_argmax     = 0;
+    spy.refuse_topk       = 0;
+    spy.corrupt_mode      = 0;
+    if (!feed(?s, ?ids[0], 5, ?want_scores[0]) || s.seen != 5) { ret 140; }
+
+    var mode: u8 = 1;
+    for (mode <= 4) {
+        val mb: i32 = 150 + mode::i32 * 10;
+        spy.corrupt_mode  = mode;
+        spy.refuse_argmax = 0;
+
+        fill_select_sentinels(?got_id, ?got_score, 1);
+        if (feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score) || !sel s.work.failure.backend || s.seen != 5) { ret mb; }
+        select_spy_restore_ib(?spy);
+        if (!check_select_sentinels(?got_id, ?got_score, 1)) { ret mb + 1; }
+
+        fill_select_sentinels(?got_ids[0], ?got_scores[0], 4);
+        if (feed_topk(?s, ?ids[0], 6, 4, ?got_ids[0], ?got_scores[0]) || !sel s.work.failure.backend || s.seen != 5) { ret mb + 2; }
+        select_spy_restore_ib(?spy);
+        if (!check_select_sentinels(?got_ids[0], ?got_scores[0], 4)) { ret mb + 3; }
+
+        val r0: rand.Rng = rand.seed(3, 4, 5, 6);
+        rng = r0;
+        fill_select_sentinels(?got_id, nil, 1);
+        if (feed_sample(?s, ?ids[0], 6, sample.Settings{temperature: 1.0, top_k: 4, top_p: 1.0}, ?rng, ?got_id) || !sel s.work.failure.backend || s.seen != 5) { ret mb + 4; }
+        select_spy_restore_ib(?spy);
+        if (!check_select_sentinels(?got_id, nil, 1) || !same_rng(rng, r0)) { ret mb + 5; }
+
+        spy.refuse_argmax = 1;
+        fill_select_sentinels(?got_id, ?got_score, 1);
+        if (feed_argmax(?s, ?ids[0], 6, ?got_id, ?got_score) || !sel s.work.failure.backend || s.seen != 5) { ret mb + 6; }
+        select_spy_restore_ib(?spy);
+        if (!check_select_sentinels(?got_id, ?got_score, 1)) { ret mb + 7; }
+        mode = mode + 1;
+    }
+    spy.corrupt_mode = 0;
 }

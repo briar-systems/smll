@@ -7,7 +7,7 @@ and a gated perceptron, under the parameter names Hugging Face publishes, so saf
 
 Source: [`src/models/llama.mach`](../../../src/models/llama.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), [`smll.nn`](../nn.md), [`smll.nn.cache`](../nn/cache.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
+Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), [`smll.nn`](../nn.md), [`smll.nn.cache`](../nn/cache.md), [`smll.nn.sample`](../nn/sample.md), [`smll.quant`](../quant.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -46,6 +46,9 @@ Uses types from [`smll.backend`](../backend.md), [`smll.models.rope`](rope.md), 
 | [`close`](#close) | release a session's tapes |
 | [`restart`](#restart) | forget every position, so the next feed starts a new sequence |
 | [`feed`](#feed) | feed a sequence, reusing any shared prefix held by the session, and report the scores of the token that follows it |
+| [`feed_argmax`](#feed_argmax) | feed a sequence, reusing any shared prefix held by the session, and report the highest-scoring next token |
+| [`feed_topk`](#feed_topk) | feed a sequence, reusing any shared prefix held by the session, and report the top k next tokens |
+| [`feed_sample`](#feed_sample) | feed a sequence, reusing any shared prefix held by the session, and sample the next token |
 | [`state_bytes`](#state_bytes) | host bytes that save fills and restore reads for a number of positions |
 | [`save`](#save) | copy the token ids, keys and values of a range of positions to host memory |
 | [`restore`](#restore) | continue a session from the token ids, keys and values that save copied from one of the same model, compute precision, product precision and cache precision |
@@ -663,6 +666,65 @@ the session compares ids with the tokens it holds and computes only what follows
 | `ids` | count token ids below the vocabulary |
 | `count` | length of the sequence, from 1 to s.capacity |
 | `scores` | receives one score per vocabulary entry for the token after the sequence |
+| **returns** | one on success, zero with the failure on s.work |
+
+### feed_argmax
+
+```mach
+pub fun feed_argmax(s: *Session, ids: *usize, count: usize, next: *usize, score_out: *f64) u1
+```
+
+feed a sequence, reusing any shared prefix held by the session, and report the highest-scoring next token
+
+selects on the device via argmax or topk(1) when supported and falls back to a host full-score download otherwise. invalid indices from the device fail closed with T.Error.backend without writing outputs or advancing s.seen
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `ids` | count token ids below the vocabulary |
+| `count` | length of the sequence, from 1 to s.capacity |
+| `next` | receives the winning token id |
+| `score_out` | optionally receives the winning score, nil to skip downloading values |
+| **returns** | one on success, zero with the failure on s.work |
+
+### feed_topk
+
+```mach
+pub fun feed_topk(s: *Session, ids: *usize, count: usize, k: usize, out_ids: *usize, out_scores: *f64) u1
+```
+
+feed a sequence, reusing any shared prefix held by the session, and report the top k next tokens
+
+selects on the device via topk (or argmax when k is one) when supported and falls back to a host full-score download otherwise. invalid indices from the device fail closed with T.Error.backend without writing outputs or advancing s.seen
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `ids` | count token ids below the vocabulary |
+| `count` | length of the sequence, from 1 to s.capacity |
+| `k` | number of winning tokens to return, from 1 to the model vocabulary |
+| `out_ids` | receives k winning token ids in descending rank order |
+| `out_scores` | optionally receives k winning scores in descending rank order, nil to skip downloading values |
+| **returns** | one on success, zero with the failure on s.work |
+
+### feed_sample
+
+```mach
+pub fun feed_sample(s: *Session, ids: *usize, count: usize, how: smll.nn.sample.Settings, rng: *std.rand.Rng, next: *usize) u1
+```
+
+feed a sequence, reusing any shared prefix held by the session, and sample the next token
+
+greedy settings (temperature not above zero) select the best token without advancing rng and allow a nil rng. nonzero top_k selects a shortlist on the device when supported before calling sample.pick_top; zero top_k downloads full scores and calls sample.pick. invalid indices from the device fail closed with T.Error.backend without writing next, advancing rng or advancing s.seen
+
+| Parameter | |
+| :--- | :--- |
+| `s` | open session |
+| `ids` | count token ids below the vocabulary |
+| `count` | length of the sequence, from 1 to s.capacity |
+| `how` | sampling settings |
+| `rng` | random stream used when how.temperature is positive |
+| `next` | receives the sampled token id |
 | **returns** | one on success, zero with the failure on s.work |
 
 ### state_bytes

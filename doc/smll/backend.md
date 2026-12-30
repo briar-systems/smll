@@ -185,6 +185,8 @@ pub tag Operation: u8 {
     dropout;
     sdpa;
     sdpa_grad;
+    argmax;
+    topk;
     custom;
 }
 ```
@@ -244,6 +246,8 @@ operations understood by the device dispatcher. a and b address elements at each
 | `dropout` |  | deterministic Philox4x32-10 dropout over a: zero when word \< threshold, else a, with alpha/beta blend |
 | `sdpa` |  | scaled dot-product attention over queries a, keys b, values more[0], optional score bias, and optional lse more[1] |
 | `sdpa_grad` |  | gradients of scaled dot-product attention into optional dQ (y), dK (kind.sdpa_grad.dk), and dV (kind.sdpa_grad.dv) |
+| `argmax` |  | greatest element and its index along the inner axis of a, ignoring alpha, beta, b and bias |
+| `topk` |  | top k = dims[3] descending (value, index) pairs along the inner axis of a, ignoring alpha, beta, b and bias |
 | `custom` |  | backend-defined compute kernel dispatch carrying its own ordered buffer bindings and parameters |
 
 ### Query
@@ -257,6 +261,7 @@ pub rec Query {
     bias: opt[DType];
     more: [MORE]opt[DType];
     sdpa: Attention;
+    topk: usize;
 }
 ```
 
@@ -272,6 +277,7 @@ a slot left out (none) means the command carries no buffer there, not that the c
 | `bias` | `opt[DType]` | bias precision |
 | `more` | `[MORE]opt[DType]` | extra view precisions beyond y, a and b (see extra_views) |
 | `sdpa` | `Attention` | extents and layout of an attention, all zero for every other operation |
+| `topk` | `usize` | requested rank count k in 1..=0x80000000 for topk, zero for every other operation |
 
 ### Attention
 
@@ -950,7 +956,9 @@ pub tag Kind: u8 {
     dropout:   Dropout;
     sdpa:      Sdpa;
     sdpa_grad: SdpaGrad;
-    custom:    Custom;
+    argmax;
+    topk;
+    custom: Custom;
 }
 ```
 
@@ -978,6 +986,8 @@ structured command family holding every operation-specific payload by value
 | `dropout` | `Dropout` | deterministic Philox4x32-10 dropout mask over logical row-major coordinates |
 | `sdpa` | `Sdpa` | scaled dot-product attention with queries a, keys b, read-only values more[0], optional bias, and optional lse more[1] |
 | `sdpa_grad` | `SdpaGrad` | gradients of scaled dot-product attention over a (Q), b (K), more[0] (V), more[1] (dY), more[2] (Y) |
+| `argmax` |  | greatest element (y) and its int32 index (more[0]) along 0..inner of a |
+| `topk` |  | top k = dims[3] descending (value y, int32 index more[0]) pairs along 0..inner of a |
 | `custom` | `Custom` | backend-defined compute kernel dispatch carrying transient bindings and parameter pointers |
 
 ### Command
@@ -1030,8 +1040,15 @@ y[py] = alpha * (u * cos - way * v * sin) + beta * y[py] and
 y[py + y.step] = alpha * (v * cos + way * u * sin) + beta * y[py + y.step], with way = +1 when inverse is zero and -1
 otherwise. y writes each element at most once across both halves and may alias a only with identical layout (in place)
 
-every operation-specific payload lives inside kind across its 20 families (Custom pointers are transient to dispatch);
-adam ignores alpha, beta, b and bias
+argmax and topk rank elements along 0..inner of a under the strict total order before(va, ia, vb, ib):
+non-NaN precedes NaN, higher numeric value precedes lower, and equal numeric values (including -0.0 == +0.0 and +/-inf)
+or two NaNs prefer the lower index. argmax reduces 0..inner per [d0, d1, d2, d3], writing the winning value to y and
+its index to more[0]. topk requires a.strides[3] == 0 and k = dims[3] in 1..=inner, writing descending-rank pairs
+(y, more[0]) for ranks 0..k-1 per [d0, d1, d2]. both require inner in 1..=0x80000000, real a and y, int32 more[0],
+and ignore alpha, beta, b and bias. y and more[0] share no element with a or each other and address each element at most once
+
+every operation-specific payload lives inside kind across its 23 families (Custom pointers are transient to dispatch);
+adam, argmax and topk ignore alpha, beta, b and bias
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -1040,9 +1057,9 @@ adam ignores alpha, beta, b and bias
 | `b` | `View` | second input or index plan, unused by unary operations |
 | `y` | `View` | output, addressing each element at most once |
 | `bias` | `View` | terms added to the result of the operation over the output coordinates, without a buffer for none |
-| `more` | `[MORE]View` | extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and optional more[1] is natural log-sum-exp [batch, heads, rows, 1] written without alpha or beta. for sdpa_grad, more[0] is V, more[1] is dY and more[2] is Y (all read-only) |
+| `more` | `[MORE]View` | extra views fixed per operation (see extra_views and writes_more), walked with normal strides over dims unless noted otherwise. for adam, more[0] is m, more[1] is v, and an optional more[2] is a stride-zero sticky int32 flag raised to one (never cleared) on any non-finite m, v or w or rounding overflow in y or round, leaving y, m and v untouched. for sdpa, more[0] is read-only V [batch, kv, keys, value_depth] and optional more[1] is natural log-sum-exp [batch, heads, rows, 1] written without alpha or beta. for sdpa_grad, more[0] is V, more[1] is dY and more[2] is Y (all read-only). for argmax and topk, more[0] holds int32 winning indices |
 | `dims` | `[RANK]usize` | output extents, leading axes padded with one |
-| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad, sdpa and sdpa_grad; for indexed.scatter, inner holds the segment-plan length |
+| `inner` | `usize` | required to be at least one for contract, reduce, norm, entropy, softmax, softmax_grad, sdpa, sdpa_grad, argmax and topk (at most 0x80000000 for argmax and topk); for indexed.scatter, inner holds the segment-plan length |
 | `alpha` | `f64` | scale applied to the operation result, or the value written by fill |
 | `beta` | `f64` | scale applied to the previous output, zero to overwrite without reading |
 
@@ -1257,7 +1274,7 @@ whether a kernel requires floating-point storage for its output
 | Parameter | |
 | :--- | :--- |
 | `op` | requested operation |
-| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam, sdpa and sdpa_grad |
+| **returns** | true for the fused floating-point activations, row operations, packed products, convolutions, pooling, affine, rotate, adam, sdpa, sdpa_grad, argmax and topk |
 
 ### extra_views
 

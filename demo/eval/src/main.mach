@@ -11,7 +11,6 @@ use smll.models.llama;
 use smll.models.llama_batch;
 use smll.models.prefix;
 use smll.nn;
-use smll.nn.sample;
 use smll.quant;
 use T: smll.tensor;
 use smll.text.tokenizer;
@@ -404,14 +403,14 @@ fun measure_perplexity(
     ret 1;
 }
 
-fun run_decode_steps(session: *llama.Session, seq: *usize, prefill_len: usize, decode_n: usize, scores: *f64, vocab: usize) u1 {
+fun run_decode_steps(session: *llama.Session, seq: *usize, prefill_len: usize, decode_n: usize, first_id: usize) u1 {
+    var next_id: usize = first_id;
     var cur_len: usize = prefill_len;
     var step:    usize = 0;
     for (step < decode_n) {
-        val next_id: usize = sample.argmax(scores, vocab);
         seq[cur_len] = next_id;
         cur_len      = cur_len + 1;
-        if (!llama.feed(session, seq, cur_len, scores)) { ret fail("decode feed"); }
+        if (!llama.feed_argmax(session, seq, cur_len, ?next_id, nil)) { ret fail("decode feed"); }
         step = step + 1;
     }
     ret 1;
@@ -431,7 +430,6 @@ fun measure_throughput(
 ) u1 {
     if (prefill_len == 0) { ret refuse("empty prefill prompt"); }
 
-    val vocab: usize = net.config.vocabulary;
     if (decode_n > ~(0::usize) - prefill_len) { ret refuse("decode capacity overflow"); }
     val capacity: usize = prefill_len + decode_n;
 
@@ -440,11 +438,6 @@ fun measure_throughput(
     fin { llama.close(?session); }
     session.work.autocast = autocast;
     r.kv_bytes            = llama.state_bytes(?session, capacity);
-
-    val logits_res: res[*f64, A.Error] = A.allocate[f64](alloc, vocab);
-    if (sel logits_res.err) { ret fail("decode logits buffer"); }
-    fin { A.deallocate[f64](alloc, logits_res.ok, vocab); }
-    val scores: *f64 = logits_res.ok;
 
     val seq_res: res[*usize, A.Error] = A.allocate[usize](alloc, capacity);
     if (sel seq_res.err) { ret fail("decode sequence buffer"); }
@@ -458,8 +451,9 @@ fun measure_throughput(
     }
 
     # one untimed warm-up pass through the session path (prefill + decode)
-    if (!llama.feed(?session, seq, prefill_len, scores)) { ret fail("warmup prefill feed"); }
-    if (decode_n > 0 && !run_decode_steps(?session, seq, prefill_len, decode_n, scores, vocab)) {
+    var next_id: usize = 0;
+    if (!llama.feed_argmax(?session, seq, prefill_len, ?next_id, nil)) { ret fail("warmup prefill feed"); }
+    if (decode_n > 0 && !run_decode_steps(?session, seq, prefill_len, decode_n, next_id)) {
         ret 0;
     }
 
@@ -470,8 +464,8 @@ fun measure_throughput(
         llama.restart(?session);
 
         val prefill_start: time.InstantClock = time.instant();
-        if (sel prefill_start.err)                           { ret fail("prefill clock"); }
-        if (!llama.feed(?session, seq, prefill_len, scores)) { ret fail("prefill feed"); }
+        if (sel prefill_start.err)                                         { ret fail("prefill clock"); }
+        if (!llama.feed_argmax(?session, seq, prefill_len, ?next_id, nil)) { ret fail("prefill feed"); }
         val prefill_elapsed: time.Elapsed = time.elapsed(prefill_start.ok);
         if (sel prefill_elapsed.err) { ret fail("prefill elapsed"); }
         if (rep == 0 || prefill_elapsed.ok < best_prefill_ns) {
@@ -481,7 +475,7 @@ fun measure_throughput(
         if (decode_n > 0) {
             val decode_start: time.InstantClock = time.instant();
             if (sel decode_start.err) { ret fail("decode clock"); }
-            if (!run_decode_steps(?session, seq, prefill_len, decode_n, scores, vocab)) {
+            if (!run_decode_steps(?session, seq, prefill_len, decode_n, next_id)) {
                 ret 0;
             }
             val decode_elapsed: time.Elapsed = time.elapsed(decode_start.ok);
@@ -517,7 +511,7 @@ fun decode_together(b: *llama_batch.Batch, turns: *llama_batch.Turn, count: usiz
     for (step < steps) {
         var i: usize = 0;
         for (i < count) {
-            turns[i].ids[turns[i].count] = sample.argmax(turns[i].scores, b.model.config.vocabulary);
+            turns[i].ids[turns[i].count] = turns[i].top_ids[0];
             turns[i].count               = turns[i].count + 1;
             i                            = i + 1;
         }
@@ -533,7 +527,6 @@ fun measure_together(alloc: *A.Allocator, compute: B.DType, opts: *Options, net:
     if (opts.decode == 0 || count >= prefill_len) { ret refuse("--together needs --decode and fewer sequences than prompt tokens"); }
     val capacity: usize = prefill_len + opts.decode;
     val blocks:   usize = count * ((capacity + prefix.BLOCK - 1) / prefix.BLOCK);
-    val vocab:    usize = net.config.vocabulary;
 
     var b: llama_batch.Batch;
     if (!llama_batch.open(?b, net, compute, count, capacity, blocks)) { ret fail("batch open"); }
@@ -553,6 +546,9 @@ fun measure_together(alloc: *A.Allocator, compute: B.DType, opts: *Options, net:
     val made_turns: res[*llama_batch.Turn, A.Error] = A.allocate[llama_batch.Turn](alloc, count);
     if (sel made_turns.err) { ret fail("batch turns"); }
     fin { A.deallocate[llama_batch.Turn](alloc, made_turns.ok, count); }
+    val made_top: res[*usize, A.Error] = A.allocate[usize](alloc, count);
+    if (sel made_top.err) { ret fail("batch top token buffer"); }
+    fin { A.deallocate[usize](alloc, made_top.ok, count); }
 
     # the first round is an untimed warm-up
     var best: i64   = 0;
@@ -567,7 +563,7 @@ fun measure_together(alloc: *A.Allocator, compute: B.DType, opts: *Options, net:
                 j      = j + 1;
             }
             llama_batch.forget(?b, i);
-            made_turns.ok[i] = llama_batch.Turn{sequence: i, ids: ids, count: prefill_len - i, scores: ?b.scores[i * vocab]};
+            made_turns.ok[i] = llama_batch.Turn{sequence: i, ids: ids, count: prefill_len - i, scores: nil, top_k: 1, top_ids: ?made_top.ok[i], top_scores: nil};
             i                = i + 1;
         }
         if (!llama_batch.feed(?b, made_turns.ok, count)) { ret fail("batch prefill feed"); }

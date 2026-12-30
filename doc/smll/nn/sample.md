@@ -17,8 +17,10 @@ Source: [`src/nn/sample.mach`](../../../src/nn/sample.mach)
 | [`greedy`](#greedy) | settings that always pick the highest score |
 | [`tempered`](#tempered) | settings that sample the whole distribution at a temperature, for the caller to narrow with top_k, top_p or min_p |
 | [`argmax`](#argmax) | index of the highest score in O(count), the lowest such index when several are equal |
+| [`topk`](#topk) | write the k highest-scoring indices and optionally their scores in descending rank order, without allocating |
 | [`penalize`](#penalize) | lower the scores of indices that were already chosen, before pick |
 | [`pick`](#pick) | choose one index under the settings, without allocating and without changing the scores |
+| [`pick_top`](#pick_top) | choose one index from a pre-sorted top-k shortlist, without allocating and matching explicit nonzero top_k pick |
 
 ---
 
@@ -106,6 +108,25 @@ index of the highest score in O(count), the lowest such index when several are e
 | `count` | positive number of scores |
 | **returns** | index below count |
 
+### topk
+
+```mach
+pub fun topk(scores: *f64, count: usize, k: usize, out_ids: *usize, out_scores: *f64) u1
+```
+
+write the k highest-scoring indices and optionally their scores in descending rank order, without allocating
+
+equal scores rank the lower index first and NaNs rank last. scores, out_ids and out_scores must not overlap
+
+| Parameter | |
+| :--- | :--- |
+| `scores` | pointer to count readable scores, higher for more likely |
+| `count` | positive number of scores |
+| `k` | number of indices to keep, at least one and at most count |
+| `out_ids` | pointer to k writable indices |
+| `out_scores` | pointer to k writable scores, or nil to skip copying scores |
+| **returns** | one on success, zero with outputs unchanged for invalid pointers or bounds |
+
 ### penalize
 
 ```mach
@@ -135,11 +156,12 @@ pub fun pick(how: Settings, scores: *f64, count: usize, rng: *std.rand.Rng, scra
 
 choose one index under the settings, without allocating and without changing the scores
 
-finding the highest score takes O(count). keeping the top_k best, when that is fewer than count, takes at most
-O(count log top_k) and one comparison for each score that does not make the cut. without top_k only the c indices that
-top_p and min_p could keep are ranked, which are few unless the scores are nearly equal, and a nucleus of n of them
-takes O(count + n log c). greedy settings stop after the first step and draw nothing, every valid random draw advances
-rng by one value
+finding the highest score takes O(count). any nonzero top_k keeps min(top_k, count) best indices in canonical rank
+order, taking at most O(count log k + k log k) and one comparison for each score that does not make the cut; this
+canonical ordering for explicit top_k (including top_k >= count) can change seeded replay compared to v0.20.0. without
+top_k only the c indices that top_p and min_p could keep are ranked, which are few unless the scores are nearly equal,
+and a nucleus of n of them takes O(count + n log c). greedy settings stop after the first step and draw nothing, every
+valid random draw advances rng by one value
 
 | Parameter | |
 | :--- | :--- |
@@ -149,4 +171,28 @@ rng by one value
 | `rng` | stream the draw comes from |
 | `scratch` | pointer to count writable indices, overwritten. unused by greedy settings |
 | **returns** | chosen index below count, zero when all scores are NaN or negative infinity |
+
+### pick_top
+
+```mach
+pub fun pick_top(how: Settings, ids: *usize, scores: *f64, count: usize, rng: *std.rand.Rng) usize
+```
+
+choose one index from a pre-sorted top-k shortlist, without allocating and matching explicit nonzero top_k pick
+
+ids and scores must be in descending topk rank order (best at zero). how.top_k narrows the shortlist further when
+nonzero and less than count, and keeps all count candidates when zero. for explicit nonzero top_k, sample.topk plus
+sample.pick_top matches sample.pick bit-for-bit (not unbounded top_k == 0 pick); canonical ordering for explicit top_k
+(including top_k >= count) can change seeded replay compared to v0.20.0. greedy settings (!(how.temperature > 0.0))
+permit rng == nil and NaN or negative infinity at scores[0] advances nothing; positive temperature with rng == nil
+returns zero, and every valid random draw advances rng by one value
+
+| Parameter | |
+| :--- | :--- |
+| `how` | settings |
+| `ids` | pointer to count readable indices in descending rank order |
+| `scores` | pointer to count readable scores matching ids in descending rank order |
+| `count` | number of candidates in the shortlist |
+| `rng` | stream the draw comes from, may be nil for greedy settings (!(how.temperature > 0.0)) |
+| **returns** | chosen index from ids, zero when empty, ids or scores is nil, scores[0] is NaN or negative infinity, or positive temperature has nil rng |
 

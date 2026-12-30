@@ -15,6 +15,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | :--- | :--- | :--- |
 | [`Unary`](#unary) | `rec` | elementwise rule for host callbacks with its derivatives |
 | [`Binary`](#binary) | `rec` | elementwise binary rule for host callbacks with partial derivatives |
+| [`Selection`](#selection) | `rec` | output pair returned by argmax and topk |
 
 | Functions | |
 | :--- | :--- |
@@ -85,6 +86,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`stack`](#stack) | stack equally shaped tensors along a new axis |
 | [`select`](#select) | view one coordinate of an axis with that axis removed, sharing values and gradients |
 | [`split`](#split) | split along one axis into consecutive views that share values and gradients |
+| [`argmax`](#argmax) | largest value and its first index along one axis, detached from the tape |
+| [`topk`](#topk) | top k values and their indices in descending order along one axis, detached from the tape |
 
 ---
 
@@ -131,6 +134,22 @@ elementwise binary rule for host callbacks with partial derivatives
 | `aa` | `fun(f64, f64) f64` | second derivative in the left operand |
 | `ab` | `fun(f64, f64) f64` | mixed partial |
 | `bb` | `fun(f64, f64) f64` | second derivative in the right operand |
+
+### Selection
+
+```mach
+pub rec Selection {
+    values:  *Tensor;
+    indices: *Tensor;
+}
+```
+
+output pair returned by argmax and topk
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `values` | `*Tensor` | detached tensor of winning values in the input precision |
+| `indices` | `*Tensor` | detached int32 tensor of winning coordinates along the selected axis |
 
 ## Functions
 
@@ -1150,4 +1169,35 @@ split along one axis into consecutive views that share values and gradients
 | `count` | number of pieces |
 | `out` | pointer to count writable results |
 | **returns** | one on success, zero with the error on the tape |
+
+### argmax
+
+```mach
+pub fun argmax(t: *Tape, x: *Tensor, axis: usize) Selection
+```
+
+largest value and its first index along one axis, detached from the tape
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results |
+| `x` | real input tensor on this tape with rank at least one and axis extent in 1..=0x80000000 |
+| `axis` | axis to reduce |
+| **returns** | pair of detached tensors keeping x's precision for values and int32 for indices, zeroed on failure |
+
+### topk
+
+```mach
+pub fun topk(t: *Tape, x: *Tensor, axis: usize, k: usize) Selection
+```
+
+top k values and their indices in descending order along one axis, detached from the tape
+
+| Parameter | |
+| :--- | :--- |
+| `t` | tape owning the results |
+| `x` | real input tensor on this tape with rank at least one and axis extent in 1..=0x80000000 |
+| `axis` | axis to search |
+| `k` | number of ranks in 1..=x.dims[axis] |
+| **returns** | pair of detached tensors keeping x's precision for values and int32 for indices, zeroed on failure |
 
