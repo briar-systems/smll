@@ -1,13 +1,15 @@
-# in-process host-staged rendezvous transport implementing smll.dist collective groups across threads
+# in-process host-staged rendezvous transport implementing smll.dist collective and directed point-to-point groups
 #
 # initialize one Rendezvous with init, attach one Group per rank with join (exclusive rank ownership, unique non-HOST
 # device per rank), run synchronous all_reduce, all_gather, reduce_scatter, and broadcast calls (sum, mean, min, or max
 # over double, single, half, bfloat, and int32 for reductions; all seven backend dtypes including int8 and uint8 for
-# all_gather and broadcast; broadcast ignores non-root src and validates root collectively), call smll.dist.dnit on
-# every group, wait for all worker threads touching the rendezvous to exit, and then release it with close. recoverable
-# preflight errors (including agreed out-of-range broadcast root) return peer_rejected to healthy peers without
-# faulting; fatal errors (mismatch, timeout, peer_lost, backend write/drain failures) latch permanently and mark dst
-# and its severed views unloaded if output writes have begun
+# all_gather and broadcast; broadcast ignores non-root src and validates root collectively), and run synchronous directed
+# send and recv transfers across all seven raw byte-preserving dtypes chunked at P2P_CHUNK_BYTES over a world-sized pool
+# with on-demand per-pair counters disjoint from Group.seq. call smll.dist.dnit on every group, wait for all worker
+# threads touching the rendezvous to exit, and then release it with close. recoverable preflight errors (including agreed
+# out-of-range broadcast root and receiver scratch OOM) return peer_rejected to healthy peers without faulting; fatal
+# errors (mismatch, timeout, peer_lost, backend write/drain failures) latch permanently across collectives and point-to-point
+# transfers, run a cleanup drain after partial uploads, and mark dst and its severed views unloaded once output writes start
 
 use B: smll.backend;
 use smll.backend.cpu;
@@ -84,37 +86,97 @@ rec Generation {
     entries:        *RankEntry;
 }
 
+# maximum byte count moved per host-staged backend transfer during send and recv
+pub val P2P_CHUNK_BYTES: usize = 65536;
+
+val P2P_PHASE_IDLE:      u8 = 0;
+val P2P_PHASE_PREFLIGHT: u8 = 1;
+val P2P_PHASE_STREAMING: u8 = 2;
+val P2P_PHASE_UPLOADING: u8 = 3;
+val P2P_PHASE_DONE:      u8 = 4;
+
+rec P2PTransfer {
+    src_rank:         usize;
+    dst_rank:         usize;
+    seq:              u64;
+    phase:            u8;
+    outcome:          u8;
+    fault_error:      D.Error;
+    retired:          u1;
+    writes_started:   u1;
+    has_deadline:     u1;
+    deadline:         clock.Instant;
+    sender_entered:   u1;
+    receiver_entered: u1;
+    sender_error:     D.Error;
+    receiver_error:   D.Error;
+    src_dtype:        B.DType;
+    dst_dtype:        B.DType;
+    src_count:        usize;
+    dst_count:        usize;
+    total_bytes:      usize;
+    staged_bytes:     usize;
+    recv_scratch:     *u64;
+    recv_words:       usize;
+    refs:             usize;
+}
+
+rec P2PCounter {
+    used:     u1;
+    src_rank: usize;
+    dst_rank: usize;
+    send_seq: u64;
+    recv_seq: u64;
+    next_seq: u64;
+}
+
 # shared rendezvous coordinating world threads of one process. keep its address stable until close succeeds
 # ---
-# alloc:         allocator owning rank slots, entries and staging buffers
-# world:         number of ranks coordinated by this rendezvous
-# ranks:         per-rank claim, active and bound-device table
-# entries:       backing per-generation entry matrix (2 * world)
-# gens:          double-buffered collective generations so late waiters cannot corrupt the next sequence
-# next_seq:      sequence number assigned to the next collective
-# active_groups: count of currently joined groups preventing close
-# lock:          mutex protecting all mutable rendezvous state
-# changed:       condition broadcast on phase, fault, arrival, completion and departure changes
-# initialized:   set once init succeeds
-# closed:        set when close is called or a group leaves; zeroed once close releases resources
-# faulted:       sticky fatal-failure latch
-# fault_error:   first fatal error that faulted the rendezvous
-# fault_seq:     collective sequence at which fault_error occurred
+# alloc:           allocator owning rank slots, entries, point-to-point state and staging buffers
+# world:           number of ranks coordinated by this rendezvous
+# ranks:           per-rank claim, active and bound-device table
+# entries:         backing per-generation entry matrix (2 * world)
+# gens:            double-buffered collective generations so late waiters cannot corrupt the next sequence
+# next_seq:        sequence number assigned to the next collective
+# active_groups:   count of currently joined groups preventing close
+# lock:            mutex protecting all mutable rendezvous state
+# changed:         condition broadcast on phase, fault, arrival, completion and departure changes
+# initialized:     set once init succeeds
+# closed:          set when close is called or a group leaves; zeroed once close releases resources
+# faulted:         sticky fatal-failure latch
+# fault_error:     first fatal error that faulted the rendezvous
+# fault_seq:       collective or point-to-point sequence at which fault_error occurred
+# p2p_pool:        world-sized pool of in-flight directed point-to-point transfers (nil when world == 1)
+# p2p_counters:    open-addressed table of directed (src_rank, dst_rank) sequence counters allocated on demand
+# p2p_counter_len: count of used slots in p2p_counters
+# p2p_counter_cap: total slot capacity of p2p_counters (power of two when non-zero)
+# active_p2p_refs: count of active caller references across p2p_pool preventing close
+# fault_is_p2p:    set when the first fatal fault originated from a directed point-to-point transfer
+# fault_src:       source rank of the faulting directed point-to-point transfer when fault_is_p2p is set
+# fault_dst:       destination rank of the faulting directed point-to-point transfer when fault_is_p2p is set
 pub rec Rendezvous {
-    alloc:         A.Allocator;
-    world:         usize;
-    ranks:         *RankSlot;
-    entries:       *RankEntry;
-    gens:          [2]Generation;
-    next_seq:      u64;
-    active_groups: usize;
-    lock:          Mutex;
-    changed:       Condition;
-    initialized:   u1;
-    closed:        u1;
-    faulted:       u1;
-    fault_error:   D.Error;
-    fault_seq:     u64;
+    alloc:           A.Allocator;
+    world:           usize;
+    ranks:           *RankSlot;
+    entries:         *RankEntry;
+    gens:            [2]Generation;
+    next_seq:        u64;
+    active_groups:   usize;
+    lock:            Mutex;
+    changed:         Condition;
+    initialized:     u1;
+    closed:          u1;
+    faulted:         u1;
+    fault_error:     D.Error;
+    fault_seq:       u64;
+    p2p_pool:        *P2PTransfer;
+    p2p_counters:    *P2PCounter;
+    p2p_counter_len: usize;
+    p2p_counter_cap: usize;
+    active_p2p_refs: usize;
+    fault_is_p2p:    u1;
+    fault_src:       usize;
+    fault_dst:       usize;
 }
 
 val NSEC_PER_SEC: i64   = 1000000000;
@@ -185,6 +247,9 @@ pub fun init(r: *Rendezvous, alloc: *A.Allocator, world: usize) D.Error {
     if (entry_count > MAX_USIZE / $size_of(RankEntry)) {
         ret D.Error.configuration{};
     }
+    if (world > 1 && world > MAX_USIZE / $size_of(P2PTransfer)) {
+        ret D.Error.configuration{};
+    }
 
     val ranks_res: res[*RankSlot, A.Error] = A.zallocate[RankSlot](alloc, world);
     if (sel ranks_res.err) { ret D.Error.allocation{}; }
@@ -193,11 +258,22 @@ pub fun init(r: *Rendezvous, alloc: *A.Allocator, world: usize) D.Error {
         A.deallocate[RankSlot](alloc, ranks_res.ok, world);
         ret D.Error.allocation{};
     }
+    var p2p_pool: *P2PTransfer = nil;
+    if (world > 1) {
+        val p2p_res: res[*P2PTransfer, A.Error] = A.zallocate[P2PTransfer](alloc, world);
+        if (sel p2p_res.err) {
+            A.deallocate[RankEntry](alloc, entries_res.ok, entry_count);
+            A.deallocate[RankSlot](alloc, ranks_res.ok, world);
+            ret D.Error.allocation{};
+        }
+        p2p_pool = p2p_res.ok;
+    }
 
     r.alloc           = @alloc;
     r.world           = world;
     r.ranks           = ranks_res.ok;
     r.entries         = entries_res.ok;
+    r.p2p_pool        = p2p_pool;
     r.gens[0].entries = ?r.entries[0];
     r.gens[1].entries = ?r.entries[world];
     r.lock            = mutex.make();
@@ -221,6 +297,8 @@ fun group_is_empty(g: *D.Group) u1 {
         g.all_gather == nil &&
         g.reduce_scatter == nil &&
         g.broadcast == nil &&
+        g.send == nil &&
+        g.recv == nil &&
         g.leave == nil;
 }
 
@@ -228,11 +306,12 @@ fun group_is_empty(g: *D.Group) u1 {
 #
 # each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
 # empty/zeroed D.Group (or one already released via smll.dist.dnit); a non-empty g is rejected with configuration
-# without modifying g. attaches all_reduce, all_gather, reduce_scatter, broadcast, and leave. non-HOST devices cannot
-# be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst buffers across
-# ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is rejected with
-# shape). all_gather and reduce_scatter disallow same-buffer aliasing; all_reduce and broadcast allow exact full-dense
-# in-place operation, and broadcast ignores non-root src. call smll.dist.dnit on g before closing r or device
+# without modifying g. attaches all_reduce, all_gather, reduce_scatter, broadcast, send, recv, and leave. non-HOST
+# devices cannot be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst
+# buffers across ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is
+# rejected with shape). all_gather and reduce_scatter disallow same-buffer aliasing; all_reduce and broadcast allow
+# exact full-dense in-place operation, and broadcast ignores non-root src. call smll.dist.dnit on g before closing r
+# or device
 # ---
 # r:          initialized open rendezvous
 # g:          empty/zeroed destination group handle at a stable address, left untouched on refusal
@@ -291,17 +370,19 @@ pub fun join(r: *Rendezvous, g: *D.Group, rank: usize, device: *B.Device, timeou
         all_gather:     rendezvous_all_gather,
         reduce_scatter: rendezvous_reduce_scatter,
         broadcast:      rendezvous_broadcast,
+        send:           rendezvous_send,
+        recv:           rendezvous_recv,
         leave:          rendezvous_leave,
     };
     ret D.Error.ok{};
 }
 
-# mark r closed, fault active pending generations with peer_lost, and release backing memory once idle
+# mark r closed, fault active pending operations with peer_lost, and release backing memory once idle
 #
 # all worker threads that may touch r must have exited before the final close that zeroes r
 # ---
 # r:   rendezvous to close, safe on nil
-# ret: one when released and zeroed, zero when nil, uninitialized, or groups or generation refs remain active
+# ret: one when released and zeroed, zero when nil, uninitialized, or groups, generation refs, or point-to-point refs remain active
 pub fun close(r: *Rendezvous) u1 {
     if (r == nil) { ret 0; }
     mutex.lock(?r.lock);
@@ -311,20 +392,28 @@ pub fun close(r: *Rendezvous) u1 {
     }
 
     r.closed = 1;
-    fault_pending_generations(r, D.Error.peer_lost{});
-    condition.broadcast(?r.changed);
+    fault_pending_all(r, D.Error.peer_lost{}, D.Error.peer_lost{});
 
-    if (r.active_groups != 0 || r.gens[0].refs != 0 || r.gens[1].refs != 0) {
+    if (r.active_groups != 0 || r.gens[0].refs != 0 || r.gens[1].refs != 0 || r.active_p2p_refs != 0) {
         mutex.unlock(?r.lock);
         ret 0;
     }
 
-    var alloc:   A.Allocator = r.alloc;
-    val ranks:   *RankSlot   = r.ranks;
-    val entries: *RankEntry  = r.entries;
-    val w:       usize       = r.world;
+    var alloc:       A.Allocator  = r.alloc;
+    val ranks:       *RankSlot    = r.ranks;
+    val entries:     *RankEntry   = r.entries;
+    val p2p_pool:    *P2PTransfer = r.p2p_pool;
+    val p2p_ctrs:    *P2PCounter  = r.p2p_counters;
+    val p2p_ctr_cap: usize        = r.p2p_counter_cap;
+    val w:           usize        = r.world;
     mutex.unlock(?r.lock);
 
+    if (p2p_ctrs != nil && p2p_ctr_cap != 0) {
+        A.deallocate[P2PCounter](?alloc, p2p_ctrs, p2p_ctr_cap);
+    }
+    if (p2p_pool != nil && w > 1) {
+        A.deallocate[P2PTransfer](?alloc, p2p_pool, w);
+    }
     A.deallocate[RankEntry](?alloc, entries, 2 * w);
     A.deallocate[RankSlot](?alloc, ranks, w);
     @r = Rendezvous{};
@@ -357,16 +446,61 @@ pub fun faulted(r: *Rendezvous) u1 {
     ret out;
 }
 
-# fault any active pending generation with err while leaving idle slots untouched (caller holds r.lock)
-fun fault_pending_generations(r: *Rendezvous, err: D.Error) {
+# latch a fatal error onto gen and r without waking waiters or mutating settled slots (caller holds r.lock)
+fun latch_generation_fault(r: *Rendezvous, gen: *Generation, err: D.Error) {
+    if (gen.outcome == OUTCOME_PENDING) {
+        gen.outcome     = OUTCOME_FAULT;
+        gen.fault_error = err;
+        gen.phase       = PHASE_DONE;
+        gen.retired     = 1;
+    }
+    if (!r.faulted) {
+        r.faulted      = 1;
+        r.fault_error  = err;
+        r.fault_is_p2p = 0;
+        r.fault_seq    = gen.seq;
+    }
+}
+
+# latch a fatal error onto tr and r without waking waiters or mutating settled slots (caller holds r.lock)
+fun latch_p2p_fault(r: *Rendezvous, tr: *P2PTransfer, err: D.Error) {
+    if (tr.outcome == OUTCOME_PENDING) {
+        tr.outcome     = OUTCOME_FAULT;
+        tr.fault_error = err;
+        tr.phase       = P2P_PHASE_DONE;
+        tr.retired     = 1;
+    }
+    if (!r.faulted) {
+        r.faulted      = 1;
+        r.fault_error  = err;
+        r.fault_is_p2p = 1;
+        r.fault_src    = tr.src_rank;
+        r.fault_dst    = tr.dst_rank;
+        r.fault_seq    = tr.seq;
+    }
+}
+
+# fault every active pending collective generation and point-to-point transfer, then broadcast (caller holds r.lock)
+fun fault_pending_all(r: *Rendezvous, coll_err: D.Error, p2p_err: D.Error) {
     var s: usize = 0;
     for (s < 2) {
         val gen: *Generation = ?r.gens[s];
         if (gen.phase != PHASE_IDLE && gen.outcome == OUTCOME_PENDING) {
-            fault_generation(r, gen, err);
+            latch_generation_fault(r, gen, coll_err);
         }
         s = s + 1;
     }
+    if (r.p2p_pool != nil) {
+        var i: usize = 0;
+        for (i < r.world) {
+            val tr: *P2PTransfer = ?r.p2p_pool[i];
+            if (tr.phase != P2P_PHASE_IDLE && tr.outcome == OUTCOME_PENDING) {
+                latch_p2p_fault(r, tr, p2p_err);
+            }
+            i = i + 1;
+        }
+    }
+    condition.broadcast(?r.changed);
 }
 
 # detach g's rank, close r to further joins, and wake pending peers with peer_lost
@@ -381,26 +515,25 @@ fun rendezvous_leave(ctx: ptr, g: *D.Group) {
         r.ranks[g.rank].device = nil;
         r.active_groups        = r.active_groups - 1;
         r.closed               = 1;
-        fault_pending_generations(r, D.Error.peer_lost{});
-        condition.broadcast(?r.changed);
+        fault_pending_all(r, D.Error.peer_lost{}, D.Error.peer_lost{});
     }
     mutex.unlock(?r.lock);
 }
 
-# latch a fatal error onto gen and r (caller holds r.lock)
+# latch a fatal error onto gen, cross-fault all other pending operations, and broadcast (caller holds r.lock)
 fun fault_generation(r: *Rendezvous, gen: *Generation, err: D.Error) {
-    if (gen.outcome == OUTCOME_PENDING) {
-        gen.outcome     = OUTCOME_FAULT;
-        gen.fault_error = err;
-    }
-    gen.phase   = PHASE_DONE;
-    gen.retired = 1;
-    if (!r.faulted) {
-        r.faulted     = 1;
-        r.fault_error = err;
-        r.fault_seq   = gen.seq;
-    }
-    condition.broadcast(?r.changed);
+    latch_generation_fault(r, gen, err);
+    var other: D.Error = D.Error.faulted{};
+    if (sel err.peer_lost) { other = D.Error.peer_lost{}; }
+    fault_pending_all(r, other, other);
+}
+
+# latch a fatal error onto tr, cross-fault all other pending operations, and broadcast (caller holds r.lock)
+fun fault_p2p(r: *Rendezvous, tr: *P2PTransfer, err: D.Error) {
+    latch_p2p_fault(r, tr, err);
+    var other: D.Error = D.Error.faulted{};
+    if (sel err.peer_lost) { other = D.Error.peer_lost{}; }
+    fault_pending_all(r, other, other);
 }
 
 # drop one caller's reference on gen and recycle the slot once the final waiter leaves (caller holds r.lock)
@@ -436,10 +569,10 @@ fun check_deadline(deadline: clock.Instant) u8 {
     ret DEADLINE_OK;
 }
 
-# return the latched rendezvous error or peer_lost when closed
-fun fault_or_lost(r: *Rendezvous) D.Error {
-    if (r.faulted != 0) { ret r.fault_error; }
-    ret D.Error.peer_lost{};
+# return peer_lost when closed without an earlier non-peer-lost fault, otherwise faulted for cross-operation wakes
+fun cross_fault_or_lost(r: *Rendezvous) D.Error {
+    if (r.closed != 0 && (r.faulted == 0 || sel r.fault_error.peer_lost)) { ret D.Error.peer_lost{}; }
+    ret D.Error.faulted{};
 }
 
 # validate pointer chain, backing device and checked element reach for one tensor
@@ -823,10 +956,20 @@ fun metadata_agrees(gen: *Generation, world: usize) u1 {
     ret 1;
 }
 
-# classify a previously faulted rendezvous error for a rank arriving at seq (caller holds r.lock)
+# classify a previously faulted rendezvous error for a collective rank arriving at seq (caller holds r.lock)
 fun arrival_fault_error(r: *Rendezvous, seq: u64) D.Error {
-    if (r.fault_seq == seq && sel r.fault_error.mismatch) { ret D.Error.mismatch{}; }
-    if (r.closed != 0 && sel r.fault_error.peer_lost)     { ret D.Error.peer_lost{}; }
+    if (r.fault_is_p2p == 0 && r.fault_seq == seq && sel r.fault_error.mismatch) { ret D.Error.mismatch{}; }
+    if (r.closed != 0 && sel r.fault_error.peer_lost)                            { ret D.Error.peer_lost{}; }
+    ret D.Error.faulted{};
+}
+
+# classify a previously faulted rendezvous error for a point-to-point caller on (src_rank, dst_rank, seq) (caller holds r.lock)
+fun arrival_p2p_fault_error(r: *Rendezvous, src_rank: usize, dst_rank: usize, seq: u64) D.Error {
+    if (r.fault_is_p2p != 0 && r.fault_src == src_rank && r.fault_dst == dst_rank &&
+        r.fault_seq == seq && sel r.fault_error.mismatch) {
+        ret D.Error.mismatch{};
+    }
+    if (r.closed != 0 && sel r.fault_error.peer_lost) { ret D.Error.peer_lost{}; }
     ret D.Error.faulted{};
 }
 
@@ -986,9 +1129,10 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     }
     if (r.closed != 0) {
         free_staged(r, staged, staged_words);
-        r.faulted     = 1;
-        r.fault_error = D.Error.peer_lost{};
-        r.fault_seq   = seq;
+        r.faulted      = 1;
+        r.fault_error  = D.Error.peer_lost{};
+        r.fault_is_p2p = 0;
+        r.fault_seq    = seq;
         mutex.unlock(?r.lock);
         g.faulted    = 1;
         g.last_error = D.Error.peer_lost{};
@@ -999,11 +1143,11 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     if (gen.phase == PHASE_IDLE) {
         if (seq != r.next_seq) {
             free_staged(r, staged, staged_words);
-            r.faulted     = 1;
-            r.fault_error = D.Error.mismatch{};
-            r.fault_seq   = seq;
-            fault_pending_generations(r, D.Error.mismatch{});
-            condition.broadcast(?r.changed);
+            r.faulted      = 1;
+            r.fault_error  = D.Error.mismatch{};
+            r.fault_is_p2p = 0;
+            r.fault_seq    = seq;
+            fault_pending_all(r, D.Error.mismatch{}, D.Error.faulted{});
             mutex.unlock(?r.lock);
             g.faulted    = 1;
             g.last_error = D.Error.mismatch{};
@@ -1122,7 +1266,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
                 }
             }
             or (gen.outcome == OUTCOME_PENDING) {
-                fault_generation(r, gen, fault_or_lost(r));
+                fault_generation(r, gen, cross_fault_or_lost(r));
             }
         }
     }
@@ -1134,7 +1278,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
 
     # stage 4: upload combined buffer slice, drain device, latch collective completion and publish
     if (gen.outcome == OUTCOME_PENDING && (r.faulted != 0 || r.closed != 0)) {
-        fault_generation(r, gen, fault_or_lost(r));
+        fault_generation(r, gen, cross_fault_or_lost(r));
     }
     if (gen.outcome == OUTCOME_PENDING) {
         val dl_wr: u8 = check_deadline(gen.deadline);
@@ -1165,7 +1309,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         }
         if (gen.outcome == OUTCOME_PENDING) {
             if (r.faulted != 0 || r.closed != 0) {
-                fault_generation(r, gen, fault_or_lost(r));
+                fault_generation(r, gen, cross_fault_or_lost(r));
             }
             or {
                 val dl_done: u8 = check_deadline(gen.deadline);
@@ -1234,6 +1378,660 @@ fun rendezvous_reduce_scatter(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Ten
 fun rendezvous_broadcast(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     root: usize, deadline: clock.Instant) D.Error {
     ret rendezvous_collective(ctx, g, src, dst, OP_BROADCAST, 0, root, deadline);
+}
+
+# splitmix64 hash of directed rank pair (src_rank, dst_rank)
+fun p2p_hash(src_rank: usize, dst_rank: usize) usize {
+    var h: u64 = (src_rank::u64 * 0x9e3779b97f4a7c15u64) ^ (dst_rank::u64 + 0xbf58476d1ce4e5b9u64);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebu64;
+    h = h ^ (h >> 31);
+    ret h::usize;
+}
+
+# look up the existing counter entry for directed pair (src_rank, dst_rank) without allocating (caller holds r.lock)
+fun find_p2p_counter(r: *Rendezvous, src_rank: usize, dst_rank: usize) *P2PCounter {
+    if (r.p2p_counters == nil || r.p2p_counter_cap == 0) { ret nil; }
+    val mask: usize = r.p2p_counter_cap - 1;
+    var idx:  usize = p2p_hash(src_rank, dst_rank) & mask;
+    for (r.p2p_counters[idx].used != 0) {
+        if (r.p2p_counters[idx].src_rank == src_rank && r.p2p_counters[idx].dst_rank == dst_rank) {
+            ret ?r.p2p_counters[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+    ret nil;
+}
+
+# find or insert the counter entry for directed pair (src_rank, dst_rank), growing the table on demand (caller holds r.lock)
+fun ensure_p2p_counter(r: *Rendezvous, src_rank: usize, dst_rank: usize) *P2PCounter {
+    val existing: *P2PCounter = find_p2p_counter(r, src_rank, dst_rank);
+    if (existing != nil) { ret existing; }
+
+    if (r.p2p_counter_cap == 0 || r.p2p_counter_len >= r.p2p_counter_cap / 2) {
+        var new_cap: usize = 8;
+        if (r.p2p_counter_cap != 0) {
+            if (r.p2p_counter_cap > MAX_USIZE / 2) { ret nil; }
+            new_cap = r.p2p_counter_cap * 2;
+        }
+        if (new_cap > MAX_USIZE / $size_of(P2PCounter)) { ret nil; }
+        val nres: res[*P2PCounter, A.Error] = A.zallocate[P2PCounter](?r.alloc, new_cap);
+        if (sel nres.err) { ret nil; }
+        val ntab:  *P2PCounter = nres.ok;
+        val nmask: usize       = new_cap - 1;
+        if (r.p2p_counters != nil) {
+            var i: usize = 0;
+            for (i < r.p2p_counter_cap) {
+                if (r.p2p_counters[i].used != 0) {
+                    var j: usize = p2p_hash(r.p2p_counters[i].src_rank, r.p2p_counters[i].dst_rank) & nmask;
+                    for (ntab[j].used != 0) {
+                        j = (j + 1) & nmask;
+                    }
+                    ntab[j] = r.p2p_counters[i];
+                }
+                i = i + 1;
+            }
+            A.deallocate[P2PCounter](?r.alloc, r.p2p_counters, r.p2p_counter_cap);
+        }
+        r.p2p_counters    = ntab;
+        r.p2p_counter_cap = new_cap;
+    }
+
+    val mask: usize = r.p2p_counter_cap - 1;
+    var idx:  usize = p2p_hash(src_rank, dst_rank) & mask;
+    for (r.p2p_counters[idx].used != 0) {
+        idx = (idx + 1) & mask;
+    }
+    r.p2p_counters[idx] = P2PCounter{used: 1, src_rank: src_rank, dst_rank: dst_rank};
+    r.p2p_counter_len   = r.p2p_counter_len + 1;
+    ret ?r.p2p_counters[idx];
+}
+
+# validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted)
+fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    if (src == nil) { ret D.Error.configuration{}; }
+    val desc_err: D.Error = check_tensor_desc(src, device, out_desc);
+    if (!sel desc_err.ok) { ret desc_err; }
+    if (!T.dense(src) || out_desc.bytes > src.store.buffer.bytes || out_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+# validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src)
+fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    val src_err: D.Error = preflight_p2p_src(dst, device, out_desc);
+    if (!sel src_err.ok) { ret src_err; }
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    ret D.Error.ok{};
+}
+
+# drop one caller's reference on tr and recycle the slot once the final endpoint leaves (caller holds r.lock)
+fun release_p2p(r: *Rendezvous, tr: *P2PTransfer) {
+    tr.refs           = tr.refs - 1;
+    r.active_p2p_refs = r.active_p2p_refs - 1;
+    if (tr.refs != 0) { ret; }
+    if (tr.recv_scratch != nil) {
+        A.deallocate[u64](?r.alloc, tr.recv_scratch, tr.recv_words);
+    }
+    @tr = P2PTransfer{};
+}
+
+# resolve preflight once both endpoints of tr have entered (caller holds r.lock)
+fun resolve_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer, total_bytes: usize) {
+    val dl_st: u8 = check_deadline(tr.deadline);
+    if (dl_st == DEADLINE_EXPIRED) {
+        fault_p2p(r, tr, D.Error.timeout{});
+        ret;
+    }
+    if (dl_st == DEADLINE_CLOCK_ERR) {
+        fault_p2p(r, tr, D.Error.backend{});
+        ret;
+    }
+    if (!sel tr.sender_error.ok || !sel tr.receiver_error.ok) {
+        val ctr: *P2PCounter = find_p2p_counter(r, tr.src_rank, tr.dst_rank);
+        if (ctr == nil) {
+            fault_p2p(r, tr, D.Error.allocation{});
+            ret;
+        }
+        tr.outcome   = OUTCOME_REJECTED;
+        tr.phase     = P2P_PHASE_DONE;
+        tr.retired   = 1;
+        ctr.next_seq = tr.seq + 1;
+        condition.broadcast(?r.changed);
+        ret;
+    }
+    if (!B.same(tr.src_dtype, tr.dst_dtype) || tr.src_count != tr.dst_count) {
+        fault_p2p(r, tr, D.Error.mismatch{});
+        ret;
+    }
+    tr.total_bytes = total_bytes;
+    tr.phase       = P2P_PHASE_STREAMING;
+    condition.broadcast(?r.changed);
+}
+
+# wait until tr leaves P2P_PHASE_PREFLIGHT, tr.deadline expires, or wait fails (caller holds r.lock)
+fun wait_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer) {
+    for (tr.phase == P2P_PHASE_PREFLIGHT) {
+        val dl:    clock.Instant = tr.deadline;
+        val dl_st: u8            = check_deadline(dl);
+        if (dl_st == DEADLINE_EXPIRED) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (dl_st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, dl);
+        if (tr.phase != P2P_PHASE_PREFLIGHT) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+# wait until tr leaves P2P_PHASE_PREFLIGHT/P2P_PHASE_STREAMING, tr.deadline expires, or wait fails (caller holds r.lock)
+fun wait_p2p_preflight_or_streaming(r: *Rendezvous, tr: *P2PTransfer) {
+    for (tr.phase == P2P_PHASE_PREFLIGHT || tr.phase == P2P_PHASE_STREAMING) {
+        val dl:    clock.Instant = tr.deadline;
+        val dl_st: u8            = check_deadline(dl);
+        if (dl_st == DEADLINE_EXPIRED) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (dl_st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, dl);
+        if (tr.phase != P2P_PHASE_PREFLIGHT && tr.phase != P2P_PHASE_STREAMING) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+# wait until tr.outcome leaves OUTCOME_PENDING, tr.deadline expires, or wait fails (caller holds r.lock)
+fun wait_p2p_completion(r: *Rendezvous, tr: *P2PTransfer) {
+    for (tr.outcome == OUTCOME_PENDING) {
+        val dl:    clock.Instant = tr.deadline;
+        val dl_st: u8            = check_deadline(dl);
+        if (dl_st == DEADLINE_EXPIRED) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (dl_st == DEADLINE_CLOCK_ERR) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, dl);
+        if (tr.outcome != OUTCOME_PENDING) { ret; }
+        if (sel ws.timed_out) {
+            fault_p2p(r, tr, D.Error.timeout{});
+            ret;
+        }
+        if (sel ws.invalid || sel ws.failed) {
+            fault_p2p(r, tr, D.Error.backend{});
+            ret;
+        }
+    }
+}
+
+# receiver chunked upload, normal drain, completion latch, and failure-path cleanup drain (caller holds r.lock and a ref)
+fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tensor,
+    dst_written: *u1, drain_attempted: *u1) {
+    @dst_written     = 0;
+    @drain_attempted = 0;
+
+    if (tr.outcome == OUTCOME_PENDING) {
+        if (r.faulted != 0 || r.closed != 0) {
+            fault_p2p(r, tr, cross_fault_or_lost(r));
+        }
+        or {
+            val dl_ho: u8 = check_deadline(tr.deadline);
+            if (dl_ho == DEADLINE_EXPIRED) {
+                fault_p2p(r, tr, D.Error.timeout{});
+            }
+            or (dl_ho == DEADLINE_CLOCK_ERR) {
+                fault_p2p(r, tr, D.Error.backend{});
+            }
+            or (tr.recv_scratch == nil || tr.staged_bytes != tr.total_bytes) {
+                fault_p2p(r, tr, D.Error.backend{});
+            }
+        }
+    }
+
+    var write_ok: u1 = tr.outcome == OUTCOME_PENDING;
+    if (write_ok != 0) {
+        val recv_bytes: *u8   = tr.recv_scratch::*u8;
+        val total:      usize = tr.total_bytes;
+        var off:        usize = 0;
+        for (write_ok != 0 && tr.outcome == OUTCOME_PENDING && off < total) {
+            if (r.faulted != 0 || r.closed != 0) {
+                fault_p2p(r, tr, cross_fault_or_lost(r));
+                write_ok = 0;
+                brk;
+            }
+            val dl_pre: u8 = check_deadline(tr.deadline);
+            if (dl_pre == DEADLINE_EXPIRED) {
+                fault_p2p(r, tr, D.Error.timeout{});
+                write_ok = 0;
+                brk;
+            }
+            if (dl_pre == DEADLINE_CLOCK_ERR) {
+                fault_p2p(r, tr, D.Error.backend{});
+                write_ok = 0;
+                brk;
+            }
+            var chunk: usize = total - off;
+            if (chunk > P2P_CHUNK_BYTES) { chunk = P2P_CHUNK_BYTES; }
+            tr.writes_started = 1;
+            @dst_written      = 1;
+            mutex.unlock(?r.lock);
+            val chunk_ok: u1 = B.transfer(dst.store.buffer, off, (?recv_bytes[off])::ptr, chunk, 1);
+            mutex.lock(?r.lock);
+            if (tr.outcome != OUTCOME_PENDING) {
+                write_ok = 0;
+                brk;
+            }
+            if (r.faulted != 0 || r.closed != 0) {
+                fault_p2p(r, tr, cross_fault_or_lost(r));
+                write_ok = 0;
+                brk;
+            }
+            val dl_post: u8 = check_deadline(tr.deadline);
+            if (dl_post == DEADLINE_EXPIRED) {
+                fault_p2p(r, tr, D.Error.timeout{});
+                write_ok = 0;
+                brk;
+            }
+            if (dl_post == DEADLINE_CLOCK_ERR) {
+                fault_p2p(r, tr, D.Error.backend{});
+                write_ok = 0;
+                brk;
+            }
+            if (!chunk_ok) {
+                fault_p2p(r, tr, D.Error.backend{});
+                write_ok = 0;
+                brk;
+            }
+            off = off + chunk;
+        }
+    }
+
+    if (write_ok != 0 && tr.outcome == OUTCOME_PENDING) {
+        if (r.faulted != 0 || r.closed != 0) {
+            fault_p2p(r, tr, cross_fault_or_lost(r));
+            write_ok = 0;
+        }
+        or {
+            val dl_dr: u8 = check_deadline(tr.deadline);
+            if (dl_dr == DEADLINE_EXPIRED) {
+                fault_p2p(r, tr, D.Error.timeout{});
+                write_ok = 0;
+            }
+            or (dl_dr == DEADLINE_CLOCK_ERR) {
+                fault_p2p(r, tr, D.Error.backend{});
+                write_ok = 0;
+            }
+            or {
+                @drain_attempted = 1;
+                mutex.unlock(?r.lock);
+                write_ok = B.sync(g.device);
+                mutex.lock(?r.lock);
+            }
+        }
+    }
+
+    if (tr.outcome == OUTCOME_PENDING) {
+        if (r.faulted != 0 || r.closed != 0) {
+            fault_p2p(r, tr, cross_fault_or_lost(r));
+        }
+        or {
+            val dl_done: u8 = check_deadline(tr.deadline);
+            if (dl_done == DEADLINE_EXPIRED) {
+                fault_p2p(r, tr, D.Error.timeout{});
+            }
+            or (dl_done == DEADLINE_CLOCK_ERR) {
+                fault_p2p(r, tr, D.Error.backend{});
+            }
+            or (!write_ok) {
+                fault_p2p(r, tr, D.Error.backend{});
+            }
+            or {
+                tr.outcome = OUTCOME_OK;
+                tr.phase   = P2P_PHASE_DONE;
+                tr.retired = 1;
+                val ctr: *P2PCounter = find_p2p_counter(r, tr.src_rank, tr.dst_rank);
+                if (ctr != nil) { ctr.next_seq = tr.seq + 1; }
+                condition.broadcast(?r.changed);
+            }
+        }
+    }
+
+    if (tr.outcome == OUTCOME_FAULT && @dst_written != 0 && @drain_attempted == 0 && g.device.pending != 0) {
+        @drain_attempted = 1;
+        mutex.unlock(?r.lock);
+        B.sync(g.device);
+        mutex.lock(?r.lock);
+    }
+}
+
+# unified host-staged directed point-to-point transport for send and recv
+fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_recv: u1,
+    deadline: clock.Instant) D.Error {
+    val r: *Rendezvous = ctx;
+    if (r == nil) {
+        g.last_error = D.Error.configuration{};
+        ret D.Error.configuration{};
+    }
+    val rank: usize = g.rank;
+    var sr:   usize = rank;
+    var dr:   usize = peer;
+    if (is_recv != 0) {
+        sr = peer;
+        dr = rank;
+    }
+
+    # stage 1: local preflight and device sync outside r.lock
+    var desc:        TensorDesc;
+    var local_error: D.Error;
+    if (is_recv != 0) {
+        local_error = preflight_p2p_dst(tensor, g.device, ?desc);
+    }
+    or {
+        local_error = preflight_p2p_src(tensor, g.device, ?desc);
+    }
+    var stage_ok: u1 = sel local_error.ok;
+    if (stage_ok != 0 && !B.sync(g.device)) {
+        local_error = D.Error.backend{};
+        stage_ok    = 0;
+    }
+
+    # stage 2: counter lookup/allocation, pool attachment, receiver scratch allocation, and preflight resolution
+    mutex.lock(?r.lock);
+    if (r.initialized == 0 || g.world != r.world || rank >= r.world || peer >= r.world || peer == rank ||
+        r.ranks[rank].active == 0 || r.ranks[rank].device != g.device) {
+        mutex.unlock(?r.lock);
+        g.last_error = D.Error.configuration{};
+        ret D.Error.configuration{};
+    }
+
+    var ctr:      *P2PCounter = find_p2p_counter(r, sr, dr);
+    var seq:      u64         = 0;
+    var next_seq: u64         = 0;
+    if (ctr != nil) {
+        if (is_recv != 0) { seq = ctr.recv_seq; }
+        or                { seq = ctr.send_seq; }
+        next_seq = ctr.next_seq;
+    }
+
+    if (r.faulted != 0) {
+        val ret_err: D.Error = arrival_p2p_fault_error(r, sr, dr, seq);
+        mutex.unlock(?r.lock);
+        g.faulted    = 1;
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+    if (r.closed != 0) {
+        r.faulted      = 1;
+        r.fault_error  = D.Error.peer_lost{};
+        r.fault_is_p2p = 1;
+        r.fault_src    = sr;
+        r.fault_dst    = dr;
+        r.fault_seq    = seq;
+        mutex.unlock(?r.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.peer_lost{};
+        ret D.Error.peer_lost{};
+    }
+
+    if (ctr == nil) {
+        ctr = ensure_p2p_counter(r, sr, dr);
+        if (ctr == nil) {
+            val local_ok: u1 = sel local_error.ok;
+            if (local_ok != 0) { local_error = D.Error.allocation{}; }
+            stage_ok = 0;
+        }
+    }
+
+    var found:       *P2PTransfer = nil;
+    var free_slot:   *P2PTransfer = nil;
+    var retired_dup: u1           = 0;
+    if (r.p2p_pool != nil) {
+        var i: usize = 0;
+        for (i < r.world) {
+            val slot: *P2PTransfer = ?r.p2p_pool[i];
+            if (slot.refs != 0) {
+                if (slot.src_rank == sr && slot.dst_rank == dr && slot.seq == seq) {
+                    if (slot.retired != 0) { retired_dup = 1; }
+                    or                     { found = slot; }
+                }
+            }
+            or (slot.phase == P2P_PHASE_IDLE && free_slot == nil) {
+                free_slot = slot;
+            }
+            i = i + 1;
+        }
+    }
+
+    if (retired_dup != 0 || (found == nil && (seq != next_seq || free_slot == nil))) {
+        r.faulted      = 1;
+        r.fault_error  = D.Error.mismatch{};
+        r.fault_is_p2p = 1;
+        r.fault_src    = sr;
+        r.fault_dst    = dr;
+        r.fault_seq    = seq;
+        fault_pending_all(r, D.Error.faulted{}, D.Error.faulted{});
+        mutex.unlock(?r.lock);
+        g.faulted    = 1;
+        g.last_error = D.Error.mismatch{};
+        ret D.Error.mismatch{};
+    }
+
+    var tr: *P2PTransfer = found;
+    if (tr != nil) {
+        var own_entered: u1 = tr.sender_entered;
+        if (is_recv != 0) { own_entered = tr.receiver_entered; }
+        if (tr.phase != P2P_PHASE_PREFLIGHT || own_entered != 0) {
+            fault_p2p(r, tr, D.Error.mismatch{});
+            mutex.unlock(?r.lock);
+            g.faulted    = 1;
+            g.last_error = D.Error.mismatch{};
+            ret D.Error.mismatch{};
+        }
+    }
+    or {
+        tr  = free_slot;
+        @tr = P2PTransfer{
+            src_rank: sr,
+            dst_rank: dr,
+            seq:      seq,
+            phase:    P2P_PHASE_PREFLIGHT,
+            outcome:  OUTCOME_PENDING,
+        };
+    }
+
+    if (is_recv != 0 && stage_ok != 0 && desc.bytes != 0 &&
+        (tr.sender_entered == 0 || sel tr.sender_error.ok)) {
+        val want_words: usize              = bytes_to_words(desc.bytes);
+        val sres:       res[*u64, A.Error] = A.allocate[u64](?r.alloc, want_words);
+        if (sel sres.err) {
+            local_error = D.Error.allocation{};
+            stage_ok    = 0;
+        }
+        or {
+            tr.recv_scratch = sres.ok;
+            tr.recv_words   = want_words;
+        }
+    }
+
+    tr.refs           = tr.refs + 1;
+    r.active_p2p_refs = r.active_p2p_refs + 1;
+    if (is_recv != 0) {
+        tr.receiver_entered = 1;
+        tr.receiver_error   = local_error;
+        if (stage_ok != 0) {
+            tr.dst_dtype = desc.dtype;
+            tr.dst_count = tensor.count;
+        }
+    }
+    or {
+        tr.sender_entered = 1;
+        tr.sender_error   = local_error;
+        if (stage_ok != 0) {
+            tr.src_dtype = desc.dtype;
+            tr.src_count = tensor.count;
+        }
+    }
+
+    if (tr.has_deadline == 0 || clock.instant_before(deadline, tr.deadline)) {
+        val tightened: u1 = tr.has_deadline != 0;
+        tr.has_deadline = 1;
+        tr.deadline     = deadline;
+        if (tightened != 0) { condition.broadcast(?r.changed); }
+    }
+
+    if (tr.sender_entered != 0 && tr.receiver_entered != 0) {
+        resolve_p2p_preflight(r, tr, desc.bytes);
+    }
+
+    # stage 3 (sender chunked download into receiver scratch) and stage 4 (receiver chunked upload and drain)
+    var dst_written:     u1 = 0;
+    var drain_attempted: u1 = 0;
+    if (is_recv != 0) {
+        wait_p2p_preflight_or_streaming(r, tr);
+        if (tr.phase == P2P_PHASE_UPLOADING) {
+            p2p_upload_stage(r, tr, g, tensor, ?dst_written, ?drain_attempted);
+        }
+    }
+    or {
+        wait_p2p_preflight(r, tr);
+        if (tr.phase == P2P_PHASE_STREAMING) {
+            if (tr.recv_scratch == nil) {
+                fault_p2p(r, tr, D.Error.backend{});
+            }
+            or {
+                val recv_bytes: *u8   = tr.recv_scratch::*u8;
+                val total:      usize = tr.total_bytes;
+                var off:        usize = 0;
+                for (tr.outcome == OUTCOME_PENDING && off < total) {
+                    if (r.faulted != 0 || r.closed != 0) {
+                        fault_p2p(r, tr, cross_fault_or_lost(r));
+                        brk;
+                    }
+                    val dl_pre: u8 = check_deadline(tr.deadline);
+                    if (dl_pre == DEADLINE_EXPIRED) {
+                        fault_p2p(r, tr, D.Error.timeout{});
+                        brk;
+                    }
+                    if (dl_pre == DEADLINE_CLOCK_ERR) {
+                        fault_p2p(r, tr, D.Error.backend{});
+                        brk;
+                    }
+                    var chunk: usize = total - off;
+                    if (chunk > P2P_CHUNK_BYTES) { chunk = P2P_CHUNK_BYTES; }
+                    mutex.unlock(?r.lock);
+                    val chunk_ok: u1 = B.transfer(tensor.store.buffer, off, (?recv_bytes[off])::ptr, chunk, 0);
+                    mutex.lock(?r.lock);
+                    if (tr.outcome != OUTCOME_PENDING) { brk; }
+                    if (r.faulted != 0 || r.closed != 0) {
+                        fault_p2p(r, tr, cross_fault_or_lost(r));
+                        brk;
+                    }
+                    val dl_post: u8 = check_deadline(tr.deadline);
+                    if (dl_post == DEADLINE_EXPIRED) {
+                        fault_p2p(r, tr, D.Error.timeout{});
+                        brk;
+                    }
+                    if (dl_post == DEADLINE_CLOCK_ERR) {
+                        fault_p2p(r, tr, D.Error.backend{});
+                        brk;
+                    }
+                    if (!chunk_ok) {
+                        fault_p2p(r, tr, D.Error.backend{});
+                        brk;
+                    }
+                    off             = off + chunk;
+                    tr.staged_bytes = off;
+                }
+                if (tr.outcome == OUTCOME_PENDING) {
+                    if (r.faulted != 0 || r.closed != 0) {
+                        fault_p2p(r, tr, cross_fault_or_lost(r));
+                    }
+                    or {
+                        val dl_fin: u8 = check_deadline(tr.deadline);
+                        if (dl_fin == DEADLINE_EXPIRED) {
+                            fault_p2p(r, tr, D.Error.timeout{});
+                        }
+                        or (dl_fin == DEADLINE_CLOCK_ERR) {
+                            fault_p2p(r, tr, D.Error.backend{});
+                        }
+                        or {
+                            tr.phase = P2P_PHASE_UPLOADING;
+                            condition.broadcast(?r.changed);
+                        }
+                    }
+                }
+            }
+        }
+        wait_p2p_completion(r, tr);
+    }
+
+    val final_outcome: u8      = tr.outcome;
+    val final_err:     D.Error = tr.fault_error;
+    if (final_outcome == OUTCOME_OK || final_outcome == OUTCOME_REJECTED) {
+        val exit_ctr: *P2PCounter = find_p2p_counter(r, sr, dr);
+        if (exit_ctr != nil) {
+            if (is_recv != 0) { exit_ctr.recv_seq = seq + 1; }
+            or                { exit_ctr.send_seq = seq + 1; }
+        }
+    }
+    release_p2p(r, tr);
+    mutex.unlock(?r.lock);
+
+    if (final_outcome == OUTCOME_OK) {
+        if (is_recv != 0) { bump_storage_version(tensor.store); }
+        g.last_error = D.Error.ok{};
+        ret D.Error.ok{};
+    }
+    if (final_outcome == OUTCOME_REJECTED) {
+        var ret_err: D.Error = D.Error.peer_rejected{};
+        if (!sel local_error.ok) { ret_err = local_error; }
+        g.last_error = ret_err;
+        ret ret_err;
+    }
+
+    if (is_recv != 0 && dst_written != 0) { mark_unusable(tensor); }
+    g.faulted    = 1;
+    g.last_error = final_err;
+    ret final_err;
+}
+
+# host-staged directed point-to-point send transport callback
+fun rendezvous_send(ctx: ptr, g: *D.Group, src: *T.Tensor, dst_rank: usize,
+    deadline: clock.Instant) D.Error {
+    ret rendezvous_p2p(ctx, g, src, dst_rank, 0, deadline);
+}
+
+# host-staged directed point-to-point recv transport callback
+fun rendezvous_recv(ctx: ptr, g: *D.Group, dst: *T.Tensor, src_rank: usize,
+    deadline: clock.Instant) D.Error {
+    ret rendezvous_p2p(ctx, g, dst, src_rank, 1, deadline);
 }
 
 #[testing]
@@ -1404,20 +2202,26 @@ fun tracker_reset(st: *StageTracker, expected: usize) {
 
 #[testing]
 rec SpyCtx {
-    rank:                  usize;
-    syncs:                 usize;
-    downloads:             usize;
-    uploads:               usize;
-    closes:                usize;
-    fail_sync_on:          usize;
-    sleep_sync_on:         usize;
-    sleep_sync_ms:         i64;
-    fail_download_on:      usize;
-    fail_upload_on:        usize;
-    tracker:               *StageTracker;
-    sync_entered_gate:     *TestGate;
-    in_upload_signal_gate: *TestGate;
-    wait_in_upload_gate:   *TestGate;
+    rank:                    usize;
+    syncs:                   usize;
+    downloads:               usize;
+    uploads:                 usize;
+    closes:                  usize;
+    max_download_bytes:      usize;
+    max_upload_bytes:        usize;
+    fail_sync_on:            usize;
+    sleep_sync_on:           usize;
+    sleep_sync_ms:           i64;
+    fail_download_on:        usize;
+    fail_upload_on:          usize;
+    hold_download_on:        usize;
+    hold_upload_on:          usize;
+    tracker:                 *StageTracker;
+    sync_entered_gate:       *TestGate;
+    in_download_signal_gate: *TestGate;
+    wait_in_download_gate:   *TestGate;
+    in_upload_signal_gate:   *TestGate;
+    wait_in_upload_gate:     *TestGate;
 }
 
 #[testing]
@@ -1445,6 +2249,7 @@ fun spy_transfer(ctx: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, 
     val s: *SpyCtx = ctx;
     if (upload) {
         s.uploads = s.uploads + 1;
+        if (size > s.max_upload_bytes) { s.max_upload_bytes = size; }
         if (s.tracker != nil) {
             mutex.lock(?s.tracker.lock);
             if (s.tracker.downloads_done < s.tracker.expected_downloads) {
@@ -1455,14 +2260,25 @@ fun spy_transfer(ctx: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, 
             mutex.unlock(?s.tracker.lock);
         }
         if (s.fail_upload_on != 0 && s.uploads == s.fail_upload_on) { ret 0; }
+        if (s.hold_upload_on != 0 && s.uploads == s.hold_upload_on) {
+            if (s.in_upload_signal_gate != nil) { gate_signal(s.in_upload_signal_gate); }
+            if (s.wait_in_upload_gate != nil)   { gate_wait_ms(s.wait_in_upload_gate, 2000); }
+        }
         val ok: u1 = cpu.HOST.transfer(cpu.HOST.context, b, offset, host, size, upload);
-        if (s.in_upload_signal_gate != nil) { gate_signal(s.in_upload_signal_gate); }
-        if (s.wait_in_upload_gate != nil)   { gate_wait_ms(s.wait_in_upload_gate, 2000); }
+        if (s.hold_upload_on == 0) {
+            if (s.in_upload_signal_gate != nil) { gate_signal(s.in_upload_signal_gate); }
+            if (s.wait_in_upload_gate != nil)   { gate_wait_ms(s.wait_in_upload_gate, 2000); }
+        }
         ret ok;
     }
 
     s.downloads = s.downloads + 1;
+    if (size > s.max_download_bytes)                                  { s.max_download_bytes = size; }
     if (s.fail_download_on != 0 && s.downloads == s.fail_download_on) { ret 0; }
+    if (s.hold_download_on != 0 && s.downloads == s.hold_download_on) {
+        if (s.in_download_signal_gate != nil) { gate_signal(s.in_download_signal_gate); }
+        if (s.wait_in_download_gate != nil)   { gate_wait_ms(s.wait_in_download_gate, 2000); }
+    }
     val ok: u1 = cpu.HOST.transfer(cpu.HOST.context, b, offset, host, size, upload);
     if (s.tracker != nil) {
         if (s.rank == 1) {
@@ -1571,6 +2387,27 @@ fun verify_unusable(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, n: usize) u1 {
 }
 
 #[testing]
+fun verify_unusable_large(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor) u1 {
+    if (tape == nil || x == nil || sev == nil || x.store == nil ||
+        x.store.root == nil || x.store.root.store == nil || sev.store == nil) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.valid(tape, x) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (T.valid(tape, sev) || !sel tape.failure.unloaded) { ret 0; }
+    tape.failure = T.Error.ok{};
+    T.read(x, 0);
+    val x_unl: u1 = sel tape.failure.unloaded;
+    if (!x_unl) { ret 0; }
+    tape.failure = T.Error.ok{};
+    T.read(sev, 0);
+    val sev_unl: u1 = sel tape.failure.unloaded;
+    if (!sev_unl) { ret 0; }
+    tape.failure = T.Error.ok{};
+    if (x.store.released != 0 || x.store.root.store.released != 0 || sev.store.released != 0) { ret 0; }
+    ret 1;
+}
+
+#[testing]
 rec RankJob {
     g:          *D.Group;
     src:        *T.Tensor;
@@ -1578,6 +2415,7 @@ rec RankJob {
     kind:       u8;
     op:         D.ReduceOp;
     root:       usize;
+    peer:       usize;
     start_gate: *TestGate;
     done_gate:  *TestGate;
     err:        D.Error;
@@ -1596,8 +2434,14 @@ fun run_rank_job(arg: *u8) {
     or (j.kind == 2) {
         j.err = D.reduce_scatter(j.g, j.src, j.dst, j.op);
     }
-    or {
+    or (j.kind == 3) {
         j.err = D.broadcast(j.g, j.src, j.dst, j.root);
+    }
+    or (j.kind == 4) {
+        j.err = D.send(j.g, j.src, j.peer);
+    }
+    or {
+        j.err = D.recv(j.g, j.dst, j.peer);
     }
     if (j.done_gate != nil) { gate_bump(j.done_gate); }
 }
@@ -1990,6 +2834,14 @@ test dist_rv__configuration_lifecycle_and_teardown_guards {
     if (world(?r) != 0)                                    { ret 41; }
     if (testing.refused_count(?chk) != refused2 + 1)       { ret 11; }
     if (!testing.clean(?chk))                              { ret 12; }
+
+    val before3:  usize = testing.attempt_count(?chk);
+    val refused3: usize = testing.refused_count(?chk);
+    testing.fail_at_ordinal(?chk, before3 + 3);
+    if (!err_eq(init(?r, alloc, 2), D.Error.allocation{})) { ret 52; }
+    if (world(?r) != 0)                                    { ret 53; }
+    if (testing.refused_count(?chk) != refused3 + 1)       { ret 54; }
+    if (!testing.clean(?chk))                              { ret 55; }
     testing.clear_failure(?chk);
 
     var c0:       SpyCtx;
@@ -2032,11 +2884,27 @@ test dist_rv__configuration_lifecycle_and_teardown_guards {
     if (dev1.users != 0) { ret 31; }
     r.gens[0].refs = 1;
     if (close(?r) != 0) { ret 43; }
-    r.gens[0].refs = 0;
+    r.gens[0].refs    = 0;
+    r.active_p2p_refs = 1;
+    if (close(?r) != 0) { ret 56; }
+    r.active_p2p_refs = 0;
     if (close(?r) != 1)                                         { ret 44; }
     if (world(?r) != 0 || close(?r) != 0)                       { ret 45; }
     if (faulted(?r) != 0 || !B.close(?dev0) || !B.close(?dev1)) { ret 32; }
     if (!testing.clean(?chk))                                   { ret 33; }
+
+    # world == 1 skips P2P pool/counter allocation and rejects send/recv locally
+    var solo_r: Rendezvous;
+    var solo_g: D.Group;
+    dev0 = spy_device(?c0);
+    if (!err_eq(init(?solo_r, alloc, 1), D.Error.ok{}))                                      { ret 57; }
+    if (solo_r.p2p_pool != nil || solo_r.p2p_counters != nil || solo_r.p2p_counter_cap != 0) { ret 58; }
+    if (!err_eq(join(?solo_r, ?solo_g, 0, ?dev0, 500), D.Error.ok{}))                        { ret 59; }
+    if (!err_eq(D.send(?solo_g, nil, 0), D.Error.configuration{}) ||
+        !err_eq(D.recv(?solo_g, nil, 0), D.Error.configuration{}) ||
+        solo_r.p2p_counters != nil || faulted(?solo_r) != 0 || D.faulted(?solo_g) != 0) { ret 60; }
+    D.dnit(?solo_g);
+    if (!close(?solo_r) || !B.close(?dev0) || !testing.clean(?chk)) { ret 61; }
 
     # join on a faulted rendezvous returns Error.faulted without attaching the device
     dev0 = spy_device(?c0);
@@ -2085,6 +2953,7 @@ test dist_rv__configuration_lifecycle_and_teardown_guards {
     T.dnit(?ht1);
     D.dnit(?g0);
     D.dnit(?g1);
+    if (host_r.p2p_counters != nil || host_r.p2p_counter_cap != 0)                    { ret 62; }
     if (!ok_host || !close(?host_r) || faulted(?host_r) != 0 || !testing.clean(?chk)) { ret 38; }
 }
 
@@ -3152,6 +4021,16 @@ fun dummy_bc(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, root: usize,
     ret D.Error.ok{};
 }
 
+#[testing]
+fun dummy_send(ctx: ptr, g: *D.Group, src: *T.Tensor, dst_rank: usize, dl: time.Instant) D.Error {
+    ret D.Error.ok{};
+}
+
+#[testing]
+fun dummy_recv(ctx: ptr, g: *D.Group, dst: *T.Tensor, src_rank: usize, dl: time.Instant) D.Error {
+    ret D.Error.ok{};
+}
+
 test dist_rv__join_rejects_nonempty_group_without_clobber {
     var chk: testing.Testing;
     if (!chk_init(?chk)) { ret 1; }
@@ -3180,21 +4059,26 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     val orig_ag:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, time.Instant) D.Error             = g0.all_gather;
     val orig_rs:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, D.ReduceOp, time.Instant) D.Error = g0.reduce_scatter;
     val orig_bc:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, usize, time.Instant) D.Error      = g0.broadcast;
+    val orig_send:  fun(ptr, *D.Group, *T.Tensor, usize, time.Instant) D.Error                 = g0.send;
+    val orig_recv:  fun(ptr, *D.Group, *T.Tensor, usize, time.Instant) D.Error                 = g0.recv;
     val orig_leave: fun(ptr, *D.Group)                                                         = g0.leave;
     if (orig_leave == nil || orig_ar == nil || orig_ctx != ?r || orig_dev != ?dev0) { ret 5; }
     if (orig_ag == nil || orig_rs == nil || orig_bc == nil)                         { ret 21; }
+    if (orig_send == nil || orig_recv == nil)                                       { ret 31; }
 
     # re-joining the same live Group on its own rank fails without mutating g0
     if (!err_eq(join(?r, ?g0, 0, ?dev0, 500), D.Error.configuration{})) { ret 6; }
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev0.users != 1) { ret 7; }
     if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 22; }
+    if (g0.send != orig_send || g0.recv != orig_recv)                                        { ret 32; }
 
     # re-joining the live Group on an unclaimed rank fails without clobbering g0 or attaching dev1
     if (!err_eq(join(?r, ?g0, 1, ?dev1, 500), D.Error.configuration{})) { ret 8; }
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev1.users != 0) { ret 9; }
     if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 23; }
+    if (g0.send != orig_send || g0.recv != orig_recv)                                        { ret 33; }
 
     # partially dirty Group (no leave) fails before touching the handle or attaching dev1
     var dirty_g: D.Group = D.Group{last_error: D.Error.timeout{}};
@@ -3202,19 +4086,29 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     if (!err_eq(dirty_g.last_error, D.Error.timeout{}) || dirty_g.leave != nil ||
         dirty_g.all_reduce != nil || dev1.users != 0) { ret 11; }
 
-    # dirty Groups with only one of all_gather, reduce_scatter, or broadcast set fail without clobber or attach
+    # dirty Groups with only one of all_gather, reduce_scatter, broadcast, send, or recv set fail without clobber or attach
     var dirty_ag: D.Group = D.Group{all_gather: dummy_ag};
     if (!err_eq(join(?r, ?dirty_ag, 1, ?dev1, 500), D.Error.configuration{})) { ret 25; }
     if (dirty_ag.all_gather != dummy_ag || dirty_ag.all_reduce != nil || dirty_ag.reduce_scatter != nil ||
-        dirty_ag.broadcast != nil || dirty_ag.leave != nil || dev1.users != 0) { ret 26; }
+        dirty_ag.broadcast != nil || dirty_ag.send != nil || dirty_ag.recv != nil || dirty_ag.leave != nil || dev1.users != 0) { ret 26; }
     var dirty_rs: D.Group = D.Group{reduce_scatter: dummy_rs};
     if (!err_eq(join(?r, ?dirty_rs, 1, ?dev1, 500), D.Error.configuration{})) { ret 27; }
     if (dirty_rs.reduce_scatter != dummy_rs || dirty_rs.all_reduce != nil || dirty_rs.all_gather != nil ||
-        dirty_rs.broadcast != nil || dirty_rs.leave != nil || dev1.users != 0) { ret 28; }
+        dirty_rs.broadcast != nil || dirty_rs.send != nil || dirty_rs.recv != nil || dirty_rs.leave != nil || dev1.users != 0) { ret 28; }
     var dirty_bc: D.Group = D.Group{broadcast: dummy_bc};
     if (!err_eq(join(?r, ?dirty_bc, 1, ?dev1, 500), D.Error.configuration{})) { ret 29; }
     if (dirty_bc.broadcast != dummy_bc || dirty_bc.all_reduce != nil || dirty_bc.all_gather != nil ||
-        dirty_bc.reduce_scatter != nil || dirty_bc.leave != nil || dev1.users != 0) { ret 30; }
+        dirty_bc.reduce_scatter != nil || dirty_bc.send != nil || dirty_bc.recv != nil || dirty_bc.leave != nil || dev1.users != 0) { ret 30; }
+    var dirty_send: D.Group = D.Group{send: dummy_send};
+    if (!err_eq(join(?r, ?dirty_send, 1, ?dev1, 500), D.Error.configuration{})) { ret 35; }
+    if (dirty_send.send != dummy_send || dirty_send.recv != nil || dirty_send.all_reduce != nil ||
+        dirty_send.all_gather != nil || dirty_send.reduce_scatter != nil || dirty_send.broadcast != nil ||
+        dirty_send.leave != nil || dev1.users != 0) { ret 36; }
+    var dirty_recv: D.Group = D.Group{recv: dummy_recv};
+    if (!err_eq(join(?r, ?dirty_recv, 1, ?dev1, 500), D.Error.configuration{})) { ret 37; }
+    if (dirty_recv.recv != dummy_recv || dirty_recv.send != nil || dirty_recv.all_reduce != nil ||
+        dirty_recv.all_gather != nil || dirty_recv.reduce_scatter != nil || dirty_recv.broadcast != nil ||
+        dirty_recv.leave != nil || dev1.users != 0) { ret 38; }
 
     # rank 1 remained unclaimed and accepts a fresh zeroed Group
     if (!err_eq(join(?r, ?g1, 1, ?dev1, 500), D.Error.ok{}) || dev1.users != 1) { ret 12; }
@@ -3227,6 +4121,7 @@ test dist_rv__join_rejects_nonempty_group_without_clobber {
     if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
         g0.device != orig_dev || g0.rank != 0 || dev1.users != 1) { ret 17; }
     if (g0.all_gather != orig_ag || g0.reduce_scatter != orig_rs || g0.broadcast != orig_bc) { ret 24; }
+    if (g0.send != orig_send || g0.recv != orig_recv)                                        { ret 34; }
 
     D.dnit(?fg);
     D.dnit(?g0);
@@ -5243,4 +6138,1540 @@ test dist_rv__row_parallel_linear_happy_and_bias_failure {
         }
     }
     if (!cluster_close(?c2, ?chk)) { ret 26; }
+}
+
+#[testing]
+fun wait_p2p_refs_ms(r: *Rendezvous, target: usize, ms: i64) u1 {
+    val end: time.Instant = deadline_after_ms(ms);
+    mutex.lock(?r.lock);
+    for (r.active_p2p_refs < target && r.faulted == 0) {
+        val now: time.InstantClock = time.instant();
+        if (sel now.err)                       { brk; }
+        if (!time.instant_before(now.ok, end)) { brk; }
+        var step: time.Instant = time.instant_add(now.ok, duration.MILLISECOND);
+        if (time.instant_after(step, end)) { step = end; }
+        val st: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, step);
+        if (sel st.invalid || sel st.failed) { brk; }
+    }
+    val got: u1 = r.active_p2p_refs >= target;
+    mutex.unlock(?r.lock);
+    ret got;
+}
+
+#[testing]
+fun fill_pattern_bytes(buf: *u8, n_bytes: usize, seed: u8) {
+    var i: usize = 0;
+    for (i < n_bytes) {
+        val mix: usize = seed::usize + i * 37 + (i >> 8) * 13 + (i >> 16) * 7;
+        buf[i] = (mix & 255)::u8;
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun make_pattern_bytes(t: *T.Tape, n_bytes: usize, seed: u8) *T.Tensor {
+    var dims: [1]usize  = [1]usize{n_bytes};
+    val x:    *T.Tensor = T.blank_as(t, ?dims[0], 1, 0, B.DType.uint8{});
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret nil; }
+    val p: *u8 = x.store.buffer.mapped;
+    fill_pattern_bytes(p, n_bytes, seed);
+    B.wrote(x.store.buffer);
+    ret x;
+}
+
+#[testing]
+fun make_raw_bytes_tensor(t: *T.Tape, dtype: B.DType, count: usize, src: ptr) *T.Tensor {
+    var dims: [1]usize  = [1]usize{count};
+    val x:    *T.Tensor = T.blank_as(t, ?dims[0], 1, 0, dtype);
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret nil; }
+    val bytes: usize = count * B.size(dtype);
+    val dst:   *u8   = x.store.buffer.mapped;
+    val sp:    *u8   = src;
+    var i:     usize = 0;
+    for (i < bytes) {
+        dst[i] = sp[i];
+        i      = i + 1;
+    }
+    B.wrote(x.store.buffer);
+    ret x;
+}
+
+#[testing]
+fun verify_pattern_bytes(x: *T.Tensor, n_bytes: usize, seed: u8) u1 {
+    if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret 0; }
+    if (!B.sync(x.store.buffer.device))                                                      { ret 0; }
+    val p: *u8   = x.store.buffer.mapped;
+    var i: usize = 0;
+    for (i < n_bytes) {
+        val mix: usize = seed::usize + i * 37 + (i >> 8) * 13 + (i >> 16) * 7;
+        if (p[i] != (mix & 255)::u8) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun verify_buffers_equal_bytes(a: *T.Tensor, b: *T.Tensor, n_bytes: usize) u1 {
+    if (a == nil || b == nil || a.store == nil || b.store == nil ||
+        a.store.buffer == nil || b.store.buffer == nil ||
+        a.store.buffer.mapped == nil || b.store.buffer.mapped == nil) { ret 0; }
+    if (!B.sync(a.store.buffer.device) || !B.sync(b.store.buffer.device)) { ret 0; }
+    val pa: *u8   = a.store.buffer.mapped;
+    val pb: *u8   = b.store.buffer.mapped;
+    var i:  usize = 0;
+    for (i < n_bytes) {
+        if (pa[i] != pb[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun verify_untouched_pattern(x: *T.Tensor, snap: *RankSnapshot, n_bytes: usize, seed: u8) u1 {
+    if (x.store.version != snap.version)      { ret 0; }
+    if (x.store.buffer.writes != snap.writes) { ret 0; }
+    if (x.store.unloaded != 0)                { ret 0; }
+    ret verify_pattern_bytes(x, n_bytes, seed);
+}
+
+#[testing]
+fun run_p2p_pair(g_src: *D.Group, src: *T.Tensor, src_peer: usize, src_gate: *TestGate,
+    g_dst: *D.Group, dst: *T.Tensor, dst_peer: usize, dst_gate: *TestGate,
+    e_src: *D.Error, e_dst: *D.Error) u1 {
+    var js: RankJob = RankJob{g: g_src, src: src, kind: 4, peer: src_peer, start_gate: src_gate};
+    var jd: RankJob = RankJob{g: g_dst, dst: dst, kind: 5, peer: dst_peer, start_gate: dst_gate};
+    var ts: thread.Thread;
+    var td: thread.Thread;
+    if (!spawn_job(?jd, ?td)) { ret 0; }
+    if (!spawn_job(?js, ?ts)) {
+        if (dst_gate != nil) { gate_signal(dst_gate); }
+        thread.join(?td);
+        ret 0;
+    }
+    thread.join(?ts);
+    thread.join(?td);
+    @e_src = js.err;
+    @e_dst = jd.err;
+    ret 1;
+}
+
+#[testing]
+fun read_p2p_seqs(r: *Rendezvous, src_rank: usize, dst_rank: usize,
+    send_seq: *u64, recv_seq: *u64, next_seq: *u64) u1 {
+    mutex.lock(?r.lock);
+    val ctr: *P2PCounter = find_p2p_counter(r, src_rank, dst_rank);
+    if (ctr == nil) {
+        @send_seq = 0;
+        @recv_seq = 0;
+        @next_seq = 0;
+        mutex.unlock(?r.lock);
+        ret 0;
+    }
+    @send_seq = ctr.send_seq;
+    @recv_seq = ctr.recv_seq;
+    @next_seq = ctr.next_seq;
+    mutex.unlock(?r.lock);
+    ret 1;
+}
+
+#[testing]
+fun check_p2p_recovery(r: *Rendezvous, g0: *D.Group, t0: *T.Tape, g1: *D.Group, t1: *T.Tape) u1 {
+    var s_before: u64;
+    var r_before: u64;
+    var n_before: u64;
+    read_p2p_seqs(r, g0.rank, g1.rank, ?s_before, ?r_before, ?n_before);
+    val g0_seq: u64 = g0.seq;
+    val g1_seq: u64 = g1.seq;
+
+    var in_v: [4]f32    = [4]f32{1.5, -2.25, 3.75, 8.0};
+    var sn_v: [4]f32    = [4]f32{-9.0, -9.0, -9.0, -9.0};
+    val s:    *T.Tensor = raw_vec(t0, B.DType.single{}, ?in_v[0], 4);
+    val d:    *T.Tensor = raw_vec(t1, B.DType.single{}, ?sn_v[0], 4);
+    if (s == nil || d == nil) { ret 0; }
+
+    var es: D.Error;
+    var ed: D.Error;
+    if (!run_p2p_pair(g0, s, g1.rank, nil, g1, d, g0.rank, nil, ?es, ?ed)) { ret 0; }
+    if (!err_eq(es, D.Error.ok{}) || !err_eq(ed, D.Error.ok{}))            { ret 0; }
+    if (!verify_raw_bytes(d, ?in_v[0], 16))                                { ret 0; }
+    if (g0.seq != g0_seq || g1.seq != g1_seq)                              { ret 0; }
+
+    var s_after: u64;
+    var r_after: u64;
+    var n_after: u64;
+    if (!read_p2p_seqs(r, g0.rank, g1.rank, ?s_after, ?r_after, ?n_after)) { ret 0; }
+    ret s_after == s_before + 1 && r_after == r_before + 1 && n_after == n_before + 1;
+}
+
+#[testing]
+fun assert_p2p_preflight_no_recovery(r: *Rendezvous, g0: *D.Group, s0: *T.Tensor,
+    g1: *D.Group, d1: *T.Tensor, check_d1: u1, d1_expect: ptr, d1_bytes: usize,
+    want_e0: D.Error, want_e1: D.Error, s0_gate: *TestGate, d1_gate: *TestGate) u1 {
+    var snap1: RankSnapshot;
+    if (check_d1) { snapshot_tensor(d1, ?snap1); }
+    var s_before: u64;
+    var r_before: u64;
+    var n_before: u64;
+    read_p2p_seqs(r, g0.rank, g1.rank, ?s_before, ?r_before, ?n_before);
+    val g0_seq: u64 = g0.seq;
+    val g1_seq: u64 = g1.seq;
+
+    var e0: D.Error;
+    var e1: D.Error;
+    if (!run_p2p_pair(g0, s0, g1.rank, s0_gate, g1, d1, g0.rank, d1_gate, ?e0, ?e1)) { ret 0; }
+    if (!err_eq(e0, want_e0) || !err_eq(e1, want_e1))                                { ret 0; }
+    if (g0.seq != g0_seq || g1.seq != g1_seq)                                        { ret 0; }
+    if (D.faulted(g0) != 0 || D.faulted(g1) != 0 || faulted(r) != 0)                 { ret 0; }
+
+    var s_after: u64;
+    var r_after: u64;
+    var n_after: u64;
+    if (!read_p2p_seqs(r, g0.rank, g1.rank, ?s_after, ?r_after, ?n_after))             { ret 0; }
+    if (s_after != s_before + 1 || r_after != r_before + 1 || n_after != n_before + 1) { ret 0; }
+    if (check_d1) {
+        if (d1.store.unloaded == 0) {
+            if (!verify_untouched_raw(d1, ?snap1, d1_expect, d1_bytes)) { ret 0; }
+        }
+        or {
+            if (d1.store.version != snap1.version || d1.store.buffer.writes != snap1.writes) { ret 0; }
+        }
+    }
+    ret 1;
+}
+
+#[testing]
+fun assert_p2p_preflight_case(r: *Rendezvous, g0: *D.Group, t0: *T.Tape, s0: *T.Tensor,
+    g1: *D.Group, t1: *T.Tape, d1: *T.Tensor, check_d1: u1, d1_expect: ptr, d1_bytes: usize,
+    want_e0: D.Error, want_e1: D.Error, s0_gate: *TestGate, d1_gate: *TestGate) u1 {
+    if (!assert_p2p_preflight_no_recovery(r, g0, s0, g1, d1, check_d1, d1_expect, d1_bytes, want_e0, want_e1, s0_gate, d1_gate)) {
+        ret 0;
+    }
+    ret check_p2p_recovery(r, g0, t0, g1, t1);
+}
+
+test dist_rv__p2p_dtypes_chunking_layouts_and_no_autograd {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    var c2: TestCluster;
+    if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 2; }
+
+    # 1. all 7 B.DType values bit-exact including -0.0 and sNaN bit patterns
+    var d64_bits: [4]u64 = [4]u64{0x8000000000000000u64, 0x7ff0000000000001u64, 0x7ff8000000000000u64, 0x400921fb54442d18u64};
+    var f32_bits: [4]u32 = [4]u32{0x80000000u32, 0x7f800001u32, 0x7fc00000u32, 0x40490fdbu32};
+    var f16_bits: [4]u16 = [4]u16{0x8000u16, 0x7c01u16, 0x7e00u16, 0x4248u16};
+    var bf_bits:  [4]u16 = [4]u16{0x8000u16, 0x7f81u16, 0x7fc0u16, 0x4049u16};
+    var i32_bits: [4]u32 = [4]u32{0x80000000u32, 0xffffffffu32, 0x00000000u32, 0x7fffffffu32};
+    var i8_bits:  [4]u8  = [4]u8{0x80u8, 0xffu8, 0x00u8, 0x7fu8};
+    var u8_bits:  [4]u8  = [4]u8{0x00u8, 0x01u8, 0x80u8, 0xffu8};
+    var snt_buf:  [32]u8;
+    var si:       usize  = 0;
+    for (si < 32) {
+        snt_buf[si] = 0xaau8;
+        si          = si + 1;
+    }
+
+    val dts: [7]B.DType = all_7_dts();
+    var di:  usize      = 0;
+    for (di < 7) {
+        val dt:    B.DType = dts[di];
+        val bytes: usize   = 4 * B.size(dt);
+        var p_src: ptr     = ?u8_bits[0];
+        if (di == 0) { p_src = ?d64_bits[0]; }
+        or (di == 1) { p_src = ?f32_bits[0]; }
+        or (di == 2) { p_src = ?f16_bits[0]; }
+        or (di == 3) { p_src = ?bf_bits[0]; }
+        or (di == 4) { p_src = ?i32_bits[0]; }
+        or (di == 5) { p_src = ?i8_bits[0]; }
+
+        val src: *T.Tensor = make_raw_bytes_tensor(?c2.tapes[0], dt, 4, p_src);
+        val dst: *T.Tensor = make_raw_bytes_tensor(?c2.tapes[1], dt, 4, ?snt_buf[0]);
+        if (src == nil || dst == nil) {
+            cluster_close(?c2, ?chk);
+            ret (10 + di)::i32;
+        }
+        var snap_s: RankSnapshot;
+        var snap_d: RankSnapshot;
+        snapshot_tensor(src, ?snap_s);
+        snapshot_tensor(dst, ?snap_d);
+        var e0: D.Error;
+        var e1: D.Error;
+        if (!run_p2p_pair(?c2.groups[0], src, 1, nil, ?c2.groups[1], dst, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(dst, p_src, bytes) ||
+            src.store.version != snap_s.version || dst.store.version != snap_d.version + 1 ||
+            c2.groups[0].seq != 0 || c2.groups[1].seq != 0) {
+            cluster_close(?c2, ?chk);
+            ret (20 + di)::i32;
+        }
+        di = di + 1;
+    }
+
+    # 2. multi-chunk transfer (2 * P2P_CHUNK_BYTES + 68 -> 3 chunks) and exact boundary (2 * P2P_CHUNK_BYTES -> 2 chunks)
+    var chunk_sizes:  [2]usize = [2]usize{2 * P2P_CHUNK_BYTES + 68, 2 * P2P_CHUNK_BYTES};
+    var chunk_counts: [2]usize = [2]usize{3, 2};
+    var ci:           usize    = 0;
+    for (ci < 2) {
+        cluster_reset_tapes(?c2);
+        val n_bytes: usize     = chunk_sizes[ci];
+        val want_ch: usize     = chunk_counts[ci];
+        val msrc:    *T.Tensor = make_pattern_bytes(?c2.tapes[0], n_bytes, (11 + ci * 7)::u8);
+        val mdst:    *T.Tensor = make_pattern_bytes(?c2.tapes[1], n_bytes, 0x55u8);
+        if (msrc == nil || mdst == nil) {
+            cluster_close(?c2, ?chk);
+            ret (30 + ci)::i32;
+        }
+        c2.ctxs[0].downloads          = 0;
+        c2.ctxs[0].max_download_bytes = 0;
+        c2.ctxs[1].uploads            = 0;
+        c2.ctxs[1].max_upload_bytes   = 0;
+        c2.ctxs[1].syncs              = 0;
+        var msnap_s: RankSnapshot;
+        var msnap_d: RankSnapshot;
+        snapshot_tensor(msrc, ?msnap_s);
+        snapshot_tensor(mdst, ?msnap_d);
+
+        var e0: D.Error;
+        var e1: D.Error;
+        if (!run_p2p_pair(?c2.groups[0], msrc, 1, nil, ?c2.groups[1], mdst, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_buffers_equal_bytes(msrc, mdst, n_bytes)) {
+            cluster_close(?c2, ?chk);
+            ret (32 + ci)::i32;
+        }
+        if (c2.ctxs[0].downloads != want_ch || c2.ctxs[1].uploads != want_ch) {
+            cluster_close(?c2, ?chk);
+            ret (34 + ci)::i32;
+        }
+        if (c2.ctxs[0].max_download_bytes > P2P_CHUNK_BYTES || c2.ctxs[1].max_upload_bytes > P2P_CHUNK_BYTES) {
+            cluster_close(?c2, ?chk);
+            ret (36 + ci)::i32;
+        }
+        if (ci == 1 && (c2.ctxs[0].max_download_bytes != P2P_CHUNK_BYTES || c2.ctxs[1].max_upload_bytes != P2P_CHUNK_BYTES)) {
+            cluster_close(?c2, ?chk);
+            ret 38;
+        }
+        if (mdst.store.buffer.writes != msnap_d.writes + want_ch::u64 || c2.ctxs[1].syncs != 1 ||
+            mdst.store.version != msnap_d.version + 1 || msrc.store.version != msnap_s.version ||
+            c2.groups[0].seq != 0 || c2.groups[1].seq != 0) {
+            cluster_close(?c2, ?chk);
+            ret (39 + ci)::i32;
+        }
+        ci = ci + 1;
+    }
+
+    # 3. T.sever destination bumps both sev and root versions; T.bind accepted as src; rank-0 scalar; capacity-rounded 17 f32s
+    cluster_reset_tapes(?c2);
+    {
+        var param_t: T.Tape;
+        if (!make_placed_tape(?param_t, ?c2.devs[0])) {
+            cluster_close(?c2, ?chk);
+            ret 41;
+        }
+        fin { T.dnit(?param_t); }
+        var vals4: [4]f32    = [4]f32{2.0, -3.5, 4.25, 9.0};
+        val param: *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?vals4[0], 4);
+        val bsrc:  *T.Tensor = T.bind(?c2.tapes[0], param);
+        val droot: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt_buf[0], 4);
+        val dsev:  *T.Tensor = T.sever(?c2.tapes[1], droot);
+        if (param == nil || bsrc == nil || droot == nil || dsev == nil) {
+            cluster_close(?c2, ?chk);
+            ret 42;
+        }
+        val r_ver: u64 = droot.store.version;
+        val s_ver: u64 = dsev.store.version;
+        val r_wr:  u64 = droot.store.buffer.writes;
+        var e0:    D.Error;
+        var e1:    D.Error;
+        if (!run_p2p_pair(?c2.groups[0], bsrc, 1, nil, ?c2.groups[1], dsev, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(droot, ?vals4[0], 16) ||
+            dsev.store.version != s_ver + 1 || droot.store.version != r_ver + 1 ||
+            droot.store.buffer.writes != r_wr + 1) {
+            cluster_close(?c2, ?chk);
+            ret 43;
+        }
+    }
+
+    {
+        val sc_bits: u32       = 0x80000000u32;
+        val sc_src:  *T.Tensor = T.scalar(?c2.tapes[0], -0.0);
+        val sc_dst:  *T.Tensor = T.scalar(?c2.tapes[1], 7.0);
+        if (sc_src == nil || sc_dst == nil) {
+            cluster_close(?c2, ?chk);
+            ret 44;
+        }
+        var e0: D.Error;
+        var e1: D.Error;
+        if (!run_p2p_pair(?c2.groups[0], sc_src, 1, nil, ?c2.groups[1], sc_dst, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(sc_dst, ?sc_bits, 4)) {
+            cluster_close(?c2, ?chk);
+            ret 45;
+        }
+    }
+
+    cluster_reset_tapes(?c2);
+    {
+        var big_in:  [17]f32;
+        var big_snt: [17]f32;
+        var bi:      usize = 0;
+        for (bi < 17) {
+            big_in[bi]  = (bi + 1)::f32;
+            big_snt[bi] = -4.0;
+            bi          = bi + 1;
+        }
+        val bs: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?big_in[0], 17);
+        val bd: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?big_snt[0], 17);
+        if (bs == nil || bd == nil || bs.store.buffer.bytes <= 17 * 4 || bd.store.buffer.bytes <= 17 * 4) {
+            cluster_close(?c2, ?chk);
+            ret 46;
+        }
+        var bsnap_d: RankSnapshot;
+        snapshot_tensor(bd, ?bsnap_d);
+        var e0: D.Error;
+        var e1: D.Error;
+        if (!run_p2p_pair(?c2.groups[0], bs, 1, nil, ?c2.groups[1], bd, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(bd, ?big_in[0], 17 * 4) ||
+            bd.store.version != bsnap_d.version + 1 || bd.store.buffer.writes != bsnap_d.writes + 1) {
+            cluster_close(?c2, ?chk);
+            ret 47;
+        }
+    }
+
+    # 4. autograd on training=1 tapes with tracked=1 tensors is untouched
+    {
+        var at0: T.Tape;
+        var at1: T.Tape;
+        if (!T.init(?at0, 1) || !T.init(?at1, 1)) {
+            if (at0.device != nil) { T.dnit(?at0); }
+            cluster_close(?c2, ?chk);
+            ret 48;
+        }
+        at0.dtype = B.DType.single{};
+        at1.dtype = B.DType.single{};
+        if (!T.place(?at0, ?c2.devs[0]) || !T.place(?at1, ?c2.devs[1])) {
+            T.dnit(?at0);
+            T.dnit(?at1);
+            cluster_close(?c2, ?chk);
+            ret 49;
+        }
+        var d4:    [1]usize  = [1]usize{4};
+        var av_in: [4]f32    = [4]f32{3.0, 4.0, 5.0, 6.0};
+        var av_sn: [4]f32    = [4]f32{-1.0, -1.0, -1.0, -1.0};
+        val asrc:  *T.Tensor = T.blank_as(?at0, ?d4[0], 1, 1, B.DType.single{});
+        val adst:  *T.Tensor = T.blank_as(?at1, ?d4[0], 1, 1, B.DType.single{});
+        if (asrc == nil || adst == nil || !T.unpack(asrc, B.DType.single{}, ?av_in[0], 4) ||
+            !T.unpack(adst, B.DType.single{}, ?av_sn[0], 4)) {
+            T.dnit(?at0);
+            T.dnit(?at1);
+            cluster_close(?c2, ?chk);
+            ret 50;
+        }
+        val t0_last:    *T.Node = at0.last;
+        val t1_last:    *T.Node = at1.last;
+        val src_reader: *T.Node = asrc.store.reader;
+        val dst_maker:  *T.Node = adst.store.maker;
+        val dst_trk:    u64     = adst.store.tracking;
+        var e0:         D.Error;
+        var e1:         D.Error;
+        val ok_ag:      u1      = run_p2p_pair(?c2.groups[0], asrc, 1, nil, ?c2.groups[1], adst, 0, nil, ?e0, ?e1) &&
+            err_eq(e0, D.Error.ok{}) && err_eq(e1, D.Error.ok{}) &&
+            verify_raw_bytes(adst, ?av_in[0], 16) &&
+            at0.last == t0_last && at1.last == t1_last &&
+            asrc.store.reader == src_reader && adst.store.maker == dst_maker &&
+            adst.store.tracking == dst_trk && c2.groups[0].seq == 0 && c2.groups[1].seq == 0;
+        T.dnit(?at0);
+        T.dnit(?at1);
+        if (!ok_ag) {
+            cluster_close(?c2, ?chk);
+            ret 51;
+        }
+    }
+
+    if (!cluster_close(?c2, ?chk)) { ret 52; }
+}
+
+test dist_rv__p2p_directed_pairs_rehash_and_three_rank_collective {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    # 1. invalid peers, forward recoverable reject + retry, independent reverse counter
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 2; }
+        if (!err_eq(D.send(?c2.groups[0], nil, 0), D.Error.configuration{}) ||
+            !err_eq(D.send(?c2.groups[0], nil, 2), D.Error.configuration{}) ||
+            !err_eq(D.recv(?c2.groups[1], nil, 1), D.Error.configuration{}) ||
+            !err_eq(D.recv(?c2.groups[1], nil, 2), D.Error.configuration{}) ||
+            c2.groups[0].seq != 0 || c2.groups[1].seq != 0 ||
+            c2.r.p2p_counters != nil || faulted(?c2.r) != 0) {
+            cluster_close(?c2, ?chk);
+            ret 3;
+        }
+
+        var v_f: [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var v_r: [4]f32    = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var snt: [4]f32    = [4]f32{-7.0, -7.0, -7.0, -7.0};
+        val sf:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v_f[0], 4);
+        val df:  *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 4);
+        val sr:  *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?v_r[0], 4);
+        val dr:  *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?snt[0], 4);
+        var e0:  D.Error;
+        var e1:  D.Error;
+
+        # recoverable rejection on 0 -> 1
+        if (!run_p2p_pair(?c2.groups[0], nil, 1, nil, ?c2.groups[1], df, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.configuration{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+            c2.groups[0].seq != 0 || c2.groups[1].seq != 0 || faulted(?c2.r) != 0 ||
+            !verify_raw_bytes(df, ?snt[0], 16)) {
+            cluster_close(?c2, ?chk);
+            ret 4;
+        }
+        # retry 0 -> 1 succeeds (seq advances to 2)
+        if (!run_p2p_pair(?c2.groups[0], sf, 1, nil, ?c2.groups[1], df, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(df, ?v_f[0], 16) || c2.groups[0].seq != 0 || c2.groups[1].seq != 0) {
+            cluster_close(?c2, ?chk);
+            ret 5;
+        }
+        var ss: u64;
+        var rs: u64;
+        var ns: u64;
+        if (!read_p2p_seqs(?c2.r, 0, 1, ?ss, ?rs, ?ns) || ss != 2 || rs != 2 || ns != 2) {
+            cluster_close(?c2, ?chk);
+            ret 6;
+        }
+        # reverse 1 -> 0 starts independently at 0 -> 1
+        if (!run_p2p_pair(?c2.groups[1], sr, 0, nil, ?c2.groups[0], dr, 1, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+            !verify_raw_bytes(dr, ?v_r[0], 16) || c2.groups[0].seq != 0 || c2.groups[1].seq != 0) {
+            cluster_close(?c2, ?chk);
+            ret 7;
+        }
+        if (!read_p2p_seqs(?c2.r, 1, 0, ?ss, ?rs, ?ns) || ss != 1 || rs != 1 || ns != 1) {
+            cluster_close(?c2, ?chk);
+            ret 8;
+        }
+        if (!read_p2p_seqs(?c2.r, 0, 1, ?ss, ?rs, ?ns) || ss != 2 || rs != 2 || ns != 2) {
+            cluster_close(?c2, ?chk);
+            ret 9;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 10; }
+    }
+
+    # 2. opposite-direction same-opcode calls do NOT match (send/send and recv/recv both time out)
+    {
+        var op_i: u8 = 0;
+        for (op_i < 2) {
+            var c2: TestCluster;
+            if (!cluster_open(?c2, ?alloc, 2, 50)) { ret (11 + op_i)::i32; }
+            var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var snt: [4]f32    = [4]f32{-3.0, -3.0, -3.0, -3.0};
+            val t0s: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 4);
+            val t1s: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?v4[0], 4);
+            val t0d: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?snt[0], 4);
+            val t1d: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 4);
+            var sn0: RankSnapshot;
+            var sn1: RankSnapshot;
+            snapshot_tensor(t0d, ?sn0);
+            snapshot_tensor(t1d, ?sn1);
+            val kind: u8         = 4 + op_i;
+            var js:   [3]RankJob = [3]RankJob{
+                RankJob{g: ?c2.groups[0], src: t0s, dst: t0d, kind: kind, peer: 1},
+                RankJob{g: ?c2.groups[1], src: t1s, dst: t1d, kind: kind, peer: 0},
+                RankJob{},
+            };
+            if (!run_jobs(?js[0], 2) ||
+                !(sel js[0].err.timeout || sel js[1].err.timeout) ||
+                !(sel js[0].err.timeout || sel js[0].err.faulted) ||
+                !(sel js[1].err.timeout || sel js[1].err.faulted) ||
+                faulted(?c2.r) != 1 || D.faulted(?c2.groups[0]) != 1 || D.faulted(?c2.groups[1]) != 1 ||
+                c2.ctxs[0].downloads != 0 || c2.ctxs[1].downloads != 0 ||
+                c2.ctxs[0].uploads != 0 || c2.ctxs[1].uploads != 0 ||
+                !verify_untouched_raw(t0d, ?sn0, ?snt[0], 16) || !verify_untouched_raw(t1d, ?sn1, ?snt[0], 16)) {
+                cluster_close(?c2, ?chk);
+                ret (13 + op_i)::i32;
+            }
+            if (!cluster_close(?c2, ?chk)) { ret (15 + op_i)::i32; }
+            op_i = op_i + 1;
+        }
+    }
+
+    # 3. all 6 directed pairs in 3-rank world trigger counter table rehash 8 -> 16
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 17; }
+        var p_src: [6]usize = [6]usize{0, 0, 1, 1, 2, 2};
+        var p_dst: [6]usize = [6]usize{1, 2, 0, 2, 0, 1};
+        var pi:    usize    = 0;
+        for (pi < 6) {
+            val sr:   usize     = p_src[pi];
+            val dr:   usize     = p_dst[pi];
+            val seed: u8        = (sr * 10 + dr + 1)::u8;
+            val sx:   *T.Tensor = make_pattern_bytes(?c3.tapes[sr], 32, seed);
+            val dx:   *T.Tensor = make_pattern_bytes(?c3.tapes[dr], 32, 0xeeu8);
+            var es:   D.Error;
+            var ed:   D.Error;
+            if (!run_p2p_pair(?c3.groups[sr], sx, dr, nil, ?c3.groups[dr], dx, sr, nil, ?es, ?ed) ||
+                !err_eq(es, D.Error.ok{}) || !err_eq(ed, D.Error.ok{}) ||
+                !verify_pattern_bytes(dx, 32, seed)) {
+                cluster_close(?c3, ?chk);
+                ret (18 + pi)::i32;
+            }
+            pi = pi + 1;
+        }
+        if (c3.r.p2p_counter_len != 6 || c3.r.p2p_counter_cap != 16) {
+            cluster_close(?c3, ?chk);
+            ret 24;
+        }
+        pi = 0;
+        for (pi < 6) {
+            val sr: usize = p_src[pi];
+            val dr: usize = p_dst[pi];
+            var ss: u64;
+            var rs: u64;
+            var ns: u64;
+            if (!read_p2p_seqs(?c3.r, sr, dr, ?ss, ?rs, ?ns) || ss != 1 || rs != 1 || ns != 1) {
+                cluster_close(?c3, ?chk);
+                ret (25 + pi)::i32;
+            }
+            pi = pi + 1;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 31; }
+    }
+
+    # 4. 3-rank collective in progress does not interfere with 0 -> 1 multi-chunk P2P, reject, retry, or follow-up P2P
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 32; }
+        var a0:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var a1:  [4]f32    = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var a2:  [4]f32    = [4]f32{100.0, 200.0, 300.0, 400.0};
+        var aw:  [4]f32    = [4]f32{111.0, 222.0, 333.0, 444.0};
+        var snt: [4]f32    = [4]f32{-1.0, -1.0, -1.0, -1.0};
+        val cs0: *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?a0[0], 4);
+        val cd0: *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?snt[0], 4);
+        val cs1: *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?a1[0], 4);
+        val cd1: *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?snt[0], 4);
+        val cs2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?a2[0], 4);
+        val cd2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?snt[0], 4);
+
+        var j2:  RankJob = RankJob{g: ?c3.groups[2], src: cs2, dst: cd2, kind: 0, op: D.ReduceOp.sum{}};
+        var th2: thread.Thread;
+        if (!spawn_job(?j2, ?th2)) {
+            cluster_close(?c3, ?chk);
+            ret 33;
+        }
+        val r2_in: u1 = wait_arrived_ms(?c3.r, 1, 1000);
+        if (!r2_in || c3.groups[2].seq != 0) {
+            D.dnit(?c3.groups[0]);
+            thread.join(?th2);
+            cluster_close(?c3, ?chk);
+            ret 34;
+        }
+
+        val big_n: usize     = 2 * P2P_CHUNK_BYTES + 68;
+        val ps:    *T.Tensor = make_pattern_bytes(?c3.tapes[0], big_n, 0x21u8);
+        val pd:    *T.Tensor = make_pattern_bytes(?c3.tapes[1], big_n, 0x42u8);
+        var es:    D.Error;
+        var ed:    D.Error;
+        val ok_p1: u1        = run_p2p_pair(?c3.groups[0], ps, 1, nil, ?c3.groups[1], pd, 0, nil, ?es, ?ed) &&
+            err_eq(es, D.Error.ok{}) && err_eq(ed, D.Error.ok{}) && verify_buffers_equal_bytes(ps, pd, big_n);
+        val ok_p2: u1 = ok_p1 &&
+            run_p2p_pair(?c3.groups[0], nil, 1, nil, ?c3.groups[1], pd, 0, nil, ?es, ?ed) &&
+            err_eq(es, D.Error.configuration{}) && err_eq(ed, D.Error.peer_rejected{});
+        val ok_p3: u1 = ok_p2 &&
+            run_p2p_pair(?c3.groups[0], ps, 1, nil, ?c3.groups[1], pd, 0, nil, ?es, ?ed) &&
+            err_eq(es, D.Error.ok{}) && err_eq(ed, D.Error.ok{});
+        val ok_seq0: u1 = ok_p3 && c3.groups[0].seq == 0 && c3.groups[1].seq == 0 && c3.groups[2].seq == 0;
+
+        var js01: [3]RankJob = [3]RankJob{
+            RankJob{g: ?c3.groups[0], src: cs0, dst: cd0, kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{g: ?c3.groups[1], src: cs1, dst: cd1, kind: 0, op: D.ReduceOp.sum{}},
+            RankJob{},
+        };
+        val ok_j01: u1 = run_jobs(?js01[0], 2);
+        thread.join(?th2);
+        if (!ok_seq0 || !ok_j01 || !err_eq(js01[0].err, D.Error.ok{}) || !err_eq(js01[1].err, D.Error.ok{}) ||
+            !err_eq(j2.err, D.Error.ok{}) || !verify_raw_bytes(cd0, ?aw[0], 16) ||
+            !verify_raw_bytes(cd1, ?aw[0], 16) || !verify_raw_bytes(cd2, ?aw[0], 16) ||
+            c3.groups[0].seq != 1 || c3.groups[1].seq != 1 || c3.groups[2].seq != 1) {
+            cluster_close(?c3, ?chk);
+            ret 35;
+        }
+
+        val fs: *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?a0[0], 4);
+        val fd: *T.Tensor = raw_vec(?c3.tapes[1], B.DType.single{}, ?snt[0], 4);
+        var ss: u64;
+        var rs: u64;
+        var ns: u64;
+        if (!run_p2p_pair(?c3.groups[0], fs, 1, nil, ?c3.groups[1], fd, 0, nil, ?es, ?ed) ||
+            !err_eq(es, D.Error.ok{}) || !err_eq(ed, D.Error.ok{}) || !verify_raw_bytes(fd, ?a0[0], 16) ||
+            c3.groups[0].seq != 1 || c3.groups[1].seq != 1 || c3.groups[2].seq != 1 ||
+            !read_p2p_seqs(?c3.r, 0, 1, ?ss, ?rs, ?ns) || ss != 4 || rs != 4 || ns != 4) {
+            cluster_close(?c3, ?chk);
+            ret 36;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 37; }
+    }
+}
+
+test dist_rv__p2p_preflight_rejections_and_oom {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    # 1. recoverable rejections (unfaulted, dst untouched, ctr advances +1, recovery succeeds)
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 2; }
+        var v0:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sent: [4]f32    = [4]f32{-5.0, -5.0, -5.0, -5.0};
+        val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        if (s0 == nil || d1 == nil) {
+            cluster_close(?c2, ?chk);
+            ret 3;
+        }
+
+        # nil src / nil dst
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], nil, ?c2.groups[1], ?c2.tapes[1], d1, 1, ?sent[0], 16, D.Error.configuration{}, D.Error.peer_rejected{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 4;
+        }
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], nil, 0, nil, 0, D.Error.peer_rejected{}, D.Error.configuration{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 5;
+        }
+
+        # non-dense src / non-dense dst
+        var mvals: [8]f64    = [8]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+        var mdims: [2]usize  = [2]usize{2, 4};
+        val mat0:  *T.Tensor = T.from(?c2.tapes[0], ?mdims[0], 2, ?mvals[0], 8, 0);
+        val nd_s0: *T.Tensor = T.slice(?c2.tapes[0], mat0, 1, 0, 2);
+        val mat1:  *T.Tensor = T.from(?c2.tapes[1], ?mdims[0], 2, ?mvals[0], 8, 0);
+        val nd_d1: *T.Tensor = T.slice(?c2.tapes[1], mat1, 1, 0, 2);
+        if (nd_s0 == nil || nd_d1 == nil) {
+            cluster_close(?c2, ?chk);
+            ret 6;
+        }
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], nd_s0, ?c2.groups[1], ?c2.tapes[1], d1, 1, ?sent[0], 16, D.Error.shape{}, D.Error.peer_rejected{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 7;
+        }
+        val m1_ver: u64 = mat1.store.version;
+        val m1_wr:  u64 = mat1.store.buffer.writes;
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], nd_d1, 0, nil, 0, D.Error.peer_rejected{}, D.Error.shape{}, nil, nil) ||
+            mat1.store.version != m1_ver || mat1.store.buffer.writes != m1_wr) {
+            cluster_close(?c2, ?chk);
+            ret 8;
+        }
+
+        # released src / released dst
+        val rel_s0: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val rel_d1: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        T.drop(rel_s0);
+        T.drop(rel_d1);
+        val rd_ver: u64 = rel_d1.store.version;
+        val rd_wr:  u64 = rel_d1.store.buffer.writes;
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], rel_s0, ?c2.groups[1], ?c2.tapes[1], d1, 1, ?sent[0], 16, D.Error.shape{}, D.Error.peer_rejected{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 9;
+        }
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], rel_d1, 0, nil, 0, D.Error.peer_rejected{}, D.Error.shape{}, nil, nil) ||
+            rel_d1.store.version != rd_ver || rel_d1.store.buffer.writes != rd_wr || rel_d1.store.released != 1) {
+            cluster_close(?c2, ?chk);
+            ret 10;
+        }
+
+        # unloaded src / unloaded dst
+        val unl_s0: *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val unl_d1: *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        unl_s0.store.unloaded = 1;
+        unl_d1.store.unloaded = 1;
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], unl_s0, ?c2.groups[1], ?c2.tapes[1], d1, 1, ?sent[0], 16, D.Error.shape{}, D.Error.peer_rejected{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 11;
+        }
+        if (!assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], unl_d1, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.shape{}, nil, nil)) {
+            cluster_close(?c2, ?chk);
+            ret 12;
+        }
+
+        # wrong device src / wrong device dst
+        var host_t: T.Tape;
+        if (!T.init(?host_t, 0)) {
+            cluster_close(?c2, ?chk);
+            ret 13;
+        }
+        host_t.dtype = B.DType.single{};
+        val ws0:   *T.Tensor = raw_vec(?host_t, B.DType.single{}, ?v0[0], 4);
+        val wd1:   *T.Tensor = raw_vec(?host_t, B.DType.single{}, ?sent[0], 4);
+        var wsnap: RankSnapshot;
+        snapshot_tensor(wd1, ?wsnap);
+        val ok_wd: u1 =
+            assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], ws0, ?c2.groups[1], ?c2.tapes[1], d1, 1, ?sent[0], 16, D.Error.device{}, D.Error.peer_rejected{}, nil, nil) &&
+            assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], wd1, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.device{}, nil, nil) &&
+            verify_untouched_raw(wd1, ?wsnap, ?sent[0], 16);
+        T.dnit(?host_t);
+        if (!ok_wd) {
+            cluster_close(?c2, ?chk);
+            ret 14;
+        }
+
+        # borrowed T.bind dst and cross-tape T.gradient_view dst
+        var param_t: T.Tape;
+        if (!make_placed_tape(?param_t, ?c2.devs[1])) {
+            cluster_close(?c2, ?chk);
+            ret 15;
+        }
+        val param: *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?sent[0], 4);
+        val bound: *T.Tensor = T.bind(?c2.tapes[1], param);
+        val gradp: *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?sent[0], 4);
+        val gview: *T.Tensor = T.gradient_view(d1, gradp);
+        var psnap: RankSnapshot;
+        var gsnap: RankSnapshot;
+        snapshot_tensor(param, ?psnap);
+        snapshot_tensor(gradp, ?gsnap);
+        val ok_bor: u1 = param != nil && bound != nil && gradp != nil && gview != nil &&
+            assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], bound, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.shape{}, nil, nil) &&
+            verify_untouched_raw(param, ?psnap, ?sent[0], 16) &&
+            assert_p2p_preflight_case(?c2.r, ?c2.groups[0], ?c2.tapes[0], s0, ?c2.groups[1], ?c2.tapes[1], gview, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.shape{}, nil, nil) &&
+            verify_untouched_raw(gradp, ?gsnap, ?sent[0], 16);
+        T.dnit(?param_t);
+        if (!ok_bor) {
+            cluster_close(?c2, ?chk);
+            ret 16;
+        }
+
+        # producer B.sync failure on sender and on receiver
+        c2.devs[0].pending      = 1;
+        c2.ctxs[0].syncs        = 0;
+        c2.ctxs[0].fail_sync_on = 1;
+        val ok_ss: u1 = assert_p2p_preflight_no_recovery(?c2.r, ?c2.groups[0], s0, ?c2.groups[1], d1, 1, ?sent[0], 16, D.Error.backend{}, D.Error.peer_rejected{}, nil, nil);
+        c2.ctxs[0].fail_sync_on = 0;
+        c2.devs[0].pending      = 0;
+        if (!ok_ss || !check_p2p_recovery(?c2.r, ?c2.groups[0], ?c2.tapes[0], ?c2.groups[1], ?c2.tapes[1])) {
+            cluster_close(?c2, ?chk);
+            ret 17;
+        }
+
+        c2.devs[1].pending      = 1;
+        c2.ctxs[1].syncs        = 0;
+        c2.ctxs[1].fail_sync_on = 1;
+        val ok_rs: u1 = assert_p2p_preflight_no_recovery(?c2.r, ?c2.groups[0], s0, ?c2.groups[1], d1, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.backend{}, nil, nil);
+        c2.ctxs[1].fail_sync_on = 0;
+        c2.devs[1].pending      = 0;
+        if (!ok_rs || !check_p2p_recovery(?c2.r, ?c2.groups[0], ?c2.tapes[0], ?c2.groups[1], ?c2.tapes[1])) {
+            cluster_close(?c2, ?chk);
+            ret 18;
+        }
+
+        # 2. gated receiver recv_scratch OOM (ctr(0,1) already exists, so ordinal +1 refuses scratch)
+        gate_init(?lt.refused_gate);
+        val sc_base: usize = testing.attempt_count(?chk);
+        val sc_ref:  usize = testing.refused_count(?chk);
+        testing.fail_at_ordinal(?chk, sc_base + 1);
+        val ok_sc: u1 = assert_p2p_preflight_no_recovery(?c2.r, ?c2.groups[0], s0, ?c2.groups[1], d1, 1, ?sent[0], 16, D.Error.peer_rejected{}, D.Error.allocation{}, ?lt.refused_gate, nil) &&
+            testing.refused_count(?chk) == sc_ref + 1;
+        testing.clear_failure(?chk);
+        if (!ok_sc || !check_p2p_recovery(?c2.r, ?c2.groups[0], ?c2.tapes[0], ?c2.groups[1], ?c2.tapes[1])) {
+            cluster_close(?c2, ?chk);
+            ret 19;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 20; }
+    }
+
+    # 3. single-side transient counter OOM (first endpoint refused, second succeeds after refused_gate)
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 21; }
+        var v0:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sent: [4]f32    = [4]f32{-6.0, -6.0, -6.0, -6.0};
+        val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+
+        gate_init(?lt.refused_gate);
+        val c_base: usize = testing.attempt_count(?chk);
+        val c_ref:  usize = testing.refused_count(?chk);
+        testing.fail_at_ordinal(?chk, c_base + 1);
+        var j0: RankJob = RankJob{g: ?c2.groups[0], src: s0, kind: 4, peer: 1};
+        var j1: RankJob = RankJob{g: ?c2.groups[1], dst: d1, kind: 5, peer: 0, start_gate: ?lt.refused_gate};
+        var t0: thread.Thread;
+        var t1: thread.Thread;
+        if (!spawn_job(?j0, ?t0)) {
+            testing.clear_failure(?chk);
+            cluster_close(?c2, ?chk);
+            ret 22;
+        }
+        if (!spawn_job(?j1, ?t1)) {
+            gate_signal(?lt.refused_gate);
+            thread.join(?t0);
+            testing.clear_failure(?chk);
+            cluster_close(?c2, ?chk);
+            ret 23;
+        }
+        thread.join(?t0);
+        thread.join(?t1);
+        testing.clear_failure(?chk);
+        var ss:      u64;
+        var rs:      u64;
+        var ns:      u64;
+        val has_ctr: u1 = read_p2p_seqs(?c2.r, 0, 1, ?ss, ?rs, ?ns);
+        if (!err_eq(j0.err, D.Error.allocation{}) || !err_eq(j1.err, D.Error.peer_rejected{}) ||
+            !has_ctr || ns != 1 || faulted(?c2.r) != 0 || testing.refused_count(?chk) != c_ref + 1 ||
+            !verify_untouched_raw(d1, ?snap, ?sent[0], 16) ||
+            !check_p2p_recovery(?c2.r, ?c2.groups[0], ?c2.tapes[0], ?c2.groups[1], ?c2.tapes[1])) {
+            cluster_close(?c2, ?chk);
+            ret 24;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 25; }
+    }
+
+    # 4. persistent double counter OOM: both wake with allocation, dst untouched, no stranded waiter
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 26; }
+        var v0:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sent: [4]f32    = [4]f32{-6.0, -6.0, -6.0, -6.0};
+        val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+
+        testing.fail_from_ordinal(?chk, testing.attempt_count(?chk) + 1);
+        var e0:      D.Error;
+        var e1:      D.Error;
+        val ok_pair: u1 = run_p2p_pair(?c2.groups[0], s0, 1, nil, ?c2.groups[1], d1, 0, nil, ?e0, ?e1);
+        testing.clear_failure(?chk);
+        if (!ok_pair || !err_eq(e0, D.Error.allocation{}) || !err_eq(e1, D.Error.allocation{}) ||
+            c2.r.p2p_counters != nil || !verify_untouched_raw(d1, ?snap, ?sent[0], 16)) {
+            cluster_close(?c2, ?chk);
+            ret 27;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 28; }
+    }
+
+    # 5. fatal dtype mismatch and count mismatch before streaming
+    {
+        var mi: usize = 0;
+        for (mi < 2) {
+            var c2: TestCluster;
+            if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (29 + mi)::i32; }
+            var v0:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var sd64: [4]f64    = [4]f64{-2.0, -2.0, -2.0, -2.0};
+            var sf32: [5]f32    = [5]f32{-2.0, -2.0, -2.0, -2.0, -2.0};
+            val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+            var d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.double{}, ?sd64[0], 4);
+            var exp:  ptr       = ?sd64[0];
+            var expb: usize     = 32;
+            if (mi == 1) {
+                d1   = raw_vec(?c2.tapes[1], B.DType.single{}, ?sf32[0], 5);
+                exp  = ?sf32[0];
+                expb = 20;
+            }
+            var snap: RankSnapshot;
+            snapshot_tensor(d1, ?snap);
+            var e0: D.Error;
+            var e1: D.Error;
+            if (!run_p2p_pair(?c2.groups[0], s0, 1, nil, ?c2.groups[1], d1, 0, nil, ?e0, ?e1) ||
+                !err_eq(e0, D.Error.mismatch{}) || !err_eq(e1, D.Error.mismatch{}) ||
+                c2.ctxs[0].downloads != 0 || c2.ctxs[1].uploads != 0 ||
+                faulted(?c2.r) != 1 || !verify_untouched_raw(d1, ?snap, exp, expb)) {
+                cluster_close(?c2, ?chk);
+                ret (31 + mi)::i32;
+            }
+            if (!cluster_close(?c2, ?chk)) { ret (33 + mi)::i32; }
+            mi = mi + 1;
+        }
+    }
+
+    # 6. expired preflight rejection faults with timeout (not backend)
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 35; }
+        c2.groups[0].timeout_ms = 50;
+        var v0:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sent: [4]f32    = [4]f32{-8.0, -8.0, -8.0, -8.0};
+        val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?sent[0], 4);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+        c2.devs[0].pending       = 1;
+        c2.ctxs[0].fail_sync_on  = 1;
+        c2.ctxs[0].sleep_sync_on = 1;
+        c2.ctxs[0].sleep_sync_ms = 140;
+
+        var j1: RankJob = RankJob{g: ?c2.groups[1], dst: d1, kind: 5, peer: 0};
+        var t1: thread.Thread;
+        if (!spawn_job(?j1, ?t1)) {
+            cluster_close(?c2, ?chk);
+            ret 36;
+        }
+        val r1_in: u1      = wait_p2p_refs_ms(?c2.r, 1, 1000);
+        val e0:    D.Error = D.send(?c2.groups[0], s0, 1);
+        thread.join(?t1);
+        if (!r1_in || !err_eq(e0, D.Error.timeout{}) || !err_eq(j1.err, D.Error.timeout{}) ||
+            faulted(?c2.r) != 1 || !verify_untouched_raw(d1, ?snap, ?sent[0], 16)) {
+            cluster_close(?c2, ?chk);
+            ret 37;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 38; }
+    }
+}
+
+test dist_rv__p2p_truncated_receive_handoff_and_mid_transfer_timeouts {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+    val total: usize       = 2 * P2P_CHUNK_BYTES + 68;
+
+    # 1. truncated final chunk (download fails on chunk 3) leaves dst 100% untouched
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 2; }
+        c2.ctxs[0].fail_download_on = 3;
+        val s0:   *T.Tensor = make_pattern_bytes(?c2.tapes[0], total, 0x13u8);
+        val d1:   *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+        var e0: D.Error;
+        var e1: D.Error;
+        if (!run_p2p_pair(?c2.groups[0], s0, 1, nil, ?c2.groups[1], d1, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.backend{}) || !err_eq(e1, D.Error.backend{}) ||
+            c2.ctxs[0].downloads != 3 || c2.ctxs[1].uploads != 0 ||
+            faulted(?c2.r) != 1 || !verify_untouched_pattern(d1, ?snap, total, 0x55u8)) {
+            cluster_close(?c2, ?chk);
+            ret 3;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 4; }
+    }
+
+    # 2. deterministic handoff-gap timeout before first upload keeps dst and sev usable
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 5; }
+        val d1:  *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+        val sev: *T.Tensor = T.sever(?c2.tapes[1], d1);
+        if (d1 == nil || sev == nil) {
+            cluster_close(?c2, ?chk);
+            ret 6;
+        }
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+        val sev_ver:       u64                = sev.store.version;
+        val scratch_words: usize              = bytes_to_words(total);
+        val scratch_res:   res[*u64, A.Error] = A.zallocate[u64](?alloc, scratch_words);
+        if (sel scratch_res.err) {
+            cluster_close(?c2, ?chk);
+            ret 7;
+        }
+        val now: time.InstantClock = time.instant();
+        if (sel now.err) {
+            A.deallocate[u64](?alloc, scratch_res.ok, scratch_words);
+            cluster_close(?c2, ?chk);
+            ret 8;
+        }
+        var expired: time.Instant = time.instant_add(now.ok, -10 * duration.MILLISECOND);
+        if (expired.sec < 0) { expired = time.Instant{}; }
+
+        var dst_written:     u1 = 1;
+        var drain_attempted: u1 = 1;
+        mutex.lock(?c2.r.lock);
+        c2.r.p2p_pool[0] = P2PTransfer{
+            src_rank:         0,
+            dst_rank:         1,
+            seq:              0,
+            phase:            P2P_PHASE_UPLOADING,
+            outcome:          OUTCOME_PENDING,
+            has_deadline:     1,
+            deadline:         expired,
+            sender_entered:   1,
+            receiver_entered: 1,
+            src_dtype:        B.DType.uint8{},
+            dst_dtype:        B.DType.uint8{},
+            src_count:        total,
+            dst_count:        total,
+            total_bytes:      total,
+            staged_bytes:     total,
+            recv_scratch:     scratch_res.ok,
+            recv_words:       scratch_words,
+            refs:             1,
+        };
+        p2p_upload_stage(?c2.r, ?c2.r.p2p_pool[0], ?c2.groups[1], d1, ?dst_written, ?drain_attempted);
+        val got_outcome: u8      = c2.r.p2p_pool[0].outcome;
+        val got_ferr:    D.Error = c2.r.p2p_pool[0].fault_error;
+        if (c2.r.p2p_pool[0].recv_scratch != nil) {
+            A.deallocate[u64](?c2.r.alloc, c2.r.p2p_pool[0].recv_scratch, c2.r.p2p_pool[0].recv_words);
+        }
+        c2.r.p2p_pool[0] = P2PTransfer{};
+        mutex.unlock(?c2.r.lock);
+
+        if (c2.ctxs[1].uploads != 0 || dst_written != 0 || drain_attempted != 0 ||
+            got_outcome != OUTCOME_FAULT || !sel got_ferr.timeout) {
+            cluster_close(?c2, ?chk);
+            ret 9;
+        }
+        c2.tapes[1].failure = T.Error.ok{};
+        if (!T.valid(?c2.tapes[1], d1) || !T.valid(?c2.tapes[1], sev) ||
+            d1.store.unloaded != 0 || sev.store.unloaded != 0 ||
+            d1.store.version != snap.version || sev.store.version != sev_ver ||
+            !verify_untouched_pattern(d1, ?snap, total, 0x55u8)) {
+            cluster_close(?c2, ?chk);
+            ret 10;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 11; }
+    }
+
+    # 3. pre-write mid-download timeout: receiver joins first with dst untouched, sender writes live scratch chunk 2 and skips chunk 3
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 12; }
+        c2.groups[1].timeout_ms = 80;
+        var in_dl:      TestGate;
+        var release_dl: TestGate;
+        gate_init(?in_dl);
+        gate_init(?release_dl);
+        c2.ctxs[0].hold_download_on        = 2;
+        c2.ctxs[0].in_download_signal_gate = ?in_dl;
+        c2.ctxs[0].wait_in_download_gate   = ?release_dl;
+
+        val s0:   *T.Tensor = make_pattern_bytes(?c2.tapes[0], total, 0x17u8);
+        val d1:   *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+
+        var js: RankJob = RankJob{g: ?c2.groups[0], src: s0, kind: 4, peer: 1};
+        var jd: RankJob = RankJob{g: ?c2.groups[1], dst: d1, kind: 5, peer: 0};
+        var ts: thread.Thread;
+        var td: thread.Thread;
+        if (!spawn_job(?jd, ?td)) {
+            cluster_close(?c2, ?chk);
+            ret 13;
+        }
+        if (!spawn_job(?js, ?ts)) {
+            thread.join(?td);
+            cluster_close(?c2, ?chk);
+            ret 14;
+        }
+        val saw_dl: u1 = gate_wait_ms(?in_dl, 1000);
+        thread.join(?td);
+        val recv_ok: u1 = saw_dl && err_eq(jd.err, D.Error.timeout{}) &&
+            c2.ctxs[1].uploads == 0 && verify_untouched_pattern(d1, ?snap, total, 0x55u8);
+        gate_signal(?release_dl);
+        thread.join(?ts);
+        if (!recv_ok || !err_eq(js.err, D.Error.timeout{}) || c2.ctxs[0].downloads != 2 || faulted(?c2.r) != 1) {
+            cluster_close(?c2, ?chk);
+            ret 15;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 16; }
+    }
+
+    # 4. post-write mid-upload timeout: both cleanup drain success (mode 0) and drain failure (mode 1) return timeout
+    {
+        var mode: u1    = 0;
+        var mi:   usize = 0;
+        for (mi < 2) {
+            mode = mi::u1;
+            var c2: TestCluster;
+            if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (17 + mi)::i32; }
+            c2.groups[0].timeout_ms = 80;
+            var in_ul:      TestGate;
+            var release_ul: TestGate;
+            gate_init(?in_ul);
+            gate_init(?release_ul);
+            c2.ctxs[1].hold_upload_on        = 2;
+            c2.ctxs[1].in_upload_signal_gate = ?in_ul;
+            c2.ctxs[1].wait_in_upload_gate   = ?release_ul;
+            if (mode != 0) { c2.ctxs[1].fail_sync_on = 1; }
+
+            val s0:   *T.Tensor = make_pattern_bytes(?c2.tapes[0], total, 0x19u8);
+            val d1:   *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+            val sev:  *T.Tensor = T.sever(?c2.tapes[1], d1);
+            var snap: RankSnapshot;
+            snapshot_tensor(d1, ?snap);
+            val sev_ver: u64 = sev.store.version;
+
+            var js: RankJob = RankJob{g: ?c2.groups[0], src: s0, kind: 4, peer: 1};
+            var jd: RankJob = RankJob{g: ?c2.groups[1], dst: d1, kind: 5, peer: 0};
+            var ts: thread.Thread;
+            var td: thread.Thread;
+            if (!spawn_job(?js, ?ts)) {
+                cluster_close(?c2, ?chk);
+                ret (19 + mi)::i32;
+            }
+            if (!spawn_job(?jd, ?td)) {
+                gate_signal(?release_ul);
+                thread.join(?ts);
+                cluster_close(?c2, ?chk);
+                ret (21 + mi)::i32;
+            }
+            val saw_ul: u1 = gate_wait_ms(?in_ul, 1000);
+            thread.join(?ts);
+            val send_ok: u1 = saw_ul && err_eq(js.err, D.Error.timeout{});
+            gate_signal(?release_ul);
+            thread.join(?td);
+            if (!send_ok || !err_eq(jd.err, D.Error.timeout{}) ||
+                c2.ctxs[1].uploads != 2 || c2.ctxs[1].syncs != 1 || c2.devs[1].pending != mode ||
+                d1.store.buffer.writes != snap.writes + 2 ||
+                d1.store.version != snap.version || sev.store.version != sev_ver ||
+                !verify_unusable_large(?c2.tapes[1], d1, sev) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret (23 + mi)::i32;
+            }
+            if (!cluster_close(?c2, ?chk)) { ret (25 + mi)::i32; }
+            mi = mi + 1;
+        }
+    }
+
+    # 5. expired final draining B.sync faults with timeout and leaves dst/sev unusable
+    {
+        var c2: TestCluster;
+        if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret 27; }
+        c2.groups[0].timeout_ms  = 50;
+        c2.ctxs[1].sleep_sync_on = 1;
+        c2.ctxs[1].sleep_sync_ms = 140;
+        val s0:   *T.Tensor = make_pattern_bytes(?c2.tapes[0], total, 0x23u8);
+        val d1:   *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+        val sev:  *T.Tensor = T.sever(?c2.tapes[1], d1);
+        var snap: RankSnapshot;
+        snapshot_tensor(d1, ?snap);
+        val sev_ver: u64 = sev.store.version;
+        var e0:      D.Error;
+        var e1:      D.Error;
+        if (!run_p2p_pair(?c2.groups[0], s0, 1, nil, ?c2.groups[1], d1, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.timeout{}) || !err_eq(e1, D.Error.timeout{}) ||
+            c2.ctxs[1].uploads != 3 || c2.ctxs[1].syncs != 1 ||
+            d1.store.version != snap.version || sev.store.version != sev_ver ||
+            !verify_unusable_large(?c2.tapes[1], d1, sev) || faulted(?c2.r) != 1) {
+            cluster_close(?c2, ?chk);
+            ret 28;
+        }
+        if (!cluster_close(?c2, ?chk)) { ret 29; }
+    }
+}
+
+test dist_rv__p2p_upload_failures_cross_faults_and_teardown {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+    val total: usize       = 2 * P2P_CHUNK_BYTES + 68;
+
+    # 1. first-chunk upload failure, post-chunk-1 upload failure (cleanup drain), and final drain failure
+    {
+        var fi: usize = 0;
+        for (fi < 3) {
+            var c2: TestCluster;
+            if (!cluster_open(?c2, ?alloc, 2, 2000)) { ret (2 + fi)::i32; }
+            var want_uploads: usize = 1;
+            var want_writes:  u64   = 1;
+            var want_syncs:   usize = 0;
+            if (fi == 0) {
+                c2.ctxs[1].fail_upload_on = 1;
+            }
+            or (fi == 1) {
+                c2.ctxs[1].fail_upload_on = 2;
+                want_uploads              = 2;
+                want_writes               = 2;
+                want_syncs                = 1;
+            }
+            or {
+                c2.ctxs[1].fail_sync_on = 1;
+                want_uploads            = 3;
+                want_writes             = 3;
+                want_syncs              = 1;
+            }
+            val s0:   *T.Tensor = make_pattern_bytes(?c2.tapes[0], total, 0x31u8);
+            val d1:   *T.Tensor = make_pattern_bytes(?c2.tapes[1], total, 0x55u8);
+            val sev:  *T.Tensor = T.sever(?c2.tapes[1], d1);
+            var snap: RankSnapshot;
+            snapshot_tensor(d1, ?snap);
+            val sev_ver: u64 = sev.store.version;
+            var e0:      D.Error;
+            var e1:      D.Error;
+            if (!run_p2p_pair(?c2.groups[0], s0, 1, nil, ?c2.groups[1], d1, 0, nil, ?e0, ?e1) ||
+                !err_eq(e0, D.Error.backend{}) || !err_eq(e1, D.Error.backend{}) ||
+                c2.ctxs[1].uploads != want_uploads || c2.ctxs[1].syncs != want_syncs ||
+                d1.store.buffer.writes != snap.writes + want_writes ||
+                (fi != 2 && c2.devs[1].pending != 0) ||
+                d1.store.version != snap.version || sev.store.version != sev_ver ||
+                !verify_unusable_large(?c2.tapes[1], d1, sev) || faulted(?c2.r) != 1) {
+                cluster_close(?c2, ?chk);
+                ret (5 + fi)::i32;
+            }
+            if (!cluster_close(?c2, ?chk)) { ret (8 + fi)::i32; }
+            fi = fi + 1;
+        }
+    }
+
+    # 2. missing peer timeout + late caller (missing receiver and missing sender)
+    {
+        var li: usize = 0;
+        for (li < 2) {
+            var c2: TestCluster;
+            if (!cluster_open(?c2, ?alloc, 2, 500)) { ret (11 + li)::i32; }
+            var v4:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var snt:  [4]f32    = [4]f32{-4.0, -4.0, -4.0, -4.0};
+            val s0:   *T.Tensor = raw_vec(?c2.tapes[0], B.DType.single{}, ?v4[0], 4);
+            val d1:   *T.Tensor = raw_vec(?c2.tapes[1], B.DType.single{}, ?snt[0], 4);
+            var snap: RankSnapshot;
+            snapshot_tensor(d1, ?snap);
+            if (li == 0) {
+                c2.groups[0].timeout_ms = 50;
+                val first: D.Error = D.send(?c2.groups[0], s0, 1);
+                val late:  D.Error = D.recv(?c2.groups[1], d1, 0);
+                if (!err_eq(first, D.Error.timeout{}) || !(sel late.faulted || sel late.peer_lost) ||
+                    faulted(?c2.r) != 1 || !verify_untouched_raw(d1, ?snap, ?snt[0], 16)) {
+                    cluster_close(?c2, ?chk);
+                    ret 13;
+                }
+            }
+            or {
+                c2.groups[1].timeout_ms = 50;
+                val first: D.Error = D.recv(?c2.groups[1], d1, 0);
+                val late:  D.Error = D.send(?c2.groups[0], s0, 1);
+                if (!err_eq(first, D.Error.timeout{}) || !(sel late.faulted || sel late.peer_lost) ||
+                    c2.ctxs[0].downloads != 0 || faulted(?c2.r) != 1 ||
+                    !verify_untouched_raw(d1, ?snap, ?snt[0], 16)) {
+                    cluster_close(?c2, ?chk);
+                    ret 14;
+                }
+            }
+            if (!cluster_close(?c2, ?chk)) { ret (15 + li)::i32; }
+            li = li + 1;
+        }
+    }
+
+    # 3(a). 3-rank P2P mismatch wakes waiting Rank 2 all_reduce immediately with faulted
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 17; }
+        var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sd8: [4]f64    = [4]f64{-1.0, -1.0, -1.0, -1.0};
+        val s0:  *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val d1:  *T.Tensor = raw_vec(?c3.tapes[1], B.DType.double{}, ?sd8[0], 4);
+        val cs2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+        val cd2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+
+        var j2:  RankJob = RankJob{g: ?c3.groups[2], src: cs2, dst: cd2, kind: 0, op: D.ReduceOp.sum{}};
+        var th2: thread.Thread;
+        if (!spawn_job(?j2, ?th2)) {
+            cluster_close(?c3, ?chk);
+            ret 18;
+        }
+        val r2_in: u1                = wait_arrived_ms(?c3.r, 1, 1000);
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) {
+            D.dnit(?c3.groups[0]);
+            thread.join(?th2);
+            cluster_close(?c3, ?chk);
+            ret 37;
+        }
+        var e0:   D.Error;
+        var e1:   D.Error;
+        val ok_p: u1 = run_p2p_pair(?c3.groups[0], s0, 1, nil, ?c3.groups[1], d1, 0, nil, ?e0, ?e1);
+        thread.join(?th2);
+        val took: time.Elapsed = time.elapsed(start.ok);
+        if (sel took.err) {
+            cluster_close(?c3, ?chk);
+            ret 38;
+        }
+        if (!r2_in || !ok_p ||
+            !err_eq(e0, D.Error.mismatch{}) || !err_eq(e1, D.Error.mismatch{}) ||
+            !err_eq(j2.err, D.Error.faulted{}) || took.ok >= 1000 * duration.MILLISECOND ||
+            faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret 19;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 20; }
+    }
+
+    # 3(b). 3-rank P2P mismatch followed by later Rank 2 all_reduce returns faulted (not mismatch)
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 21; }
+        var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var sd8: [4]f64    = [4]f64{-1.0, -1.0, -1.0, -1.0};
+        val s0:  *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val d1:  *T.Tensor = raw_vec(?c3.tapes[1], B.DType.double{}, ?sd8[0], 4);
+        val cs2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+        val cd2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+        var e0:  D.Error;
+        var e1:  D.Error;
+        if (!run_p2p_pair(?c3.groups[0], s0, 1, nil, ?c3.groups[1], d1, 0, nil, ?e0, ?e1) ||
+            !err_eq(e0, D.Error.mismatch{}) || !err_eq(e1, D.Error.mismatch{}) || faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret 22;
+        }
+        val late_ar: D.Error = D.all_reduce(?c3.groups[2], cs2, cd2, D.ReduceOp.sum{});
+        if (!err_eq(late_ar, D.Error.faulted{}) || faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret 23;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 24; }
+    }
+
+    # 3(c). 3-rank all_reduce timeout wakes waiting send(0 -> 1) immediately with faulted
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 25; }
+        c3.groups[2].timeout_ms = 50;
+        var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        val s0:  *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val cs2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+        val cd2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+
+        var j0:  RankJob = RankJob{g: ?c3.groups[0], src: s0, kind: 4, peer: 1};
+        var th0: thread.Thread;
+        if (!spawn_job(?j0, ?th0)) {
+            cluster_close(?c3, ?chk);
+            ret 26;
+        }
+        val r0_in: u1                = wait_p2p_refs_ms(?c3.r, 1, 1000);
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) {
+            D.dnit(?c3.groups[1]);
+            thread.join(?th0);
+            cluster_close(?c3, ?chk);
+            ret 39;
+        }
+        val ar_err: D.Error = D.all_reduce(?c3.groups[2], cs2, cd2, D.ReduceOp.sum{});
+        thread.join(?th0);
+        val took: time.Elapsed = time.elapsed(start.ok);
+        if (sel took.err) {
+            cluster_close(?c3, ?chk);
+            ret 40;
+        }
+        if (!r0_in ||
+            !err_eq(ar_err, D.Error.timeout{}) || !err_eq(j0.err, D.Error.faulted{}) ||
+            took.ok >= 1000 * duration.MILLISECOND || faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret 27;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 28; }
+    }
+
+    # 3(d). settled OUTCOME_OK and OUTCOME_REJECTED slots with refs==1 stay untouched under fault_pending_all
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 29; }
+        mutex.lock(?c3.r.lock);
+        val e0_ptr: *RankEntry = c3.r.gens[0].entries;
+        val e1_ptr: *RankEntry = c3.r.gens[1].entries;
+        c3.r.gens[0] = Generation{
+            phase:       PHASE_DONE,
+            outcome:     OUTCOME_OK,
+            fault_error: D.Error.ok{},
+            retired:     1,
+            refs:        1,
+            entries:     e0_ptr,
+        };
+        c3.r.gens[1] = Generation{
+            phase:       PHASE_DONE,
+            outcome:     OUTCOME_REJECTED,
+            fault_error: D.Error.peer_rejected{},
+            retired:     1,
+            refs:        1,
+            entries:     e1_ptr,
+        };
+        c3.r.p2p_pool[0] = P2PTransfer{
+            phase:       P2P_PHASE_DONE,
+            outcome:     OUTCOME_OK,
+            fault_error: D.Error.ok{},
+            retired:     1,
+            refs:        1,
+        };
+        c3.r.p2p_pool[1] = P2PTransfer{
+            phase:       P2P_PHASE_DONE,
+            outcome:     OUTCOME_REJECTED,
+            fault_error: D.Error.peer_rejected{},
+            retired:     1,
+            refs:        1,
+        };
+        fault_pending_all(?c3.r, D.Error.faulted{}, D.Error.faulted{});
+        val ok_g0: u1 = c3.r.gens[0].outcome == OUTCOME_OK && c3.r.gens[0].phase == PHASE_DONE &&
+            c3.r.gens[0].retired == 1 && err_eq(c3.r.gens[0].fault_error, D.Error.ok{});
+        val ok_g1: u1 = c3.r.gens[1].outcome == OUTCOME_REJECTED && c3.r.gens[1].phase == PHASE_DONE &&
+            c3.r.gens[1].retired == 1 && err_eq(c3.r.gens[1].fault_error, D.Error.peer_rejected{});
+        val ok_p0: u1 = c3.r.p2p_pool[0].outcome == OUTCOME_OK && c3.r.p2p_pool[0].phase == P2P_PHASE_DONE &&
+            c3.r.p2p_pool[0].retired == 1 && err_eq(c3.r.p2p_pool[0].fault_error, D.Error.ok{});
+        val ok_p1: u1 = c3.r.p2p_pool[1].outcome == OUTCOME_REJECTED && c3.r.p2p_pool[1].phase == P2P_PHASE_DONE &&
+            c3.r.p2p_pool[1].retired == 1 && err_eq(c3.r.p2p_pool[1].fault_error, D.Error.peer_rejected{});
+        c3.r.gens[0]     = Generation{entries: e0_ptr};
+        c3.r.gens[1]     = Generation{entries: e1_ptr};
+        c3.r.p2p_pool[0] = P2PTransfer{};
+        c3.r.p2p_pool[1] = P2PTransfer{};
+        mutex.unlock(?c3.r.lock);
+        if (!ok_g0 || !ok_g1 || !ok_p0 || !ok_p1) {
+            cluster_close(?c3, ?chk);
+            ret 30;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 31; }
+    }
+
+    # 4. 3-rank simultaneous wait teardown: Rank 1 dnit wakes both Rank 2 all_reduce and Rank 0 send with peer_lost
+    {
+        var c3: TestCluster;
+        if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 32; }
+        var v4:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        val s0:  *T.Tensor = raw_vec(?c3.tapes[0], B.DType.single{}, ?v4[0], 4);
+        val cs2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+        val cd2: *T.Tensor = raw_vec(?c3.tapes[2], B.DType.single{}, ?v4[0], 4);
+
+        var j0:  RankJob = RankJob{g: ?c3.groups[0], src: s0, kind: 4, peer: 1};
+        var j2:  RankJob = RankJob{g: ?c3.groups[2], src: cs2, dst: cd2, kind: 0, op: D.ReduceOp.sum{}};
+        var th0: thread.Thread;
+        var th2: thread.Thread;
+        if (!spawn_job(?j0, ?th0)) {
+            cluster_close(?c3, ?chk);
+            ret 33;
+        }
+        if (!spawn_job(?j2, ?th2)) {
+            D.dnit(?c3.groups[1]);
+            thread.join(?th0);
+            cluster_close(?c3, ?chk);
+            ret 34;
+        }
+        val r0_in: u1                = wait_p2p_refs_ms(?c3.r, 1, 1000);
+        val r2_in: u1                = wait_arrived_ms(?c3.r, 1, 1000);
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) {
+            D.dnit(?c3.groups[1]);
+            thread.join(?th0);
+            thread.join(?th2);
+            cluster_close(?c3, ?chk);
+            ret 41;
+        }
+        D.dnit(?c3.groups[1]);
+        thread.join(?th0);
+        thread.join(?th2);
+        val took: time.Elapsed = time.elapsed(start.ok);
+        if (sel took.err) {
+            cluster_close(?c3, ?chk);
+            ret 42;
+        }
+        if (!r0_in || !r2_in ||
+            !err_eq(j0.err, D.Error.peer_lost{}) || !err_eq(j2.err, D.Error.peer_lost{}) ||
+            took.ok >= 1000 * duration.MILLISECOND || faulted(?c3.r) != 1) {
+            cluster_close(?c3, ?chk);
+            ret 35;
+        }
+        if (!cluster_close(?c3, ?chk)) { ret 36; }
+    }
 }
