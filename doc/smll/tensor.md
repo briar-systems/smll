@@ -33,6 +33,7 @@ Uses types from [`smll.backend`](backend.md).
 | [`drop`](#drop) | hand the storage of one tensor back to its tape for reuse |
 | [`dnit`](#dnit) | release all tape allocations and invalidate its tensors |
 | [`reset`](#reset) | discard tensors, bindings and errors for the next pass, keeping device buffers for reuse |
+| [`reset_phase`](#reset_phase) | discard tensors, bindings and errors as reset does, without aging spare buffers |
 | [`scratch`](#scratch) | obtain the reusable training scratch tape owned by t, creating it on first use |
 | [`mark`](#mark-1) | remember the storage a tape holds, so rewind can hand back what later tensors take |
 | [`rewind`](#rewind) | give up every tensor made since a mark except the tensors kept, handing its storage back to the tape for reuse |
@@ -206,8 +207,8 @@ pub rec Tape {
 
 owns a single forward pass and its backward passes. keep its address stable
 
-reset keeps the pass's device buffers as spares, and the next pass takes a spare of equal precision
-and size before asking the device for a new one. a spare left unused for a whole pass is released
+each pass takes a spare of matching precision and size class before asking the device for a new buffer.
+reset releases spares unused for a whole cycle. a cycle is one pass unless reset_phase divides it into phases
 
 | Field | Type | |
 | :--- | :--- | :--- |
@@ -221,7 +222,7 @@ and size before asking the device for a new one. a spare left unused for a whole
 | `stores` | `*Storage` | list of storage recycled on reset, newest first, with what was released since |
 | `made` | `u64` | storage made since the last reset, which numbers it |
 | `guarded` | `u64` | number of the newest storage that a rule stating no reads may need, zero when there is none |
-| `spares` | `[SPARE_BUCKETS]*Slot` | buffer slots from the previous pass awaiting reuse, hashed by capacity class |
+| `spares` | `[SPARE_BUCKETS]*Slot` | buffer slots awaiting reuse, hashed by capacity class |
 | `reusing` | `u1` | whether a reset has happened, after which new buffers are sized to their capacity class |
 | `allocations` | `usize` | buffers ever requested from the device, the measure of reuse |
 | `training` | `u1` | whether new tensors can track gradients and record operations |
@@ -543,8 +544,23 @@ pub fun reset(t: *Tape)
 
 discard tensors, bindings and errors for the next pass, keeping device buffers for reuse
 
-when no spares are evicted, reset does not synchronize the device, so a failed command from the prior pass is
-reported on the next read or sync instead
+ends the current cycle, releasing spares unused since the last reset. without evictions, reset does not
+synchronize the device, so a failed command from the prior pass is reported on the next read or sync
+
+| Parameter | |
+| :--- | :--- |
+| `t` | initialized tape whose values are no longer needed |
+
+### reset_phase
+
+```mach
+pub fun reset_phase(t: *Tape)
+```
+
+discard tensors, bindings and errors as reset does, without aging spare buffers
+
+use between phases of a bounded cycle with different working sets. call reset after the last phase
+of every cycle or unused spares can accumulate. allocation pressure can still evict them at any time
 
 | Parameter | |
 | :--- | :--- |
