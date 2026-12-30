@@ -9,6 +9,19 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-30
+
+### Added
+
+- `ops.argmax` and `ops.topk` return values and `int32` indices along a tensor axis. The CPU backend implements both commands. Equal scores prefer the lower index and NaNs rank last ([#153](https://github.com/briar-systems/smll/issues/153)).
+- `llama.feed_argmax`, `llama.feed_topk`, `llama.feed_sample` and `llama_batch.Turn.top_k` can return selections without transferring the full vocabulary on supporting devices. Other devices use host selection. For version-based installs with Vulkan, use smll-be-vulkan 0.21.1 or a later compatible release.
+- `sample.topk` ranks host scores and `sample.pick_top` samples a ranked shortlist. `demo/chat` accepts `--top-k`.
+
+### Changed
+
+- **Seeded replay:** `sample.pick` now draws in canonical rank order for any nonzero `top_k`, including `top_k >= count`. The same seed can produce different tokens than in 0.20.0. Unbounded sampling (`top_k == 0`) is unchanged.
+- `demo/eval` uses greedy selection for decode throughput. Perplexity still uses full scores.
+
 ## [0.20.0] - 2026-12-29
 
 ### Added
