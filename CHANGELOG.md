@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-30
+
+### Added
+
+- The in-process CPU rendezvous now supports `all_gather`, `reduce_scatter` and `broadcast`. Both `all_reduce` and `reduce_scatter` support sum, mean, min and max on `double`, `single`, `half`, `bfloat` and `int32`. The [two-rank example](https://github.com/briar-systems/smll/tree/v0.24.0/demo/dist) shows how to use the collectives in a row-parallel linear layer ([#294](https://github.com/briar-systems/smll/issues/294)).
+- `smll.dist.send` and `recv` copy tensors bit for bit across two ranks for all seven dtypes. Each direction has its own sequence counter, so transfers do not advance the collective sequence. See the [failure and retry rules](https://github.com/briar-systems/smll/blob/v0.24.0/doc/dist.md#failure-handling) ([#295](https://github.com/briar-systems/smll/issues/295)).
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.22.2](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.22.2) or a later compatible release.
+
 ## [0.23.0] - 2026-12-30
 
 ### Added
