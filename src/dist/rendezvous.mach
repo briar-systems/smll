@@ -66,10 +66,8 @@ rec Generation {
     writes_started: u1;
     op:             u8;
     reduce_op:      u8;
-    have_meta:      u1;
-    src_dtype:      B.DType;
-    dst_dtype:      B.DType;
-    count:          usize;
+    has_deadline:   u1;
+    deadline:       clock.Instant;
     arrived:        usize;
     completed:      usize;
     refs:           usize;
@@ -183,22 +181,37 @@ pub fun init(r: *Rendezvous, alloc: *A.Allocator, world: usize) D.Error {
     ret D.Error.ok{};
 }
 
+# whether every field of g is in its zeroed/empty state (no active group attachment)
+fun group_is_empty(g: *D.Group) u1 {
+    ret g.context == nil &&
+        g.device == nil &&
+        g.world == 0 &&
+        g.rank == 0 &&
+        g.timeout_ms == 0 &&
+        g.seq == 0 &&
+        g.faulted == 0 &&
+        sel g.last_error.ok &&
+        g.busy == 0 &&
+        g.all_reduce == nil &&
+        g.leave == nil;
+}
+
 # attach g to rank on r bound to device with per-call timeout_ms
 #
-# each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. non-HOST devices
-# cannot be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst buffers
-# across ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is rejected
-# with shape). call smll.dist.dnit on g before closing r or device
+# each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
+# empty/zeroed D.Group (or one already released via smll.dist.dnit); a non-empty g is rejected with configuration
+# without modifying g. non-HOST devices cannot be bound to more than one active rank simultaneously; ranks sharing
+# cpu.HOST must pass disjoint dst buffers across ranks. dst must be backed by owned storage (borrowed T.bind or
+# cross-tape T.gradient_view storage is rejected with shape). call smll.dist.dnit on g before closing r or device
 # ---
 # r:          initialized open rendezvous
-# g:          destination group handle at a stable address, zeroed on entry when non-nil
+# g:          empty/zeroed destination group handle at a stable address, left untouched on refusal
 # rank:       unclaimed rank index in 0..world
 # device:     live device supporting transfer (and synchronize when pending), unique per rank unless cpu.HOST
 # timeout_ms: per-call timeout in 1..=MAX_TIMEOUT_MS
 # ret:        ok on success, faulted when r is already faulted, or configuration without retaining attachments
 pub fun join(r: *Rendezvous, g: *D.Group, rank: usize, device: *B.Device, timeout_ms: u64) D.Error {
-    if (g == nil) { ret D.Error.configuration{}; }
-    @g = D.Group{};
+    if (g == nil || !group_is_empty(g)) { ret D.Error.configuration{}; }
     if (r == nil || device == nil || device.transfer == nil ||
         (device.pending != 0 && device.synchronize == nil) ||
         timeout_ms == 0 || timeout_ms > D.MAX_TIMEOUT_MS) {
@@ -530,6 +543,23 @@ fun any_local_rejection(gen: *Generation, world: usize) u1 {
     ret 0;
 }
 
+# verify all arrived locally-valid ranks agree on src/dst dtype and element count (caller holds r.lock)
+fun metadata_agrees(gen: *Generation, world: usize) u1 {
+    val s0: B.DType = gen.entries[0].src_dtype;
+    val d0: B.DType = gen.entries[0].dst_dtype;
+    val c0: usize   = gen.entries[0].count;
+    var i:  usize   = 1;
+    for (i < world) {
+        if (!B.same(s0, gen.entries[i].src_dtype) ||
+            !B.same(d0, gen.entries[i].dst_dtype) ||
+            c0 != gen.entries[i].count) {
+            ret 0;
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
 # classify a previously faulted rendezvous error for a rank arriving at seq (caller holds r.lock)
 fun arrival_fault_error(r: *Rendezvous, seq: u64) D.Error {
     if (r.fault_seq == seq && sel r.fault_error.mismatch) { ret D.Error.mismatch{}; }
@@ -537,10 +567,11 @@ fun arrival_fault_error(r: *Rendezvous, seq: u64) D.Error {
     ret D.Error.faulted{};
 }
 
-# wait until gen leaves PHASE_PREFLIGHT/PHASE_REDUCING, deadline expires, or wait fails (caller holds r.lock)
-fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation, deadline: clock.Instant) {
+# wait until gen leaves PHASE_PREFLIGHT/PHASE_REDUCING, gen.deadline expires, or wait fails (caller holds r.lock)
+fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation) {
     for (gen.phase == PHASE_PREFLIGHT || gen.phase == PHASE_REDUCING) {
-        val dl_st: u8 = check_deadline(deadline);
+        val dl:    clock.Instant = gen.deadline;
+        val dl_st: u8            = check_deadline(dl);
         if (dl_st == DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
             ret;
@@ -549,7 +580,7 @@ fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation, deadline: clock.I
             fault_generation(r, gen, D.Error.backend{});
             ret;
         }
-        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, deadline);
+        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, dl);
         if (gen.phase != PHASE_PREFLIGHT && gen.phase != PHASE_REDUCING) { ret; }
         if (sel ws.timed_out) {
             fault_generation(r, gen, D.Error.timeout{});
@@ -562,10 +593,11 @@ fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation, deadline: clock.I
     }
 }
 
-# wait until gen.outcome leaves OUTCOME_PENDING, deadline expires, or wait fails (caller holds r.lock)
-fun wait_completion(r: *Rendezvous, gen: *Generation, deadline: clock.Instant) {
+# wait until gen.outcome leaves OUTCOME_PENDING, gen.deadline expires, or wait fails (caller holds r.lock)
+fun wait_completion(r: *Rendezvous, gen: *Generation) {
     for (gen.outcome == OUTCOME_PENDING) {
-        val dl_st: u8 = check_deadline(deadline);
+        val dl:    clock.Instant = gen.deadline;
+        val dl_st: u8            = check_deadline(dl);
         if (dl_st == DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
             ret;
@@ -574,7 +606,7 @@ fun wait_completion(r: *Rendezvous, gen: *Generation, deadline: clock.Instant) {
             fault_generation(r, gen, D.Error.backend{});
             ret;
         }
-        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, deadline);
+        val ws: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, dl);
         if (gen.outcome != OUTCOME_PENDING) { ret; }
         if (sel ws.timed_out) {
             fault_generation(r, gen, D.Error.timeout{});
@@ -730,6 +762,13 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     staged_count = 0;
     gen.arrived  = gen.arrived + 1;
 
+    if (gen.has_deadline == 0 || clock.instant_before(deadline, gen.deadline)) {
+        val tightened: u1 = gen.has_deadline != 0;
+        gen.has_deadline = 1;
+        gen.deadline     = deadline;
+        if (tightened != 0) { condition.broadcast(?r.changed); }
+    }
+
     if (gen.op == 0) {
         gen.op        = OP_ALL_REDUCE;
         gen.reduce_op = rop;
@@ -738,67 +777,56 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         fault_generation(r, gen, D.Error.mismatch{});
     }
 
-    if (meta_valid != 0) {
-        if (gen.have_meta == 0) {
-            gen.have_meta = 1;
-            gen.src_dtype = src_desc.dtype;
-            gen.dst_dtype = dst_desc.dtype;
-            gen.count     = src.count;
-        }
-        or (!B.same(gen.src_dtype, src_desc.dtype) || !B.same(gen.dst_dtype, dst_desc.dtype) || gen.count != src.count) {
-            fault_generation(r, gen, D.Error.mismatch{});
-        }
-    }
-
-    # stage 3: release rejected generations or perform fixed-order host reduction
+    # stage 3: check shared deadline, release rejected generations, verify descriptors, or reduce
     if (gen.outcome == OUTCOME_PENDING && gen.arrived == r.world) {
-        if (any_local_rejection(gen, r.world) != 0) {
+        val dl_pre: u8 = check_deadline(gen.deadline);
+        if (dl_pre == DEADLINE_EXPIRED) {
+            fault_generation(r, gen, D.Error.timeout{});
+        }
+        or (dl_pre == DEADLINE_CLOCK_ERR) {
+            fault_generation(r, gen, D.Error.backend{});
+        }
+        or (any_local_rejection(gen, r.world) != 0) {
             gen.outcome = OUTCOME_REJECTED;
             gen.phase   = PHASE_DONE;
             gen.retired = 1;
             r.next_seq  = seq + 1;
             condition.broadcast(?r.changed);
         }
+        or (!metadata_agrees(gen, r.world)) {
+            fault_generation(r, gen, D.Error.mismatch{});
+        }
         or {
-            val dl_pre: u8 = check_deadline(deadline);
-            if (dl_pre == DEADLINE_EXPIRED) {
-                fault_generation(r, gen, D.Error.timeout{});
-            }
-            or (dl_pre == DEADLINE_CLOCK_ERR) {
-                fault_generation(r, gen, D.Error.backend{});
-            }
-            or {
-                gen.phase = PHASE_REDUCING;
-                val red_entries: *RankEntry = gen.entries;
-                val red_world:   usize      = r.world;
-                val red_count:   usize      = gen.count;
-                val is_mean:     u1         = rop == REDUCE_MEAN;
-                mutex.unlock(?r.lock);
-                reduce_staged(red_entries, red_world, red_count, is_mean);
-                mutex.lock(?r.lock);
-                if (gen.retired == 0 && r.faulted == 0 && r.closed == 0) {
-                    val dl_post: u8 = check_deadline(deadline);
-                    if (dl_post == DEADLINE_EXPIRED) {
-                        fault_generation(r, gen, D.Error.timeout{});
-                    }
-                    or (dl_post == DEADLINE_CLOCK_ERR) {
-                        fault_generation(r, gen, D.Error.backend{});
-                    }
-                    or {
-                        gen.result         = gen.entries[0].staged;
-                        gen.phase          = PHASE_WRITING;
-                        gen.writes_started = 1;
-                        condition.broadcast(?r.changed);
-                    }
+            gen.phase = PHASE_REDUCING;
+            val red_entries: *RankEntry = gen.entries;
+            val red_world:   usize      = r.world;
+            val red_count:   usize      = gen.entries[0].count;
+            val is_mean:     u1         = rop == REDUCE_MEAN;
+            mutex.unlock(?r.lock);
+            reduce_staged(red_entries, red_world, red_count, is_mean);
+            mutex.lock(?r.lock);
+            if (gen.retired == 0 && r.faulted == 0 && r.closed == 0) {
+                val dl_post: u8 = check_deadline(gen.deadline);
+                if (dl_post == DEADLINE_EXPIRED) {
+                    fault_generation(r, gen, D.Error.timeout{});
                 }
-                or (gen.outcome == OUTCOME_PENDING) {
-                    fault_generation(r, gen, fault_or_lost(r));
+                or (dl_post == DEADLINE_CLOCK_ERR) {
+                    fault_generation(r, gen, D.Error.backend{});
                 }
+                or {
+                    gen.result         = gen.entries[0].staged;
+                    gen.phase          = PHASE_WRITING;
+                    gen.writes_started = 1;
+                    condition.broadcast(?r.changed);
+                }
+            }
+            or (gen.outcome == OUTCOME_PENDING) {
+                fault_generation(r, gen, fault_or_lost(r));
             }
         }
     }
 
-    wait_preflight_or_reduce(r, gen, deadline);
+    wait_preflight_or_reduce(r, gen);
     if (gen.phase == PHASE_DONE) {
         ret finish_early_exit(r, gen, g, dst, local_error);
     }
@@ -808,7 +836,7 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         fault_generation(r, gen, fault_or_lost(r));
     }
     if (gen.outcome == OUTCOME_PENDING) {
-        val dl_wr: u8 = check_deadline(deadline);
+        val dl_wr: u8 = check_deadline(gen.deadline);
         if (dl_wr == DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
         }
@@ -825,21 +853,37 @@ fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         gen.entries[rank].wrote = 1;
         if (!write_ok) {
             gen.entries[rank].write_error = 1;
-            fault_generation(r, gen, D.Error.backend{});
         }
-        or {
-            gen.completed = gen.completed + 1;
-            if (gen.outcome == OUTCOME_PENDING && gen.completed == r.world && r.faulted == 0 && r.closed == 0) {
-                gen.outcome = OUTCOME_OK;
-                gen.phase   = PHASE_DONE;
-                gen.retired = 1;
-                r.next_seq  = gen.seq + 1;
-                condition.broadcast(?r.changed);
+        if (gen.outcome == OUTCOME_PENDING) {
+            if (r.faulted != 0 || r.closed != 0) {
+                fault_generation(r, gen, fault_or_lost(r));
+            }
+            or {
+                val dl_done: u8 = check_deadline(gen.deadline);
+                if (dl_done == DEADLINE_EXPIRED) {
+                    fault_generation(r, gen, D.Error.timeout{});
+                }
+                or (dl_done == DEADLINE_CLOCK_ERR) {
+                    fault_generation(r, gen, D.Error.backend{});
+                }
+                or (!write_ok) {
+                    fault_generation(r, gen, D.Error.backend{});
+                }
+                or {
+                    gen.completed = gen.completed + 1;
+                    if (gen.completed == r.world) {
+                        gen.outcome = OUTCOME_OK;
+                        gen.phase   = PHASE_DONE;
+                        gen.retired = 1;
+                        r.next_seq  = gen.seq + 1;
+                        condition.broadcast(?r.changed);
+                    }
+                }
             }
         }
     }
 
-    wait_completion(r, gen, deadline);
+    wait_completion(r, gen);
     val final_outcome:  u8      = gen.outcome;
     val final_err:      D.Error = gen.fault_error;
     val writes_started: u1      = gen.writes_started;
@@ -1033,6 +1077,8 @@ rec SpyCtx {
     uploads:               usize;
     closes:                usize;
     fail_sync_on:          usize;
+    sleep_sync_on:         usize;
+    sleep_sync_ms:         i64;
     fail_download_on:      usize;
     fail_upload_on:        usize;
     tracker:               *StageTracker;
@@ -1045,7 +1091,18 @@ rec SpyCtx {
 fun spy_sync(ctx: ptr) u1 {
     val s: *SpyCtx = ctx;
     s.syncs = s.syncs + 1;
-    if (s.sync_entered_gate != nil)                       { gate_signal(s.sync_entered_gate); }
+    if (s.sync_entered_gate != nil) { gate_signal(s.sync_entered_gate); }
+    if (s.sleep_sync_on != 0 && s.syncs == s.sleep_sync_on && s.sleep_sync_ms > 0) {
+        var lock: Mutex        = mutex.make();
+        var cond: Condition    = condition.make();
+        val dl:   time.Instant = deadline_after_ms(s.sleep_sync_ms);
+        mutex.lock(?lock);
+        for {
+            val st: condition.WaitStatus = condition.wait_until(?cond, ?lock, dl);
+            if (sel st.timed_out || sel st.invalid || sel st.failed) { brk; }
+        }
+        mutex.unlock(?lock);
+    }
     if (s.fail_sync_on != 0 && s.syncs == s.fail_sync_on) { ret 0; }
     ret 1;
 }
@@ -2448,4 +2505,345 @@ test dist_rv__post_write_failures_latch_unusable_and_device_balance {
     if (rc1 != 0) { ret 40 + rc1; }
     val rc2: i32 = run_post_write_failure_case(2);
     if (rc2 != 0) { ret 80 + rc2; }
+}
+
+#[testing]
+fun wait_arrived_ms(r: *Rendezvous, target: usize, ms: i64) u1 {
+    val end: time.Instant = deadline_after_ms(ms);
+    mutex.lock(?r.lock);
+    for (r.gens[0].arrived < target && r.faulted == 0) {
+        val now: time.InstantClock = time.instant();
+        if (sel now.err)                       { brk; }
+        if (!time.instant_before(now.ok, end)) { brk; }
+        var step: time.Instant = time.instant_add(now.ok, duration.MILLISECOND);
+        if (time.instant_after(step, end)) { step = end; }
+        val st: condition.WaitStatus = condition.wait_until(?r.changed, ?r.lock, step);
+        if (sel st.invalid || sel st.failed) { brk; }
+    }
+    val got: u1 = r.gens[0].arrived >= target;
+    mutex.unlock(?r.lock);
+    ret got;
+}
+
+test dist_rv__expired_post_write_drain_cannot_publish_ok {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    var v0:   [4]f64 = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var v1:   [4]f64 = [4]f64{5.0, 6.0, 7.0, 8.0};
+    var sent: [4]f64 = [4]f64{-6.0, -6.0, -6.0, -6.0};
+
+    # 1(a). 2-rank mixed budget (50ms vs 2000ms); rank 1 enters first, rank 0 tightens deadline and sleeps 140ms in Stage 4 drain
+    {
+        var c0:   SpyCtx   = SpyCtx{rank: 0, sleep_sync_on: 1, sleep_sync_ms: 140};
+        var c1:   SpyCtx   = SpyCtx{rank: 1};
+        var dev0: B.Device = spy_device(?c0);
+        var dev1: B.Device = spy_device(?c1);
+        var r:    Rendezvous;
+        var g0:   D.Group;
+        var g1:   D.Group;
+        var t0:   T.Tape;
+        var t1:   T.Tape;
+        if (!err_eq(init(?r, ?alloc, 2), D.Error.ok{}))                     { ret 2; }
+        if (!err_eq(join(?r, ?g0, 0, ?dev0, 50), D.Error.ok{}))             { ret 3; }
+        if (!err_eq(join(?r, ?g1, 1, ?dev1, 2000), D.Error.ok{}))           { ret 4; }
+        if (!make_placed_tape(?t0, ?dev0) || !make_placed_tape(?t1, ?dev1)) { ret 5; }
+
+        val s0:     *T.Tensor = make_f32_vec(?t0, ?v0[0], 4);
+        val d0:     *T.Tensor = make_f32_vec(?t0, ?sent[0], 4);
+        val d0_sev: *T.Tensor = T.sever(?t0, d0);
+        val s1:     *T.Tensor = make_f32_vec(?t1, ?v1[0], 4);
+        val d1:     *T.Tensor = make_f32_vec(?t1, ?sent[0], 4);
+        val d1_sev: *T.Tensor = T.sever(?t1, d1);
+        if (s0 == nil || d0 == nil || d0_sev == nil || s1 == nil || d1 == nil || d1_sev == nil) { ret 6; }
+
+        val ver0:     u64 = d0.store.version;
+        val sev_ver0: u64 = d0_sev.store.version;
+        val wr0:      u64 = d0.store.buffer.writes;
+        val ver1:     u64 = d1.store.version;
+        val sev_ver1: u64 = d1_sev.store.version;
+
+        var j0:  RankJob = RankJob{g: ?g0, src: s0, dst: d0, op: D.ReduceOp.sum{}};
+        var j1:  RankJob = RankJob{g: ?g1, src: s1, dst: d1, op: D.ReduceOp.sum{}};
+        var th0: thread.Thread;
+        var th1: thread.Thread;
+        if (!spawn_job(?j1, ?th1)) { ret 7; }
+        val r1_in: u1 = wait_arrived_ms(?r, 1, 1000);
+        if (!spawn_job(?j0, ?th0)) {
+            thread.join(?th1);
+            ret 8;
+        }
+        thread.join(?th0);
+        thread.join(?th1);
+
+        if (!r1_in)                                                                   { ret 9; }
+        if (!err_eq(j0.err, D.Error.timeout{}) || !err_eq(j1.err, D.Error.timeout{})) { ret 10; }
+        if (g0.seq != 0 || g1.seq != 0)                                               { ret 11; }
+        if (D.faulted(?g0) != 1 || D.faulted(?g1) != 1 || faulted(?r) != 1)           { ret 12; }
+        if (d0.store.buffer.writes != wr0 + 1)                                        { ret 13; }
+        if (d0.store.version != ver0 || d0_sev.store.version != sev_ver0)             { ret 14; }
+        if (d1.store.version != ver1 || d1_sev.store.version != sev_ver1)             { ret 15; }
+        if (!verify_unusable(?t0, d0, d0_sev, 4))                                     { ret 16; }
+        if (!verify_unusable(?t1, d1, d1_sev, 4))                                     { ret 17; }
+
+        T.dnit(?t0);
+        T.dnit(?t1);
+        D.dnit(?g0);
+        D.dnit(?g1);
+        if (dev0.users != 0 || dev1.users != 0)                                       { ret 18; }
+        if (!close(?r) || !B.close(?dev0) || !B.close(?dev1) || !testing.clean(?chk)) { ret 19; }
+    }
+
+    # 1(b). world == 1 sole rank with 50ms budget sleeps 140ms in Stage 4 drain (returning 1)
+    {
+        var c0:   SpyCtx   = SpyCtx{rank: 0, sleep_sync_on: 1, sleep_sync_ms: 140};
+        var dev0: B.Device = spy_device(?c0);
+        var r:    Rendezvous;
+        var g0:   D.Group;
+        var t0:   T.Tape;
+        if (!err_eq(init(?r, ?alloc, 1), D.Error.ok{}))         { ret 20; }
+        if (!err_eq(join(?r, ?g0, 0, ?dev0, 50), D.Error.ok{})) { ret 21; }
+        if (!make_placed_tape(?t0, ?dev0))                      { ret 22; }
+
+        val s0:     *T.Tensor = make_f32_vec(?t0, ?v0[0], 4);
+        val d0:     *T.Tensor = make_f32_vec(?t0, ?sent[0], 4);
+        val d0_sev: *T.Tensor = T.sever(?t0, d0);
+        if (s0 == nil || d0 == nil || d0_sev == nil) { ret 23; }
+
+        val ver0:     u64 = d0.store.version;
+        val sev_ver0: u64 = d0_sev.store.version;
+        val wr0:      u64 = d0.store.buffer.writes;
+
+        val e0: D.Error = D.all_reduce(?g0, s0, d0, D.ReduceOp.sum{});
+        if (!err_eq(e0, D.Error.timeout{}))                               { ret 24; }
+        if (g0.seq != 0)                                                  { ret 25; }
+        if (D.faulted(?g0) != 1 || faulted(?r) != 1)                      { ret 26; }
+        if (d0.store.buffer.writes != wr0 + 1)                            { ret 27; }
+        if (d0.store.version != ver0 || d0_sev.store.version != sev_ver0) { ret 28; }
+        if (!verify_unusable(?t0, d0, d0_sev, 4))                         { ret 29; }
+
+        T.dnit(?t0);
+        D.dnit(?g0);
+        if (dev0.users != 0)                                       { ret 30; }
+        if (!close(?r) || !B.close(?dev0) || !testing.clean(?chk)) { ret 31; }
+    }
+}
+
+test dist_rv__expired_preflight_rejection_faults_timeout {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    var c0:   SpyCtx   = SpyCtx{rank: 0, fail_sync_on: 1, sleep_sync_on: 1, sleep_sync_ms: 140};
+    var dev0: B.Device = spy_device(?c0);
+    var r:    Rendezvous;
+    var g0:   D.Group;
+    var t0:   T.Tape;
+    if (!err_eq(init(?r, ?alloc, 1), D.Error.ok{}))         { ret 2; }
+    if (!err_eq(join(?r, ?g0, 0, ?dev0, 50), D.Error.ok{})) { ret 3; }
+    if (!make_placed_tape(?t0, ?dev0))                      { ret 4; }
+
+    var v0:   [4]f64    = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var sent: [4]f64    = [4]f64{-7.0, -7.0, -7.0, -7.0};
+    val s0:   *T.Tensor = make_f32_vec(?t0, ?v0[0], 4);
+    val d0:   *T.Tensor = make_f32_vec(?t0, ?sent[0], 4);
+    if (s0 == nil || d0 == nil) { ret 5; }
+
+    var snap0: RankSnapshot;
+    snapshot_tensor(d0, ?snap0);
+    dev0.pending = 1;
+
+    val e0: D.Error = D.all_reduce(?g0, s0, d0, D.ReduceOp.sum{});
+    if (!err_eq(e0, D.Error.timeout{}))             { ret 6; }
+    if (g0.seq != 0)                                { ret 7; }
+    if (D.faulted(?g0) != 1 || faulted(?r) != 1)    { ret 8; }
+    if (!verify_untouched(d0, ?snap0, ?sent[0], 4)) { ret 9; }
+
+    T.dnit(?t0);
+    D.dnit(?g0);
+    if (dev0.users != 0)                                       { ret 10; }
+    if (!close(?r) || !B.close(?dev0) || !testing.clean(?chk)) { ret 11; }
+}
+
+test dist_rv__three_rank_rejected_vote_conflicting_counts {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    var lt:    LockedTesting;
+    var alloc: A.Allocator = locked_alloc(?lt, ?chk);
+
+    var c0:   SpyCtx   = SpyCtx{rank: 0};
+    var c1:   SpyCtx   = SpyCtx{rank: 1};
+    var c2:   SpyCtx   = SpyCtx{rank: 2};
+    var dev0: B.Device = spy_device(?c0);
+    var dev1: B.Device = spy_device(?c1);
+    var dev2: B.Device = spy_device(?c2);
+    var r:    Rendezvous;
+    var g0:   D.Group;
+    var g1:   D.Group;
+    var g2:   D.Group;
+    var t0:   T.Tape;
+    var t1:   T.Tape;
+    var t2:   T.Tape;
+    if (!err_eq(init(?r, ?alloc, 3), D.Error.ok{}))                                                      { ret 2; }
+    if (!err_eq(join(?r, ?g0, 0, ?dev0, 2000), D.Error.ok{}))                                            { ret 3; }
+    if (!err_eq(join(?r, ?g1, 1, ?dev1, 2000), D.Error.ok{}))                                            { ret 4; }
+    if (!err_eq(join(?r, ?g2, 2, ?dev2, 2000), D.Error.ok{}))                                            { ret 5; }
+    if (!make_placed_tape(?t0, ?dev0) || !make_placed_tape(?t1, ?dev1) || !make_placed_tape(?t2, ?dev2)) { ret 6; }
+
+    var v0:   [4]f64    = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var v1_2: [2]f64    = [2]f64{5.0, 6.0};
+    var sent: [4]f64    = [4]f64{-9.0, -9.0, -9.0, -9.0};
+    val s0:   *T.Tensor = make_f32_vec(?t0, ?v0[0], 4);
+    val d0:   *T.Tensor = make_f32_vec(?t0, ?sent[0], 4);
+    val s1:   *T.Tensor = make_f32_vec(?t1, ?v1_2[0], 2);
+    val d1:   *T.Tensor = make_f32_vec(?t1, ?sent[0], 2);
+    val d2:   *T.Tensor = make_f32_vec(?t2, ?sent[0], 4);
+    if (s0 == nil || d0 == nil || s1 == nil || d1 == nil || d2 == nil) { ret 7; }
+
+    var snap0: RankSnapshot;
+    var snap1: RankSnapshot;
+    var snap2: RankSnapshot;
+    snapshot_tensor(d0, ?snap0);
+    snapshot_tensor(d1, ?snap1);
+    snapshot_tensor(d2, ?snap2);
+
+    var j0:  RankJob = RankJob{g: ?g0, src: s0, dst: d0, op: D.ReduceOp.sum{}};
+    var j1:  RankJob = RankJob{g: ?g1, src: s1, dst: d1, op: D.ReduceOp.sum{}};
+    var j2:  RankJob = RankJob{g: ?g2, src: nil, dst: d2, op: D.ReduceOp.sum{}};
+    var th0: thread.Thread;
+    var th1: thread.Thread;
+    var th2: thread.Thread;
+    if (!spawn_job(?j0, ?th0)) { ret 8; }
+    if (!spawn_job(?j1, ?th1)) {
+        thread.join(?th0);
+        ret 9;
+    }
+    val r01_in: u1 = wait_arrived_ms(?r, 2, 1000);
+    if (!spawn_job(?j2, ?th2)) {
+        thread.join(?th0);
+        thread.join(?th1);
+        ret 10;
+    }
+    thread.join(?th0);
+    thread.join(?th1);
+    thread.join(?th2);
+
+    if (!err_eq(j0.err, D.Error.peer_rejected{}))                                              { ret 12; }
+    if (!err_eq(j1.err, D.Error.peer_rejected{}))                                              { ret 13; }
+    if (!err_eq(j2.err, D.Error.configuration{}))                                              { ret 14; }
+    if (faulted(?r) != 0 || D.faulted(?g0) != 0 || D.faulted(?g1) != 0 || D.faulted(?g2) != 0) { ret 15; }
+    if (!r01_in)                                                                               { ret 11; }
+    if (g0.seq != 1 || g1.seq != 1 || g2.seq != 1)                                             { ret 16; }
+    if (!verify_untouched(d0, ?snap0, ?sent[0], 4))                                            { ret 17; }
+    if (!verify_untouched(d1, ?snap1, ?sent[0], 2))                                            { ret 18; }
+    if (!verify_untouched(d2, ?snap2, ?sent[0], 4))                                            { ret 19; }
+
+    # recovery 3-rank sum with matching count 4 succeeds
+    var v1_4: [4]f64    = [4]f64{10.0, 20.0, 30.0, 40.0};
+    var v2_4: [4]f64    = [4]f64{100.0, 200.0, 300.0, 400.0};
+    var want: [4]f64    = [4]f64{111.0, 222.0, 333.0, 444.0};
+    val rs1:  *T.Tensor = make_f32_vec(?t1, ?v1_4[0], 4);
+    val rd1:  *T.Tensor = make_f32_vec(?t1, ?sent[0], 4);
+    val rs2:  *T.Tensor = make_f32_vec(?t2, ?v2_4[0], 4);
+    if (rs1 == nil || rd1 == nil || rs2 == nil) { ret 20; }
+
+    var rj0: RankJob = RankJob{g: ?g0, src: s0, dst: d0, op: D.ReduceOp.sum{}};
+    var rj1: RankJob = RankJob{g: ?g1, src: rs1, dst: rd1, op: D.ReduceOp.sum{}};
+    var rj2: RankJob = RankJob{g: ?g2, src: rs2, dst: d2, op: D.ReduceOp.sum{}};
+    if (!spawn_job(?rj0, ?th0)) { ret 21; }
+    if (!spawn_job(?rj1, ?th1)) {
+        thread.join(?th0);
+        ret 22;
+    }
+    if (!spawn_job(?rj2, ?th2)) {
+        thread.join(?th0);
+        thread.join(?th1);
+        ret 23;
+    }
+    thread.join(?th0);
+    thread.join(?th1);
+    thread.join(?th2);
+
+    if (!err_eq(rj0.err, D.Error.ok{}) || !err_eq(rj1.err, D.Error.ok{}) || !err_eq(rj2.err, D.Error.ok{})) { ret 24; }
+    if (g0.seq != 2 || g1.seq != 2 || g2.seq != 2 || faulted(?r) != 0)                                      { ret 25; }
+    if (!verify_tensor_values(d0, ?want[0], 4) || !verify_tensor_values(rd1, ?want[0], 4) ||
+        !verify_tensor_values(d2, ?want[0], 4)) { ret 26; }
+
+    T.dnit(?t0);
+    T.dnit(?t1);
+    T.dnit(?t2);
+    D.dnit(?g0);
+    D.dnit(?g1);
+    D.dnit(?g2);
+    if (dev0.users != 0 || dev1.users != 0 || dev2.users != 0)                                       { ret 27; }
+    if (!close(?r) || !B.close(?dev0) || !B.close(?dev1) || !B.close(?dev2) || !testing.clean(?chk)) { ret 28; }
+}
+
+test dist_rv__join_rejects_nonempty_group_without_clobber {
+    var chk: testing.Testing;
+    if (!chk_init(?chk)) { ret 1; }
+    fin { testing.dnit(?chk); }
+    val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+    var c0:      SpyCtx;
+    var c1:      SpyCtx;
+    var fc0:     SpyCtx;
+    var dev0:    B.Device = spy_device(?c0);
+    var dev1:    B.Device = spy_device(?c1);
+    var fdev0:   B.Device = spy_device(?fc0);
+    var r:       Rendezvous;
+    var fault_r: Rendezvous;
+    var g0:      D.Group;
+    var g1:      D.Group;
+    var fg:      D.Group;
+
+    if (!err_eq(init(?r, alloc, 2), D.Error.ok{}))           { ret 2; }
+    if (!err_eq(join(?r, ?g0, 0, ?dev0, 500), D.Error.ok{})) { ret 3; }
+    if (dev0.users != 1)                                     { ret 4; }
+
+    val orig_ctx:   ptr                                                                        = g0.context;
+    val orig_dev:   *B.Device                                                                  = g0.device;
+    val orig_ar:    fun(ptr, *D.Group, *T.Tensor, *T.Tensor, D.ReduceOp, time.Instant) D.Error = g0.all_reduce;
+    val orig_leave: fun(ptr, *D.Group)                                                         = g0.leave;
+    if (orig_leave == nil || orig_ar == nil || orig_ctx != ?r || orig_dev != ?dev0) { ret 5; }
+
+    # re-joining the same live Group on its own rank fails without mutating g0
+    if (!err_eq(join(?r, ?g0, 0, ?dev0, 500), D.Error.configuration{})) { ret 6; }
+    if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
+        g0.device != orig_dev || g0.rank != 0 || dev0.users != 1) { ret 7; }
+
+    # re-joining the live Group on an unclaimed rank fails without clobbering g0 or attaching dev1
+    if (!err_eq(join(?r, ?g0, 1, ?dev1, 500), D.Error.configuration{})) { ret 8; }
+    if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
+        g0.device != orig_dev || g0.rank != 0 || dev1.users != 0) { ret 9; }
+
+    # partially dirty Group (no leave) fails before touching the handle or attaching dev1
+    var dirty_g: D.Group = D.Group{last_error: D.Error.timeout{}};
+    if (!err_eq(join(?r, ?dirty_g, 1, ?dev1, 500), D.Error.configuration{})) { ret 10; }
+    if (!err_eq(dirty_g.last_error, D.Error.timeout{}) || dirty_g.leave != nil ||
+        dirty_g.all_reduce != nil || dev1.users != 0) { ret 11; }
+
+    # rank 1 remained unclaimed and accepts a fresh zeroed Group
+    if (!err_eq(join(?r, ?g1, 1, ?dev1, 500), D.Error.ok{}) || dev1.users != 1) { ret 12; }
+
+    # faulted rendezvous rejects a live Group with configuration (not faulted) without clobbering g0
+    if (!err_eq(init(?fault_r, alloc, 2), D.Error.ok{}))                                                     { ret 13; }
+    if (!err_eq(join(?fault_r, ?fg, 0, ?fdev0, 50), D.Error.ok{}))                                           { ret 14; }
+    if (!err_eq(D.all_reduce(?fg, nil, nil, D.ReduceOp.sum{}), D.Error.timeout{}) || faulted(?fault_r) != 1) { ret 15; }
+    if (!err_eq(join(?fault_r, ?g0, 1, ?dev1, 500), D.Error.configuration{}))                                { ret 16; }
+    if (g0.leave != orig_leave || g0.all_reduce != orig_ar || g0.context != orig_ctx ||
+        g0.device != orig_dev || g0.rank != 0 || dev1.users != 1) { ret 17; }
+
+    D.dnit(?fg);
+    D.dnit(?g0);
+    D.dnit(?g1);
+    if (dev0.users != 0 || dev1.users != 0 || fdev0.users != 0)                         { ret 18; }
+    if (!close(?r) || !close(?fault_r))                                                 { ret 19; }
+    if (!B.close(?dev0) || !B.close(?dev1) || !B.close(?fdev0) || !testing.clean(?chk)) { ret 20; }
 }

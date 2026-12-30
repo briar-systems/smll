@@ -100,15 +100,16 @@ pub fun join(r: *Rendezvous, g: *smll.dist.Group, rank: usize, device: *smll.bac
 
 attach g to rank on r bound to device with per-call timeout_ms
 
-each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. non-HOST devices
-cannot be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst buffers
-across ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is rejected
-with shape). call smll.dist.dnit on g before closing r or device
+each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
+empty/zeroed D.Group (or one already released via smll.dist.dnit); a non-empty g is rejected with configuration
+without modifying g. non-HOST devices cannot be bound to more than one active rank simultaneously; ranks sharing
+cpu.HOST must pass disjoint dst buffers across ranks. dst must be backed by owned storage (borrowed T.bind or
+cross-tape T.gradient_view storage is rejected with shape). call smll.dist.dnit on g before closing r or device
 
 | Parameter | |
 | :--- | :--- |
 | `r` | initialized open rendezvous |
-| `g` | destination group handle at a stable address, zeroed on entry when non-nil |
+| `g` | empty/zeroed destination group handle at a stable address, left untouched on refusal |
 | `rank` | unclaimed rank index in 0..world |
 | `device` | live device supporting transfer (and synchronize when pending), unique per rank unless cpu.HOST |
 | `timeout_ms` | per-call timeout in 1..=MAX_TIMEOUT_MS |
