@@ -5,8 +5,9 @@
 synchronous collective communication contract over device-resident tensors. backend transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
-with dnit before the backing device or transport closes. all_reduce is synchronous and supports ReduceOp.sum and
-ReduceOp.mean over transport-validated tensors; fatal errors latch faulted and leave the group permanently unusable
+with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
+explicit root) are synchronous over transport-validated tensors, with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
+ReduceOp.max reductions; fatal errors latch faulted and leave the group permanently unusable
 
 Source: [`src/dist.mach`](../../src/dist.mach)
 
@@ -21,6 +22,9 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | Functions | |
 | :--- | :--- |
 | [`all_reduce`](#all_reduce) | reduce src across every rank of g and write the result into dst |
+| [`all_gather`](#all_gather) | gather src from every rank of g and concatenate into dst in rank order |
+| [`reduce_scatter`](#reduce_scatter) | reduce src across every rank of g and scatter each rank's slice into dst |
+| [`broadcast`](#broadcast) | broadcast src from root across every rank of g and write the result into dst |
 | [`dnit`](#dnit) | detach g from its transport via leave and zero every field |
 | [`faulted`](#faulted) | whether a group is permanently faulted |
 | [`name`](#name) | static lowercase name of a collective error |
@@ -41,6 +45,8 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 pub tag ReduceOp: u8 {
     sum;
     mean;
+    min;
+    max;
 }
 ```
 
@@ -50,6 +56,8 @@ elementwise reduction applied across every rank in a collective call
 | :--- | :--- | :--- |
 | `sum` |  | sum of each element across all ranks |
 | `mean` |  | arithmetic mean of each element across all ranks |
+| `min` |  | minimum of each element across all ranks |
+| `max` |  | maximum of each element across all ranks |
 
 ### Error
 
@@ -93,17 +101,20 @@ outcome of group lifecycle and collective calls
 
 ```mach
 pub rec Group {
-    context:    ptr;
-    device:     *smll.backend.Device;
-    world:      usize;
-    rank:       usize;
-    timeout_ms: u64;
-    seq:        u64;
-    faulted:    u1;
-    last_error: Error;
-    busy:       u32;
-    all_reduce: fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error;
-    leave:      fun(ptr, *Group);
+    context:        ptr;
+    device:         *smll.backend.Device;
+    world:          usize;
+    rank:           usize;
+    timeout_ms:     u64;
+    seq:            u64;
+    faulted:        u1;
+    last_error:     Error;
+    busy:           u32;
+    all_reduce:     fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error;
+    all_gather:     fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error;
+    reduce_scatter: fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error;
+    broadcast:      fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
+    leave:          fun(ptr, *Group);
 }
 ```
 
@@ -121,6 +132,9 @@ one rank's handle into a collective group. keep its address stable and use it fr
 | `last_error` | `Error` | outcome of the most recent collective call |
 | `busy` | `u32` | re-entrancy guard held while a collective callback runs |
 | `all_reduce` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, op, deadline) |
+| `all_gather` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, deadline) |
+| `reduce_scatter` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, op, deadline) |
+| `broadcast` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, root, deadline) |
 | `leave` | `fun(ptr, *Group)` | transport teardown hook taking (context, group), nil for none |
 
 ## Functions
@@ -142,7 +156,73 @@ returned outcome on deadline failure or callback return
 | `g` | active group handle owned exclusively by the calling thread at a stable address |
 | `src` | input tensor on g.device, forwarded to transport preflight even when nil |
 | `dst` | output tensor on g.device, may match src exactly when the transport allows in-place reduction |
-| `op` | reduction operation (sum or mean) agreed upon by every rank |
+| `op` | reduction operation (sum, mean, min or max) agreed upon by every rank |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### all_gather
+
+```mach
+pub fun all_gather(g: *Group, src: *smll.tensor.Tensor, dst: *smll.tensor.Tensor) Error
+```
+
+gather src from every rank of g and concatenate into dst in rank order
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+computes a checked monotonic deadline from g.timeout_ms before invoking g.all_gather. updates g.last_error to the
+returned outcome on deadline failure or callback return. requires dst.count == src.count * g.world with checked
+count and byte products, placing rank r's src.count elements at element offset r * src.count; same-buffer src/dst
+aliasing is rejected (no in-place gather)
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `src` | input tensor on g.device, forwarded to transport preflight even when nil; must not alias dst's buffer |
+| `dst` | output tensor on g.device with dst.count == src.count * g.world, distinct from src's buffer, forwarded even when nil |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### reduce_scatter
+
+```mach
+pub fun reduce_scatter(g: *Group, src: *smll.tensor.Tensor, dst: *smll.tensor.Tensor, op: ReduceOp) Error
+```
+
+reduce src across every rank of g and scatter each rank's slice into dst
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+computes a checked monotonic deadline from g.timeout_ms before invoking g.reduce_scatter. updates g.last_error to the
+returned outcome on deadline failure or callback return. requires src.count == dst.count * g.world with checked
+count and byte products, reducing all src.count elements across ranks and writing rank r's shard
+[r * dst.count .. (r + 1) * dst.count) into dst; same-buffer src/dst aliasing is rejected (no in-place reduce-scatter)
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `src` | input tensor on g.device with src.count == dst.count * g.world, forwarded even when nil; must not alias dst's buffer |
+| `dst` | output tensor on g.device receiving this rank's reduced shard, distinct from src's buffer, forwarded even when nil |
+| `op` | reduction operation (sum, mean, min or max) agreed upon by every rank |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### broadcast
+
+```mach
+pub fun broadcast(g: *Group, src: *smll.tensor.Tensor, dst: *smll.tensor.Tensor, root: usize) Error
+```
+
+broadcast src from root across every rank of g and write the result into dst
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+computes a checked monotonic deadline from g.timeout_ms before invoking g.broadcast. forwards root and nil tensors
+unmodified so the transport validates them collectively. updates g.last_error to the returned outcome on deadline
+failure or callback return. src is read only on rank == root (non-root ranks ignore src and may pass nil), dst
+defines the common dtype and element count on every rank (src.count == dst.count and exact full-dense in-place
+allowed on root), and root is part of the collective operation identity agreed upon by every rank
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `src` | input tensor on g.device read only on rank == root (ignored on non-root ranks, which may pass nil), forwarded unmodified |
+| `dst` | output tensor on g.device defining the common dtype and element count on every rank, forwarded even when nil |
+| `root` | source rank index forming part of the collective operation identity, forwarded unmodified even when out of range |
 | **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
 
 ### dnit

@@ -75,7 +75,7 @@ mach run demo/finetune --profile release -- vulkan --adapt
 The demos use local path dependencies. Repeat their dependency pulls after editing the library to refresh the copied sources.
 
 - [XOR](../demo/xor/src/main.mach) trains a two-layer classifier with tanh, cross-entropy and Adam. It checks that all four correct classes receive more than 99% probability.
-- [Dist](../demo/dist/src/main.mach) runs two CPU threads through a shared `smll.dist.rendezvous` to compute `sum` and `mean` `all_reduce` collectives, checks every output element, and tears down cleanly.
+- [Dist](../demo/dist/src/main.mach) runs two CPU threads through a shared `smll.dist.rendezvous` to exercise `all_reduce` (`sum`, `mean`, `min`, `max`), `all_gather`, `reduce_scatter` (`sum`), `broadcast` (`root = 1`), and a row-parallel linear layer verified against single-rank `nn.forward`, then tears down cleanly.
 - [Tiny Llama](../demo/llm) learns a byte-pair vocabulary, trains a two-layer model on a short verse, compares predictions after both weight reloads, then generates with a KV cache.
 - [Regression](../demo/regression/src/main.mach) fits `y = 3x - 2` using shuffled mini-batches and SGD. It saves the weights in both formats, reloads each into a newly initialized model and checks the prediction at 4.
 - [Diffusion](../demo/diffusion/src/main.mach) trains a diffusion model on the MNIST images and draws digits with it. A U-Net of 294,000 parameters, built from strided convolutions, group normalization, upsampling and concatenation, learns to see the image in a noised one, and `--draw 3 1 4` draws those digits from noise with the saved model. [Details and a picture](../demo/diffusion/README.md).
