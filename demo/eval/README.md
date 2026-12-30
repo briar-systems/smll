@@ -1,6 +1,6 @@
 # Evaluate Llama perplexity and throughput
 
-Run from the SMLL checkout root with Mach 8.23.0 or newer. `--dir` names a Hugging Face Llama directory, such as the ones [the chat demo](../chat/README.md) downloads into `demo/chat/out/data`.
+Run from the SMLL checkout root with Mach 8.24.10 or newer. `--dir` names a Hugging Face Llama directory, such as the ones [the chat demo](../chat/README.md) downloads into `demo/chat/out/data`.
 
 ```sh
 mach dep pull demo/eval
