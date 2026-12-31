@@ -283,16 +283,19 @@ pub fun sync_gradients(g: *Group, model: *smll.nn.Model, backward: *smll.tensor.
 
 average trainable parameter gradients across every rank of g using the host-driven collective sequence
 
-validates group readiness before any collective without modifying g.last_error or faulting, then runs local
-preflight and coordinates manifest length agreement, rank-0 manifest broadcast, manifest content agreement,
-presence-mask exchange, and per-parameter mean gradient all-reduction in model registration order. backward is
-compared only by pointer identity against ?model.memory (never dereferenced; nil is safe for cross-tape
-training via ops.gradient_type). manifest agreement completes before presence-mask exchange; any manifest
-mismatch latches g.faulted = 1 and returns mismatch on every participating group. protocol-level faults
-(manifest mismatch, header/vote/mask read failure, or a late recoverable failure after partial publication)
-latch g.faulted = 1 (locally on a read failure) while the transport's rendezvous.faulted latches only on
-transport-level faults; a manifest_t read failure on rank != 0 (or vote_t unpack failure) recovers via
-vote_arg = nil in the manifest-vote collective
+holds g.busy across readiness validation, preflight, device callbacks, nested guarded collectives, and scratch
+teardown (so re-entrant calls from callbacks fail with configuration without advancing seq or changing last_error).
+manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence; present
+storage whose dtype disagrees with ops.gradient_type fails coordinated preflight with dtype (peers receive
+peer_rejected). runs a seven-collective control sequence (hdr, hdr_ack, broadcast, vote, vote_ack, mask, mask_ack)
+before per-parameter mean gradient all-reduction in model registration order so any hdr_t, vote_t, or mask_t host
+read failure returns backend on the failing rank and recoverable peer_rejected on healthy peers without faulting,
+hanging, or letting peers branch to success or mutate gradients. backward is compared only by pointer identity
+against ?model.memory (never dereferenced; nil is safe for cross-tape training via ops.gradient_type). manifest
+agreement completes before presence-mask exchange; any manifest mismatch latches g.faulted = 1 and returns mismatch
+on every participating group. protocol-level faults (manifest mismatch or any failure after at least one parameter
+has been published) latch g.faulted = 1 while the transport's rendezvous.faulted latches only on transport-level
+faults
 
 | Parameter | |
 | :--- | :--- |
