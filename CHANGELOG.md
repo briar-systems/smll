@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-31
+
+### Added
+
+- Distributed gradient synchronization (`dist.sync_gradients`), two-phase optimizer plans (`optim.prepare`, `optim.commit`, `optim.discard`, `optim.Plan`, `optim.Prepared`, `optim.scaler_valid`, `optim.scaler_update`), and consensus stepping (`dist.step`, `dist.scaled_step`, `dist.step_name`, `dist.StepOutcome`) coordinate optimizer steps across ranks. `io.checkpoint`, `io.restore`, `io.save_checkpoint`, and `io.load_checkpoint` reject nil arguments and active plans ([#296](https://github.com/briar-systems/smll/issues/296)).
+- Per-parameter mixed-method groups (`optim.init_with`, `optim.Choose`, `optim.parameter_method`, `optim.same_kind`, `optim.valid_method`, `optim.reset_proofs`), checkpoint v4 preserving group assignments and method parameters while keeping v3 for ungrouped runs, and the Muon optimizer (`optim.Muon`, `optim.muon`) for 2D weight matrices ([#311](https://github.com/briar-systems/smll/issues/311)).
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.22.4](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.22.4) or a later compatible release.
+
+### Changed
+
+- Clarified `ops.gradient_type` documentation to distinguish fresh gradient allocation precision from reused gradient storage ([#307](https://github.com/briar-systems/smll/issues/307)).
+
 ## [0.24.0] - 2026-12-30
 
 ### Added
