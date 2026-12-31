@@ -62,6 +62,7 @@ Uses types from [`smll.tensor`](tensor.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
+| `FOREIGN` | `u64` | `~(0::u64)` | sentinel version marking a master weight or slot proof as out of date |
 | `MAX_SLOTS` | `usize` | `2` | most state tensors one parameter keeps |
 | `MAX_MUON_STEPS` | `usize` | `64` | most Newton-Schulz iterations one Muon step accepts |
 
