@@ -125,7 +125,7 @@ When coordinating updates across ranks or validating before mutating weights (se
 - `optim.commit` reads only the optimizer-stored `plan_lr`, `plan_scale`, and `plan_bound` and always consumes a matching plan, even if a post-checkout check or device dispatch fails. On a mid-commit failure, `opt.bound` resets to `0.0`, the failing state's `version` and `left` are marked `FOREIGN`, and `p.value.store.version` advances when weight writes may be partial (when `apply` fails directly on a non-master parameter, or when copying a master weight back to the parameter fails).
 - `optim.discard` releases a matching plan without modifying parameters, slots, `opt.steps`, or `opt.bound`.
 
-Between `prepare` and `commit`, do not mutate model weights, gradients, optimizer moments, or `opt.method`. Always `commit` or `discard` an active plan before `checkpoint`, `restore`, or `dnit`.
+Between `prepare` and `commit`, do not mutate model weights, gradients, optimizer moments, or `opt.method`. Always `commit` or `discard` an active plan before `checkpoint`, `restore`, or `dnit`; `io.checkpoint`, `io.restore`, `io.save_checkpoint`, and `io.load_checkpoint` reject an active plan (`opt.plan_active != 0`).
 
 ### Automatic mixed precision
 
