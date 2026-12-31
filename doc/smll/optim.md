@@ -13,6 +13,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`Sgd`](#sgd) | `rec` | stochastic gradient descent with optional heavy-ball or Nesterov momentum, as in PyTorch |
 | [`Adam`](#adam) | `rec` | bias-corrected adaptive moments |
 | [`RmsProp`](#rmsprop) | `rec` | root mean square scaling with optional momentum |
+| [`Muon`](#muon) | `rec` | momentum with quintic Newton-Schulz orthogonalization for 2D weight matrices |
 | [`Method`](#method) | `tag` | update rule applied to every trainable parameter |
 | [`Steps`](#steps) | `rec` | piecewise-constant decay |
 | [`Cosine`](#cosine) | `rec` | half-cosine decay that then holds its floor |
@@ -36,6 +37,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`adam`](#adam-1) | Adam with PyTorch's default hyperparameters |
 | [`adamw`](#adamw) | AdamW with PyTorch's default hyperparameters |
 | [`rmsprop`](#rmsprop-1) | RMSProp with PyTorch's default hyperparameters |
+| [`muon`](#muon-1) | Muon with PyTorch's default hyperparameters |
 | [`slots`](#slots) | number of state tensors a method keeps per parameter |
 | [`same_kind`](#same_kind) | whether two methods select the same update rule variant |
 | [`valid_method`](#valid_method) | whether a method holds finite, sound hyperparameters |
@@ -124,6 +126,28 @@ root mean square scaling with optional momentum
 | `momentum` | `f64` | velocity decay, zero to apply the scaled gradient directly |
 | `decay` | `f64` | L2 penalty added to the gradient |
 
+### Muon
+
+```mach
+pub rec Muon {
+    momentum: f64;
+    nesterov: u1;
+    decay:    f64;
+    epsilon:  f64;
+    steps:    usize;
+}
+```
+
+momentum with quintic Newton-Schulz orthogonalization for 2D weight matrices
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `momentum` | `f64` | velocity decay in [0, 1) |
+| `nesterov` | `u1` | look ahead along the momentum buffer |
+| `decay` | `f64` | decoupled weight decay |
+| `epsilon` | `f64` | positive stabilizer added to the Frobenius norm |
+| `steps` | `usize` | Newton-Schulz iteration count, at least one |
+
 ### Method
 
 ```mach
@@ -132,6 +156,7 @@ pub tag Method: u8 {
     adam:    Adam;
     adamw:   Adam;
     rmsprop: RmsProp;
+    muon:    Muon;
 }
 ```
 
@@ -143,6 +168,7 @@ update rule applied to every trainable parameter
 | `adam` | `Adam` | adaptive moments with an L2 penalty |
 | `adamw` | `Adam` | adaptive moments with decoupled weight decay |
 | `rmsprop` | `RmsProp` | root mean square scaling |
+| `muon` | `Muon` | orthogonalized momentum for 2D weight matrices |
 
 ### Steps
 
@@ -299,6 +325,10 @@ pub rec State {
     proposed:  [MAX_SLOTS]*Tensor;
     work:      *Tensor;
     gradient:  *Tensor;
+    muon_x:    *Tensor;
+    muon_y:    *Tensor;
+    muon_a:    *Tensor;
+    muon_b:    *Tensor;
     group:     Group;
     next:      *State;
 }
@@ -319,6 +349,10 @@ per-parameter state and its views of the shared scratch buffers
 | `proposed` | `[MAX_SLOTS]*Tensor` | scratch for the proposed slots |
 | `work` | `*Tensor` | scratch for intermediate terms |
 | `gradient` | `*Tensor` | scratch for the clipped and penalized gradient |
+| `muon_x` | `*Tensor` | shared 2D scratch shaped [M, N] for Muon orthogonalization, nil for non-Muon |
+| `muon_y` | `*Tensor` | shared 2D scratch shaped [M, N] for Muon ping-pong orthogonalization, nil for non-Muon |
+| `muon_a` | `*Tensor` | shared 2D scratch shaped [r, r] for Muon Gram matrix, nil for non-Muon |
+| `muon_b` | `*Tensor` | shared 2D scratch shaped [r, r] for Muon polynomial term, nil for non-Muon |
 | `group` | `Group` | optional override of method settings and scheduled rate |
 | `next` | `*State` | next state in registration order |
 
@@ -502,6 +536,19 @@ RMSProp with PyTorch's default hyperparameters
 | Parameter | |
 | :--- | :--- |
 | **returns** | method with alpha 0.99, epsilon 1e-8 and no momentum |
+
+### muon
+
+```mach
+pub fun muon(decay: f64) Method
+```
+
+Muon with PyTorch's default hyperparameters
+
+| Parameter | |
+| :--- | :--- |
+| `decay` | decoupled weight decay |
+| **returns** | method with momentum 0.95, Nesterov enabled, epsilon 1e-7 and 5 Newton-Schulz steps |
 
 ### slots
 
