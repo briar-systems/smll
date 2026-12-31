@@ -1,10 +1,11 @@
-# synchronous collective, gradient synchronization, and directed point-to-point communication contract over
-# device-resident tensors. backend transports implement Group callbacks
+# synchronous collective, gradient synchronization, consensus optimizer step, and directed point-to-point communication
+# contract over device-resident tensors. backend transports implement Group callbacks
 #
 # groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
 # with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
 # explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
 # sync_gradients coordinates manifest agreement, presence masking, and mean gradient reduction across model parameters;
+# step and scaled_step coordinate consensus optimizer steps returning StepOutcome (named by step_name);
 # send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
 # sequence spaces disjoint from Group.seq; fatal errors latch faulted and leave the group permanently unusable
 
@@ -12,6 +13,7 @@ use B: smll.backend;
 use K: smll.kernel;
 use N: smll.nn;
 use O: smll.ops;
+use smll.optim;
 use T: smll.tensor;
 use std.chrono.time;
 use M: std.memory;
@@ -24,7 +26,7 @@ use smll.backend.cpu;
 #[testing]
 use smll.nn;
 #[testing]
-use smll.optim;
+use A: std.allocator;
 #[testing]
 use std.chrono.duration;
 #[testing]
@@ -77,6 +79,21 @@ pub tag Error: u8 {
     faulted;
     backend;
     allocation;
+}
+
+# outcome of a consensus optimizer step across a group
+# ---
+# failed_clean:     pre-step rejection or unanimous abort without committing or faulting
+# skipped:          consensus skip on non-finite proposal without committing or faulting
+# applied:          update committed, synchronized, and acknowledged by every rank
+# commit_uncertain: group is faulted or failed before commit completion was established
+# commit_failed:    local commit ran, but sync or post-commit acknowledgement failed and faulted the group
+pub tag StepOutcome: u8 {
+    failed_clean;
+    skipped;
+    applied;
+    commit_uncertain;
+    commit_failed;
 }
 
 # one rank's handle into a communication group. keep its address stable and use it from one thread
@@ -867,6 +884,200 @@ pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
     ret Error.ok{};
 }
 
+fun run_step(g: *Group, o: *optim.Optimizer, s: *optim.Scaler, scaled: u1) StepOutcome {
+    if (g == nil) { ret StepOutcome.failed_clean{}; }
+    var expected: u32 = 0;
+    if (!atomic.cas_u32(?g.busy, ?expected, 1)) { ret StepOutcome.failed_clean{}; }
+    fin { atomic.store_u32(?g.busy, 0); }
+
+    val ready_err: Error = validate_group_ready(g, g.all_reduce != nil && device_usable_for_sync(g.device));
+    if (sel ready_err.configuration) { ret StepOutcome.failed_clean{}; }
+    if (sel ready_err.faulted)       { ret StepOutcome.commit_uncertain{}; }
+
+    var scratch:       T.Tape;
+    var scratch_ready: u1 = 0;
+    fin {
+        if (scratch_ready != 0) { T.dnit(?scratch); }
+    }
+    var plan:     optim.Plan;
+    var has_plan: u1 = 0;
+    fin {
+        if (has_plan != 0) {
+            optim.discard(o, ?plan);
+            has_plan = 0;
+        }
+    }
+
+    var scratch_err: Error     = Error.ok{};
+    var out_t:       *T.Tensor = nil;
+    var zero_t:      *T.Tensor = nil;
+    var one_t:       *T.Tensor = nil;
+    var two_t:       *T.Tensor = nil;
+    var dims:        [1]usize  = [1]usize{1};
+    var sentinel:    i32       = -1;
+    var v0:          i32       = 0;
+    var v1:          i32       = 1;
+    var v2:          i32       = 2;
+
+    if (!T.init(?scratch, 0)) {
+        scratch_err = Error.allocation{};
+    }
+    or {
+        scratch_ready = 1;
+        if (!T.place(?scratch, g.device)) {
+            scratch_err = Error.configuration{};
+        }
+        or {
+            # allocate out_t first so devices that unmap their first int32 buffer exercise download failure on r1_ack
+            out_t  = T.blank_as(?scratch, ?dims[0], 1, 0, B.DType.int32{});
+            zero_t = T.blank_as(?scratch, ?dims[0], 1, 0, B.DType.int32{});
+            one_t  = T.blank_as(?scratch, ?dims[0], 1, 0, B.DType.int32{});
+            two_t  = T.blank_as(?scratch, ?dims[0], 1, 0, B.DType.int32{});
+            if (out_t == nil || zero_t == nil || one_t == nil || two_t == nil ||
+                !T.unpack(out_t, B.DType.int32{}, ?sentinel, 1) ||
+                !T.unpack(zero_t, B.DType.int32{}, ?v0, 1) ||
+                !T.unpack(one_t, B.DType.int32{}, ?v1, 1) ||
+                !T.unpack(two_t, B.DType.int32{}, ?v2, 1)) {
+                scratch_err = map_tape_error(scratch.failure);
+            }
+        }
+    }
+
+    var local_verdict: i32 = 2;
+    if (is_ok(scratch_err)) {
+        if ((scaled != 0 && !optim.scaler_valid(s)) ||
+            o == nil || o.model == nil || o.memory.device != g.device || o.model.memory.device != g.device) {
+            local_verdict = 2;
+        }
+        or {
+            val prep: optim.Prepared = optim.prepare(o, ?plan);
+            if (sel prep.ready) {
+                local_verdict = 0;
+                has_plan      = 1;
+            }
+            or (sel prep.skipped) {
+                local_verdict = 1;
+            }
+            or {
+                local_verdict = 2;
+            }
+        }
+    }
+
+    var vote_src: *T.Tensor = nil;
+    var vote_dst: *T.Tensor = nil;
+    if (sel scratch_err.ok) {
+        if (local_verdict == 0) { vote_src = zero_t; }
+        or (local_verdict == 1) { vote_src = one_t; }
+        or                      { vote_src = two_t; }
+        vote_dst = out_t;
+    }
+    val r1_err: Error = all_reduce_guarded(g, vote_src, vote_dst, ReduceOp.max{});
+    if (!sel scratch_err.ok || !sel r1_err.ok) {
+        val out_err: Error = resolve_rejection_error(g, scratch_err, r1_err);
+        g.faulted    = 1;
+        g.last_error = out_err;
+        ret StepOutcome.commit_uncertain{};
+    }
+
+    var global_verdict: i32;
+    val r1_read_ok:     u1        = read_raw_tensor(out_t, ?global_verdict, $size_of(i32));
+    var read_err:       Error     = Error.ok{};
+    var ack_src:        *T.Tensor = zero_t;
+    var ack_dst:        *T.Tensor = out_t;
+    if (r1_read_ok == 0) {
+        read_err = Error.backend{};
+        ack_src  = nil;
+        ack_dst  = nil;
+    }
+    val r1a_err: Error = all_reduce_guarded(g, ack_src, ack_dst, ReduceOp.max{});
+    if (!sel read_err.ok || !sel r1a_err.ok) {
+        val out_err: Error = resolve_rejection_error(g, read_err, r1a_err);
+        g.faulted    = 1;
+        g.last_error = out_err;
+        ret StepOutcome.commit_uncertain{};
+    }
+
+    if (global_verdict < local_verdict || global_verdict > 2) {
+        g.faulted    = 1;
+        g.last_error = Error.backend{};
+        ret StepOutcome.commit_uncertain{};
+    }
+
+    if (global_verdict == 1) {
+        if (has_plan != 0) {
+            optim.discard(o, ?plan);
+            has_plan = 0;
+        }
+        if (scaled != 0) {
+            if (o != nil && o.model != nil) { optim.zero_grad(o.model); }
+            optim.scaler_update(s, optim.Update.skipped{});
+        }
+        g.last_error = Error.ok{};
+        ret StepOutcome.skipped{};
+    }
+
+    if (global_verdict == 2) {
+        if (has_plan != 0) {
+            optim.discard(o, ?plan);
+            has_plan = 0;
+        }
+        g.last_error = Error.ok{};
+        ret StepOutcome.failed_clean{};
+    }
+
+    has_plan = 0;
+    val committed:  u1        = optim.commit(o, ?plan);
+    val synced:     u1        = committed && B.sync(g.device);
+    var commit_err: Error     = Error.ok{};
+    var r2_src:     *T.Tensor = zero_t;
+    var r2_dst:     *T.Tensor = out_t;
+    if (synced == 0) {
+        commit_err = Error.backend{};
+        r2_src     = nil;
+        r2_dst     = nil;
+    }
+    val r2_err: Error = all_reduce_guarded(g, r2_src, r2_dst, ReduceOp.max{});
+    if (!sel commit_err.ok || !sel r2_err.ok) {
+        val out_err: Error = resolve_rejection_error(g, commit_err, r2_err);
+        g.faulted    = 1;
+        g.last_error = out_err;
+        ret StepOutcome.commit_failed{};
+    }
+
+    if (scaled != 0) { optim.scaler_update(s, optim.Update.applied{}); }
+    g.last_error = Error.ok{};
+    ret StepOutcome.applied{};
+}
+
+# run a consensus optimizer step across every rank of g
+#
+# holds g.busy across readiness checks, scratch setup, local prepare, three all_reduce(max) collectives (r1_vote,
+# r1_ack, r2_ack), commit, and device sync. requires g.all_reduce and a usable device (g.broadcast may be nil).
+# preserves g.last_error and g.faulted on layer-0 rejection and latches g.faulted on protocol or post-vote failure
+# ---
+# g:   active group handle owned exclusively by the calling thread at a stable address
+# o:   initialized optimizer on g.device, nil participates in the vote with abort verdict 2
+# ret: applied, skipped, failed_clean, commit_uncertain, or commit_failed
+pub fun step(g: *Group, o: *optim.Optimizer) StepOutcome {
+    ret run_step(g, o, nil, 0);
+}
+
+# run a consensus dynamically scaled optimizer step across every rank of g
+#
+# validates s with optim.scaler_valid before voting; an invalid scaler participates in the vote with abort verdict 2
+# without mutating s. on consensus skip, clears model gradients and halves s via optim.scaler_update; on consensus
+# applied with acknowledged commit, advances s via optim.scaler_update; on failed_clean, commit_uncertain, or
+# commit_failed, leaves s unchanged
+# ---
+# g:   active group handle owned exclusively by the calling thread at a stable address
+# o:   initialized optimizer on g.device, nil participates in the vote with abort verdict 2
+# s:   dynamic loss scale, nil or invalid participates in the vote with abort verdict 2 without mutation
+# ret: applied, skipped, failed_clean, commit_uncertain, or commit_failed
+pub fun scaled_step(g: *Group, o: *optim.Optimizer, s: *optim.Scaler) StepOutcome {
+    ret run_step(g, o, s, 1);
+}
+
 # convert timeout_ms into a normalized monotonic deadline without multiplying milliseconds into i64 nanoseconds
 fun make_deadline(timeout_ms: u64, out: *time.Instant) Error {
     val now: time.InstantClock = time.instant();
@@ -925,6 +1136,18 @@ pub fun name(e: Error) *u8 {
     if (sel e.faulted)       { ret "faulted"; }
     if (sel e.backend)       { ret "backend"; }
     ret "allocation";
+}
+
+# static lowercase name of a consensus step outcome
+# ---
+# o:   step outcome case to name
+# ret: case name as declared on StepOutcome
+pub fun step_name(o: StepOutcome) *u8 {
+    if (sel o.failed_clean)     { ret "failed_clean"; }
+    if (sel o.skipped)          { ret "skipped"; }
+    if (sel o.applied)          { ret "applied"; }
+    if (sel o.commit_uncertain) { ret "commit_uncertain"; }
+    ret "commit_failed";
 }
 
 #[testing]
@@ -2093,4 +2316,634 @@ test dist_sync_gradients__mock_early_vs_late_recoverable_failure_and_empty_model
     if (!err_eq(rc2, Error.faulted{}) || !err_eq(gc.last_error, Error.peer_rejected{})) { ret 38; }
     if (gc.faulted != 1 || faulted(?gc) != 1 || gc.busy != 0)                           { ret 39; }
     if (sc.ar_calls != 8 || sc.bcast_calls != 1 || sc.leave_calls != 0)                 { ret 40; }
+}
+
+#[testing]
+fun step_outcome_eq(a: StepOutcome, b: StepOutcome) u1 {
+    ret (sel a.failed_clean && sel b.failed_clean) ||
+        (sel a.skipped && sel b.skipped) ||
+        (sel a.applied && sel b.applied) ||
+        (sel a.commit_uncertain && sel b.commit_uncertain) ||
+        (sel a.commit_failed && sel b.commit_failed);
+}
+
+#[testing]
+rec StepDevCtx {
+    allocs:        usize;
+    syncs:         usize;
+    fail_alloc_on: usize;
+    fail_sync_on:  usize;
+    unmap_int32:   u1;
+    fail_download: u1;
+    unmapped_buf:  *B.Buffer;
+    unmapped_data: ptr;
+}
+
+#[testing]
+fun step_dev_allocate(ctx: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    val s: *StepDevCtx = ctx;
+    s.allocs = s.allocs + 1;
+    if (s.fail_alloc_on != 0 && s.allocs >= s.fail_alloc_on) { ret 0; }
+    if (!cpu.HOST.allocate(nil, a, b))                       { ret 0; }
+    if (s.unmap_int32 != 0 && sel b.dtype.int32 && s.unmapped_buf == nil) {
+        s.unmapped_buf  = b;
+        s.unmapped_data = b.mapped;
+        b.mapped        = nil;
+    }
+    ret 1;
+}
+
+#[testing]
+fun step_dev_release(ctx: ptr, b: *B.Buffer) {
+    val s: *StepDevCtx = ctx;
+    if (s.unmapped_buf == b) {
+        b.mapped        = s.unmapped_data;
+        s.unmapped_buf  = nil;
+        s.unmapped_data = nil;
+    }
+    cpu.HOST.release(nil, b);
+}
+
+#[testing]
+fun step_dev_transfer(ctx: ptr, b: *B.Buffer, off: usize, host: ptr, size: usize, upload: u1) u1 {
+    val s: *StepDevCtx = ctx;
+    if (!upload && s.fail_download != 0 && sel b.dtype.int32) { ret 0; }
+    if (s.unmapped_buf == b) {
+        val data: *u8 = s.unmapped_data;
+        if (upload) { memory.raw_copy(?data[off], host, size); }
+        or          { memory.raw_copy(host, ?data[off], size); }
+        ret 1;
+    }
+    ret cpu.HOST.transfer(nil, b, off, host, size, upload);
+}
+
+#[testing]
+fun step_dev_sync(ctx: ptr) u1 {
+    val s: *StepDevCtx = ctx;
+    s.syncs = s.syncs + 1;
+    if (s.fail_sync_on != 0 && s.syncs == s.fail_sync_on) { ret 0; }
+    ret 1;
+}
+
+#[testing]
+fun make_step_device(ctx: *StepDevCtx) B.Device {
+    var d: B.Device = cpu.HOST;
+    d.context     = ctx;
+    d.allocate    = step_dev_allocate;
+    d.release     = step_dev_release;
+    d.transfer    = step_dev_transfer;
+    d.synchronize = step_dev_sync;
+    d.pending     = 0;
+    d.users       = 0;
+    ret d;
+}
+
+#[testing]
+rec StepMockState {
+    ar_calls:               usize;
+    leave_calls:            usize;
+    fail_ar_at:             usize;
+    fail_err:               Error;
+    inject_verdict:         u1;
+    forced_verdict:         i32;
+    allow_nil_ok:           u1;
+    first_src:              *T.Tensor;
+    first_src_is_int32:     u1;
+    first_src_vote:         i32;
+    ar_ops:                 [8]ReduceOp;
+    reenter_opt:            *optim.Optimizer;
+    reenter_scaler:         *optim.Scaler;
+    reenter_step_out:       StepOutcome;
+    reenter_scaled_out:     StepOutcome;
+    seen_busy:              u32;
+    busy_after_reenter:     u32;
+    ar_calls_after_reenter: usize;
+    last_err_after_reenter: Error;
+}
+
+#[testing]
+fun mock_step_all_reduce(ctx: ptr, g: *Group, src: *T.Tensor, dst: *T.Tensor, op: ReduceOp, deadline: time.Instant) Error {
+    val s:   *StepMockState = ctx;
+    val idx: usize          = s.ar_calls + 1;
+    s.ar_calls = idx;
+    if (idx <= 8) { s.ar_ops[idx - 1] = op; }
+    if (idx == 1) {
+        s.first_src = src;
+        if (src != nil && src.store != nil && src.store.buffer != nil &&
+            sel src.store.buffer.dtype.int32 && src.count >= 1) {
+            s.first_src_is_int32 = 1;
+            if (src.store.buffer.mapped != nil) {
+                val vals: *i32 = src.store.buffer.mapped::*i32;
+                s.first_src_vote = vals[0];
+            }
+        }
+    }
+
+    if (idx == 1 && s.reenter_opt != nil) {
+        val ro: *optim.Optimizer = s.reenter_opt;
+        val rs: *optim.Scaler    = s.reenter_scaler;
+        s.reenter_opt      = nil;
+        s.reenter_scaler   = nil;
+        s.seen_busy        = g.busy;
+        s.reenter_step_out = step(g, ro);
+        if (rs != nil) { s.reenter_scaled_out = scaled_step(g, ro, rs); }
+        s.busy_after_reenter     = g.busy;
+        s.ar_calls_after_reenter = s.ar_calls;
+        s.last_err_after_reenter = g.last_error;
+    }
+
+    if (s.fail_ar_at != 0 && idx == s.fail_ar_at) {
+        ret s.fail_err;
+    }
+    if (src == nil || dst == nil) {
+        if (s.allow_nil_ok != 0) { ret Error.ok{}; }
+        ret Error.configuration{};
+    }
+
+    if (idx == 1 && s.inject_verdict != 0 &&
+        dst.store != nil && dst.store.buffer != nil &&
+        sel dst.store.buffer.dtype.int32 && dst.count >= 1) {
+        if (dst.store.buffer.mapped != nil) {
+            val out_vals: *i32 = dst.store.buffer.mapped::*i32;
+            out_vals[0] = s.forced_verdict;
+            bump_mock_version(dst.store);
+        }
+        or {
+            B.transfer(dst.store.buffer, 0, ?s.forced_verdict, $size_of(i32), 1);
+            bump_mock_version(dst.store);
+        }
+    }
+    or {
+        copy_mock_tensor(src, dst);
+        bump_mock_version(dst.store);
+    }
+    ret Error.ok{};
+}
+
+#[testing]
+fun mock_step_leave(ctx: ptr, g: *Group) {
+    val s: *StepMockState = ctx;
+    s.leave_calls = s.leave_calls + 1;
+}
+
+#[testing]
+fun make_step_mock_group(state: *StepMockState, dev: *B.Device, world: usize, rank: usize, timeout_ms: u64, last_error: Error) Group {
+    ret Group{
+        context:    state,
+        device:     dev,
+        world:      world,
+        rank:       rank,
+        timeout_ms: timeout_ms,
+        last_error: last_error,
+        all_reduce: mock_step_all_reduce,
+        leave:      mock_step_leave,
+    };
+}
+
+#[testing]
+fun call_step_kind(scaled: u1, g: *Group, o: *optim.Optimizer, s: *optim.Scaler) StepOutcome {
+    if (scaled != 0) { ret scaled_step(g, o, s); }
+    ret step(g, o);
+}
+
+#[testing]
+fun mock_all_max(s: *StepMockState, count: usize) u1 {
+    var i: usize = 0;
+    for (i < count) {
+        if (!sel s.ar_ops[i].max) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test dist_step_name__covers_all_step_outcome_variants {
+    val outcomes: [5]StepOutcome = [5]StepOutcome{
+        StepOutcome.failed_clean{},
+        StepOutcome.skipped{},
+        StepOutcome.applied{},
+        StepOutcome.commit_uncertain{},
+        StepOutcome.commit_failed{},
+    };
+    val wants: [5]*u8 = [5]*u8{
+        "failed_clean",
+        "skipped",
+        "applied",
+        "commit_uncertain",
+        "commit_failed",
+    };
+
+    var i: usize = 0;
+    for (i < 5) {
+        if (!str_equals(step_name(outcomes[i]), wants[i])) { ret (i + 1)::i32; }
+        i = i + 1;
+    }
+}
+
+test dist_step__rejects_invalid_faulted_and_reentrant_groups {
+    var m: nn.Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    var dims: [1]usize      = [1]usize{2};
+    val p0:   *nn.Parameter = nn.parameter(?m, "p0", ?dims[0], 1);
+    if (p0 == nil) { ret 2; }
+    var o: optim.Optimizer;
+    if (!optim.init(?o, ?m, optim.sgd(), 0.1)) { ret 3; }
+    fin { optim.dnit(?o); }
+    if (!optim.seed(p0, 2.0)) { ret 4; }
+    var sc: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 1, clean: 0};
+
+    var kind: usize = 0;
+    for (kind < 2) {
+        val scaled: u1  = kind::u1;
+        val base_r: i32 = (kind * 40 + 10)::i32;
+        if (!step_outcome_eq(call_step_kind(scaled, nil, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            o.steps != 0 || o.bound != 0.0 || o.plan_active != 0 ||
+            sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r;
+        }
+
+        var state: StepMockState;
+        val base:  Group = make_step_mock_group(?state, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+
+        var g: Group = base;
+        g.world = 0;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 1;
+        }
+
+        g      = base;
+        g.rank = 2;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 2;
+        }
+
+        g        = base;
+        g.device = nil;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 3;
+        }
+
+        g            = base;
+        g.all_reduce = nil;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 4;
+        }
+
+        g            = base;
+        g.timeout_ms = 0;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 5;
+        }
+
+        g            = base;
+        g.timeout_ms = MAX_TIMEOUT_MS + 1;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 6;
+        }
+
+        g      = base;
+        g.busy = 1;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 1 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 7;
+        }
+
+        g         = base;
+        g.faulted = 1;
+        if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.commit_uncertain{}) ||
+            !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+            g.busy != 0 || faulted(?g) != 1 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+            ret base_r + 8;
+        }
+
+        var di: usize = 0;
+        for (di < 6) {
+            var bad_dev: B.Device = cpu.HOST;
+            if (di == 0) { bad_dev.transfer = nil; }
+            or (di == 1) { bad_dev.allocate = nil; }
+            or (di == 2) { bad_dev.dispatch = nil; }
+            or (di == 3) { bad_dev.supports = nil; }
+            or (di == 4) { bad_dev.release = nil; }
+            or {
+                bad_dev.pending     = 1;
+                bad_dev.synchronize = nil;
+            }
+            g        = base;
+            g.device = ?bad_dev;
+            if (!step_outcome_eq(call_step_kind(scaled, ?g, ?o, ?sc), StepOutcome.failed_clean{}) ||
+                !err_eq(g.last_error, Error.timeout{}) || state.ar_calls != 0 || state.leave_calls != 0 ||
+                g.busy != 0 || faulted(?g) != 0 || o.steps != 0 || o.bound != 0.0 || sc.scale != 4096.0 || sc.clean != 0) {
+                ret base_r + 9 + di::i32;
+            }
+            di = di + 1;
+        }
+        kind = kind + 1;
+    }
+
+    # g.broadcast == nil is allowed and succeeds through all_reduce
+    var bstate: StepMockState;
+    var gb:     Group       = make_step_mock_group(?bstate, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val b_out:  StepOutcome = scaled_step(?gb, ?o, ?sc);
+    if (gb.broadcast != nil || !step_outcome_eq(b_out, StepOutcome.applied{}) ||
+        !err_eq(gb.last_error, Error.ok{}) || bstate.ar_calls != 3 || !mock_all_max(?bstate, 3) ||
+        o.steps != 1 || sc.scale != 8192.0 || sc.clean != 0 || gb.busy != 0 || faulted(?gb) != 0) {
+        ret 90;
+    }
+
+    # nested re-entrancy from inside Collective 1 rejects both step and scaled_step without clearing busy or touching last_error
+    optim.zero_grad(?m);
+    if (!optim.seed(p0, 2.0)) { ret 91; }
+    var rm_state: StepMockState;
+    rm_state.reenter_opt    = ?o;
+    rm_state.reenter_scaler = ?sc;
+    var gr:       Group       = make_step_mock_group(?rm_state, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val re_outer: StepOutcome = step(?gr, ?o);
+    if (!step_outcome_eq(re_outer, StepOutcome.applied{}) || !err_eq(gr.last_error, Error.ok{}))       { ret 92; }
+    if (rm_state.seen_busy != 1 || rm_state.busy_after_reenter != 1)                                   { ret 93; }
+    if (!step_outcome_eq(rm_state.reenter_step_out, StepOutcome.failed_clean{}))                       { ret 94; }
+    if (!step_outcome_eq(rm_state.reenter_scaled_out, StepOutcome.failed_clean{}))                     { ret 95; }
+    if (!err_eq(rm_state.last_err_after_reenter, Error.timeout{}))                                     { ret 96; }
+    if (rm_state.ar_calls_after_reenter != 1 || rm_state.ar_calls != 3 || !mock_all_max(?rm_state, 3)) { ret 97; }
+    if (gr.busy != 0 || faulted(?gr) != 0 || rm_state.leave_calls != 0)                                { ret 98; }
+    if (o.steps != 2 || sc.scale != 8192.0 || sc.clean != 0)                                           { ret 99; }
+}
+
+test dist_step__mock_protocol_paths_and_failure_classification {
+    var dims: [1]usize = [1]usize{2};
+    var m:    nn.Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    val p0: *nn.Parameter = nn.parameter(?m, "p0", ?dims[0], 1);
+    if (p0 == nil) { ret 2; }
+    var o: optim.Optimizer;
+    if (!optim.init(?o, ?m, optim.sgd(), 0.1)) { ret 3; }
+    fin { optim.dnit(?o); }
+    if (!optim.seed(p0, 2.0)) { ret 4; }
+
+    # Arm A: healthy step and scaled_step (growth at interval and cap at 32768.0)
+    var sa: StepMockState;
+    var ga: Group       = make_step_mock_group(?sa, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val ra: StepOutcome = step(?ga, ?o);
+    if (!step_outcome_eq(ra, StepOutcome.applied{}) || !err_eq(ga.last_error, Error.ok{}) ||
+        sa.ar_calls != 3 || !mock_all_max(?sa, 3) || o.steps != 1 || ga.faulted != 0 || ga.busy != 0) {
+        ret 5;
+    }
+
+    var sca: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 1, clean: 0};
+    optim.zero_grad(?m);
+    if (!optim.seed(p0, 1.0)) { ret 6; }
+    sa = StepMockState{};
+    val ra2: StepOutcome = scaled_step(?ga, ?o, ?sca);
+    if (!step_outcome_eq(ra2, StepOutcome.applied{}) || !err_eq(ga.last_error, Error.ok{}) ||
+        sa.ar_calls != 3 || !mock_all_max(?sa, 3) || o.steps != 2 ||
+        sca.scale != 8192.0 || sca.clean != 0 || ga.faulted != 0 || ga.busy != 0) {
+        ret 7;
+    }
+
+    sca = optim.Scaler{scale: 32768.0, interval: 1, clean: 0};
+    optim.zero_grad(?m);
+    if (!optim.seed(p0, 1.0)) { ret 8; }
+    sa = StepMockState{};
+    val ra3: StepOutcome = scaled_step(?ga, ?o, ?sca);
+    if (!step_outcome_eq(ra3, StepOutcome.applied{}) || sa.ar_calls != 3 || !mock_all_max(?sa, 3) ||
+        o.steps != 3 || sca.scale != 32768.0 || sca.clean != 0 || ga.faulted != 0 || ga.busy != 0) {
+        ret 9;
+    }
+
+    # Arm B: mock injects global_verdict = 1 in r1_vote (NO Round 2!)
+    val w_before_b: f64           = T.get(p0.value, 0);
+    val v_before_b: u64           = p0.value.store.version;
+    val b_before_b: f64           = o.bound;
+    var sb:         StepMockState = StepMockState{inject_verdict: 1, forced_verdict: 1};
+    var gb:         Group         = make_step_mock_group(?sb, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val rb:         StepOutcome   = step(?gb, ?o);
+    if (!step_outcome_eq(rb, StepOutcome.skipped{}) || !err_eq(gb.last_error, Error.ok{}) ||
+        sb.ar_calls != 2 || !mock_all_max(?sb, 2) || gb.faulted != 0 || gb.busy != 0 ||
+        o.plan_active != 0 || o.steps != 3 || o.bound != b_before_b ||
+        p0.value.store.version != v_before_b || T.get(p0.value, 0) != w_before_b ||
+        T.gradient(p0.value) == nil) {
+        ret 10;
+    }
+
+    var scb: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 4, clean: 2};
+    sb = StepMockState{inject_verdict: 1, forced_verdict: 1};
+    val rb2: StepOutcome = scaled_step(?gb, ?o, ?scb);
+    if (!step_outcome_eq(rb2, StepOutcome.skipped{}) || sb.ar_calls != 2 || !mock_all_max(?sb, 2) ||
+        gb.faulted != 0 || o.plan_active != 0 || o.steps != 3 || o.bound != b_before_b ||
+        p0.value.store.version != v_before_b || T.gradient(p0.value) != nil ||
+        scb.scale != 2048.0 || scb.clean != 0) {
+        ret 11;
+    }
+
+    if (!optim.seed(p0, 1.0)) { ret 12; }
+    scb = optim.Scaler{scale: 1.0, interval: 4, clean: 3};
+    sb  = StepMockState{inject_verdict: 1, forced_verdict: 1};
+    val rb3: StepOutcome = scaled_step(?gb, ?o, ?scb);
+    if (!step_outcome_eq(rb3, StepOutcome.skipped{}) || sb.ar_calls != 2 || !mock_all_max(?sb, 2) ||
+        gb.faulted != 0 || o.plan_active != 0 || o.steps != 3 || T.gradient(p0.value) != nil ||
+        scb.scale != 1.0 || scb.clean != 0) {
+        ret 13;
+    }
+
+    # Arm C: mock injects global_verdict = 2 in r1_vote (2 calls, failed_clean, everything untouched)
+    optim.zero_grad(?m);
+    if (!optim.seed(p0, 1.5)) { ret 14; }
+    val v_before_c: u64           = p0.value.store.version;
+    var scc:        optim.Scaler  = optim.Scaler{scale: 4096.0, interval: 2, clean: 1};
+    var sc_state:   StepMockState = StepMockState{inject_verdict: 1, forced_verdict: 2};
+    var gc:         Group         = make_step_mock_group(?sc_state, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val rc:         StepOutcome   = scaled_step(?gc, ?o, ?scc);
+    if (!step_outcome_eq(rc, StepOutcome.failed_clean{}) || sc_state.ar_calls != 2 || !mock_all_max(?sc_state, 2) ||
+        gc.faulted != 0 || gc.busy != 0 || o.plan_active != 0 || o.steps != 3 || o.bound != b_before_b ||
+        p0.value.store.version != v_before_c || T.gradient(p0.value) == nil ||
+        scc.scale != 4096.0 || scc.clean != 1) {
+        ret 15;
+    }
+
+    # Arm D: pre-vote invalid Scaler, o == nil, wrong device all vote 2 with 2 all_reduce(max) calls
+    var bad_sc: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 0, clean: 0};
+    var sd:     StepMockState;
+    var gd:     Group        = make_step_mock_group(?sd, ?cpu.HOST, 2, 0, 100, Error.timeout{});
+    val rd1:    StepOutcome  = scaled_step(?gd, ?o, ?bad_sc);
+    if (!step_outcome_eq(rd1, StepOutcome.failed_clean{}) || sd.ar_calls != 2 || !mock_all_max(?sd, 2) ||
+        sd.first_src == nil || sd.first_src_is_int32 == 0 || sd.first_src_vote != 2 ||
+        gd.faulted != 0 || bad_sc.scale != 4096.0 || bad_sc.interval != 0) {
+        ret 16;
+    }
+
+    var scd: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 2, clean: 1};
+    sd = StepMockState{};
+    val rd2: StepOutcome = step(?gd, nil);
+    if (!step_outcome_eq(rd2, StepOutcome.failed_clean{}) || sd.ar_calls != 2 || !mock_all_max(?sd, 2) ||
+        sd.first_src == nil || sd.first_src_is_int32 == 0 || sd.first_src_vote != 2 || gd.faulted != 0) {
+        ret 17;
+    }
+
+    var other_ctx: StepDevCtx;
+    var other_dev: B.Device = make_step_device(?other_ctx);
+    var m_other:   nn.Model;
+    if (!nn.init(?m_other, 2)) { ret 18; }
+    fin { nn.dnit(?m_other); }
+    if (!nn.place(?m_other, ?other_dev, B.DType.double{})) { ret 19; }
+    val po: *nn.Parameter = nn.parameter(?m_other, "p0", ?dims[0], 1);
+    if (po == nil) { ret 20; }
+    var o_other: optim.Optimizer;
+    if (!optim.init(?o_other, ?m_other, optim.sgd(), 0.1)) { ret 21; }
+    fin { optim.dnit(?o_other); }
+    sd = StepMockState{};
+    val rd3: StepOutcome = scaled_step(?gd, ?o_other, ?scd);
+    if (!step_outcome_eq(rd3, StepOutcome.failed_clean{}) || sd.ar_calls != 2 || !mock_all_max(?sd, 2) ||
+        sd.first_src == nil || sd.first_src_is_int32 == 0 || sd.first_src_vote != 2 ||
+        gd.faulted != 0 || scd.scale != 4096.0 || scd.clean != 1) {
+        ret 22;
+    }
+
+    # Arm E: dropped r1_vote / r1_ack, invalid verdict 99, non-monotonic verdict 1 or 0 when local voted 2
+    var se:  StepMockState = StepMockState{fail_ar_at: 1, fail_err: Error.timeout{}};
+    var sce: optim.Scaler  = optim.Scaler{scale: 4096.0, interval: 1, clean: 0};
+    var ge:  Group         = make_step_mock_group(?se, ?cpu.HOST, 2, 0, 100, Error.ok{});
+    val re1: StepOutcome   = scaled_step(?ge, ?o, ?sce);
+    if (!step_outcome_eq(re1, StepOutcome.commit_uncertain{}) || se.ar_calls != 1 ||
+        ge.faulted != 1 || !err_eq(ge.last_error, Error.timeout{}) ||
+        o.plan_active != 0 || sce.scale != 4096.0 || sce.clean != 0) {
+        ret 23;
+    }
+
+    se = StepMockState{fail_ar_at: 2, fail_err: Error.peer_lost{}};
+    ge = make_step_mock_group(?se, ?cpu.HOST, 2, 0, 100, Error.ok{});
+    val re2: StepOutcome = scaled_step(?ge, ?o, ?sce);
+    if (!step_outcome_eq(re2, StepOutcome.commit_uncertain{}) || se.ar_calls != 2 ||
+        ge.faulted != 1 || !err_eq(ge.last_error, Error.peer_lost{}) ||
+        o.plan_active != 0 || sce.scale != 4096.0 || sce.clean != 0) {
+        ret 24;
+    }
+
+    se = StepMockState{inject_verdict: 1, forced_verdict: 99};
+    ge = make_step_mock_group(?se, ?cpu.HOST, 2, 0, 100, Error.ok{});
+    val re3: StepOutcome = scaled_step(?ge, ?o, ?sce);
+    if (!step_outcome_eq(re3, StepOutcome.commit_uncertain{}) || se.ar_calls != 2 ||
+        ge.faulted != 1 || !err_eq(ge.last_error, Error.backend{}) ||
+        o.plan_active != 0 || sce.scale != 4096.0 || sce.clean != 0) {
+        ret 25;
+    }
+
+    var bad_v: [2]i32 = [2]i32{1, 0};
+    var vi:    usize  = 0;
+    for (vi < 2) {
+        se = StepMockState{inject_verdict: 1, forced_verdict: bad_v[vi]};
+        ge = make_step_mock_group(?se, ?cpu.HOST, 2, 0, 100, Error.ok{});
+        val r_nil_o: StepOutcome = step(?ge, nil);
+        if (!step_outcome_eq(r_nil_o, StepOutcome.commit_uncertain{}) || se.ar_calls != 2 ||
+            se.first_src_vote != 2 || ge.faulted != 1 || !err_eq(ge.last_error, Error.backend{})) {
+            ret (26 + vi * 2)::i32;
+        }
+        se = StepMockState{inject_verdict: 1, forced_verdict: bad_v[vi]};
+        ge = make_step_mock_group(?se, ?cpu.HOST, 2, 0, 100, Error.ok{});
+        val r_nil_s: StepOutcome = scaled_step(?ge, ?o, nil);
+        if (!step_outcome_eq(r_nil_s, StepOutcome.commit_uncertain{}) || se.ar_calls != 2 ||
+            se.first_src_vote != 2 || ge.faulted != 1 || !err_eq(ge.last_error, Error.backend{})) {
+            ret (27 + vi * 2)::i32;
+        }
+        vi = vi + 1;
+    }
+
+    # Arm F: permissive mock returning Error.ok on (nil, nil) preserves local_err on r1_vote, r1_ack, and r2_ack
+    {
+        var f_ctx: StepDevCtx;
+        var f_dev: B.Device = make_step_device(?f_ctx);
+        var fm:    nn.Model;
+        if (!nn.init(?fm, 3)) { ret 30; }
+        fin { nn.dnit(?fm); }
+        if (!nn.place(?fm, ?f_dev, B.DType.double{})) { ret 31; }
+        val fp: *nn.Parameter = nn.parameter(?fm, "p0", ?dims[0], 1);
+        if (fp == nil) { ret 32; }
+        var fo: optim.Optimizer;
+        if (!optim.init(?fo, ?fm, optim.sgd(), 0.1)) { ret 33; }
+        fin { optim.dnit(?fo); }
+        if (!optim.seed(fp, 1.0)) { ret 34; }
+        var fsc: optim.Scaler = optim.Scaler{scale: 4096.0, interval: 1, clean: 0};
+
+        # r1_vote scratch allocation failure -> allocation, commit_uncertain
+        f_ctx.allocs        = 0;
+        f_ctx.fail_alloc_on = 1;
+        var sf1: StepMockState = StepMockState{allow_nil_ok: 1};
+        var gf1: Group         = make_step_mock_group(?sf1, ?f_dev, 2, 0, 100, Error.ok{});
+        val rf1: StepOutcome   = scaled_step(?gf1, ?fo, ?fsc);
+        if (!step_outcome_eq(rf1, StepOutcome.commit_uncertain{}) || sf1.ar_calls != 1 ||
+            gf1.faulted != 1 || !err_eq(gf1.last_error, Error.allocation{}) ||
+            fo.plan_active != 0 || fsc.scale != 4096.0 || fsc.clean != 0) {
+            ret 35;
+        }
+
+        # r1_ack control read failure -> backend, commit_uncertain
+        f_ctx.fail_alloc_on = 0;
+        f_ctx.unmap_int32   = 1;
+        f_ctx.fail_download = 1;
+        var sf2: StepMockState = StepMockState{allow_nil_ok: 1};
+        var gf2: Group         = make_step_mock_group(?sf2, ?f_dev, 2, 0, 100, Error.ok{});
+        val rf2: StepOutcome   = scaled_step(?gf2, ?fo, ?fsc);
+        if (!step_outcome_eq(rf2, StepOutcome.commit_uncertain{}) || sf2.ar_calls != 2 ||
+            gf2.faulted != 1 || !err_eq(gf2.last_error, Error.backend{}) ||
+            fo.plan_active != 0 || fsc.scale != 4096.0 || fsc.clean != 0) {
+            ret 36;
+        }
+
+        # r2_ack post-commit B.sync failure -> backend, commit_failed, Scaler unchanged
+        f_ctx.unmap_int32   = 0;
+        f_ctx.fail_download = 0;
+        if (!B.sync(?f_dev)) { ret 37; }
+        f_ctx.syncs        = 0;
+        f_ctx.fail_sync_on = 2;
+        var sf3: StepMockState = StepMockState{allow_nil_ok: 1};
+        var gf3: Group         = make_step_mock_group(?sf3, ?f_dev, 2, 0, 100, Error.ok{});
+        val rf3: StepOutcome   = scaled_step(?gf3, ?fo, ?fsc);
+        if (!step_outcome_eq(rf3, StepOutcome.commit_failed{}) || sf3.ar_calls != 3 ||
+            gf3.faulted != 1 || !err_eq(gf3.last_error, Error.backend{}) ||
+            fo.steps != 1 || fsc.scale != 4096.0 || fsc.clean != 0) {
+            ret 38;
+        }
+        f_ctx.fail_sync_on = 0;
+    }
+
+    # Arm G: Round 2 failure (fail_ar_at = 3) returns commit_failed with no Scaler growth
+    var g_errs: [3]Error = [3]Error{Error.timeout{}, Error.peer_rejected{}, Error.backend{}};
+    var gi:     usize    = 0;
+    for (gi < 3) {
+        optim.zero_grad(?m);
+        if (!optim.seed(p0, 1.0)) { ret (40 + gi)::i32; }
+        val steps_before: u64           = o.steps;
+        var scg:          optim.Scaler  = optim.Scaler{scale: 4096.0, interval: 1, clean: 0};
+        var sg:           StepMockState = StepMockState{fail_ar_at: 3, fail_err: g_errs[gi]};
+        var gg:           Group         = make_step_mock_group(?sg, ?cpu.HOST, 2, 0, 100, Error.ok{});
+        val rg:           StepOutcome   = scaled_step(?gg, ?o, ?scg);
+        if (!step_outcome_eq(rg, StepOutcome.commit_failed{}) || sg.ar_calls != 3 ||
+            gg.faulted != 1 || !err_eq(gg.last_error, g_errs[gi]) ||
+            o.steps != steps_before + 1 || scg.scale != 4096.0 || scg.clean != 0) {
+            ret (44 + gi)::i32;
+        }
+
+        # Arm H: follow-up on faulted group returns commit_uncertain with 0 extra calls and preserves last_error
+        val rh1: StepOutcome = step(?gg, ?o);
+        val rh2: StepOutcome = scaled_step(?gg, ?o, ?scg);
+        if (!step_outcome_eq(rh1, StepOutcome.commit_uncertain{}) ||
+            !step_outcome_eq(rh2, StepOutcome.commit_uncertain{}) ||
+            sg.ar_calls != 3 || sg.leave_calls != 0 || gg.faulted != 1 ||
+            !err_eq(gg.last_error, g_errs[gi]) || scg.scale != 4096.0 || scg.clean != 0) {
+            ret (48 + gi)::i32;
+        }
+        gi = gi + 1;
+    }
 }

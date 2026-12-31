@@ -2,24 +2,26 @@
 
 # smll.dist
 
-synchronous collective, gradient synchronization, and directed point-to-point communication contract over
-device-resident tensors. backend transports implement Group callbacks
+synchronous collective, gradient synchronization, consensus optimizer step, and directed point-to-point communication
+contract over device-resident tensors. backend transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
 with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
 explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
 sync_gradients coordinates manifest agreement, presence masking, and mean gradient reduction across model parameters;
+step and scaled_step coordinate consensus optimizer steps returning StepOutcome (named by step_name);
 send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
 sequence spaces disjoint from Group.seq; fatal errors latch faulted and leave the group permanently unusable
 
 Source: [`src/dist.mach`](../../src/dist.mach)
 
-Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.tensor`](tensor.md).
+Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.optim`](optim.md), [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
 | [`ReduceOp`](#reduceop) | `tag` | elementwise reduction applied across every rank in a collective call |
 | [`Error`](#error) | `tag` | outcome of group lifecycle, collective, and point-to-point calls |
+| [`StepOutcome`](#stepoutcome) | `tag` | outcome of a consensus optimizer step across a group |
 | [`Group`](#group) | `rec` | one rank's handle into a communication group |
 
 | Functions | |
@@ -31,9 +33,12 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.tensor`
 | [`send`](#send) | send src directly to dst_rank on a per-pair sequence space disjoint from g.seq |
 | [`recv`](#recv) | receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq |
 | [`sync_gradients`](#sync_gradients) | average trainable parameter gradients across every rank of g using the host-driven collective sequence |
+| [`step`](#step) | run a consensus optimizer step across every rank of g |
+| [`scaled_step`](#scaled_step) | run a consensus dynamically scaled optimizer step across every rank of g |
 | [`dnit`](#dnit) | detach g from its transport via leave and zero every field |
 | [`faulted`](#faulted) | whether a group is permanently faulted |
 | [`name`](#name) | static lowercase name of a collective error |
+| [`step_name`](#step_name) | static lowercase name of a consensus step outcome |
 
 ---
 
@@ -102,6 +107,28 @@ outcome of group lifecycle, collective, and point-to-point calls
 | `faulted` |  | group or rendezvous is permanently faulted from an earlier fatal error |
 | `backend` |  | device synchronization or transfer failed |
 | `allocation` |  | host staging or metadata allocation failed |
+
+### StepOutcome
+
+```mach
+pub tag StepOutcome: u8 {
+    failed_clean;
+    skipped;
+    applied;
+    commit_uncertain;
+    commit_failed;
+}
+```
+
+outcome of a consensus optimizer step across a group
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `failed_clean` |  | pre-step rejection or unanimous abort without committing or faulting |
+| `skipped` |  | consensus skip on non-finite proposal without committing or faulting |
+| `applied` |  | update committed, synchronized, and acknowledged by every rank |
+| `commit_uncertain` |  | group is faulted or failed before commit completion was established |
+| `commit_failed` |  | local commit ran, but sync or post-commit acknowledgement failed and faulted the group |
 
 ### Group
 
@@ -304,6 +331,44 @@ faults
 | `backward` | backward tape pointer compared only by identity against ?model.memory, nil for standard cross-tape gradients |
 | **returns** | ok on success, configuration/shape/dtype/device/allocation/backend/peer_rejected on rejection, or fatal error |
 
+### step
+
+```mach
+pub fun step(g: *Group, o: *smll.optim.Optimizer) StepOutcome
+```
+
+run a consensus optimizer step across every rank of g
+
+holds g.busy across readiness checks, scratch setup, local prepare, three all_reduce(max) collectives (r1_vote,
+r1_ack, r2_ack), commit, and device sync. requires g.all_reduce and a usable device (g.broadcast may be nil).
+preserves g.last_error and g.faulted on layer-0 rejection and latches g.faulted on protocol or post-vote failure
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `o` | initialized optimizer on g.device, nil participates in the vote with abort verdict 2 |
+| **returns** | applied, skipped, failed_clean, commit_uncertain, or commit_failed |
+
+### scaled_step
+
+```mach
+pub fun scaled_step(g: *Group, o: *smll.optim.Optimizer, s: *smll.optim.Scaler) StepOutcome
+```
+
+run a consensus dynamically scaled optimizer step across every rank of g
+
+validates s with optim.scaler_valid before voting; an invalid scaler participates in the vote with abort verdict 2
+without mutating s. on consensus skip, clears model gradients and halves s via optim.scaler_update; on consensus
+applied with acknowledged commit, advances s via optim.scaler_update; on failed_clean, commit_uncertain, or
+commit_failed, leaves s unchanged
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `o` | initialized optimizer on g.device, nil participates in the vote with abort verdict 2 |
+| `s` | dynamic loss scale, nil or invalid participates in the vote with abort verdict 2 without mutation |
+| **returns** | applied, skipped, failed_clean, commit_uncertain, or commit_failed |
+
 ### dnit
 
 ```mach
@@ -341,4 +406,17 @@ static lowercase name of a collective error
 | :--- | :--- |
 | `e` | error case to name |
 | **returns** | case name as declared on Error |
+
+### step_name
+
+```mach
+pub fun step_name(o: StepOutcome) *u8
+```
+
+static lowercase name of a consensus step outcome
+
+| Parameter | |
+| :--- | :--- |
+| `o` | step outcome case to name |
+| **returns** | case name as declared on StepOutcome |
 

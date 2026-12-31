@@ -131,7 +131,7 @@ the weight section stores unrounded master values where present, so resume prese
 | :--- | :--- |
 | `t` | scratch tape owning the result |
 | `o` | optimizer with a fixed parameter registry |
-| **returns** | checkpoint or an empty span on failure |
+| **returns** | checkpoint or an empty span on failure, nil arguments or an active plan |
 
 ### restore
 
@@ -145,7 +145,7 @@ restore parameters, learning rate, step counts, optimizer state and model random
 | :--- | :--- |
 | `o` | initialized optimizer with the original method, parameter names, shapes, precisions, training flags, optimizer membership and registration order |
 | `bytes` | immutable checkpoint data separate from the destination |
-| **returns** | one on success, zero without changes on incompatible state |
+| **returns** | one on success, zero without changes on nil arguments, an active plan or incompatible state |
 
 ### save_checkpoint
 

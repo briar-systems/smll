@@ -114,6 +114,19 @@ Set `opt.warmup` for a linear ramp from zero and `opt.schedule` for what follows
 
 Set `opt.clip = optim.Clip.norm{limit}` to bound the L2 norm over every gradient of a step, as PyTorch's `clip_grad_norm_` does. The norm takes one pass over the gradients and one readback, which such an Adam or AdamW step takes in any case, so clipping adds next to nothing there. Over the limit each gradient is scaled by `limit / norm` as its rule reads it. Stored gradients are not modified, and parameters without a gradient in the pass are left out.
 
+### Two-phase updates
+
+When coordinating updates across ranks or validating before mutating weights (see [Consensus optimizer stepping](dist.md#consensus-optimizer-stepping)), split a step with `optim.prepare(?opt, ?plan)`, `optim.commit(?opt, ?plan)`, and `optim.discard(?opt, ?plan)`:
+
+- `optim.prepare(?opt, ?plan)` measures the gradients, computes the candidate moment bound, and runs device trials where needed without modifying parameters, slots, `opt.steps`, or `opt.bound`. It returns `optim.Prepared` (`ready`, `skipped` on a non-finite norm or proposal, or `failed` on invalid state, an active checkout, or a device error).
+- On `ready`, `plan` holds an exclusive, single-use `optim.Plan` token bound to `opt` (`opt.plan_active = 1`, unique nonzero `opt.plan_token`). On any non-`ready` outcome, `plan` is zeroed unless it is already the active checkout of `opt`.
+- Only one plan may be checked out per `Optimizer` at a time. While a plan is active, `optim.prepare` returns `failed` without disturbing the active checkout, `optim.assign` returns `0`, and `optim.commit` and `optim.discard` reject stale, copied, wrong-owner, post-reinit, or tampered/partially reconstructed plans (returning `0`) without disturbing `opt` or `plan`; `lr`, `scale`, and `bound` are validated bit-for-bit against `opt.plan_lr`, `opt.plan_scale`, and `opt.plan_bound`.
+- `opt.bound` stays untouched during `prepare`, `discard`, `skipped`, and `failed`. Transient backend errors (`sel opt.memory.failure.backend`) inside `prepare` clear `opt.memory.failure` before returning `failed` so the optimizer stays usable.
+- `optim.commit` reads only the optimizer-stored `plan_lr`, `plan_scale`, and `plan_bound` and always consumes a matching plan, even if a post-checkout check or device dispatch fails. On a mid-commit failure, `opt.bound` resets to `0.0`, the failing state's `version` and `left` are marked `FOREIGN`, and `p.value.store.version` advances when weight writes may be partial (when `apply` fails directly on a non-master parameter, or when copying a master weight back to the parameter fails).
+- `optim.discard` releases a matching plan without modifying parameters, slots, `opt.steps`, or `opt.bound`.
+
+Between `prepare` and `commit`, do not mutate model weights, gradients, optimizer moments, or `opt.method`. Always `commit` or `discard` an active plan before `checkpoint`, `restore`, or `dnit`; `io.checkpoint`, `io.restore`, `io.save_checkpoint`, and `io.load_checkpoint` reject an active plan (`opt.plan_active != 0`).
+
 ### Automatic mixed precision
 
 Use an FP32 model and tape. Select `T.Autocast.half{}` or
@@ -144,6 +157,12 @@ scale. The weights, optimizer moments and schedule stay put. A run of
 accumulation, use one scale across all microbatches and call
 `scaled_step` once. The scaler belongs to the training loop. Save
 its fields separately to resume the same growth interval.
+`optim.scaler_valid(?scaler)` checks that `scaler` is non-nil with
+`interval != 0`, `clean < interval`, and finite `scale` in `[1.0, 32768.0]`,
+and `optim.scaler_update(?scaler, update)` applies the same halving or
+growth rule (leaving invalid scalers untouched). `optim.scaled_step`
+validates and updates through these helpers; a `nil` or invalid scaler
+returns `failed` without mutating state.
 
 ### Explicit mixed precision
 

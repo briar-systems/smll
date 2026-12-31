@@ -23,6 +23,8 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`State`](#state) | `rec` | per-parameter state and its views of the shared scratch buffers |
 | [`Update`](#update) | `tag` | outcome of a dynamically scaled optimizer step |
 | [`Scaler`](#scaler) | `rec` | dynamic loss scale shared across training passes |
+| [`Prepared`](#prepared) | `tag` | outcome of preparing an optimizer update without mutating parameters or optimizer state |
+| [`Plan`](#plan) | `rec` | checked-out single-use optimizer update plan produced by prepare |
 
 | Functions | |
 | :--- | :--- |
@@ -40,7 +42,12 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`current`](#current) | current unrounded parameter for an update or checkpoint |
 | [`step`](#step) | apply updates to parameters that received gradients, or change nothing |
 | [`scaler`](#scaler-1) | start with a power of two representable in every floating point format |
+| [`scaler_valid`](#scaler_valid) | whether a loss scaler holds a sound scale, interval and clean counter |
+| [`scaler_update`](#scaler_update) | adjust a loss scaler from the outcome of an optimizer step |
 | [`scaled_step`](#scaled_step) | commit a finite update or discard overflowing gradients and halve the next loss scale |
+| [`prepare`](#prepare) | prepare an optimizer update and check out a single-use plan without mutating parameters, slots, steps or bound |
+| [`discard`](#discard) | release an active checked-out plan without changing parameters, slots, steps or bound |
+| [`commit`](#commit) | apply and consume an active checked-out plan |
 
 ---
 
@@ -202,24 +209,29 @@ bound on the gradients a step consumes, leaving the stored gradients as backward
 
 ```mach
 pub rec Optimizer {
-    model:    *Model;
-    method:   Method;
-    rate:     f64;
-    schedule: Schedule;
-    warmup:   u64;
-    clip:     Clip;
-    steps:    u64;
-    count:    usize;
-    memory:   smll.tensor.Tape;
-    first:    *State;
-    flag:     *Tensor;
-    zero:     *Tensor;
-    peak:     *Tensor;
-    norm:     *Tensor;
-    partials: *Tensor;
-    spare:    *Tensor;
-    status:   *Tensor;
-    bound:    f64;
+    model:       *Model;
+    method:      Method;
+    rate:        f64;
+    schedule:    Schedule;
+    warmup:      u64;
+    clip:        Clip;
+    steps:       u64;
+    count:       usize;
+    memory:      smll.tensor.Tape;
+    first:       *State;
+    flag:        *Tensor;
+    zero:        *Tensor;
+    peak:        *Tensor;
+    norm:        *Tensor;
+    partials:    *Tensor;
+    spare:       *Tensor;
+    status:      *Tensor;
+    bound:       f64;
+    plan_active: u1;
+    plan_token:  u64;
+    plan_lr:     f64;
+    plan_scale:  f64;
+    plan_bound:  f64;
 }
 ```
 
@@ -245,6 +257,11 @@ optimizer state tied to a fixed parameter registry
 | `spare` | `*Tensor` | scalar the peak is computed through |
 | `status` | `*Tensor` | int32 scalar flag raised by fused Adam/AdamW overflow checks, nil when unfused |
 | `bound` | `f64` | at least one and at least every moment and the root of every second moment, up to rounding. zero while unknown |
+| `plan_active` | `u1` | one while a prepared plan is checked out or being prepared or committed |
+| `plan_token` | `u64` | nonzero token identifying the active checked-out plan, zero while none is live |
+| `plan_lr` | `f64` | captured scheduled learning rate for the active checked-out plan |
+| `plan_scale` | `f64` | captured gradient clip factor for the active checked-out plan |
+| `plan_bound` | `f64` | captured normalized moment bound for the active checked-out plan |
 
 ### Group
 
@@ -335,6 +352,46 @@ dynamic loss scale shared across training passes
 | `scale` | `f64` | seed to pass to autograd.backward_scaled for each microbatch |
 | `interval` | `usize` | successful steps required to double the scale |
 | `clean` | `usize` | consecutive successes since the last scale adjustment |
+
+### Prepared
+
+```mach
+pub tag Prepared: u8 {
+    failed;
+    skipped;
+    ready;
+}
+```
+
+outcome of preparing an optimizer update without mutating parameters or optimizer state
+
+| Case | Payload | |
+| :--- | :--- | :--- |
+| `failed` |  | invalid configuration, active checkout or device error |
+| `skipped` |  | non-finite gradient norm or proposal, no parameter or optimizer update |
+| `ready` |  | plan checked out and ready for commit or discard |
+
+### Plan
+
+```mach
+pub rec Plan {
+    owner: *Optimizer;
+    token: u64;
+    lr:    f64;
+    scale: f64;
+    bound: f64;
+}
+```
+
+checked-out single-use optimizer update plan produced by prepare
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `owner` | `*Optimizer` | optimizer that minted this plan |
+| `token` | `u64` | nonzero unique token matching owner.plan_token while active |
+| `lr` | `f64` | scheduled learning rate captured during prepare |
+| `scale` | `f64` | gradient clip factor captured during prepare |
+| `bound` | `f64` | candidate moment bound to store if commit succeeds |
 
 ## Functions
 
@@ -525,6 +582,32 @@ start with a power of two representable in every floating point format
 | :--- | :--- |
 | **returns** | scaler with the default growth interval |
 
+### scaler_valid
+
+```mach
+pub fun scaler_valid(s: *Scaler) u1
+```
+
+whether a loss scaler holds a sound scale, interval and clean counter
+
+| Parameter | |
+| :--- | :--- |
+| `s` | loss scaler to inspect |
+| **returns** | one if s is non-nil and all invariants hold |
+
+### scaler_update
+
+```mach
+pub fun scaler_update(s: *Scaler, result: Update)
+```
+
+adjust a loss scaler from the outcome of an optimizer step
+
+| Parameter | |
+| :--- | :--- |
+| `s` | dynamic loss scale, left unchanged if invalid |
+| `result` | outcome of the step |
+
 ### scaled_step
 
 ```mach
@@ -541,4 +624,52 @@ grow the scale up to the largest power of two representable in binary16
 | `o` | initialized optimizer |
 | `s` | dynamic loss scale |
 | **returns** | applied, skipped on overflow or failed without adjusting the scale |
+
+### prepare
+
+```mach
+pub fun prepare(o: *Optimizer, plan: *Plan) Prepared
+```
+
+prepare an optimizer update and check out a single-use plan without mutating parameters, slots, steps or bound
+
+on any non-ready outcome, plan is zeroed unless plan is already the active checkout of o.
+transient backend errors inside prepare clear o.memory.failure before returning failed
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer |
+| `plan` | destination receiving the checked-out plan on ready |
+| **returns** | ready, skipped on non-finite norm or proposal, or failed on invalid state, active checkout or device error |
+
+### discard
+
+```mach
+pub fun discard(o: *Optimizer, plan: *Plan) u1
+```
+
+release an active checked-out plan without changing parameters, slots, steps or bound
+
+| Parameter | |
+| :--- | :--- |
+| `o` | optimizer that minted plan |
+| `plan` | checked-out plan, zeroed only when it matches the active checkout |
+| **returns** | one if plan matched and was released, zero without side effects otherwise |
+
+### commit
+
+```mach
+pub fun commit(o: *Optimizer, plan: *Plan) u1
+```
+
+apply and consume an active checked-out plan
+
+a matching plan is consumed even if a post-checkout check or device dispatch fails.
+a non-matching plan leaves o and plan untouched
+
+| Parameter | |
+| :--- | :--- |
+| `o` | optimizer that minted plan |
+| `plan` | checked-out plan, zeroed only when it matches the active checkout |
+| **returns** | one if the update completed, zero otherwise |
 
