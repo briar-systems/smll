@@ -4,7 +4,7 @@ Version 0.25.0.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
-| `smll` | `static` | `smll.lib.smll` |
+| `smll` | `static` | [`smll.lib.smll`](lib/smll.md) |
 
 | Directory | |
 | :--- | :--- |

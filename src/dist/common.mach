@@ -1,0 +1,1002 @@
+# shared internal transport helpers used by smll.dist.rendezvous and smll.dist.tcp
+#
+# provides group emptiness checks, deadline creation and monotonic classification, sizing and bfloat conversion helpers,
+# reduction operator and arithmetic dtype helpers, tensor descriptor validation, local collective preflight, storage
+# invalidation and versioning, and fixed-rank-order host-staged buffer reduction over double, single, half, bfloat, and
+# int32 across contiguous pointer arrays and strided record fields
+
+use B: smll.backend;
+use D: smll.dist;
+use T: smll.tensor;
+use std.chrono.time;
+use F: std.math.float;
+use std.memory;
+use std.types.size.usize;
+
+# collective opcode identifying all_reduce
+pub val OP_ALL_REDUCE: u8 = 1;
+
+# collective opcode identifying all_gather
+pub val OP_ALL_GATHER: u8 = 2;
+
+# collective opcode identifying reduce_scatter
+pub val OP_REDUCE_SCATTER: u8 = 3;
+
+# collective opcode identifying broadcast
+pub val OP_BROADCAST: u8 = 4;
+
+# reduction wire code identifying sum
+pub val REDUCE_SUM: u8 = 0;
+
+# reduction wire code identifying mean
+pub val REDUCE_MEAN: u8 = 1;
+
+# reduction wire code identifying min
+pub val REDUCE_MIN: u8 = 2;
+
+# reduction wire code identifying max
+pub val REDUCE_MAX: u8 = 3;
+
+# deadline classification indicating the monotonic clock is strictly before the deadline
+pub val DEADLINE_OK: u8 = 0;
+
+# deadline classification indicating the monotonic clock has reached or passed the deadline
+pub val DEADLINE_EXPIRED: u8 = 1;
+
+# deadline classification indicating the monotonic clock could not be read or returned invalid bounds
+pub val DEADLINE_CLOCK_ERR: u8 = 2;
+
+val NSEC_PER_SEC:   i64   = 1000000000;
+val MAX_USIZE:      usize = ~(0::usize);
+val I32_MIN_128:    i128  = (-2147483648i64)::i128;
+val I32_MAX_128:    i128  = 2147483647i128;
+val BFLOAT_SHIFT:   u32   = 16;
+val BFLOAT_HALF:    u32   = 0x7fff;
+val BFLOAT_QUIET:   u32   = 0x40;
+val FLOAT_EXPONENT: u32   = 0x7f800000;
+val FLOAT_MANTISSA: u32   = 0x007fffff;
+val F64_QUIET_NAN:  u64   = 0x7ff8000000000000u64;
+val F32_QUIET_NAN:  u32   = 0x7fc00000u32;
+
+# validated tensor metadata and inclusive element span for a collective or point-to-point call
+# ---
+# dtype: element representation of the backing buffer
+# first: first element offset in the backing buffer
+# last:  last reachable element offset in the backing buffer
+# bytes: exact dense byte count of the tensor elements
+pub rec TensorDesc {
+    dtype: B.DType;
+    first: usize;
+    last:  usize;
+    bytes: usize;
+}
+
+# whether every field of g is in its zeroed/empty state (no active group attachment)
+# ---
+# g:   group handle to inspect (must be non-nil)
+# ret: one when every field of g is zeroed/empty, zero otherwise
+pub fun group_is_empty(g: *D.Group) u1 {
+    ret g.context == nil &&
+        g.device == nil &&
+        g.world == 0 &&
+        g.rank == 0 &&
+        g.timeout_ms == 0 &&
+        g.seq == 0 &&
+        g.faulted == 0 &&
+        sel g.last_error.ok &&
+        g.busy == 0 &&
+        g.all_reduce == nil &&
+        g.all_gather == nil &&
+        g.reduce_scatter == nil &&
+        g.broadcast == nil &&
+        g.send == nil &&
+        g.recv == nil &&
+        g.leave == nil;
+}
+
+# convert timeout_ms into a normalized monotonic deadline without wrapping i64 nanoseconds or seconds
+# ---
+# timeout_ms: timeout budget in 1..=MAX_TIMEOUT_MS
+# out:        destination instant written only on ok
+# ret:        ok on success, configuration on invalid arguments or overflow, or backend on clock failure
+pub fun make_deadline(timeout_ms: u64, out: *time.Instant) D.Error {
+    if (out == nil || timeout_ms == 0 || timeout_ms > D.MAX_TIMEOUT_MS) {
+        ret D.Error.configuration{};
+    }
+    val now: time.InstantClock = time.instant();
+    if (sel now.err)                                                      { ret D.Error.backend{}; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret D.Error.backend{}; }
+
+    val add_sec:  u64 = timeout_ms / 1000;
+    val add_nsec: i64 = (timeout_ms % 1000)::i64 * 1000000;
+    var nsec:     i64 = now.ok.nsec + add_nsec;
+    var carry:    u64 = 0;
+    if (nsec >= NSEC_PER_SEC) {
+        nsec  = nsec - NSEC_PER_SEC;
+        carry = 1;
+    }
+
+    val avail: u64 = (0x7fffffffffffffffi64 - now.ok.sec)::u64;
+    if (add_sec > avail || carry > avail - add_sec) { ret D.Error.configuration{}; }
+
+    @out = time.Instant{sec: now.ok.sec + (add_sec + carry)::i64, nsec: nsec};
+    ret D.Error.ok{};
+}
+
+# classify the current monotonic clock relative to deadline
+# ---
+# deadline: target monotonic instant to compare against now
+# ret:      DEADLINE_OK if now < deadline, DEADLINE_EXPIRED if now >= deadline, or DEADLINE_CLOCK_ERR on clock error
+pub fun check_deadline(deadline: time.Instant) u8 {
+    val now: time.InstantClock = time.instant();
+    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
+    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
+    if (!time.instant_before(now.ok, deadline))                           { ret DEADLINE_EXPIRED; }
+    ret DEADLINE_OK;
+}
+
+# number of 8-byte u64 words required to hold bytes (caller bounds bytes <= MAX_USIZE - 7)
+# ---
+# bytes: byte count bounded by MAX_USIZE - 7
+# ret:   ceiling division of bytes by 8
+pub fun bytes_to_words(bytes: usize) usize {
+    ret bytes / 8 + ((bytes & 7) != 0)::usize;
+}
+
+# widen a stored bfloat16 bit pattern into binary32
+# ---
+# bits: bfloat16 bit pattern
+# ret:  equivalent binary32 value
+pub fun bfloat_to_f32(bits: u16) f32 {
+    ret (bits::u32 << BFLOAT_SHIFT):~f32;
+}
+
+# round a binary32 value to bfloat16 (ties to even), preserving and quieting NaNs before applying bias
+# ---
+# value: binary32 input value
+# ret:   rounded bfloat16 bit pattern
+pub fun f32_to_bfloat(value: f32) u16 {
+    val bits: u32 = value:~u32;
+    if ((bits & FLOAT_EXPONENT) == FLOAT_EXPONENT && (bits & FLOAT_MANTISSA) != 0) {
+        ret ((bits >> BFLOAT_SHIFT) | BFLOAT_QUIET)::u16;
+    }
+    val bias: u32 = BFLOAT_HALF + ((bits >> BFLOAT_SHIFT) & 1);
+    ret ((bits + bias) >> BFLOAT_SHIFT)::u16;
+}
+
+# encode a public ReduceOp tag into its transport wire code
+# ---
+# op:  reduction operator tag
+# ret: REDUCE_SUM, REDUCE_MEAN, REDUCE_MIN, or REDUCE_MAX
+pub fun reduce_op_code(op: D.ReduceOp) u8 {
+    if (sel op.mean) { ret REDUCE_MEAN; }
+    if (sel op.min)  { ret REDUCE_MIN; }
+    if (sel op.max)  { ret REDUCE_MAX; }
+    ret REDUCE_SUM;
+}
+
+# whether dtype participates in arithmetic reductions (all backend dtypes except int8 and uint8)
+# ---
+# dtype: backend element dtype to inspect
+# ret:   one for double, single, half, bfloat, or int32; zero for int8 or uint8
+pub fun is_arith_dtype(dtype: B.DType) u1 {
+    ret !(sel dtype.int8 || sel dtype.uint8);
+}
+
+# validate pointer chain, backing device, and checked element reach for one tensor
+# ---
+# x:      tensor to validate (must be non-nil)
+# device: expected backing device
+# out:    destination descriptor written only on ok
+# ret:    ok on success, device on device mismatch, or shape on invalid storage, rank, dims, strides, or overflow
+pub fun check_tensor_desc(x: *T.Tensor, device: *B.Device, out: *TensorDesc) D.Error {
+    if (x.store == nil || x.store.buffer == nil || x.store.root == nil || x.store.root.store == nil) {
+        ret D.Error.shape{};
+    }
+    if (x.store.released != 0 || x.store.unloaded != 0 ||
+        x.store.root.store.released != 0 || x.store.root.store.unloaded != 0) {
+        ret D.Error.shape{};
+    }
+
+    val buf: *B.Buffer = x.store.buffer;
+    if (buf.device != device)                               { ret D.Error.device{}; }
+    if (x.rank > T.MAX_RANK)                                { ret D.Error.shape{}; }
+    if (x.rank != 0 && (x.dims == nil || x.strides == nil)) { ret D.Error.shape{}; }
+
+    val elem_size: usize = B.size(buf.dtype);
+    if (elem_size == 0) { ret D.Error.shape{}; }
+
+    var prod: usize = 1;
+    var span: usize = 0;
+    var i:    usize = 0;
+    for (i < x.rank) {
+        val d: usize = x.dims[i];
+        if (d == 0 || prod > MAX_USIZE / d) { ret D.Error.shape{}; }
+        prod = prod * d;
+        val step: usize = d - 1;
+        val st:   usize = x.strides[i];
+        if (step != 0 && st > MAX_USIZE / step) { ret D.Error.shape{}; }
+        val term: usize = step * st;
+        if (term > MAX_USIZE - span) { ret D.Error.shape{}; }
+        span = span + term;
+        i    = i + 1;
+    }
+
+    if (prod == 0 || prod != x.count || span > MAX_USIZE - x.offset) { ret D.Error.shape{}; }
+    val last:  usize = x.offset + span;
+    var bytes: usize;
+    if (!memory.range_scaled(x.count, elem_size, ?bytes)) { ret D.Error.shape{}; }
+    if (last >= buf.bytes / elem_size)                    { ret D.Error.shape{}; }
+
+    @out = TensorDesc{dtype: buf.dtype, first: x.offset, last: last, bytes: bytes};
+    ret D.Error.ok{};
+}
+
+# validate collective operation arguments, src, and dst locally so every rank can still join preflight
+# ---
+# op:             collective opcode (OP_ALL_REDUCE, OP_ALL_GATHER, OP_REDUCE_SCATTER, or OP_BROADCAST)
+# rank:           caller rank index
+# world:          total rank count
+# root:           broadcast root rank (ignored for non-broadcast ops)
+# src:            source tensor (ignored on non-root broadcast)
+# dst:            destination tensor
+# device:         expected backing device for this rank
+# src_desc:       output source descriptor
+# dst_desc:       output destination descriptor
+# per_rank_count: output per-rank element count
+# ret:            ok on success, or configuration, device, dtype, alias, or shape on local rejection
+pub fun preflight_local(
+    op: u8,
+    rank: usize,
+    world: usize,
+    root: usize,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    device: *B.Device,
+    src_desc: *TensorDesc,
+    dst_desc: *TensorDesc,
+    per_rank_count: *usize,
+) D.Error {
+    if (world == 0 || (op == OP_BROADCAST && root >= world)) { ret D.Error.configuration{}; }
+    val needs_src: u1 = op != OP_BROADCAST || rank == root;
+    if ((needs_src != 0 && src == nil) || dst == nil) { ret D.Error.configuration{}; }
+
+    if (needs_src != 0) {
+        val src_err: D.Error = check_tensor_desc(src, device, src_desc);
+        if (!sel src_err.ok) { ret src_err; }
+    }
+    val dst_err: D.Error = check_tensor_desc(dst, device, dst_desc);
+    if (!sel dst_err.ok) { ret dst_err; }
+    if (needs_src == 0)  { @src_desc = @dst_desc; }
+
+    if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
+        if (!is_arith_dtype(dst_desc.dtype) || (needs_src != 0 && !is_arith_dtype(src_desc.dtype))) {
+            ret D.Error.dtype{};
+        }
+    }
+    if (needs_src != 0 && !B.same(src_desc.dtype, dst_desc.dtype)) {
+        ret D.Error.dtype{};
+    }
+
+    if (needs_src != 0) {
+        val src_buf: *B.Buffer = src.store.buffer;
+        val dst_buf: *B.Buffer = dst.store.buffer;
+        if (src_buf != dst_buf) {
+            if (src_buf.mapped != nil && dst_buf.mapped != nil &&
+                memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
+                ret D.Error.alias{};
+            }
+        }
+        or (op == OP_ALL_GATHER || op == OP_REDUCE_SCATTER) {
+            ret D.Error.alias{};
+        }
+        or {
+            val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
+                T.dense(src) && T.dense(dst);
+            if (!exact_in_place) {
+                val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
+                val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
+                if (overlaps && !same_span) { ret D.Error.alias{}; }
+            }
+        }
+    }
+
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+
+    if (needs_src != 0 && (!T.dense(src) || src_desc.bytes > src.store.buffer.bytes)) { ret D.Error.shape{}; }
+    if (!T.dense(dst) || dst_desc.bytes > dst.store.buffer.bytes)                     { ret D.Error.shape{}; }
+    if ((needs_src != 0 && src_desc.bytes > MAX_USIZE - 7) || dst_desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+
+    if (op == OP_ALL_REDUCE || op == OP_BROADCAST) {
+        if (needs_src != 0 && src.count != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    or (op == OP_ALL_GATHER) {
+        if (src.count > MAX_USIZE / world || src.count * world != dst.count) { ret D.Error.shape{}; }
+        @per_rank_count = src.count;
+    }
+    or {
+        if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
+        @per_rank_count = dst.count;
+    }
+    ret D.Error.ok{};
+}
+
+# mark dst, its root storage, and every severed view chained off root as unloaded (never released)
+# ---
+# dst: destination tensor to invalidate, safe when nil or missing storage
+pub fun mark_unusable(dst: *T.Tensor) {
+    if (dst == nil || dst.store == nil) { ret; }
+    dst.store.unloaded = 1;
+    if (dst.store.root == nil || dst.store.root.store == nil) { ret; }
+    val root_s: *T.Storage = dst.store.root.store;
+    root_s.unloaded = 1;
+    var cur: *T.Storage = root_s.severed;
+    for (cur != nil) {
+        cur.unloaded = 1;
+        cur          = cur.severed;
+    }
+}
+
+# advance version on s and its root storage when distinct
+# ---
+# s: storage handle to bump, safe when nil
+pub fun bump_storage_version(s: *T.Storage) {
+    if (s == nil) { ret; }
+    s.version = s.version + 1;
+    if (s.root != nil && s.root.store != nil && s.root.store != s) {
+        s.root.store.version = s.root.store.version + 1;
+    }
+}
+
+# load rank k's staging buffer pointer from a validated strided slot table
+fun slot_ptr(first_ptr: *u8, ptr_stride: usize, k: usize) *u64 {
+    val slot: **u64 = (?first_ptr[k * ptr_stride])::**u64;
+    ret @slot;
+}
+
+# reduce staged double buffers in fixed rank order with IEEE min/max and canonical quiet NaNs
+fun reduce_f64(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    val p0: *f64  = slot_ptr(first_ptr, ptr_stride, 0)::*f64;
+    var j:  usize = 0;
+    for (j < count) {
+        var acc: f64 = p0[j];
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f64 = slot_ptr(first_ptr, ptr_stride, k)::*f64;
+                acc = acc + pk[j];
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
+        }
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, acc); }
+            or                     { acc = F.maximum_f64(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f64 = slot_ptr(first_ptr, ptr_stride, k)::*f64;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, pk[j]); }
+                or                     { acc = F.maximum_f64(acc, pk[j]); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F64_QUIET_NAN:~f64; }
+        }
+        p0[j] = acc;
+        j     = j + 1;
+    }
+}
+
+# reduce staged single buffers in fixed rank order using f64 sum/mean and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_f32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    val p0: *f32  = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var acc: f64   = p0[j]::f64;
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *f32 = slot_ptr(first_ptr, ptr_stride, k)::*f32;
+                acc = acc + pk[j]::f64;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
+            p0[j] = acc::f32;
+        }
+        or {
+            var acc: f32 = p0[j];
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f32 = slot_ptr(first_ptr, ptr_stride, k)::*f32;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]); }
+                or                     { acc = F.maximum_f32(acc, pk[j]); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
+
+# reduce staged half buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_f16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    val p0: *f16  = slot_ptr(first_ptr, ptr_stride, 0)::*f16;
+    var j:  usize = 0;
+    for (j < count) {
+        var acc: f32 = p0[j]::f32;
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f16 = slot_ptr(first_ptr, ptr_stride, k)::*f16;
+                acc = acc + pk[j]::f32;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+        }
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *f16 = slot_ptr(first_ptr, ptr_stride, k)::*f16;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]::f32); }
+                or                     { acc = F.maximum_f32(acc, pk[j]::f32); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+        }
+        p0[j] = acc::f16;
+        j     = j + 1;
+    }
+}
+
+# reduce staged bfloat buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+fun reduce_bf16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    val p0: *u16  = slot_ptr(first_ptr, ptr_stride, 0)::*u16;
+    var j:  usize = 0;
+    for (j < count) {
+        var acc: f32 = bfloat_to_f32(p0[j]);
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *u16 = slot_ptr(first_ptr, ptr_stride, k)::*u16;
+                acc = acc + bfloat_to_f32(pk[j]);
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+        }
+        or {
+            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+            or                     { acc = F.maximum_f32(acc, acc); }
+            var k: usize = 1;
+            for (k < world) {
+                val pk: *u16 = slot_ptr(first_ptr, ptr_stride, k)::*u16;
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, bfloat_to_f32(pk[j])); }
+                or                     { acc = F.maximum_f32(acc, bfloat_to_f32(pk[j])); }
+                k = k + 1;
+            }
+            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
+        }
+        p0[j] = f32_to_bfloat(acc);
+        j     = j + 1;
+    }
+}
+
+# reduce staged int32 buffers in fixed rank order using i128 sum/mean (clamped once on sum) and signed min/max
+fun reduce_i32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    val p0: *i32  = slot_ptr(first_ptr, ptr_stride, 0)::*i32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var acc: i128  = p0[j]::i128;
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *i32 = slot_ptr(first_ptr, ptr_stride, k)::*i32;
+                acc = acc + pk[j]::i128;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) {
+                acc = acc / world::i128;
+            }
+            or {
+                if (acc > I32_MAX_128) { acc = I32_MAX_128; }
+                or (acc < I32_MIN_128) { acc = I32_MIN_128; }
+            }
+            p0[j] = acc::i32;
+        }
+        or {
+            var acc: i32   = p0[j];
+            var k:   usize = 1;
+            for (k < world) {
+                val pk: *i32 = slot_ptr(first_ptr, ptr_stride, k)::*i32;
+                if (rop == REDUCE_MIN) {
+                    if (pk[j] < acc) { acc = pk[j]; }
+                }
+                or {
+                    if (pk[j] > acc) { acc = pk[j]; }
+                }
+                k = k + 1;
+            }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
+
+# reduce world host-staged rank buffers in fixed rank order 0..world-1 into rank 0's buffer
+# ---
+# first_ptr:  address of rank 0's *u64 staging pointer slot (aligned to *u64)
+# ptr_stride: byte stride between consecutive *u64 staging pointer slots (multiple of and >= $size_of(*u64))
+# world:      positive number of rank buffers
+# count:      positive number of elements per rank buffer
+# dtype:      arithmetic element dtype (double, single, half, bfloat, or int32)
+# rop:        reduction operator (sum, mean, min, or max)
+# ret:        one on success, zero if any pointer, stride, count, world, overflow, or dtype check fails
+pub fun reduce_staged(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, dtype: B.DType, rop: D.ReduceOp) u1 {
+    if (first_ptr == nil || world == 0 || count == 0) { ret 0; }
+    val ptr_size:  usize = $size_of(*u64);
+    val ptr_align: usize = $align_of(*u64);
+    if (ptr_stride < ptr_size)                                   { ret 0; }
+    if ((first_ptr::usize & (ptr_align - 1)) != 0)               { ret 0; }
+    if ((ptr_stride & (ptr_align - 1)) != 0)                     { ret 0; }
+    if ((world - 1) > MAX_USIZE / ptr_stride)                    { ret 0; }
+    if ((world - 1) * ptr_stride > MAX_USIZE - first_ptr::usize) { ret 0; }
+    if (!is_arith_dtype(dtype))                                  { ret 0; }
+
+    var k: usize = 0;
+    for (k < world) {
+        if (slot_ptr(first_ptr, ptr_stride, k) == nil) { ret 0; }
+        k = k + 1;
+    }
+
+    val rop_code: u8 = reduce_op_code(rop);
+    if (sel dtype.double) { reduce_f64(first_ptr, ptr_stride, world, count, rop_code); }
+    or (sel dtype.single) { reduce_f32(first_ptr, ptr_stride, world, count, rop_code); }
+    or (sel dtype.half)   { reduce_f16(first_ptr, ptr_stride, world, count, rop_code); }
+    or (sel dtype.bfloat) { reduce_bf16(first_ptr, ptr_stride, world, count, rop_code); }
+    or                    { reduce_i32(first_ptr, ptr_stride, world, count, rop_code); }
+    ret 1;
+}
+
+#[testing]
+rec StridedSlot {
+    pad:    u64;
+    staged: *u64;
+    tail:   u64;
+}
+
+#[testing]
+fun bytes_eq(a: *u8, b: *u8, n: usize) u1 {
+    var i: usize = 0;
+    for (i < n) {
+        if (a[i] != b[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun copy_bytes(dst: *u8, src: *u8, n: usize) {
+    var i: usize = 0;
+    for (i < n) {
+        dst[i] = src[i];
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun fill_u8(dst: *u8, n: usize, v: u8) {
+    var i: usize = 0;
+    for (i < n) {
+        dst[i] = v;
+        i      = i + 1;
+    }
+}
+
+#[testing]
+fun instant_eq(a: time.Instant, b: time.Instant) u1 {
+    ret a.sec == b.sec && a.nsec == b.nsec;
+}
+
+#[testing]
+fun deadline_in_range(got: time.Instant, before: time.Instant, after: time.Instant, timeout_ms: u64) u1 {
+    if (got.nsec < 0 || got.nsec >= 1000000000) { ret 0; }
+    val add_sec:  i64          = (timeout_ms / 1000)::i64;
+    val add_nsec: i64          = ((timeout_ms % 1000) * 1000000)::i64;
+    var lo:       time.Instant = time.Instant{sec: before.sec + add_sec, nsec: before.nsec + add_nsec};
+    if (lo.nsec >= 1000000000) {
+        lo.sec  = lo.sec + 1;
+        lo.nsec = lo.nsec - 1000000000;
+    }
+    var hi: time.Instant = time.Instant{sec: after.sec + add_sec, nsec: after.nsec + add_nsec};
+    if (hi.nsec >= 1000000000) {
+        hi.sec  = hi.sec + 1;
+        hi.nsec = hi.nsec - 1000000000;
+    }
+    if (got.sec < before.sec + add_sec) { ret 0; }
+    if (time.instant_before(got, lo))   { ret 0; }
+    if (time.instant_after(got, hi))    { ret 0; }
+    ret 1;
+}
+
+#[testing]
+fun check_pair(
+    r0: ptr,
+    r1: ptr,
+    r2: ptr,
+    want: ptr,
+    world: usize,
+    count: usize,
+    dtype: B.DType,
+    rop: D.ReduceOp,
+) u1 {
+    val es: usize = B.size(dtype);
+    val nb: usize = count * es;
+    if (world == 0 || world > 3 || nb > 32) { ret 0; }
+
+    # 40-byte (5 * u64) buffers leave trailing sentinel bytes past max 32-byte payloads
+    var contig_bufs: [3][5]u64;
+    var stride_bufs: [3][5]u64;
+    var orig_bufs:   [3][5]u64;
+    var r:           usize = 0;
+    for (r < 3) {
+        fill_u8((?contig_bufs[r][0])::*u8, 40, (0xa5u8 + r::u8));
+        fill_u8((?stride_bufs[r][0])::*u8, 40, (0xa5u8 + r::u8));
+        fill_u8((?orig_bufs[r][0])::*u8, 40, (0xa5u8 + r::u8));
+        r = r + 1;
+    }
+
+    var ins: [3]ptr = [3]ptr{r0, r1, r2};
+    r = 0;
+    for (r < world) {
+        copy_bytes((?contig_bufs[r][0])::*u8, ins[r]::*u8, nb);
+        copy_bytes((?stride_bufs[r][0])::*u8, ins[r]::*u8, nb);
+        copy_bytes((?orig_bufs[r][0])::*u8, ins[r]::*u8, nb);
+        r = r + 1;
+    }
+
+    var ptrs:  [3]*u64;
+    var slots: [3]StridedSlot;
+    r = 0;
+    for (r < world) {
+        ptrs[r]  = ?contig_bufs[r][0];
+        slots[r] = StridedSlot{
+            pad:    0xdeadbeefcafe0000u64 + r::u64,
+            staged: ?stride_bufs[r][0],
+            tail:   0x1122334455667700u64 + r::u64,
+        };
+        r = r + 1;
+    }
+
+    val ok_c: u1 = reduce_staged((?ptrs[0])::*u8, $size_of(*u64), world, count, dtype, rop);
+    val ok_s: u1 = reduce_staged((?slots[0].staged)::*u8, $size_of(StridedSlot), world, count, dtype, rop);
+    if (!ok_c || !ok_s) { ret 0; }
+
+    # rank 0 output matches reference and strided matches contiguous bit-for-bit
+    if (!bytes_eq((?contig_bufs[0][0])::*u8, want::*u8, nb))                 { ret 0; }
+    if (!bytes_eq((?stride_bufs[0][0])::*u8, (?contig_bufs[0][0])::*u8, nb)) { ret 0; }
+
+    # trailing bytes past count elements remain untouched
+    val c_tail: *u8 = (?contig_bufs[0][0])::*u8;
+    val s_tail: *u8 = (?stride_bufs[0][0])::*u8;
+    val o_tail: *u8 = (?orig_bufs[0][0])::*u8;
+    if (!bytes_eq(?c_tail[nb], ?o_tail[nb], 40 - nb)) { ret 0; }
+    if (!bytes_eq(?s_tail[nb], ?o_tail[nb], 40 - nb)) { ret 0; }
+
+    # non-zero ranks and StridedSlot neighbor fields remain untouched
+    r = 0;
+    for (r < world) {
+        if (slots[r].pad != 0xdeadbeefcafe0000u64 + r::u64)  { ret 0; }
+        if (slots[r].tail != 0x1122334455667700u64 + r::u64) { ret 0; }
+        if (r > 0) {
+            if (!bytes_eq((?contig_bufs[r][0])::*u8, (?orig_bufs[r][0])::*u8, 40)) { ret 0; }
+            if (!bytes_eq((?stride_bufs[r][0])::*u8, (?orig_bufs[r][0])::*u8, 40)) { ret 0; }
+        }
+        r = r + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun pack_matrix_val(dt: B.DType, v: i32, buf: ptr, idx: usize) {
+    if (sel dt.double) {
+        val p: *f64 = buf::*f64;
+        p[idx] = v::f64;
+    }
+    or (sel dt.single) {
+        val p: *f32 = buf::*f32;
+        p[idx] = v::f32;
+    }
+    or (sel dt.half) {
+        val p: *f16 = buf::*f16;
+        p[idx] = v::f16;
+    }
+    or (sel dt.bfloat) {
+        val p: *u16 = buf::*u16;
+        p[idx] = ((v::f32):~u32 >> 16)::u16;
+    }
+    or {
+        val p: *i32 = buf::*i32;
+        p[idx] = v;
+    }
+}
+
+test common_reduce__strided_matches_contiguous_and_nan_rules {
+    val dts: [5]B.DType    = [5]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.int32{}};
+    val ops: [4]D.ReduceOp = [4]D.ReduceOp{D.ReduceOp.sum{}, D.ReduceOp.mean{}, D.ReduceOp.min{}, D.ReduceOp.max{}};
+
+    # 1. all 5 arithmetic dtypes x 4 ops (exact small integers) comparing strided vs contiguous
+    var m_in: [3][4]i32 = [3][4]i32{
+        [4]i32{1, 4, -2, 8},
+        [4]i32{3, 2, 5, -4},
+        [4]i32{2, 6, 3, 2},
+    };
+    var m_want: [4][4]i32 = [4][4]i32{
+        [4]i32{6, 12, 6, 6},
+        [4]i32{2, 4, 2, 2},
+        [4]i32{1, 2, -2, -4},
+        [4]i32{3, 6, 5, 8},
+    };
+    var di: usize = 0;
+    for (di < 5) {
+        val dt:  B.DType = dts[di];
+        var in0: [4]u64;
+        var in1: [4]u64;
+        var in2: [4]u64;
+        var col: usize   = 0;
+        for (col < 4) {
+            pack_matrix_val(dt, m_in[0][col], ?in0[0], col);
+            pack_matrix_val(dt, m_in[1][col], ?in1[0], col);
+            pack_matrix_val(dt, m_in[2][col], ?in2[0], col);
+            col = col + 1;
+        }
+        var oi: usize = 0;
+        for (oi < 4) {
+            var want: [4]u64;
+            col = 0;
+            for (col < 4) {
+                pack_matrix_val(dt, m_want[oi][col], ?want[0], col);
+                col = col + 1;
+            }
+            if (!check_pair(?in0[0], ?in1[0], ?in2[0], ?want[0], 3, 4, dt, ops[oi])) {
+                ret (1 + di * 4 + oi)::i32;
+            }
+            oi = oi + 1;
+        }
+        di = di + 1;
+    }
+
+    # 2. world == 1: sNaN canonicalization on min/max and -0.0 preservation across all 4 ops
+    var d_snan: [1]u64 = [1]u64{0x7ff0000000000001u64};
+    var d_qnan: [1]u64 = [1]u64{0x7ff8000000000000u64};
+    var f_snan: [1]u32 = [1]u32{0x7f800001u32};
+    var f_qnan: [1]u32 = [1]u32{0x7fc00000u32};
+    var h_snan: [1]u16 = [1]u16{0x7c01u16};
+    var h_qnan: [1]u16 = [1]u16{0x7e00u16};
+    var b_snan: [1]u16 = [1]u16{0x7f81u16};
+    var b_qnan: [1]u16 = [1]u16{0x7fc0u16};
+    var d_neg0: [1]u64 = [1]u64{0x8000000000000000u64};
+    var f_neg0: [1]u32 = [1]u32{0x80000000u32};
+    var h_neg0: [1]u16 = [1]u16{0x8000u16};
+    var b_neg0: [1]u16 = [1]u16{0x8000u16};
+
+    var rdts: [4]B.DType = [4]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}};
+    var ri:   usize      = 0;
+    for (ri < 4) {
+        val dt:   B.DType = rdts[ri];
+        var snan: ptr     = ?d_snan[0];
+        var qnan: ptr     = ?d_qnan[0];
+        var neg0: ptr     = ?d_neg0[0];
+        if (ri == 1) {
+            snan = ?f_snan[0];
+            qnan = ?f_qnan[0];
+            neg0 = ?f_neg0[0];
+        }
+        or (ri == 2) {
+            snan = ?h_snan[0];
+            qnan = ?h_qnan[0];
+            neg0 = ?h_neg0[0];
+        }
+        or (ri == 3) {
+            snan = ?b_snan[0];
+            qnan = ?b_qnan[0];
+            neg0 = ?b_neg0[0];
+        }
+        if (!check_pair(snan, nil, nil, qnan, 1, 1, dt, D.ReduceOp.min{})) { ret (21 + ri * 2)::i32; }
+        if (!check_pair(snan, nil, nil, qnan, 1, 1, dt, D.ReduceOp.max{})) { ret (22 + ri * 2)::i32; }
+        var oi: usize = 0;
+        for (oi < 4) {
+            if (!check_pair(neg0, nil, nil, neg0, 1, 1, dt, ops[oi])) { ret (29 + ri * 4 + oi)::i32; }
+            oi = oi + 1;
+        }
+        ri = ri + 1;
+    }
+
+    # 3. double witnesses: mean(DBL_MAX, DBL_MAX) = +inf and signed-zero rules
+    var d_max:  [1]u64 = [1]u64{0x7fefffffffffffffu64};
+    var d_inf:  [1]u64 = [1]u64{0x7ff0000000000000u64};
+    var d_pos0: [1]u64 = [1]u64{0x0000000000000000u64};
+    if (!check_pair(?d_max[0], ?d_max[0], nil, ?d_inf[0], 2, 1, B.DType.double{}, D.ReduceOp.mean{}))           { ret 45; }
+    if (!check_pair(?d_neg0[0], ?d_neg0[0], nil, ?d_neg0[0], 2, 1, B.DType.double{}, D.ReduceOp.sum{}))         { ret 46; }
+    if (!check_pair(?d_neg0[0], ?d_pos0[0], nil, ?d_pos0[0], 2, 1, B.DType.double{}, D.ReduceOp.sum{}))         { ret 47; }
+    if (!check_pair(?d_neg0[0], ?d_pos0[0], nil, ?d_neg0[0], 2, 1, B.DType.double{}, D.ReduceOp.min{}))         { ret 48; }
+    if (!check_pair(?d_neg0[0], ?d_pos0[0], nil, ?d_pos0[0], 2, 1, B.DType.double{}, D.ReduceOp.max{}))         { ret 49; }
+    if (!check_pair(?d_neg0[0], ?d_neg0[0], ?d_neg0[0], ?d_neg0[0], 3, 1, B.DType.double{}, D.ReduceOp.mean{})) { ret 50; }
+
+    # 4. single witness: mean(FLT_MAX, FLT_MAX) = FLT_MAX via f64 widening
+    var f_max: [1]u32 = [1]u32{0x7f7fffffu32};
+    if (!check_pair(?f_max[0], ?f_max[0], nil, ?f_max[0], 2, 1, B.DType.single{}, D.ReduceOp.mean{})) { ret 51; }
+
+    # 5. half witnesses: 1.0 + 2^-11 + 2^-11 = 0x3c01, mean(49152, 49152) = 49152, sum overflow -> +/-inf
+    var h_one:  [1]u16 = [1]u16{0x3c00u16};
+    var h_eps:  [1]u16 = [1]u16{0x1000u16};
+    var h_sumw: [1]u16 = [1]u16{0x3c01u16};
+    var h_big:  [1]u16 = [1]u16{0x7a00u16};
+    var h_pinf: [1]u16 = [1]u16{0x7c00u16};
+    var h_nbig: [1]u16 = [1]u16{0xfa00u16};
+    var h_ninf: [1]u16 = [1]u16{0xfc00u16};
+    if (!check_pair(?h_one[0], ?h_eps[0], ?h_eps[0], ?h_sumw[0], 3, 1, B.DType.half{}, D.ReduceOp.sum{})) { ret 52; }
+    if (!check_pair(?h_big[0], ?h_big[0], nil, ?h_big[0], 2, 1, B.DType.half{}, D.ReduceOp.mean{}))       { ret 53; }
+    if (!check_pair(?h_big[0], ?h_big[0], nil, ?h_pinf[0], 2, 1, B.DType.half{}, D.ReduceOp.sum{}))       { ret 54; }
+    if (!check_pair(?h_nbig[0], ?h_nbig[0], nil, ?h_ninf[0], 2, 1, B.DType.half{}, D.ReduceOp.sum{}))     { ret 55; }
+
+    # 6. bfloat witnesses: 1.0 + 2^-8 + 2^-8 = 0x3f81, mean(BF16_MAX, BF16_MAX) = +inf
+    var b_one:  [1]u16 = [1]u16{0x3f80u16};
+    var b_eps:  [1]u16 = [1]u16{0x3b80u16};
+    var b_sumw: [1]u16 = [1]u16{0x3f81u16};
+    var b_max:  [1]u16 = [1]u16{0x7f7fu16};
+    var b_pinf: [1]u16 = [1]u16{0x7f80u16};
+    if (!check_pair(?b_one[0], ?b_eps[0], ?b_eps[0], ?b_sumw[0], 3, 1, B.DType.bfloat{}, D.ReduceOp.sum{})) { ret 56; }
+    if (!check_pair(?b_max[0], ?b_max[0], nil, ?b_pinf[0], 2, 1, B.DType.bfloat{}, D.ReduceOp.mean{}))      { ret 57; }
+
+    # 7. int32 witnesses: clamping sum once and truncating mean toward zero
+    val i32_max: i32    = 2147483647i32;
+    val i32_min: i32    = (-2147483648i64)::i32;
+    var imax:    [1]i32 = [1]i32{i32_max};
+    var imin:    [1]i32 = [1]i32{i32_min};
+    var ip1:     [1]i32 = [1]i32{1};
+    var im1:     [1]i32 = [1]i32{-1};
+    var ip10:    [1]i32 = [1]i32{10};
+    var im20:    [1]i32 = [1]i32{-20};
+    var imaxm10: [1]i32 = [1]i32{i32_max - 10};
+    var iz:      [1]i32 = [1]i32{0};
+    var im3:     [1]i32 = [1]i32{-3};
+    var im4:     [1]i32 = [1]i32{-4};
+    var im2:     [1]i32 = [1]i32{-2};
+    if (!check_pair(?imax[0], ?ip1[0], nil, ?imax[0], 2, 1, B.DType.int32{}, D.ReduceOp.sum{}))          { ret 58; }
+    if (!check_pair(?imin[0], ?im1[0], nil, ?imin[0], 2, 1, B.DType.int32{}, D.ReduceOp.sum{}))          { ret 59; }
+    if (!check_pair(?imax[0], ?ip10[0], ?im20[0], ?imaxm10[0], 3, 1, B.DType.int32{}, D.ReduceOp.sum{})) { ret 60; }
+    if (!check_pair(?imax[0], ?imax[0], nil, ?imax[0], 2, 1, B.DType.int32{}, D.ReduceOp.mean{}))        { ret 61; }
+    if (!check_pair(?imin[0], ?imin[0], nil, ?imin[0], 2, 1, B.DType.int32{}, D.ReduceOp.mean{}))        { ret 62; }
+    if (!check_pair(?im3[0], ?iz[0], nil, ?im1[0], 2, 1, B.DType.int32{}, D.ReduceOp.mean{}))            { ret 63; }
+    if (!check_pair(?im1[0], ?iz[0], nil, ?iz[0], 2, 1, B.DType.int32{}, D.ReduceOp.mean{}))             { ret 64; }
+    if (!check_pair(?im4[0], ?iz[0], ?iz[0], ?im1[0], 3, 1, B.DType.int32{}, D.ReduceOp.mean{}))         { ret 65; }
+    if (!check_pair(?im2[0], ?iz[0], ?iz[0], ?iz[0], 3, 1, B.DType.int32{}, D.ReduceOp.mean{}))          { ret 66; }
+
+    # 8. non-associative fixed rank-order 0..world-1 witnesses (world == 3)
+    var do_one:  [1]u64 = [1]u64{0x3ff0000000000000u64};
+    var do_half: [1]u64 = [1]u64{0x3ca0000000000000u64};
+    var do_up:   [1]u64 = [1]u64{0x3ff0000000000001u64};
+    if (!check_pair(?do_one[0], ?do_half[0], ?do_half[0], ?do_one[0], 3, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 67; }
+    if (!check_pair(?do_half[0], ?do_half[0], ?do_one[0], ?do_up[0], 3, 1, B.DType.double{}, D.ReduceOp.sum{}))  { ret 68; }
+    var fo_p53:  [1]u32 = [1]u32{0x5a000000u32};
+    var fo_n53:  [1]u32 = [1]u32{0xda000000u32};
+    var fo_one:  [1]u32 = [1]u32{0x3f800000u32};
+    var fo_zero: [1]u32 = [1]u32{0x00000000u32};
+    if (!check_pair(?fo_p53[0], ?fo_n53[0], ?fo_one[0], ?fo_one[0], 3, 1, B.DType.single{}, D.ReduceOp.sum{}))  { ret 69; }
+    if (!check_pair(?fo_p53[0], ?fo_one[0], ?fo_n53[0], ?fo_zero[0], 3, 1, B.DType.single{}, D.ReduceOp.sum{})) { ret 70; }
+
+    # 9. fail-closed argument validation (returns 0 and leaves valid rank 0 buffer untouched)
+    var g0:        [1]u64  = [1]u64{0x3ff0000000000000u64};
+    var g1:        [1]u64  = [1]u64{0x4000000000000000u64};
+    var g2:        [1]u64  = [1]u64{0x4008000000000000u64};
+    var gptrs:     [3]*u64 = [3]*u64{?g0[0], ?g1[0], ?g2[0]};
+    var raw_words: [4]u64;
+    val raw_bytes: *u8     = (?raw_words[0])::*u8;
+    fill_u8(raw_bytes, 32, 0x7eu8);
+    val ptr_sz:             usize = $size_of(*u64);
+    val max_aligned_stride: usize = (~(0::usize)) & (~(ptr_sz - 1));
+    val wrap_stride:        usize = (0::usize - (?gptrs[0])::usize) & (~(ptr_sz - 1));
+
+    if (reduce_staged(nil, ptr_sz, 1, 1, B.DType.double{}, D.ReduceOp.sum{}))                          { ret 71; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 0, 1, B.DType.double{}, D.ReduceOp.sum{}))             { ret 72; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 1, 0, B.DType.double{}, D.ReduceOp.sum{}))             { ret 73; }
+    if (reduce_staged((?gptrs[0])::*u8, 0, 1, 1, B.DType.double{}, D.ReduceOp.sum{}))                  { ret 74; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz - 1, 1, 1, B.DType.double{}, D.ReduceOp.sum{}))         { ret 75; }
+    if (reduce_staged(?raw_bytes[1], ptr_sz, 1, 1, B.DType.double{}, D.ReduceOp.sum{}))                { ret 76; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz + 1, 1, 1, B.DType.double{}, D.ReduceOp.sum{}))         { ret 78; }
+    if (reduce_staged((?gptrs[0])::*u8, max_aligned_stride, 3, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 79; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 3, 1, B.DType.int8{}, D.ReduceOp.sum{}))               { ret 80; }
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 3, 1, B.DType.uint8{}, D.ReduceOp.sum{}))              { ret 81; }
+    if (reduce_staged((?gptrs[0])::*u8, wrap_stride, 2, 1, B.DType.double{}, D.ReduceOp.sum{}))        { ret 88; }
+    if (g0[0] != 0x3ff0000000000000u64)                                                                { ret 82; }
+
+    gptrs[1] = nil;
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 3, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 83; }
+    if (g0[0] != 0x3ff0000000000000u64)                                                    { ret 84; }
+
+    gptrs[0] = nil;
+    if (reduce_staged((?gptrs[0])::*u8, ptr_sz, 1, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 85; }
+
+    var bslots: [3]StridedSlot = [3]StridedSlot{
+        StridedSlot{pad: 1, staged: ?g0[0], tail: 2},
+        StridedSlot{pad: 3, staged: nil, tail: 4},
+        StridedSlot{pad: 5, staged: ?g2[0], tail: 6},
+    };
+    if (reduce_staged((?bslots[0].staged)::*u8, $size_of(StridedSlot), 3, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 86; }
+    if (g0[0] != 0x3ff0000000000000u64)                                                                           { ret 87; }
+}
+
+test common_deadline__make_and_check_bounds {
+    if (DEADLINE_OK != 0 || DEADLINE_EXPIRED != 1 || DEADLINE_CLOCK_ERR != 2) { ret 1; }
+
+    val err_nil: D.Error = make_deadline(1, nil);
+    if (!sel err_nil.configuration) { ret 2; }
+
+    val sentinel: time.Instant = time.Instant{sec: 123, nsec: 456};
+    var dl:       time.Instant = sentinel;
+    val err_zero: D.Error      = make_deadline(0, ?dl);
+    if (!sel err_zero.configuration || !instant_eq(dl, sentinel)) { ret 3; }
+
+    dl = sentinel;
+    val err_over: D.Error = make_deadline(D.MAX_TIMEOUT_MS + 1, ?dl);
+    if (!sel err_over.configuration || !instant_eq(dl, sentinel)) { ret 4; }
+
+    val b1: time.InstantClock = time.instant();
+    if (sel b1.err) { ret 5; }
+    val err_one: D.Error = make_deadline(1, ?dl);
+    if (!sel err_one.ok) { ret 6; }
+    val a1: time.InstantClock = time.instant();
+    if (sel a1.err)                              { ret 7; }
+    if (!deadline_in_range(dl, b1.ok, a1.ok, 1)) { ret 8; }
+
+    dl = sentinel;
+    val bm: time.InstantClock = time.instant();
+    if (sel bm.err) { ret 9; }
+    val err_max: D.Error           = make_deadline(D.MAX_TIMEOUT_MS, ?dl);
+    val am:      time.InstantClock = time.instant();
+    if (sel am.err) { ret 10; }
+    if (sel err_max.ok) {
+        if (!deadline_in_range(dl, bm.ok, am.ok, D.MAX_TIMEOUT_MS)) { ret 11; }
+    }
+    or (sel err_max.configuration) {
+        val add_sec:  u64 = D.MAX_TIMEOUT_MS / 1000;
+        val add_nsec: i64 = (D.MAX_TIMEOUT_MS % 1000)::i64 * 1000000;
+        var carry:    u64 = 0;
+        if (bm.ok.nsec + add_nsec >= 1000000000) { carry = 1; }
+        val avail: u64 = (0x7fffffffffffffffi64 - bm.ok.sec)::u64;
+        if (!(add_sec > avail || carry > avail - add_sec) || !instant_eq(dl, sentinel)) { ret 12; }
+    }
+    or {
+        ret 13;
+    }
+
+    var future_dl: time.Instant;
+    val err_fut:   D.Error = make_deadline(5000, ?future_dl);
+    if (!sel err_fut.ok)                          { ret 14; }
+    if (check_deadline(future_dl) != DEADLINE_OK) { ret 15; }
+
+    if (check_deadline(time.Instant{sec: 0, nsec: 0}) != DEADLINE_EXPIRED)  { ret 16; }
+    if (check_deadline(time.Instant{sec: -1, nsec: 0}) != DEADLINE_EXPIRED) { ret 17; }
+
+    val now_res: time.InstantClock = time.instant();
+    if (sel now_res.err)                                { ret 18; }
+    if (check_deadline(now_res.ok) != DEADLINE_EXPIRED) { ret 19; }
+
+    var dl999: time.Instant;
+    val b999:  time.InstantClock = time.instant();
+    if (sel b999.err) { ret 20; }
+    val err_999: D.Error = make_deadline(999, ?dl999);
+    if (!sel err_999.ok) { ret 21; }
+    val a999: time.InstantClock = time.instant();
+    if (sel a999.err)                                     { ret 22; }
+    if (!deadline_in_range(dl999, b999.ok, a999.ok, 999)) { ret 23; }
+}

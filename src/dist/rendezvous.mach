@@ -14,6 +14,7 @@
 use B: smll.backend;
 use smll.backend.cpu;
 use D:     smll.dist;
+use C:     smll.dist.common;
 use T:     smll.tensor;
 use A:     std.allocator;
 use clock: std.chrono.time;
@@ -183,8 +184,7 @@ pub rec Rendezvous {
     fault_dst:       usize;
 }
 
-val NSEC_PER_SEC: i64   = 1000000000;
-val MAX_USIZE:    usize = ~(0::usize);
+val MAX_USIZE: usize = ~(0::usize);
 
 val PHASE_IDLE:      u8 = 0;
 val PHASE_PREFLIGHT: u8 = 1;
@@ -197,36 +197,7 @@ val OUTCOME_OK:       u8 = 1;
 val OUTCOME_REJECTED: u8 = 2;
 val OUTCOME_FAULT:    u8 = 3;
 
-val OP_ALL_REDUCE:     u8 = 1;
-val OP_ALL_GATHER:     u8 = 2;
-val OP_REDUCE_SCATTER: u8 = 3;
-val OP_BROADCAST:      u8 = 4;
-
-val REDUCE_SUM:  u8 = 0;
-val REDUCE_MEAN: u8 = 1;
-val REDUCE_MIN:  u8 = 2;
-val REDUCE_MAX:  u8 = 3;
-
-val I32_MIN_128:    i128 = (-2147483648i64)::i128;
-val I32_MAX_128:    i128 = 2147483647i128;
-val BFLOAT_SHIFT:   u32  = 16;
-val BFLOAT_HALF:    u32  = 0x7fff;
-val BFLOAT_QUIET:   u32  = 0x40;
-val FLOAT_EXPONENT: u32  = 0x7f800000;
-val FLOAT_MANTISSA: u32  = 0x007fffff;
-val F64_QUIET_NAN:  u64  = 0x7ff8000000000000u64;
-val F32_QUIET_NAN:  u32  = 0x7fc00000u32;
-
-val DEADLINE_OK:        u8 = 0;
-val DEADLINE_EXPIRED:   u8 = 1;
-val DEADLINE_CLOCK_ERR: u8 = 2;
-
-rec TensorDesc {
-    dtype: B.DType;
-    first: usize;
-    last:  usize;
-    bytes: usize;
-}
+val F64_QUIET_NAN: u64 = 0x7ff8000000000000u64;
 
 # initialize r to coordinate world ranks using alloc
 #
@@ -286,26 +257,6 @@ pub fun init(r: *Rendezvous, alloc: *A.Allocator, world: usize) D.Error {
     ret D.Error.ok{};
 }
 
-# whether every field of g is in its zeroed/empty state (no active group attachment)
-fun group_is_empty(g: *D.Group) u1 {
-    ret g.context == nil &&
-        g.device == nil &&
-        g.world == 0 &&
-        g.rank == 0 &&
-        g.timeout_ms == 0 &&
-        g.seq == 0 &&
-        g.faulted == 0 &&
-        sel g.last_error.ok &&
-        g.busy == 0 &&
-        g.all_reduce == nil &&
-        g.all_gather == nil &&
-        g.reduce_scatter == nil &&
-        g.broadcast == nil &&
-        g.send == nil &&
-        g.recv == nil &&
-        g.leave == nil;
-}
-
 # attach g to rank on r bound to device with per-call timeout_ms
 #
 # each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
@@ -324,7 +275,7 @@ fun group_is_empty(g: *D.Group) u1 {
 # timeout_ms: per-call timeout in 1..=MAX_TIMEOUT_MS
 # ret:        ok on success, faulted when r is already faulted, or configuration without retaining attachments
 pub fun join(r: *Rendezvous, g: *D.Group, rank: usize, device: *B.Device, timeout_ms: u64) D.Error {
-    if (g == nil || !group_is_empty(g)) { ret D.Error.configuration{}; }
+    if (g == nil || !C.group_is_empty(g)) { ret D.Error.configuration{}; }
     if (r == nil || device == nil || device.transfer == nil ||
         (device.pending != 0 && device.synchronize == nil) ||
         timeout_ms == 0 || timeout_ms > D.MAX_TIMEOUT_MS) {
@@ -564,373 +515,18 @@ fun free_staged(r: *Rendezvous, staged: *u64, staged_words: usize) {
     }
 }
 
-# classify current monotonic clock relative to deadline
-fun check_deadline(deadline: clock.Instant) u8 {
-    val now: clock.InstantClock = clock.instant();
-    if (sel now.err)                                                      { ret DEADLINE_CLOCK_ERR; }
-    if (now.ok.sec < 0 || now.ok.nsec < 0 || now.ok.nsec >= NSEC_PER_SEC) { ret DEADLINE_CLOCK_ERR; }
-    if (!clock.instant_before(now.ok, deadline))                          { ret DEADLINE_EXPIRED; }
-    ret DEADLINE_OK;
-}
-
 # return peer_lost when closed without an earlier non-peer-lost fault, otherwise faulted for cross-operation wakes
 fun cross_fault_or_lost(r: *Rendezvous) D.Error {
     if (r.closed != 0 && (r.faulted == 0 || sel r.fault_error.peer_lost)) { ret D.Error.peer_lost{}; }
     ret D.Error.faulted{};
 }
 
-# validate pointer chain, backing device and checked element reach for one tensor
-fun check_tensor_desc(x: *T.Tensor, device: *B.Device, out: *TensorDesc) D.Error {
-    if (x.store == nil || x.store.buffer == nil || x.store.root == nil || x.store.root.store == nil) {
-        ret D.Error.shape{};
-    }
-    if (x.store.released != 0 || x.store.unloaded != 0 ||
-        x.store.root.store.released != 0 || x.store.root.store.unloaded != 0) {
-        ret D.Error.shape{};
-    }
-
-    val buf: *B.Buffer = x.store.buffer;
-    if (buf.device != device)                               { ret D.Error.device{}; }
-    if (x.rank > T.MAX_RANK)                                { ret D.Error.shape{}; }
-    if (x.rank != 0 && (x.dims == nil || x.strides == nil)) { ret D.Error.shape{}; }
-
-    val elem_size: usize = B.size(buf.dtype);
-    if (elem_size == 0) { ret D.Error.shape{}; }
-
-    var prod: usize = 1;
-    var span: usize = 0;
-    var i:    usize = 0;
-    for (i < x.rank) {
-        val d: usize = x.dims[i];
-        if (d == 0 || prod > MAX_USIZE / d) { ret D.Error.shape{}; }
-        prod = prod * d;
-        val step: usize = d - 1;
-        val st:   usize = x.strides[i];
-        if (step != 0 && st > MAX_USIZE / step) { ret D.Error.shape{}; }
-        val term: usize = step * st;
-        if (term > MAX_USIZE - span) { ret D.Error.shape{}; }
-        span = span + term;
-        i    = i + 1;
-    }
-
-    if (prod == 0 || prod != x.count || span > MAX_USIZE - x.offset) { ret D.Error.shape{}; }
-    val last:  usize = x.offset + span;
-    var bytes: usize;
-    if (!memory.range_scaled(x.count, elem_size, ?bytes)) { ret D.Error.shape{}; }
-    if (last >= buf.bytes / elem_size)                    { ret D.Error.shape{}; }
-
-    @out = TensorDesc{dtype: buf.dtype, first: x.offset, last: last, bytes: bytes};
-    ret D.Error.ok{};
-}
-
-# number of 8-byte u64 words required to hold bytes (caller bounds bytes <= MAX_USIZE - 7)
-fun bytes_to_words(bytes: usize) usize {
-    ret bytes / 8 + ((bytes & 7) != 0)::usize;
-}
-
-# widen a stored bfloat16 bit pattern into binary32
-fun bfloat_to_f32(v: u16) f32 {
-    ret (v::u32 << BFLOAT_SHIFT):~f32;
-}
-
-# round a binary32 value to bfloat16 (ties to even), preserving and quieting NaNs before applying bias
-fun f32_to_bfloat(x: f32) u16 {
-    val bits: u32 = x:~u32;
-    if ((bits & FLOAT_EXPONENT) == FLOAT_EXPONENT && (bits & FLOAT_MANTISSA) != 0) {
-        ret ((bits >> BFLOAT_SHIFT) | BFLOAT_QUIET)::u16;
-    }
-    val bias: u32 = BFLOAT_HALF + ((bits >> BFLOAT_SHIFT) & 1);
-    ret ((bits + bias) >> BFLOAT_SHIFT)::u16;
-}
-
-# encode a public ReduceOp tag into its generation wire code
-fun reduce_op_code(op: D.ReduceOp) u8 {
-    if (sel op.mean) { ret REDUCE_MEAN; }
-    if (sel op.min)  { ret REDUCE_MIN; }
-    if (sel op.max)  { ret REDUCE_MAX; }
-    ret REDUCE_SUM;
-}
-
-# whether dt participates in arithmetic reductions (all backend dtypes except int8 and uint8)
-fun is_arith_dtype(dt: B.DType) u1 {
-    ret !(sel dt.int8 || sel dt.uint8);
-}
-
-# validate op arguments, src, and dst locally without returning early so every rank still joins the preflight vote
-fun preflight_local(op: u8, rank: usize, world: usize, root: usize,
-    src: *T.Tensor, dst: *T.Tensor, device: *B.Device,
-    src_desc: *TensorDesc, dst_desc: *TensorDesc, per_rank_count: *usize) D.Error {
-    if (world == 0 || (op == OP_BROADCAST && root >= world)) { ret D.Error.configuration{}; }
-    val needs_src: u1 = op != OP_BROADCAST || rank == root;
-    if ((needs_src != 0 && src == nil) || dst == nil) { ret D.Error.configuration{}; }
-
-    if (needs_src != 0) {
-        val src_err: D.Error = check_tensor_desc(src, device, src_desc);
-        if (!sel src_err.ok) { ret src_err; }
-    }
-    val dst_err: D.Error = check_tensor_desc(dst, device, dst_desc);
-    if (!sel dst_err.ok) { ret dst_err; }
-    if (needs_src == 0)  { @src_desc = @dst_desc; }
-
-    if (op == OP_ALL_REDUCE || op == OP_REDUCE_SCATTER) {
-        if (!is_arith_dtype(dst_desc.dtype) || (needs_src != 0 && !is_arith_dtype(src_desc.dtype))) {
-            ret D.Error.dtype{};
-        }
-    }
-    if (needs_src != 0 && !B.same(src_desc.dtype, dst_desc.dtype)) {
-        ret D.Error.dtype{};
-    }
-
-    if (needs_src != 0) {
-        val src_buf: *B.Buffer = src.store.buffer;
-        val dst_buf: *B.Buffer = dst.store.buffer;
-        if (src_buf != dst_buf) {
-            if (src_buf.mapped != nil && dst_buf.mapped != nil &&
-                memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
-                ret D.Error.alias{};
-            }
-        }
-        or (op == OP_ALL_GATHER || op == OP_REDUCE_SCATTER) {
-            ret D.Error.alias{};
-        }
-        or {
-            val exact_in_place: u1 = src.offset == 0 && dst.offset == 0 && src.count == dst.count &&
-                T.dense(src) && T.dense(dst);
-            if (!exact_in_place) {
-                val same_span: u1 = src.offset == dst.offset && src.count == dst.count;
-                val overlaps:  u1 = src_desc.first <= dst_desc.last && dst_desc.first <= src_desc.last;
-                if (overlaps && !same_span) { ret D.Error.alias{}; }
-            }
-        }
-    }
-
-    val dst_root: *T.Storage = dst.store.root.store;
-    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
-        ret D.Error.shape{};
-    }
-
-    if (needs_src != 0 && (!T.dense(src) || src_desc.bytes > src.store.buffer.bytes)) { ret D.Error.shape{}; }
-    if (!T.dense(dst) || dst_desc.bytes > dst.store.buffer.bytes)                     { ret D.Error.shape{}; }
-    if ((needs_src != 0 && src_desc.bytes > MAX_USIZE - 7) || dst_desc.bytes > MAX_USIZE - 7) {
-        ret D.Error.shape{};
-    }
-
-    if (op == OP_ALL_REDUCE || op == OP_BROADCAST) {
-        if (needs_src != 0 && src.count != dst.count) { ret D.Error.shape{}; }
-        @per_rank_count = dst.count;
-    }
-    or (op == OP_ALL_GATHER) {
-        if (src.count > MAX_USIZE / world || src.count * world != dst.count) { ret D.Error.shape{}; }
-        @per_rank_count = src.count;
-    }
-    or {
-        if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
-        @per_rank_count = dst.count;
-    }
-    ret D.Error.ok{};
-}
-
-# mark dst, its root storage, and every severed view chained off root as unloaded (never released)
-fun mark_unusable(dst: *T.Tensor) {
-    if (dst == nil || dst.store == nil) { ret; }
-    dst.store.unloaded = 1;
-    if (dst.store.root == nil || dst.store.root.store == nil) { ret; }
-    val root_s: *T.Storage = dst.store.root.store;
-    root_s.unloaded = 1;
-    var cur: *T.Storage = root_s.severed;
-    for (cur != nil) {
-        cur.unloaded = 1;
-        cur          = cur.severed;
-    }
-}
-
-# advance version on dst's storage and its root storage when distinct
-fun bump_storage_version(s: *T.Storage) {
-    if (s == nil) { ret; }
-    s.version = s.version + 1;
-    if (s.root != nil && s.root.store != nil && s.root.store != s) {
-        s.root.store.version = s.root.store.version + 1;
-    }
-}
-
-# reduce staged double buffers in fixed rank order with IEEE min/max and canonical quiet NaNs
-fun reduce_f64(entries: *RankEntry, world: usize, count: usize, rop: u8) {
-    val p0: *f64  = (entries[0].staged)::*f64;
-    var j:  usize = 0;
-    for (j < count) {
-        var acc: f64 = p0[j];
-        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *f64 = (entries[k].staged)::*f64;
-                acc = acc + pk[j];
-                k   = k + 1;
-            }
-            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
-        }
-        or {
-            if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, acc); }
-            or                     { acc = F.maximum_f64(acc, acc); }
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *f64 = (entries[k].staged)::*f64;
-                if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, pk[j]); }
-                or                     { acc = F.maximum_f64(acc, pk[j]); }
-                k = k + 1;
-            }
-            if (acc != acc) { acc = F64_QUIET_NAN:~f64; }
-        }
-        p0[j] = acc;
-        j     = j + 1;
-    }
-}
-
-# reduce staged single buffers in fixed rank order using f64 sum/mean and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_f32(entries: *RankEntry, world: usize, count: usize, rop: u8) {
-    val p0: *f32  = (entries[0].staged)::*f32;
-    var j:  usize = 0;
-    for (j < count) {
-        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
-            var acc: f64   = p0[j]::f64;
-            var k:   usize = 1;
-            for (k < world) {
-                val pk: *f32 = (entries[k].staged)::*f32;
-                acc = acc + pk[j]::f64;
-                k   = k + 1;
-            }
-            if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
-            p0[j] = acc::f32;
-        }
-        or {
-            var acc: f32 = p0[j];
-            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
-            or                     { acc = F.maximum_f32(acc, acc); }
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *f32 = (entries[k].staged)::*f32;
-                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]); }
-                or                     { acc = F.maximum_f32(acc, pk[j]); }
-                k = k + 1;
-            }
-            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
-            p0[j] = acc;
-        }
-        j = j + 1;
-    }
-}
-
-# reduce staged half buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_f16(entries: *RankEntry, world: usize, count: usize, rop: u8) {
-    val p0: *f16  = (entries[0].staged)::*f16;
-    var j:  usize = 0;
-    for (j < count) {
-        var acc: f32 = p0[j]::f32;
-        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *f16 = (entries[k].staged)::*f16;
-                acc = acc + pk[j]::f32;
-                k   = k + 1;
-            }
-            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
-        }
-        or {
-            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
-            or                     { acc = F.maximum_f32(acc, acc); }
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *f16 = (entries[k].staged)::*f16;
-                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, pk[j]::f32); }
-                or                     { acc = F.maximum_f32(acc, pk[j]::f32); }
-                k = k + 1;
-            }
-            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
-        }
-        p0[j] = acc::f16;
-        j     = j + 1;
-    }
-}
-
-# reduce staged bfloat buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_bf16(entries: *RankEntry, world: usize, count: usize, rop: u8) {
-    val p0: *u16  = (entries[0].staged)::*u16;
-    var j:  usize = 0;
-    for (j < count) {
-        var acc: f32 = bfloat_to_f32(p0[j]);
-        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *u16 = (entries[k].staged)::*u16;
-                acc = acc + bfloat_to_f32(pk[j]);
-                k   = k + 1;
-            }
-            if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
-        }
-        or {
-            if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
-            or                     { acc = F.maximum_f32(acc, acc); }
-            var k: usize = 1;
-            for (k < world) {
-                val pk: *u16 = (entries[k].staged)::*u16;
-                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, bfloat_to_f32(pk[j])); }
-                or                     { acc = F.maximum_f32(acc, bfloat_to_f32(pk[j])); }
-                k = k + 1;
-            }
-            if (acc != acc) { acc = F32_QUIET_NAN:~f32; }
-        }
-        p0[j] = f32_to_bfloat(acc);
-        j     = j + 1;
-    }
-}
-
-# reduce staged int32 buffers in fixed rank order using i128 sum/mean (clamped once on sum) and signed min/max
-fun reduce_i32(entries: *RankEntry, world: usize, count: usize, rop: u8) {
-    val p0: *i32  = (entries[0].staged)::*i32;
-    var j:  usize = 0;
-    for (j < count) {
-        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
-            var acc: i128  = p0[j]::i128;
-            var k:   usize = 1;
-            for (k < world) {
-                val pk: *i32 = (entries[k].staged)::*i32;
-                acc = acc + pk[j]::i128;
-                k   = k + 1;
-            }
-            if (rop == REDUCE_MEAN) {
-                acc = acc / world::i128;
-            }
-            or {
-                if (acc > I32_MAX_128) { acc = I32_MAX_128; }
-                or (acc < I32_MIN_128) { acc = I32_MIN_128; }
-            }
-            p0[j] = acc::i32;
-        }
-        or {
-            var acc: i32   = p0[j];
-            var k:   usize = 1;
-            for (k < world) {
-                val pk: *i32 = (entries[k].staged)::*i32;
-                if (rop == REDUCE_MIN) {
-                    if (pk[j] < acc) { acc = pk[j]; }
-                }
-                or {
-                    if (pk[j] > acc) { acc = pk[j]; }
-                }
-                k = k + 1;
-            }
-            p0[j] = acc;
-        }
-        j = j + 1;
-    }
-}
-
-# reduce staged rank buffers in fixed rank order into rank 0's staging buffer
-fun reduce_staged(entries: *RankEntry, world: usize, count: usize, dtype: B.DType, rop: u8) {
-    if (sel dtype.double) { reduce_f64(entries, world, count, rop); }
-    or (sel dtype.single) { reduce_f32(entries, world, count, rop); }
-    or (sel dtype.half)   { reduce_f16(entries, world, count, rop); }
-    or (sel dtype.bfloat) { reduce_bf16(entries, world, count, rop); }
-    or                    { reduce_i32(entries, world, count, rop); }
+# decode a collective generation wire code back into a public ReduceOp tag
+fun decode_reduce_op(code: u8) D.ReduceOp {
+    if (code == C.REDUCE_MEAN) { ret D.ReduceOp.mean{}; }
+    if (code == C.REDUCE_MIN)  { ret D.ReduceOp.min{}; }
+    if (code == C.REDUCE_MAX)  { ret D.ReduceOp.max{}; }
+    ret D.ReduceOp.sum{};
 }
 
 # determine whether any arrived rank failed local preflight (caller holds r.lock)
@@ -981,12 +577,12 @@ fun arrival_p2p_fault_error(r: *Rendezvous, src_rank: usize, dst_rank: usize, se
 fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation) {
     for (gen.phase == PHASE_PREFLIGHT || gen.phase == PHASE_REDUCING) {
         val dl:    clock.Instant = gen.deadline;
-        val dl_st: u8            = check_deadline(dl);
-        if (dl_st == DEADLINE_EXPIRED) {
+        val dl_st: u8            = C.check_deadline(dl);
+        if (dl_st == C.DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
             ret;
         }
-        if (dl_st == DEADLINE_CLOCK_ERR) {
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
             fault_generation(r, gen, D.Error.backend{});
             ret;
         }
@@ -1007,12 +603,12 @@ fun wait_preflight_or_reduce(r: *Rendezvous, gen: *Generation) {
 fun wait_completion(r: *Rendezvous, gen: *Generation) {
     for (gen.outcome == OUTCOME_PENDING) {
         val dl:    clock.Instant = gen.deadline;
-        val dl_st: u8            = check_deadline(dl);
-        if (dl_st == DEADLINE_EXPIRED) {
+        val dl_st: u8            = C.check_deadline(dl);
+        if (dl_st == C.DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
             ret;
         }
-        if (dl_st == DEADLINE_CLOCK_ERR) {
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
             fault_generation(r, gen, D.Error.backend{});
             ret;
         }
@@ -1045,7 +641,7 @@ fun finish_early_exit(r: *Rendezvous, gen: *Generation, g: *D.Group, dst: *T.Ten
         ret ret_err;
     }
 
-    if (ws_flag != 0) { mark_unusable(dst); }
+    if (ws_flag != 0) { C.mark_unusable(dst); }
     g.faulted    = 1;
     g.last_error = ferr;
     ret ferr;
@@ -1057,13 +653,13 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     val r:         *Rendezvous = ctx;
     val rank:      usize       = g.rank;
     val seq:       u64         = g.seq;
-    val needs_src: u1          = op != OP_BROADCAST || rank == root;
+    val needs_src: u1          = op != C.OP_BROADCAST || rank == root;
 
     # stage 1: local preflight and device-to-host staging without early returns (zero stage-3 allocations)
-    var src_desc:     TensorDesc;
-    var dst_desc:     TensorDesc;
+    var src_desc:     C.TensorDesc;
+    var dst_desc:     C.TensorDesc;
     var per_rank:     usize   = 0;
-    var local_error:  D.Error = preflight_local(op, rank, g.world, root, src, dst, g.device, ?src_desc, ?dst_desc, ?per_rank);
+    var local_error:  D.Error = C.preflight_local(op, rank, g.world, root, src, dst, g.device, ?src_desc, ?dst_desc, ?per_rank);
     val meta_valid:   u1      = sel local_error.ok;
     var stage_ok:     u1      = meta_valid;
     var staged:       *u64    = nil;
@@ -1076,10 +672,10 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
 
     var alloc_bytes: usize = 0;
     if (stage_ok != 0) {
-        if (op == OP_ALL_GATHER && rank == 0) {
+        if (op == C.OP_ALL_GATHER && rank == 0) {
             alloc_bytes = dst_desc.bytes;
         }
-        or (op == OP_BROADCAST && rank != root) {
+        or (op == C.OP_BROADCAST && rank != root) {
             alloc_bytes = 0;
         }
         or {
@@ -1090,7 +686,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     if (stage_ok != 0 && alloc_bytes != 0) {
         mutex.lock(?r.lock);
         if (r.initialized != 0 && r.faulted == 0 && r.closed == 0) {
-            val want_words: usize              = bytes_to_words(alloc_bytes);
+            val want_words: usize              = C.bytes_to_words(alloc_bytes);
             val sres:       res[*u64, A.Error] = A.allocate[u64](?r.alloc, want_words);
             if (sel sres.err) {
                 local_error = D.Error.allocation{};
@@ -1207,11 +803,11 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
 
     # stage 3: check shared deadline, release rejected generations, verify descriptors, or combine without allocating
     if (gen.outcome == OUTCOME_PENDING && gen.arrived == r.world) {
-        val dl_pre: u8 = check_deadline(gen.deadline);
-        if (dl_pre == DEADLINE_EXPIRED) {
+        val dl_pre: u8 = C.check_deadline(gen.deadline);
+        if (dl_pre == C.DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
         }
-        or (dl_pre == DEADLINE_CLOCK_ERR) {
+        or (dl_pre == C.DEADLINE_CLOCK_ERR) {
             fault_generation(r, gen, D.Error.backend{});
         }
         or (any_local_rejection(gen, r.world) != 0) {
@@ -1224,7 +820,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         or (!metadata_agrees(gen, r.world)) {
             fault_generation(r, gen, D.Error.mismatch{});
         }
-        or (op == OP_BROADCAST) {
+        or (op == C.OP_BROADCAST) {
             gen.result         = gen.entries[gen.root].staged;
             gen.phase          = PHASE_WRITING;
             gen.writes_started = 1;
@@ -1236,8 +832,9 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
             val red_world:   usize      = r.world;
             val red_dtype:   B.DType    = gen.entries[0].dst_dtype;
             val per_count:   usize      = gen.entries[0].per_rank_count;
+            var reduced:     u1         = 1;
             mutex.unlock(?r.lock);
-            if (op == OP_ALL_GATHER) {
+            if (op == C.OP_ALL_GATHER) {
                 val shard_bytes: usize = per_count * B.size(red_dtype);
                 val out_bytes:   *u8   = (red_entries[0].staged)::*u8;
                 var k:           usize = 1;
@@ -1248,18 +845,28 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
             }
             or {
                 var total_count: usize = per_count;
-                if (op == OP_REDUCE_SCATTER) {
+                if (op == C.OP_REDUCE_SCATTER) {
                     total_count = per_count * red_world;
                 }
-                reduce_staged(red_entries, red_world, total_count, red_dtype, rop);
+                reduced = C.reduce_staged(
+                    (?red_entries[0].staged)::*u8,
+                    $size_of(RankEntry),
+                    red_world,
+                    total_count,
+                    red_dtype,
+                    decode_reduce_op(rop),
+                );
             }
             mutex.lock(?r.lock);
             if (gen.retired == 0 && r.faulted == 0 && r.closed == 0) {
-                val dl_post: u8 = check_deadline(gen.deadline);
-                if (dl_post == DEADLINE_EXPIRED) {
+                val dl_post: u8 = C.check_deadline(gen.deadline);
+                if (dl_post == C.DEADLINE_EXPIRED) {
                     fault_generation(r, gen, D.Error.timeout{});
                 }
-                or (dl_post == DEADLINE_CLOCK_ERR) {
+                or (dl_post == C.DEADLINE_CLOCK_ERR) {
+                    fault_generation(r, gen, D.Error.backend{});
+                }
+                or (!reduced) {
                     fault_generation(r, gen, D.Error.backend{});
                 }
                 or {
@@ -1285,11 +892,11 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         fault_generation(r, gen, cross_fault_or_lost(r));
     }
     if (gen.outcome == OUTCOME_PENDING) {
-        val dl_wr: u8 = check_deadline(gen.deadline);
-        if (dl_wr == DEADLINE_EXPIRED) {
+        val dl_wr: u8 = C.check_deadline(gen.deadline);
+        if (dl_wr == C.DEADLINE_EXPIRED) {
             fault_generation(r, gen, D.Error.timeout{});
         }
-        or (dl_wr == DEADLINE_CLOCK_ERR) {
+        or (dl_wr == C.DEADLINE_CLOCK_ERR) {
             fault_generation(r, gen, D.Error.backend{});
         }
     }
@@ -1300,7 +907,7 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
         if (result_ptr != nil) {
             val base_bytes: *u8 = result_ptr::*u8;
             var upload_ptr: ptr = result_ptr::ptr;
-            if (op == OP_REDUCE_SCATTER) {
+            if (op == C.OP_REDUCE_SCATTER) {
                 upload_ptr = ?base_bytes[rank * dst_desc.bytes];
             }
             write_ok = B.transfer(dst.store.buffer, 0, upload_ptr, dst_desc.bytes, 1);
@@ -1316,11 +923,11 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
                 fault_generation(r, gen, cross_fault_or_lost(r));
             }
             or {
-                val dl_done: u8 = check_deadline(gen.deadline);
-                if (dl_done == DEADLINE_EXPIRED) {
+                val dl_done: u8 = C.check_deadline(gen.deadline);
+                if (dl_done == C.DEADLINE_EXPIRED) {
                     fault_generation(r, gen, D.Error.timeout{});
                 }
-                or (dl_done == DEADLINE_CLOCK_ERR) {
+                or (dl_done == C.DEADLINE_CLOCK_ERR) {
                     fault_generation(r, gen, D.Error.backend{});
                 }
                 or (!write_ok) {
@@ -1348,13 +955,13 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     mutex.unlock(?r.lock);
 
     if (final_outcome == OUTCOME_OK) {
-        bump_storage_version(dst.store);
+        C.bump_storage_version(dst.store);
         g.seq        = g.seq + 1;
         g.last_error = D.Error.ok{};
         ret D.Error.ok{};
     }
 
-    if (writes_started != 0) { mark_unusable(dst); }
+    if (writes_started != 0) { C.mark_unusable(dst); }
     g.faulted    = 1;
     g.last_error = final_err;
     ret final_err;
@@ -1363,25 +970,25 @@ fun rendezvous_collective(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
 # host-staged collective all_reduce transport callback
 fun rendezvous_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     op: D.ReduceOp, deadline: clock.Instant) D.Error {
-    ret rendezvous_collective(ctx, g, src, dst, OP_ALL_REDUCE, reduce_op_code(op), 0, deadline);
+    ret rendezvous_collective(ctx, g, src, dst, C.OP_ALL_REDUCE, C.reduce_op_code(op), 0, deadline);
 }
 
 # host-staged collective all_gather transport callback
 fun rendezvous_all_gather(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     deadline: clock.Instant) D.Error {
-    ret rendezvous_collective(ctx, g, src, dst, OP_ALL_GATHER, 0, 0, deadline);
+    ret rendezvous_collective(ctx, g, src, dst, C.OP_ALL_GATHER, 0, 0, deadline);
 }
 
 # host-staged collective reduce_scatter transport callback
 fun rendezvous_reduce_scatter(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     op: D.ReduceOp, deadline: clock.Instant) D.Error {
-    ret rendezvous_collective(ctx, g, src, dst, OP_REDUCE_SCATTER, reduce_op_code(op), 0, deadline);
+    ret rendezvous_collective(ctx, g, src, dst, C.OP_REDUCE_SCATTER, C.reduce_op_code(op), 0, deadline);
 }
 
 # host-staged collective broadcast transport callback
 fun rendezvous_broadcast(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor,
     root: usize, deadline: clock.Instant) D.Error {
-    ret rendezvous_collective(ctx, g, src, dst, OP_BROADCAST, 0, root, deadline);
+    ret rendezvous_collective(ctx, g, src, dst, C.OP_BROADCAST, 0, root, deadline);
 }
 
 # splitmix64 hash of directed rank pair (src_rank, dst_rank)
@@ -1452,9 +1059,9 @@ fun ensure_p2p_counter(r: *Rendezvous, src_rank: usize, dst_rank: usize) *P2PCou
 }
 
 # validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted)
-fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *C.TensorDesc) D.Error {
     if (src == nil) { ret D.Error.configuration{}; }
-    val desc_err: D.Error = check_tensor_desc(src, device, out_desc);
+    val desc_err: D.Error = C.check_tensor_desc(src, device, out_desc);
     if (!sel desc_err.ok) { ret desc_err; }
     if (!T.dense(src) || out_desc.bytes > src.store.buffer.bytes || out_desc.bytes > MAX_USIZE - 7) {
         ret D.Error.shape{};
@@ -1463,7 +1070,7 @@ fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) 
 }
 
 # validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src)
-fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *C.TensorDesc) D.Error {
     val src_err: D.Error = preflight_p2p_src(dst, device, out_desc);
     if (!sel src_err.ok) { ret src_err; }
     val dst_root: *T.Storage = dst.store.root.store;
@@ -1486,12 +1093,12 @@ fun release_p2p(r: *Rendezvous, tr: *P2PTransfer) {
 
 # resolve preflight once both endpoints of tr have entered (caller holds r.lock)
 fun resolve_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer, total_bytes: usize) {
-    val dl_st: u8 = check_deadline(tr.deadline);
-    if (dl_st == DEADLINE_EXPIRED) {
+    val dl_st: u8 = C.check_deadline(tr.deadline);
+    if (dl_st == C.DEADLINE_EXPIRED) {
         fault_p2p(r, tr, D.Error.timeout{});
         ret;
     }
-    if (dl_st == DEADLINE_CLOCK_ERR) {
+    if (dl_st == C.DEADLINE_CLOCK_ERR) {
         fault_p2p(r, tr, D.Error.backend{});
         ret;
     }
@@ -1521,12 +1128,12 @@ fun resolve_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer, total_bytes: usize) 
 fun wait_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer) {
     for (tr.phase == P2P_PHASE_PREFLIGHT) {
         val dl:    clock.Instant = tr.deadline;
-        val dl_st: u8            = check_deadline(dl);
-        if (dl_st == DEADLINE_EXPIRED) {
+        val dl_st: u8            = C.check_deadline(dl);
+        if (dl_st == C.DEADLINE_EXPIRED) {
             fault_p2p(r, tr, D.Error.timeout{});
             ret;
         }
-        if (dl_st == DEADLINE_CLOCK_ERR) {
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
             fault_p2p(r, tr, D.Error.backend{});
             ret;
         }
@@ -1547,12 +1154,12 @@ fun wait_p2p_preflight(r: *Rendezvous, tr: *P2PTransfer) {
 fun wait_p2p_preflight_or_streaming(r: *Rendezvous, tr: *P2PTransfer) {
     for (tr.phase == P2P_PHASE_PREFLIGHT || tr.phase == P2P_PHASE_STREAMING) {
         val dl:    clock.Instant = tr.deadline;
-        val dl_st: u8            = check_deadline(dl);
-        if (dl_st == DEADLINE_EXPIRED) {
+        val dl_st: u8            = C.check_deadline(dl);
+        if (dl_st == C.DEADLINE_EXPIRED) {
             fault_p2p(r, tr, D.Error.timeout{});
             ret;
         }
-        if (dl_st == DEADLINE_CLOCK_ERR) {
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
             fault_p2p(r, tr, D.Error.backend{});
             ret;
         }
@@ -1573,12 +1180,12 @@ fun wait_p2p_preflight_or_streaming(r: *Rendezvous, tr: *P2PTransfer) {
 fun wait_p2p_completion(r: *Rendezvous, tr: *P2PTransfer) {
     for (tr.outcome == OUTCOME_PENDING) {
         val dl:    clock.Instant = tr.deadline;
-        val dl_st: u8            = check_deadline(dl);
-        if (dl_st == DEADLINE_EXPIRED) {
+        val dl_st: u8            = C.check_deadline(dl);
+        if (dl_st == C.DEADLINE_EXPIRED) {
             fault_p2p(r, tr, D.Error.timeout{});
             ret;
         }
-        if (dl_st == DEADLINE_CLOCK_ERR) {
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
             fault_p2p(r, tr, D.Error.backend{});
             ret;
         }
@@ -1606,11 +1213,11 @@ fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tens
             fault_p2p(r, tr, cross_fault_or_lost(r));
         }
         or {
-            val dl_ho: u8 = check_deadline(tr.deadline);
-            if (dl_ho == DEADLINE_EXPIRED) {
+            val dl_ho: u8 = C.check_deadline(tr.deadline);
+            if (dl_ho == C.DEADLINE_EXPIRED) {
                 fault_p2p(r, tr, D.Error.timeout{});
             }
-            or (dl_ho == DEADLINE_CLOCK_ERR) {
+            or (dl_ho == C.DEADLINE_CLOCK_ERR) {
                 fault_p2p(r, tr, D.Error.backend{});
             }
             or (tr.recv_scratch == nil || tr.staged_bytes != tr.total_bytes) {
@@ -1630,13 +1237,13 @@ fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tens
                 write_ok = 0;
                 brk;
             }
-            val dl_pre: u8 = check_deadline(tr.deadline);
-            if (dl_pre == DEADLINE_EXPIRED) {
+            val dl_pre: u8 = C.check_deadline(tr.deadline);
+            if (dl_pre == C.DEADLINE_EXPIRED) {
                 fault_p2p(r, tr, D.Error.timeout{});
                 write_ok = 0;
                 brk;
             }
-            if (dl_pre == DEADLINE_CLOCK_ERR) {
+            if (dl_pre == C.DEADLINE_CLOCK_ERR) {
                 fault_p2p(r, tr, D.Error.backend{});
                 write_ok = 0;
                 brk;
@@ -1657,13 +1264,13 @@ fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tens
                 write_ok = 0;
                 brk;
             }
-            val dl_post: u8 = check_deadline(tr.deadline);
-            if (dl_post == DEADLINE_EXPIRED) {
+            val dl_post: u8 = C.check_deadline(tr.deadline);
+            if (dl_post == C.DEADLINE_EXPIRED) {
                 fault_p2p(r, tr, D.Error.timeout{});
                 write_ok = 0;
                 brk;
             }
-            if (dl_post == DEADLINE_CLOCK_ERR) {
+            if (dl_post == C.DEADLINE_CLOCK_ERR) {
                 fault_p2p(r, tr, D.Error.backend{});
                 write_ok = 0;
                 brk;
@@ -1683,12 +1290,12 @@ fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tens
             write_ok = 0;
         }
         or {
-            val dl_dr: u8 = check_deadline(tr.deadline);
-            if (dl_dr == DEADLINE_EXPIRED) {
+            val dl_dr: u8 = C.check_deadline(tr.deadline);
+            if (dl_dr == C.DEADLINE_EXPIRED) {
                 fault_p2p(r, tr, D.Error.timeout{});
                 write_ok = 0;
             }
-            or (dl_dr == DEADLINE_CLOCK_ERR) {
+            or (dl_dr == C.DEADLINE_CLOCK_ERR) {
                 fault_p2p(r, tr, D.Error.backend{});
                 write_ok = 0;
             }
@@ -1706,11 +1313,11 @@ fun p2p_upload_stage(r: *Rendezvous, tr: *P2PTransfer, g: *D.Group, dst: *T.Tens
             fault_p2p(r, tr, cross_fault_or_lost(r));
         }
         or {
-            val dl_done: u8 = check_deadline(tr.deadline);
-            if (dl_done == DEADLINE_EXPIRED) {
+            val dl_done: u8 = C.check_deadline(tr.deadline);
+            if (dl_done == C.DEADLINE_EXPIRED) {
                 fault_p2p(r, tr, D.Error.timeout{});
             }
-            or (dl_done == DEADLINE_CLOCK_ERR) {
+            or (dl_done == C.DEADLINE_CLOCK_ERR) {
                 fault_p2p(r, tr, D.Error.backend{});
             }
             or (!write_ok) {
@@ -1752,7 +1359,7 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
     }
 
     # stage 1: local preflight and device sync outside r.lock
-    var desc:        TensorDesc;
+    var desc:        C.TensorDesc;
     var local_error: D.Error;
     if (is_recv != 0) {
         local_error = preflight_p2p_dst(tensor, g.device, ?desc);
@@ -1872,7 +1479,7 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
 
     if (is_recv != 0 && stage_ok != 0 && desc.bytes != 0 &&
         (tr.sender_entered == 0 || sel tr.sender_error.ok)) {
-        val want_words: usize              = bytes_to_words(desc.bytes);
+        val want_words: usize              = C.bytes_to_words(desc.bytes);
         val sres:       res[*u64, A.Error] = A.allocate[u64](?r.alloc, want_words);
         if (sel sres.err) {
             local_error = D.Error.allocation{};
@@ -1938,12 +1545,12 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
                         fault_p2p(r, tr, cross_fault_or_lost(r));
                         brk;
                     }
-                    val dl_pre: u8 = check_deadline(tr.deadline);
-                    if (dl_pre == DEADLINE_EXPIRED) {
+                    val dl_pre: u8 = C.check_deadline(tr.deadline);
+                    if (dl_pre == C.DEADLINE_EXPIRED) {
                         fault_p2p(r, tr, D.Error.timeout{});
                         brk;
                     }
-                    if (dl_pre == DEADLINE_CLOCK_ERR) {
+                    if (dl_pre == C.DEADLINE_CLOCK_ERR) {
                         fault_p2p(r, tr, D.Error.backend{});
                         brk;
                     }
@@ -1957,12 +1564,12 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
                         fault_p2p(r, tr, cross_fault_or_lost(r));
                         brk;
                     }
-                    val dl_post: u8 = check_deadline(tr.deadline);
-                    if (dl_post == DEADLINE_EXPIRED) {
+                    val dl_post: u8 = C.check_deadline(tr.deadline);
+                    if (dl_post == C.DEADLINE_EXPIRED) {
                         fault_p2p(r, tr, D.Error.timeout{});
                         brk;
                     }
-                    if (dl_post == DEADLINE_CLOCK_ERR) {
+                    if (dl_post == C.DEADLINE_CLOCK_ERR) {
                         fault_p2p(r, tr, D.Error.backend{});
                         brk;
                     }
@@ -1978,11 +1585,11 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
                         fault_p2p(r, tr, cross_fault_or_lost(r));
                     }
                     or {
-                        val dl_fin: u8 = check_deadline(tr.deadline);
-                        if (dl_fin == DEADLINE_EXPIRED) {
+                        val dl_fin: u8 = C.check_deadline(tr.deadline);
+                        if (dl_fin == C.DEADLINE_EXPIRED) {
                             fault_p2p(r, tr, D.Error.timeout{});
                         }
-                        or (dl_fin == DEADLINE_CLOCK_ERR) {
+                        or (dl_fin == C.DEADLINE_CLOCK_ERR) {
                             fault_p2p(r, tr, D.Error.backend{});
                         }
                         or {
@@ -2009,7 +1616,7 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
     mutex.unlock(?r.lock);
 
     if (final_outcome == OUTCOME_OK) {
-        if (is_recv != 0) { bump_storage_version(tensor.store); }
+        if (is_recv != 0) { C.bump_storage_version(tensor.store); }
         g.last_error = D.Error.ok{};
         ret D.Error.ok{};
     }
@@ -2020,7 +1627,7 @@ fun rendezvous_p2p(ctx: ptr, g: *D.Group, tensor: *T.Tensor, peer: usize, is_rec
         ret ret_err;
     }
 
-    if (is_recv != 0 && dst_written != 0) { mark_unusable(tensor); }
+    if (is_recv != 0 && dst_written != 0) { C.mark_unusable(tensor); }
     g.faulted    = 1;
     g.last_error = final_err;
     ret final_err;
@@ -7320,7 +6927,7 @@ test dist_rv__p2p_truncated_receive_handoff_and_mid_transfer_timeouts {
         var snap: RankSnapshot;
         snapshot_tensor(d1, ?snap);
         val sev_ver:       u64                = sev.store.version;
-        val scratch_words: usize              = bytes_to_words(total);
+        val scratch_words: usize              = C.bytes_to_words(total);
         val scratch_res:   res[*u64, A.Error] = A.zallocate[u64](?alloc, scratch_words);
         if (sel scratch_res.err) {
             cluster_close(?c2, ?chk);

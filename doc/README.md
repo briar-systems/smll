@@ -12,7 +12,7 @@
 | Run a model in less memory | [INT8 and INT4 weights](quantization.md) · [Measurements](devices.md#packed-weights) |
 | Save or resume training | [Weight files and checkpoints](models.md#saving-weights) |
 | Choose a device | [CPU and Vulkan](devices.md) · [Benchmarks](devices.md#performance) · [Limits](devices.md#limits) |
-| Coordinate ranks in one process | [Collective communication](dist.md) |
+| Coordinate ranks across threads or processes | [Collective communication](dist.md) |
 
 ## API reference
 
