@@ -73,7 +73,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`accumulate_affine`](#accumulate_affine) | add c * scale + shift to the gradient of x, in the one pass that writes it unless the backward pass is recorded |
 | [`accumulate_product`](#accumulate_product) | add the product of a contribution and a factor to a gradient without a buffer for the product |
 | [`merge_gradient`](#merge_gradient) | merge a dense local gradient into its persistent parameter, unscaling before accumulation |
-| [`gradient_type`](#gradient_type) | the precision x's gradient is stored in when t runs backward |
+| [`gradient_type`](#gradient_type) | precision for a new gradient buffer when t runs backward |
 | [`map`](#map) | apply a scalar function to each logical element, on the host for devices that cannot call it |
 | [`zip`](#zip) | apply a binary host rule with right-aligned broadcasting |
 | [`index_select`](#index_select) | select slices along any axis by index, summing gradients of repeated indices in a fixed order |
@@ -969,13 +969,16 @@ merge a dense local gradient into its persistent parameter, unscaling before acc
 pub fun gradient_type(t: *Tape, x: *Tensor) smll.backend.DType
 ```
 
-the precision x's gradient is stored in when t runs backward
+precision for a new gradient buffer when t runs backward
+
+backward can reuse an exclusive buffer of another precision across passes. to inspect the current
+gradient, call tensor.gradient(x) and read its store.buffer.dtype only if the result is non-nil
 
 | Parameter | |
 | :--- | :--- |
 | `t` | tape running backward |
 | `x` | tracked tensor receiving a gradient |
-| **returns** | storage precision for x's gradient |
+| **returns** | allocation precision for x's gradient |
 
 ### map
 
