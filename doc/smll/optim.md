@@ -28,6 +28,8 @@ Uses types from [`smll.tensor`](tensor.md).
 
 | Functions | |
 | :--- | :--- |
+| [`parameter_method`](#parameter_method) | return the effective update rule for one parameter state |
+| [`reset_proofs`](#reset_proofs) | clear cached gradient norm and slot-version proofs across all parameter states |
 | [`assign`](#assign) | assign a group to one parameter without resetting its moments or step count |
 | [`sgd`](#sgd-1) | plain stochastic gradient descent |
 | [`momentum`](#momentum) | heavy-ball momentum |
@@ -35,6 +37,9 @@ Uses types from [`smll.tensor`](tensor.md).
 | [`adamw`](#adamw) | AdamW with PyTorch's default hyperparameters |
 | [`rmsprop`](#rmsprop-1) | RMSProp with PyTorch's default hyperparameters |
 | [`slots`](#slots) | number of state tensors a method keeps per parameter |
+| [`same_kind`](#same_kind) | whether two methods select the same update rule variant |
+| [`valid_method`](#valid_method) | whether a method holds finite, sound hyperparameters |
+| [`init_with`](#init_with) | allocate optimizer state with per-parameter group selection on the model's device |
 | [`init`](#init) | allocate optimizer state on the model's device for the current parameters |
 | [`dnit`](#dnit) | release optimizer state while preserving the model |
 | [`zero_grad`](#zero_grad) | clear accumulated gradients before a new training step |
@@ -395,6 +400,32 @@ checked-out single-use optimizer update plan produced by prepare
 
 ## Functions
 
+### parameter_method
+
+```mach
+pub fun parameter_method(o: *Optimizer, s: *State) Method
+```
+
+return the effective update rule for one parameter state
+
+| Parameter | |
+| :--- | :--- |
+| `o` | optimizer owning the state |
+| `s` | parameter state belonging to o |
+| **returns** | group method when assigned, otherwise the optimizer default method |
+
+### reset_proofs
+
+```mach
+pub fun reset_proofs(o: *Optimizer)
+```
+
+clear cached gradient norm and slot-version proofs across all parameter states
+
+| Parameter | |
+| :--- | :--- |
+| `o` | optimizer whose proofs should be invalidated |
+
 ### assign
 
 ```mach
@@ -407,7 +438,7 @@ assign a group to one parameter without resetting its moments or step count
 | :--- | :--- |
 | `o` | optimizer owning the parameter state |
 | `p` | registered parameter |
-| `group` | update settings, recreated by the caller before resuming a checkpoint |
+| `group` | update settings compatible with the parameter's current method |
 | **returns** | one if the parameter and settings are compatible |
 
 ### sgd
@@ -484,6 +515,62 @@ number of state tensors a method keeps per parameter
 | :--- | :--- |
 | `method` | update rule |
 | **returns** | slot count, at most MAX_SLOTS |
+
+### same_kind
+
+```mach
+pub fun same_kind(a: Method, b: Method) u1
+```
+
+whether two methods select the same update rule variant
+
+| Parameter | |
+| :--- | :--- |
+| `a` | first method |
+| `b` | second method |
+| **returns** | one if both methods share the same tag case |
+
+### valid_method
+
+```mach
+pub fun valid_method(method: Method) u1
+```
+
+whether a method holds finite, sound hyperparameters
+
+| Parameter | |
+| :--- | :--- |
+| `method` | update rule to validate |
+| **returns** | one if all hyperparameters are valid |
+
+### init_with
+
+```mach
+pub fun init_with(
+    o: *Optimizer,
+    m: *Model,
+    method: Method,
+    rate: f64,
+    choose: fun(ptr, *Parameter, *Group) u1,
+    context: ptr) u1
+```
+
+allocate optimizer state with per-parameter group selection on the model's device
+
+when choose is non-nil it is called once per trainable parameter with Group{method: method, factor: 1.0}
+pre-filled. returning zero, an invalid method or a non-positive or non-finite factor fails and zeroes o.
+half and bfloat weights use single precision masters and slots. only the accepted update is rounded
+into the model. single and double parameters serve as their own masters
+
+| Parameter | |
+| :--- | :--- |
+| `o` | uninitialized destination |
+| `m` | model that outlives the optimizer |
+| `method` | default update rule with sound hyperparameters |
+| `rate` | positive finite base learning rate |
+| `choose` | optional callback selecting each trainable parameter's group, or nil to leave all unassigned |
+| `context` | opaque pointer forwarded to choose |
+| **returns** | one on success, zero on invalid configuration or allocation failure |
 
 ### init
 
