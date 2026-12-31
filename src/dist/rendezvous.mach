@@ -27,9 +27,13 @@ use std.types.result.res;
 use std.types.size.usize;
 
 #[testing]
+use smll.autograd;
+#[testing]
 use smll.nn;
 #[testing]
 use O: smll.ops;
+#[testing]
+use smll.optim;
 #[testing]
 use std.allocator.testing;
 #[testing]
@@ -2206,6 +2210,7 @@ rec SpyCtx {
     syncs:                   usize;
     downloads:               usize;
     uploads:                 usize;
+    allocs:                  usize;
     closes:                  usize;
     max_download_bytes:      usize;
     max_upload_bytes:        usize;
@@ -2214,6 +2219,8 @@ rec SpyCtx {
     sleep_sync_ms:           i64;
     fail_download_on:        usize;
     fail_upload_on:          usize;
+    fail_alloc_on:           usize;
+    fail_fill:               u1;
     hold_download_on:        usize;
     hold_upload_on:          usize;
     tracker:                 *StageTracker;
@@ -2222,6 +2229,25 @@ rec SpyCtx {
     wait_in_download_gate:   *TestGate;
     in_upload_signal_gate:   *TestGate;
     wait_in_upload_gate:     *TestGate;
+}
+
+#[testing]
+fun spy_allocate(ctx: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+    val s: *SpyCtx = ctx;
+    s.allocs = s.allocs + 1;
+    if (s.fail_alloc_on != 0 && s.allocs >= s.fail_alloc_on) { ret 0; }
+    ret cpu.HOST.allocate(nil, a, b);
+}
+
+#[testing]
+fun spy_dispatch(ctx: ptr, c: *B.Command) u1 {
+    val s: *SpyCtx = ctx;
+    if (s.fail_fill != 0) {
+        if (sel c.kind.pointwise) {
+            if (sel c.kind.pointwise.fill) { ret 0; }
+        }
+    }
+    ret cpu.HOST.dispatch(nil, c);
 }
 
 #[testing]
@@ -2322,10 +2348,10 @@ fun spy_device(ctx: *SpyCtx) B.Device {
     ret B.Device{
         context:     ctx,
         supports:    cpu.HOST.supports,
-        allocate:    cpu.HOST.allocate,
+        allocate:    spy_allocate,
         release:     cpu.HOST.release,
         transfer:    spy_transfer,
-        dispatch:    cpu.HOST.dispatch,
+        dispatch:    spy_dispatch,
         synchronize: spy_sync,
         close:       spy_close,
     };
@@ -7673,5 +7699,1744 @@ test dist_rv__p2p_upload_failures_cross_faults_and_teardown {
             ret 35;
         }
         if (!cluster_close(?c3, ?chk)) { ret 36; }
+    }
+}
+
+#[testing]
+rec SyncJob {
+    g:        *D.Group;
+    model:    *nn.Model;
+    backward: *T.Tape;
+    err:      D.Error;
+}
+
+#[testing]
+fun run_sync_job(arg: *u8) {
+    val j: *SyncJob = arg::*SyncJob;
+    j.err = D.sync_gradients(j.g, j.model, j.backward);
+}
+
+#[testing]
+fun run_sync_pair(g0: *D.Group, m0: *nn.Model, b0: *T.Tape,
+    g1: *D.Group, m1: *nn.Model, b1: *T.Tape,
+    e0: *D.Error, e1: *D.Error) u1 {
+    var j0:  SyncJob          = SyncJob{g: g0, model: m0, backward: b0};
+    var j1:  SyncJob          = SyncJob{g: g1, model: m1, backward: b1};
+    var th0: thread.Thread;
+    var th1: thread.Thread;
+    val s0:  thread.Operation = thread.spawn_with(run_sync_job, (?j0)::*u8, ?th0);
+    if (sel s0.err) { ret 0; }
+    val s1: thread.Operation = thread.spawn_with(run_sync_job, (?j1)::*u8, ?th1);
+    if (sel s1.err) {
+        D.dnit(g1);
+        thread.join(?th0);
+        ret 0;
+    }
+    thread.join(?th0);
+    thread.join(?th1);
+    @e0 = j0.err;
+    @e1 = j1.err;
+    ret 1;
+}
+
+#[testing]
+fun sync_model_init(m: *nn.Model, dev: *B.Device, dtype: B.DType, seed: u64) u1 {
+    if (!nn.init(m, seed)) { ret 0; }
+    if (!nn.place(m, dev, dtype)) {
+        nn.dnit(m);
+        ret 0;
+    }
+    ret 1;
+}
+
+#[testing]
+fun sync_seed_vec(p: *nn.Parameter, vals: *f64, n: usize) u1 {
+    var t: T.Tape;
+    if (!T.init(?t, 1)) { ret 0; }
+    fin { T.dnit(?t); }
+    val dev: *B.Device = p.value.store.buffer.device;
+    if (!T.place(?t, dev)) { ret 0; }
+    t.dtype = B.accumulation(p.value.store.buffer.dtype);
+    val w: *T.Tensor = T.blank_as(?t, p.value.dims, p.value.rank, 0, t.dtype);
+    if (w == nil || !T.upload(w, vals, n)) { ret 0; }
+    val x: *T.Tensor = T.bind(?t, p.value);
+    if (x == nil) { ret 0; }
+    val loss: *T.Tensor = O.sum(?t, O.mul(?t, x, w));
+    if (loss == nil) { ret 0; }
+    ret autograd.backward(?t, loss);
+}
+
+#[testing]
+fun sync_seed_same_tape_half(m: *nn.Model, p: *nn.Parameter, vals: *f64, n: usize) u1 {
+    val w: *T.Tensor = T.blank_as(?m.memory, p.value.dims, p.value.rank, 0, m.memory.dtype);
+    if (w == nil || !T.upload(w, vals, n)) { ret 0; }
+    val loss: *T.Tensor = O.sum(?m.memory, O.mul(?m.memory, p.value, w));
+    if (loss == nil) { ret 0; }
+    ret autograd.backward(?m.memory, loss);
+}
+
+#[testing]
+rec ParamSnap {
+    has_grad:  u1;
+    grad_ptr:  *T.Tensor;
+    pass:      u64;
+    val_ver:   u64;
+    grad_ver:  u64;
+    exclusive: u1;
+    n:         usize;
+    grad_vals: [8]f64;
+}
+
+#[testing]
+fun sync_snap_param(p: *nn.Parameter, out: *ParamSnap) u1 {
+    val s: *T.Storage = p.value.store;
+    val g: *T.Tensor  = T.gradient(p.value);
+    @out = ParamSnap{
+        has_grad:  g != nil,
+        grad_ptr:  s.grad,
+        pass:      s.pass,
+        val_ver:   s.version,
+        exclusive: s.exclusive,
+        n:         p.value.count,
+    };
+    if (g != nil) {
+        if (g.count > 8) { ret 0; }
+        out.grad_ver   = s.grad.store.version;
+        g.tape.failure = T.Error.ok{};
+        if (!T.download(g, ?out.grad_vals[0], g.count)) { ret 0; }
+    }
+    ret 1;
+}
+
+#[testing]
+fun sync_param_untouched(p: *nn.Parameter, snap: *ParamSnap) u1 {
+    val s: *T.Storage = p.value.store;
+    val g: *T.Tensor  = T.gradient(p.value);
+    if ((g != nil) != snap.has_grad)   { ret 0; }
+    if (s.grad != snap.grad_ptr)       { ret 0; }
+    if (s.pass != snap.pass)           { ret 0; }
+    if (s.version != snap.val_ver)     { ret 0; }
+    if (s.exclusive != snap.exclusive) { ret 0; }
+    if (g != nil) {
+        if (s.grad.store.version != snap.grad_ver)                { ret 0; }
+        if (!verify_tensor_values(g, ?snap.grad_vals[0], snap.n)) { ret 0; }
+    }
+    ret 1;
+}
+
+#[testing]
+fun sync_grad_eq(p: *nn.Parameter, expected: *f64, n: usize) u1 {
+    val g: *T.Tensor = T.gradient(p.value);
+    if (g == nil) { ret 0; }
+    ret verify_tensor_values(g, expected, n);
+}
+
+#[testing]
+fun sync_vals_close(x: *T.Tensor, expected: *f64, n: usize, tol: f64) u1 {
+    var got: [8]f64;
+    if (n > 8 || x == nil) { ret 0; }
+    x.tape.failure = T.Error.ok{};
+    if (!T.download(x, ?got[0], n)) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        var diff: f64 = got[i] - expected[i];
+        if (diff < 0.0)                 { diff = -diff; }
+        if (diff != diff || diff > tol) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+fun sync_find_state(o: *optim.Optimizer, p: *nn.Parameter) *optim.State {
+    var s: *optim.State = o.first;
+    for (s != nil) {
+        if (s.param == p) { ret s; }
+        s = s.next;
+    }
+    ret nil;
+}
+
+#[testing]
+fun sync_check_model_untouched(m: *nn.Model, snaps: *ParamSnap, count: usize) u1 {
+    var p: *nn.Parameter = m.first;
+    var i: usize         = 0;
+    for (i < count) {
+        if (p == nil || !sync_param_untouched(p, ?snaps[i])) { ret 0; }
+        p = p.next;
+        i = i + 1;
+    }
+    ret p == nil;
+}
+
+#[testing]
+fun sync_snap_model(m: *nn.Model, snaps: *ParamSnap, max_count: usize, out_count: *usize) u1 {
+    var p: *nn.Parameter = m.first;
+    var i: usize         = 0;
+    for (p != nil) {
+        if (i >= max_count || !sync_snap_param(p, ?snaps[i])) { ret 0; }
+        p = p.next;
+        i = i + 1;
+    }
+    @out_count = i;
+    ret 1;
+}
+
+#[testing]
+fun sync_check_mismatch(c: *TestCluster, m0: *nn.Model, b0: *T.Tape, m1: *nn.Model, b1: *T.Tape, want_seq_delta: u64) u1 {
+    var snaps0: [4]ParamSnap;
+    var snaps1: [4]ParamSnap;
+    var n0:     usize;
+    var n1:     usize;
+    if (!sync_snap_model(m0, ?snaps0[0], 4, ?n0)) { ret 0; }
+    if (!sync_snap_model(m1, ?snaps1[0], 4, ?n1)) { ret 0; }
+
+    val seq0: u64 = c.groups[0].seq;
+    val seq1: u64 = c.groups[1].seq;
+    var e0:   D.Error;
+    var e1:   D.Error;
+    if (!run_sync_pair(?c.groups[0], m0, b0, ?c.groups[1], m1, b1, ?e0, ?e1)) { ret 0; }
+    if (!err_eq(e0, D.Error.mismatch{}) || !err_eq(e1, D.Error.mismatch{}))   { ret 0; }
+    if (!err_eq(c.groups[0].last_error, D.Error.mismatch{}) ||
+        !err_eq(c.groups[1].last_error, D.Error.mismatch{})) {
+        ret 0;
+    }
+    if (D.faulted(?c.groups[0]) != 1 || D.faulted(?c.groups[1]) != 1) { ret 0; }
+    if (c.groups[0].seq - seq0 != want_seq_delta || c.groups[1].seq - seq1 != want_seq_delta) {
+        ret 0;
+    }
+    if (c.groups[0].seq - seq0 >= 4 || c.groups[1].seq - seq1 >= 4) { ret 0; }
+    if (!sync_check_model_untouched(m0, ?snaps0[0], n0))            { ret 0; }
+    if (!sync_check_model_untouched(m1, ?snaps1[0], n1))            { ret 0; }
+    ret 1;
+}
+
+test dist_rv__sync_gradients_manifest_disagreement_before_presence_mask {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var d2:  [2]usize = [2]usize{2, 3};
+    var d2t: [2]usize = [2]usize{3, 2};
+    var d6:  [1]usize = [1]usize{6};
+    var g2:  [2]f64   = [2]f64{1.0, -2.0};
+    var g6:  [6]f64   = [6]f64{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+    var dv2: [1]usize = [1]usize{2};
+
+    # (a1) trainable count mismatch: 2 vs 1 (length mismatch -> seq delta 1)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                    val a1: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    if (a0 != nil && a1 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(a1, ?g2[0], 2) &&
+                        sync_seed_vec(b0, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 1);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 3; }
+    }
+
+    # (a2) one rank calls nn.freeze(p1): 1 vs 2 (length mismatch -> seq delta 1)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 4; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                    val a1: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    val b1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    if (a0 != nil && a1 != nil && b0 != nil && b1 != nil) {
+                        nn.freeze(a1);
+                        if (sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(b0, ?g2[0], 2) &&
+                            sync_seed_vec(b1, ?g2[0], 2)) {
+                            ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 1);
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 5; }
+    }
+
+    # (a3) trainable count mismatch: 0 vs 1 (length mismatch -> seq delta 1)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 6; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val b0: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    if (b0 != nil && sync_seed_vec(b0, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 1);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 7; }
+    }
+
+    # (b) name length mismatch: "w1" vs "w10" (length mismatch -> seq delta 1)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 8; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w1", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w10", ?dv2[0], 1);
+                    if (a0 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(b0, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 1);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 9; }
+    }
+
+    # (c) same-length name mismatch: "w1" vs "w2" (content mismatch -> seq delta 3)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 10; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w1", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w2", ?dv2[0], 1);
+                    if (a0 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(b0, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 3);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 11; }
+    }
+
+    # (d) registration order mismatch: ["a", "b"] vs ["b", "a"] (content mismatch -> seq delta 3)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 12; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "a", ?dv2[0], 1);
+                    val a1: *nn.Parameter = nn.parameter(?m0, "b", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "b", ?dv2[0], 1);
+                    val b1: *nn.Parameter = nn.parameter(?m1, "a", ?dv2[0], 1);
+                    if (a0 != nil && a1 != nil && b0 != nil && b1 != nil &&
+                        sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(a1, ?g2[0], 2) &&
+                        sync_seed_vec(b0, ?g2[0], 2) && sync_seed_vec(b1, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 3);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 13; }
+    }
+
+    # (e1) shape mismatch, same element count different rank: [2, 3] vs [6] (length mismatch -> seq delta 1)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 14; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w", ?d2[0], 2);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w", ?d6[0], 1);
+                    if (a0 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g6[0], 6) && sync_seed_vec(b0, ?g6[0], 6)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 1);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 15; }
+    }
+
+    # (e2) shape mismatch, same rank different dims: [2, 3] vs [3, 2] (content mismatch -> seq delta 3)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 16; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w", ?d2[0], 2);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w", ?d2t[0], 2);
+                    if (a0 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g6[0], 6) && sync_seed_vec(b0, ?g6[0], 6)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 3);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 17; }
+    }
+
+    # (f1) gradient dtype mismatch: single vs double model (content mismatch -> seq delta 3)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 18; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.single{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w", ?dv2[0], 1);
+                    if (a0 != nil && b0 != nil &&
+                        sync_seed_vec(a0, ?g2[0], 2) && sync_seed_vec(b0, ?g2[0], 2)) {
+                        ok = sync_check_mismatch(?c, ?m0, nil, ?m1, nil, 3);
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 19; }
+    }
+
+    # (f2) half model: rank 0 same-tape (half grad) vs rank 1 cross-tape (expects single) (seq delta 3)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 20; }
+        var ok: u1 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (sync_model_init(?m0, ?c.devs[0], B.DType.half{}, 1)) {
+                fin { nn.dnit(?m0); }
+                if (sync_model_init(?m1, ?c.devs[1], B.DType.half{}, 2)) {
+                    fin { nn.dnit(?m1); }
+                    val a0: *nn.Parameter = nn.parameter(?m0, "w", ?dv2[0], 1);
+                    val b0: *nn.Parameter = nn.parameter(?m1, "w", ?dv2[0], 1);
+                    if (a0 != nil && b0 != nil && sync_seed_same_tape_half(?m0, a0, ?g2[0], 2)) {
+                        if (a0.value.store.grad != nil &&
+                            B.same(a0.value.store.grad.store.buffer.dtype, B.DType.half{}) &&
+                            T.gradient(b0.value) == nil) {
+                            ok = sync_check_mismatch(?c, ?m0, ?m0.memory, ?m1, nil, 3);
+                            if (ok && (a0.value.store.grad == nil ||
+                                !B.same(a0.value.store.grad.store.buffer.dtype, B.DType.half{}))) {
+                                ok = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || !ok) { ret 21; }
+    }
+}
+
+test dist_rv__sync_gradients_preflight_rejections_empty_and_world_one {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var dv2: [1]usize = [1]usize{2};
+    var g0v: [2]f64   = [2]f64{2.0, 4.0};
+    var g1v: [2]f64   = [2]f64{4.0, -6.0};
+    var avg: [2]f64   = [2]f64{3.0, -1.0};
+    var g1h: [2]f64   = [2]f64{2.0, -3.0};
+    var gfr: [2]f64   = [2]f64{7.0, 9.0};
+    var gbf: [2]f64   = [2]f64{-4.0, 5.0};
+    var e0:  D.Error;
+    var e1:  D.Error;
+
+    # Part 1: single-rank rejections (a)-(f) on a 2-rank cluster, zero deadlock, zero fault, recovery succeeds
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+        var rc: i32 = 0;
+        {
+            var m0:     nn.Model;
+            var m1:     nn.Model;
+            var m0_bad: nn.Model;
+            var m0_def: nn.Model;
+            var m0_ug:  nn.Model;
+            var m0_oom: nn.Model;
+            var m1_oom: nn.Model;
+            if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                rc = 3;
+            }
+            or {
+                fin { nn.dnit(?m0); }
+                if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    rc = 4;
+                }
+                or {
+                    fin { nn.dnit(?m1); }
+                    if (!sync_model_init(?m0_bad, ?cpu.HOST, B.DType.double{}, 3)) {
+                        rc = 5;
+                    }
+                    or {
+                        fin { nn.dnit(?m0_bad); }
+                        if (!sync_model_init(?m0_def, ?c.devs[0], B.DType.double{}, 4)) {
+                            rc = 6;
+                        }
+                        or {
+                            fin { nn.dnit(?m0_def); }
+                            if (!sync_model_init(?m0_ug, ?c.devs[0], B.DType.double{}, 5)) {
+                                rc = 7;
+                            }
+                            or {
+                                fin { nn.dnit(?m0_ug); }
+                                if (!sync_model_init(?m0_oom, ?c.devs[0], B.DType.double{}, 6)) {
+                                    rc = 8;
+                                }
+                                or {
+                                    fin { nn.dnit(?m0_oom); }
+                                    if (!sync_model_init(?m1_oom, ?c.devs[1], B.DType.double{}, 7)) {
+                                        rc = 9;
+                                    }
+                                    or {
+                                        fin { nn.dnit(?m1_oom); }
+                                        val p0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                                        val p1: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                                        val pb: *nn.Parameter = nn.parameter(?m0_bad, "p0", ?dv2[0], 1);
+                                        if (nn.defer(?m0_def) == 0) { rc = 10; }
+                                        val pd:  *nn.Parameter = nn.parameter(?m0_def, "p0", ?dv2[0], 1);
+                                        val pu:  *nn.Parameter = nn.parameter(?m0_ug, "p0", ?dv2[0], 1);
+                                        val po0: *nn.Parameter = nn.parameter(?m0_oom, "p0", ?dv2[0], 1);
+                                        val po1: *nn.Parameter = nn.parameter(?m1_oom, "p0", ?dv2[0], 1);
+                                        if (rc == 0 && (p0 == nil || p1 == nil || pb == nil || pd == nil || pu == nil ||
+                                            po0 == nil || po1 == nil ||
+                                            !sync_seed_vec(p0, ?g0v[0], 2) || !sync_seed_vec(p1, ?g1v[0], 2) ||
+                                            !sync_seed_vec(pu, ?g0v[0], 2) || !sync_seed_vec(po0, ?g1v[0], 2))) {
+                                            rc = 11;
+                                        }
+
+                                        # (a) model == nil
+                                        if (rc == 0) {
+                                            var s1: ParamSnap;
+                                            if (!sync_snap_param(p1, ?s1) ||
+                                                !run_sync_pair(?c.groups[0], nil, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.configuration{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+                                                D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                faulted(?c.r) != 0 || !sync_param_untouched(p1, ?s1)) {
+                                                rc = 12;
+                                            }
+                                            or (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                                !sync_grad_eq(p0, ?avg[0], 2) || !sync_grad_eq(p1, ?avg[0], 2)) {
+                                                rc = 13;
+                                            }
+                                        }
+
+                                        # (b) wrong device (?cpu.HOST while group bound to ?c.devs[0])
+                                        if (rc == 0) {
+                                            var s1: ParamSnap;
+                                            if (!sync_snap_param(p1, ?s1) ||
+                                                !run_sync_pair(?c.groups[0], ?m0_bad, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.device{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+                                                D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                faulted(?c.r) != 0 || !sync_param_untouched(p1, ?s1)) {
+                                                rc = 14;
+                                            }
+                                            or (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{})) {
+                                                rc = 15;
+                                            }
+                                        }
+
+                                        # (c) sticky model.memory.failure = allocation
+                                        if (rc == 0) {
+                                            var s1: ParamSnap;
+                                            if (!sync_snap_param(p1, ?s1)) {
+                                                rc = 16;
+                                            }
+                                            or {
+                                                m0.memory.failure = T.Error.allocation{};
+                                                if (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                    !err_eq(e0, D.Error.allocation{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+                                                    D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                    faulted(?c.r) != 0 || !sync_param_untouched(p1, ?s1)) {
+                                                    rc = 17;
+                                                }
+                                                m0.memory.failure = T.Error.ok{};
+                                                if (rc == 0 &&
+                                                    (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                    !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}))) {
+                                                    rc = 18;
+                                                }
+                                            }
+                                        }
+
+                                        # (d) deferred unloaded parameter
+                                        if (rc == 0) {
+                                            var s1: ParamSnap;
+                                            if (!sync_snap_param(p1, ?s1) ||
+                                                !run_sync_pair(?c.groups[0], ?m0_def, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.shape{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+                                                D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                faulted(?c.r) != 0 || !sync_param_untouched(p1, ?s1)) {
+                                                rc = 19;
+                                            }
+                                            or {
+                                                nn.loaded(?m0_def);
+                                                if (!run_sync_pair(?c.groups[0], ?m0_def, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                    !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{})) {
+                                                    rc = 20;
+                                                }
+                                            }
+                                        }
+
+                                        # (e) live gradient marked unloaded = 1
+                                        if (rc == 0) {
+                                            var s1: ParamSnap;
+                                            if (!sync_snap_param(p1, ?s1)) {
+                                                rc = 21;
+                                            }
+                                            or {
+                                                pu.value.store.grad.store.unloaded = 1;
+                                                if (!run_sync_pair(?c.groups[0], ?m0_ug, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                    !err_eq(e0, D.Error.shape{}) || !err_eq(e1, D.Error.peer_rejected{}) ||
+                                                    D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                    faulted(?c.r) != 0 || !sync_param_untouched(p1, ?s1)) {
+                                                    rc = 22;
+                                                }
+                                                pu.value.store.grad.store.unloaded = 0;
+                                                if (rc == 0 &&
+                                                    (!run_sync_pair(?c.groups[0], ?m0_ug, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                    !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}))) {
+                                                    rc = 23;
+                                                }
+                                            }
+                                        }
+
+                                        # (f) recoverable (1, 0) param-0 OOM on Rank 1 (#5 after hdr, vote, manifest, mask)
+                                        if (rc == 0) {
+                                            c.ctxs[1].allocs        = 0;
+                                            c.ctxs[1].fail_alloc_on = 5;
+                                            if (!run_sync_pair(?c.groups[0], ?m0_oom, nil, ?c.groups[1], ?m1_oom, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.peer_rejected{}) || !err_eq(e1, D.Error.allocation{}) ||
+                                                D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0 ||
+                                                faulted(?c.r) != 0 || !sel m1_oom.memory.failure.ok ||
+                                                po1.value.store.grad != nil || T.gradient(po1.value) != nil) {
+                                                rc = 24;
+                                            }
+                                            c.ctxs[1].fail_alloc_on = 0;
+                                            if (rc == 0 &&
+                                                (!run_sync_pair(?c.groups[0], ?m0_oom, nil, ?c.groups[1], ?m1_oom, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                                !sync_grad_eq(po0, ?g1h[0], 2) || !sync_grad_eq(po1, ?g1h[0], 2))) {
+                                                rc = 25;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 26;
+        }
+    }
+
+    # Part 2: trainable_count == 0 (empty, buffer-only, freeze_all) and mixed model
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 27; }
+        var rc: i32 = 0;
+        {
+            var me0: nn.Model;
+            var me1: nn.Model;
+            if (sync_model_init(?me0, ?c.devs[0], B.DType.double{}, 1)) {
+                fin { nn.dnit(?me0); }
+                if (sync_model_init(?me1, ?c.devs[1], B.DType.double{}, 2)) {
+                    fin { nn.dnit(?me1); }
+                    # empty
+                    if (!run_sync_pair(?c.groups[0], ?me0, nil, ?c.groups[1], ?me1, nil, ?e0, ?e1) ||
+                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                        D.faulted(?c.groups[0]) != 0 || D.faulted(?c.groups[1]) != 0) {
+                        rc = 28;
+                    }
+                    # buffer-only
+                    or {
+                        if (nn.buffer(?me0, "b", ?dv2[0], 1) == nil || nn.buffer(?me1, "b", ?dv2[0], 1) == nil ||
+                            !run_sync_pair(?c.groups[0], ?me0, nil, ?c.groups[1], ?me1, nil, ?e0, ?e1) ||
+                            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{})) {
+                            rc = 29;
+                        }
+                    }
+                }
+                or { rc = 30; }
+            }
+            or { rc = 31; }
+
+            if (rc == 0) {
+                var mf0: nn.Model;
+                var mf1: nn.Model;
+                if (sync_model_init(?mf0, ?c.devs[0], B.DType.double{}, 1)) {
+                    fin { nn.dnit(?mf0); }
+                    if (sync_model_init(?mf1, ?c.devs[1], B.DType.double{}, 2)) {
+                        fin { nn.dnit(?mf1); }
+                        val fa: *nn.Parameter = nn.parameter(?mf0, "p", ?dv2[0], 1);
+                        val fb: *nn.Parameter = nn.parameter(?mf1, "p", ?dv2[0], 1);
+                        if (fa == nil || fb == nil) {
+                            rc = 32;
+                        }
+                        or {
+                            nn.freeze_all(?mf0);
+                            nn.freeze_all(?mf1);
+                            if (!run_sync_pair(?c.groups[0], ?mf0, nil, ?c.groups[1], ?mf1, nil, ?e0, ?e1) ||
+                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                T.gradient(fa.value) != nil || T.gradient(fb.value) != nil) {
+                                rc = 33;
+                            }
+                        }
+                    }
+                    or { rc = 34; }
+                }
+                or { rc = 35; }
+            }
+
+            if (rc == 0) {
+                var mm0: nn.Model;
+                var mm1: nn.Model;
+                if (sync_model_init(?mm0, ?c.devs[0], B.DType.double{}, 1)) {
+                    fin { nn.dnit(?mm0); }
+                    if (sync_model_init(?mm1, ?c.devs[1], B.DType.double{}, 2)) {
+                        fin { nn.dnit(?mm1); }
+                        val t0:  *nn.Parameter = nn.parameter(?mm0, "tr", ?dv2[0], 1);
+                        val bf0: *nn.Parameter = nn.buffer(?mm0, "bf", ?dv2[0], 1);
+                        val fr0: *nn.Parameter = nn.parameter(?mm0, "fr", ?dv2[0], 1);
+                        val t1:  *nn.Parameter = nn.parameter(?mm1, "tr", ?dv2[0], 1);
+                        val bf1: *nn.Parameter = nn.buffer(?mm1, "bf", ?dv2[0], 1);
+                        val fr1: *nn.Parameter = nn.parameter(?mm1, "fr", ?dv2[0], 1);
+                        if (t0 == nil || bf0 == nil || fr0 == nil || t1 == nil || bf1 == nil || fr1 == nil ||
+                            !T.upload(bf0.value, ?gbf[0], 2) || !T.upload(fr0.value, ?gfr[0], 2) ||
+                            !T.upload(bf1.value, ?g0v[0], 2) || !T.upload(fr1.value, ?g1v[0], 2)) {
+                            rc = 36;
+                        }
+                        or {
+                            nn.freeze(fr0);
+                            nn.freeze(fr1);
+                            var sbf0: ParamSnap;
+                            var sfr0: ParamSnap;
+                            var sbf1: ParamSnap;
+                            var sfr1: ParamSnap;
+                            if (!sync_seed_vec(t0, ?g0v[0], 2) || !sync_seed_vec(t1, ?g1v[0], 2) ||
+                                !sync_snap_param(bf0, ?sbf0) || !sync_snap_param(fr0, ?sfr0) ||
+                                !sync_snap_param(bf1, ?sbf1) || !sync_snap_param(fr1, ?sfr1) ||
+                                !run_sync_pair(?c.groups[0], ?mm0, nil, ?c.groups[1], ?mm1, nil, ?e0, ?e1) ||
+                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                !sync_grad_eq(t0, ?avg[0], 2) || !sync_grad_eq(t1, ?avg[0], 2) ||
+                                !sync_param_untouched(bf0, ?sbf0) || !sync_param_untouched(fr0, ?sfr0) ||
+                                !sync_param_untouched(bf1, ?sbf1) || !sync_param_untouched(fr1, ?sfr1) ||
+                                !verify_tensor_values(bf0.value, ?gbf[0], 2) ||
+                                !verify_tensor_values(fr0.value, ?gfr[0], 2) ||
+                                !verify_tensor_values(bf1.value, ?g0v[0], 2) ||
+                                !verify_tensor_values(fr1.value, ?g1v[0], 2)) {
+                                rc = 37;
+                            }
+                        }
+                    }
+                    or { rc = 38; }
+                }
+                or { rc = 39; }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 40;
+        }
+    }
+
+    # Part 3: world == 1 single-rank group
+    {
+        var c1: TestCluster;
+        if (!cluster_open(?c1, ?alloc, 1, 2000)) { ret 41; }
+        var rc: i32 = 0;
+        {
+            var mw: nn.Model;
+            if (!sync_model_init(?mw, ?c1.devs[0], B.DType.double{}, 9)) {
+                rc = 42;
+            }
+            or {
+                fin { nn.dnit(?mw); }
+                var wv:     [2]f64        = [2]f64{3.0, -5.0};
+                val p_pres: *nn.Parameter = nn.parameter(?mw, "pres", ?dv2[0], 1);
+                val p_abs:  *nn.Parameter = nn.parameter(?mw, "abs", ?dv2[0], 1);
+                if (p_pres == nil || p_abs == nil || !sync_seed_vec(p_pres, ?wv[0], 2)) {
+                    rc = 43;
+                }
+                or {
+                    val v_pres: u64     = p_pres.value.store.version;
+                    val v_abs:  u64     = p_abs.value.store.version;
+                    val gv_pre: u64     = p_pres.value.store.grad.store.version;
+                    val r1:     D.Error = D.sync_gradients(?c1.groups[0], ?mw, nil);
+                    if (!err_eq(r1, D.Error.ok{}) || !err_eq(c1.groups[0].last_error, D.Error.ok{}) ||
+                        D.faulted(?c1.groups[0]) != 0 ||
+                        !sync_grad_eq(p_pres, ?wv[0], 2) ||
+                        p_pres.value.store.grad.store.version != gv_pre + 1 ||
+                        p_pres.value.store.version != v_pres ||
+                        T.gradient(p_abs.value) != nil || p_abs.value.store.grad != nil ||
+                        p_abs.value.store.version != v_abs) {
+                        rc = 44;
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c1, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 45;
+        }
+    }
+}
+
+test dist_rv__sync_gradients_asymmetric_division_precision_exclusivity_persist_and_versions {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var dv2:  [1]usize = [1]usize{2};
+    var g_r0: [2]f64   = [2]f64{4.0, -6.0};
+    var e_r0: [2]f64   = [2]f64{2.0, -3.0};
+    var g_r1: [2]f64   = [2]f64{10.0, 2.0};
+    var e_r1: [2]f64   = [2]f64{5.0, 1.0};
+    var gb0:  [2]f64   = [2]f64{2.0, 4.0};
+    var gb1:  [2]f64   = [2]f64{6.0, 8.0};
+    var eb:   [2]f64   = [2]f64{4.0, 6.0};
+    var gs0:  f64      = 3.0;
+    var es0:  f64      = 1.5;
+    var e0:   D.Error;
+    var e1:   D.Error;
+
+    var c: TestCluster;
+    if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+    var rc: i32 = 0;
+
+    # (a) division by world (2), rank-0 scalar, single version bump, exclusive & pass stamp
+    {
+        var m0: nn.Model;
+        var m1: nn.Model;
+        if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+            rc = 3;
+        }
+        or {
+            fin { nn.dnit(?m0); }
+            if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                rc = 4;
+            }
+            or {
+                fin { nn.dnit(?m1); }
+                val pr0_0: *nn.Parameter = nn.parameter(?m0, "p_r0", ?dv2[0], 1);
+                val pr1_0: *nn.Parameter = nn.parameter(?m0, "p_r1", ?dv2[0], 1);
+                val pb_0:  *nn.Parameter = nn.parameter(?m0, "p_both", ?dv2[0], 1);
+                val ps_0:  *nn.Parameter = nn.parameter(?m0, "p_scalar", nil, 0);
+                val pr0_1: *nn.Parameter = nn.parameter(?m1, "p_r0", ?dv2[0], 1);
+                val pr1_1: *nn.Parameter = nn.parameter(?m1, "p_r1", ?dv2[0], 1);
+                val pb_1:  *nn.Parameter = nn.parameter(?m1, "p_both", ?dv2[0], 1);
+                val ps_1:  *nn.Parameter = nn.parameter(?m1, "p_scalar", nil, 0);
+                if (pr0_0 == nil || pr1_0 == nil || pb_0 == nil || ps_0 == nil ||
+                    pr0_1 == nil || pr1_1 == nil || pb_1 == nil || ps_1 == nil ||
+                    !sync_seed_vec(pr0_0, ?g_r0[0], 2) || !sync_seed_vec(pb_0, ?gb0[0], 2) ||
+                    !sync_seed_vec(ps_0, ?gs0, 1) ||
+                    !sync_seed_vec(pr1_1, ?g_r1[0], 2) || !sync_seed_vec(pb_1, ?gb1[0], 2)) {
+                    rc = 5;
+                }
+                or {
+                    val v0_r0:  u64 = pr0_0.value.store.version;
+                    val v0_r1:  u64 = pr1_0.value.store.version;
+                    val v0_b:   u64 = pb_0.value.store.version;
+                    val v0_s:   u64 = ps_0.value.store.version;
+                    val v1_r0:  u64 = pr0_1.value.store.version;
+                    val v1_r1:  u64 = pr1_1.value.store.version;
+                    val v1_b:   u64 = pb_1.value.store.version;
+                    val v1_s:   u64 = ps_1.value.store.version;
+                    val gv0_r0: u64 = pr0_0.value.store.grad.store.version;
+                    val gv0_b:  u64 = pb_0.value.store.grad.store.version;
+                    val gv0_s:  u64 = ps_0.value.store.grad.store.version;
+                    val gv1_r1: u64 = pr1_1.value.store.grad.store.version;
+                    val gv1_b:  u64 = pb_1.value.store.grad.store.version;
+                    if (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{})) {
+                        rc = 6;
+                    }
+                    or (!sync_grad_eq(pr0_0, ?e_r0[0], 2) || !sync_grad_eq(pr0_1, ?e_r0[0], 2) ||
+                        !sync_grad_eq(pr1_0, ?e_r1[0], 2) || !sync_grad_eq(pr1_1, ?e_r1[0], 2) ||
+                        !sync_grad_eq(pb_0, ?eb[0], 2) || !sync_grad_eq(pb_1, ?eb[0], 2) ||
+                        !sync_grad_eq(ps_0, ?es0, 1) || !sync_grad_eq(ps_1, ?es0, 1)) {
+                        rc = 7;
+                    }
+                    or (pr0_0.value.store.version != v0_r0 || pr1_0.value.store.version != v0_r1 ||
+                        pb_0.value.store.version != v0_b || ps_0.value.store.version != v0_s ||
+                        pr0_1.value.store.version != v1_r0 || pr1_1.value.store.version != v1_r1 ||
+                        pb_1.value.store.version != v1_b || ps_1.value.store.version != v1_s) {
+                        rc = 8;
+                    }
+                    or (pr0_0.value.store.grad.store.version != gv0_r0 + 1 ||
+                        pr0_1.value.store.grad.store.version != 1 ||
+                        pr1_0.value.store.grad.store.version != 1 ||
+                        pr1_1.value.store.grad.store.version != gv1_r1 + 1 ||
+                        pb_0.value.store.grad.store.version != gv0_b + 1 ||
+                        pb_1.value.store.grad.store.version != gv1_b + 1 ||
+                        ps_0.value.store.grad.store.version != gv0_s + 1 ||
+                        ps_1.value.store.grad.store.version != 1) {
+                        rc = 9;
+                    }
+                    or (pr0_0.value.store.exclusive != 1 || pr0_1.value.store.exclusive != 1 ||
+                        pr1_0.value.store.exclusive != 1 || pr1_1.value.store.exclusive != 1 ||
+                        pb_0.value.store.exclusive != 1 || pb_1.value.store.exclusive != 1 ||
+                        ps_0.value.store.exclusive != 1 || ps_1.value.store.exclusive != 1 ||
+                        pr0_0.value.store.pass != m0.memory.pass || pr0_1.value.store.pass != m1.memory.pass ||
+                        pr1_0.value.store.pass != m0.memory.pass || pr1_1.value.store.pass != m1.memory.pass ||
+                        pb_0.value.store.pass != m0.memory.pass || pb_1.value.store.pass != m1.memory.pass ||
+                        ps_0.value.store.pass != m0.memory.pass || ps_1.value.store.pass != m1.memory.pass) {
+                        rc = 10;
+                    }
+                }
+            }
+        }
+    }
+
+    # (b1) cross-tape half (backward = ?step_tape) + optim.current master preservation
+    if (rc == 0) {
+        var mh0: nn.Model;
+        var mh1: nn.Model;
+        if (!sync_model_init(?mh0, ?c.devs[0], B.DType.half{}, 10)) {
+            rc = 11;
+        }
+        or {
+            fin { nn.dnit(?mh0); }
+            if (!sync_model_init(?mh1, ?c.devs[1], B.DType.half{}, 11)) {
+                rc = 12;
+            }
+            or {
+                fin { nn.dnit(?mh1); }
+                val p0:   *nn.Parameter = nn.parameter(?mh0, "p1", ?dv2[0], 1);
+                val p1:   *nn.Parameter = nn.parameter(?mh1, "p1", ?dv2[0], 1);
+                var opt1: optim.Optimizer;
+                if (p0 == nil || p1 == nil || !optim.init(?opt1, ?mh1, optim.adamw(0.01), 0.01)) {
+                    rc = 13;
+                }
+                or {
+                    fin { optim.dnit(?opt1); }
+                    var step_tape: T.Tape;
+                    if (!T.init(?step_tape, 1)) {
+                        rc = 14;
+                    }
+                    or {
+                        fin { T.dnit(?step_tape); }
+                        step_tape.dtype = B.DType.single{};
+                        val s1: *optim.State = sync_find_state(?opt1, p1);
+                        if (!T.place(?step_tape, ?c.devs[0]) || s1 == nil || s1.master == nil ||
+                            optim.current(s1) != s1.master) {
+                            rc = 15;
+                        }
+                        or {
+                            val w: *T.Tensor = T.blank_as(?step_tape, p0.value.dims, p0.value.rank, 0, B.DType.single{});
+                            if (w == nil || !T.upload(w, ?g_r0[0], 2)) {
+                                rc = 16;
+                            }
+                            or {
+                                val x:    *T.Tensor = T.bind(?step_tape, p0.value);
+                                val loss: *T.Tensor = O.sum(?step_tape, O.mul(?step_tape, x, w));
+                                val v1:   u64       = p1.value.store.version;
+                                if (x == nil || loss == nil || !autograd.backward(?step_tape, loss) ||
+                                    !run_sync_pair(?c.groups[0], ?mh0, ?step_tape, ?c.groups[1], ?mh1, ?step_tape, ?e0, ?e1) ||
+                                    !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                    p1.value.store.grad == nil ||
+                                    !B.same(p1.value.store.grad.store.buffer.dtype, B.DType.single{}) ||
+                                    !sync_grad_eq(p0, ?e_r0[0], 2) || !sync_grad_eq(p1, ?e_r0[0], 2) ||
+                                    p1.value.store.version != v1 || optim.current(s1) != s1.master) {
+                                    rc = 17;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # (b2) cross-tape bfloat (backward = nil) + optim.current master preservation
+    if (rc == 0) {
+        var mb0: nn.Model;
+        var mb1: nn.Model;
+        if (!sync_model_init(?mb0, ?c.devs[0], B.DType.bfloat{}, 12)) {
+            rc = 18;
+        }
+        or {
+            fin { nn.dnit(?mb0); }
+            if (!sync_model_init(?mb1, ?c.devs[1], B.DType.bfloat{}, 13)) {
+                rc = 19;
+            }
+            or {
+                fin { nn.dnit(?mb1); }
+                val p0:   *nn.Parameter = nn.parameter(?mb0, "p1", ?dv2[0], 1);
+                val p1:   *nn.Parameter = nn.parameter(?mb1, "p1", ?dv2[0], 1);
+                var opt1: optim.Optimizer;
+                if (p0 == nil || p1 == nil || !optim.init(?opt1, ?mb1, optim.adamw(0.01), 0.01)) {
+                    rc = 20;
+                }
+                or {
+                    fin { optim.dnit(?opt1); }
+                    val s1: *optim.State = sync_find_state(?opt1, p1);
+                    val v1: u64          = p1.value.store.version;
+                    if (s1 == nil || s1.master == nil || optim.current(s1) != s1.master ||
+                        !sync_seed_vec(p0, ?g_r0[0], 2) ||
+                        !run_sync_pair(?c.groups[0], ?mb0, nil, ?c.groups[1], ?mb1, nil, ?e0, ?e1) ||
+                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                        p1.value.store.grad == nil ||
+                        !B.same(p1.value.store.grad.store.buffer.dtype, B.DType.single{}) ||
+                        !sync_grad_eq(p0, ?e_r0[0], 2) || !sync_grad_eq(p1, ?e_r0[0], 2) ||
+                        p1.value.store.version != v1 || optim.current(s1) != s1.master) {
+                        rc = 21;
+                    }
+                }
+            }
+        }
+    }
+
+    # (c) same-tape half (backward = ?model.memory)
+    if (rc == 0) {
+        var ms0: nn.Model;
+        var ms1: nn.Model;
+        if (!sync_model_init(?ms0, ?c.devs[0], B.DType.half{}, 14)) {
+            rc = 22;
+        }
+        or {
+            fin { nn.dnit(?ms0); }
+            if (!sync_model_init(?ms1, ?c.devs[1], B.DType.half{}, 15)) {
+                rc = 23;
+            }
+            or {
+                fin { nn.dnit(?ms1); }
+                val p0: *nn.Parameter = nn.parameter(?ms0, "p1", ?dv2[0], 1);
+                val p1: *nn.Parameter = nn.parameter(?ms1, "p1", ?dv2[0], 1);
+                if (p0 == nil || p1 == nil || !sync_seed_same_tape_half(?ms0, p0, ?g_r0[0], 2)) {
+                    rc = 24;
+                }
+                or {
+                    val v1: u64 = p1.value.store.version;
+                    if (!run_sync_pair(?c.groups[0], ?ms0, ?ms0.memory, ?c.groups[1], ?ms1, ?ms1.memory, ?e0, ?e1) ||
+                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                        p1.value.store.grad == nil ||
+                        !B.same(p1.value.store.grad.store.buffer.dtype, B.DType.half{}) ||
+                        !sync_grad_eq(p0, ?e_r0[0], 2) || !sync_grad_eq(p1, ?e_r0[0], 2) ||
+                        p1.value.store.exclusive != 1 || p1.value.store.pass != ms1.memory.pass ||
+                        p1.value.store.version != v1) {
+                        rc = 25;
+                    }
+                }
+            }
+        }
+    }
+
+    # (d) T.persist under open T.lease(?m1.memory)
+    if (rc == 0) {
+        var ml0: nn.Model;
+        var ml1: nn.Model;
+        if (!sync_model_init(?ml0, ?c.devs[0], B.DType.double{}, 16)) {
+            rc = 26;
+        }
+        or {
+            fin { nn.dnit(?ml0); }
+            if (!sync_model_init(?ml1, ?c.devs[1], B.DType.double{}, 17)) {
+                rc = 27;
+            }
+            or {
+                fin { nn.dnit(?ml1); }
+                val p0: *nn.Parameter = nn.parameter(?ml0, "p_r0", ?dv2[0], 1);
+                val p1: *nn.Parameter = nn.parameter(?ml1, "p_r0", ?dv2[0], 1);
+                if (p0 == nil || p1 == nil || !sync_seed_vec(p0, ?g_r0[0], 2)) {
+                    rc = 28;
+                }
+                or {
+                    T.lease(?ml1.memory);
+                    val ok_run: u1 = run_sync_pair(?c.groups[0], ?ml0, nil, ?c.groups[1], ?ml1, nil, ?e0, ?e1);
+                    T.reclaim(?ml1.memory);
+                    if (!ok_run || !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                        p1.value.store.grad == nil || p1.value.store.grad.store.released != 0 ||
+                        !sync_grad_eq(p1, ?e_r0[0], 2)) {
+                        rc = 29;
+                    }
+                }
+            }
+        }
+    }
+
+    # (e) stale (1, 0) exclusive reuse, plus mismatched-dtype and released non-reuse
+    if (rc == 0) {
+        var mr0: nn.Model;
+        var mr1: nn.Model;
+        if (!sync_model_init(?mr0, ?c.devs[0], B.DType.single{}, 18)) {
+            rc = 30;
+        }
+        or {
+            fin { nn.dnit(?mr0); }
+            if (!sync_model_init(?mr1, ?c.devs[1], B.DType.single{}, 19)) {
+                rc = 31;
+            }
+            or {
+                fin { nn.dnit(?mr1); }
+                val pr_0:  *nn.Parameter = nn.parameter(?mr0, "p_r1", ?dv2[0], 1);
+                val pdt_0: *nn.Parameter = nn.parameter(?mr0, "p_dt", ?dv2[0], 1);
+                val prl_0: *nn.Parameter = nn.parameter(?mr0, "p_rel", ?dv2[0], 1);
+                val pr_1:  *nn.Parameter = nn.parameter(?mr1, "p_r1", ?dv2[0], 1);
+                val pdt_1: *nn.Parameter = nn.parameter(?mr1, "p_dt", ?dv2[0], 1);
+                val prl_1: *nn.Parameter = nn.parameter(?mr1, "p_rel", ?dv2[0], 1);
+                if (pr_0 == nil || pdt_0 == nil || prl_0 == nil || pr_1 == nil || pdt_1 == nil || prl_1 == nil ||
+                    !sync_seed_vec(pr_0, ?gb0[0], 2) || !sync_seed_vec(prl_0, ?gb0[0], 2)) {
+                    rc = 32;
+                }
+                or {
+                    val bad_dt: *T.Tensor = T.blank_as(?mr0.memory, ?dv2[0], 1, 0, B.DType.double{});
+                    if (bad_dt == nil) {
+                        rc = 33;
+                    }
+                    or {
+                        pdt_0.value.store.grad      = bad_dt;
+                        pdt_0.value.store.exclusive = 1;
+                        pdt_0.value.store.pass      = mr0.memory.pass;
+
+                        val old_ptr:     *T.Tensor = pr_0.value.store.grad;
+                        val old_ver:     u64       = old_ptr.store.version;
+                        val old_dt_ptr:  *T.Tensor = bad_dt;
+                        val old_rel_ptr: *T.Tensor = prl_0.value.store.grad;
+                        T.drop(old_rel_ptr);
+
+                        optim.zero_grad(?mr0);
+                        optim.zero_grad(?mr1);
+                        var gdt: [2]f64 = [2]f64{6.0, 8.0};
+                        var edt: [2]f64 = [2]f64{3.0, 4.0};
+                        var grl: [2]f64 = [2]f64{4.0, -2.0};
+                        var erl: [2]f64 = [2]f64{2.0, -1.0};
+                        if (!sync_seed_vec(pr_1, ?g_r1[0], 2) || !sync_seed_vec(pdt_1, ?gdt[0], 2) ||
+                            !sync_seed_vec(prl_1, ?grl[0], 2) ||
+                            !run_sync_pair(?c.groups[0], ?mr0, nil, ?c.groups[1], ?mr1, nil, ?e0, ?e1) ||
+                            !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                            pr_0.value.store.grad != old_ptr || old_ptr.store.version != old_ver + 1 ||
+                            pr_0.value.store.pass != mr0.memory.pass || !sync_grad_eq(pr_0, ?e_r1[0], 2) ||
+                            pdt_0.value.store.grad == old_dt_ptr ||
+                            !B.same(pdt_0.value.store.grad.store.buffer.dtype, B.DType.single{}) ||
+                            pdt_0.value.store.exclusive != 1 || pdt_0.value.store.grad.store.version != 1 ||
+                            !sync_grad_eq(pdt_0, ?edt[0], 2) ||
+                            old_rel_ptr.store.released != 1 || prl_0.value.store.grad == old_rel_ptr ||
+                            prl_0.value.store.grad.store.released != 0 || prl_0.value.store.exclusive != 1 ||
+                            prl_0.value.store.grad.store.version != 1 || !sync_grad_eq(prl_0, ?erl[0], 2)) {
+                            rc = 34;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # (f) non-exclusive (1, 1) gradient allocates fresh buffer and leaves original untouched
+    if (rc == 0) {
+        var mn0: nn.Model;
+        var mn1: nn.Model;
+        if (!sync_model_init(?mn0, ?c.devs[0], B.DType.double{}, 20)) {
+            rc = 35;
+        }
+        or {
+            fin { nn.dnit(?mn0); }
+            if (!sync_model_init(?mn1, ?c.devs[1], B.DType.double{}, 21)) {
+                rc = 36;
+            }
+            or {
+                fin { nn.dnit(?mn1); }
+                val p0: *nn.Parameter = nn.parameter(?mn0, "p", ?dv2[0], 1);
+                val p1: *nn.Parameter = nn.parameter(?mn1, "p", ?dv2[0], 1);
+                if (p0 == nil || p1 == nil || !sync_seed_vec(p0, ?gb0[0], 2) || !sync_seed_vec(p1, ?gb1[0], 2)) {
+                    rc = 37;
+                }
+                or {
+                    val orig_grad: *T.Tensor = p0.value.store.grad;
+                    val orig_ver:  u64       = orig_grad.store.version;
+                    p0.value.store.exclusive = 0;
+                    if (!run_sync_pair(?c.groups[0], ?mn0, nil, ?c.groups[1], ?mn1, nil, ?e0, ?e1) ||
+                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                        orig_grad.store.version != orig_ver || !verify_tensor_values(orig_grad, ?gb0[0], 2) ||
+                        p0.value.store.grad == orig_grad || p0.value.store.exclusive != 1 ||
+                        p0.value.store.grad.store.version != 1 ||
+                        !sync_grad_eq(p0, ?eb[0], 2) || !sync_grad_eq(p1, ?eb[0], 2)) {
+                        rc = 38;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cluster_close(?c, ?chk) || rc != 0) {
+        if (rc != 0) { ret rc; }
+        ret 39;
+    }
+}
+
+test dist_rv__sync_gradients_two_step_absence_under_adamw_decay {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var c: TestCluster;
+    if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+    var rc: i32 = 0;
+
+    {
+        var dv2: [1]usize = [1]usize{2};
+        var w1:  [2]f64   = [2]f64{1.0, -1.5};
+        var w2:  [2]f64   = [2]f64{-0.5, 2.5};
+        var w3:  [2]f64   = [2]f64{2.0, -3.0};
+        var g1a: [2]f64   = [2]f64{1.0, 2.0};
+        var g2a: [2]f64   = [2]f64{-1.0, 0.5};
+        var g3a: [2]f64   = [2]f64{0.5, -1.0};
+        var g1b: [2]f64   = [2]f64{4.0, -2.0};
+        var g1m: [2]f64   = [2]f64{2.0, -1.0};
+        var g2b: [2]f64   = [2]f64{-6.0, 8.0};
+        var g2m: [2]f64   = [2]f64{-3.0, 4.0};
+
+        var m0:   nn.Model;
+        var m1:   nn.Model;
+        var mref: nn.Model;
+        if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+            rc = 3;
+        }
+        or {
+            fin { nn.dnit(?m0); }
+            if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 1)) {
+                rc = 4;
+            }
+            or {
+                fin { nn.dnit(?m1); }
+                if (!sync_model_init(?mref, ?cpu.HOST, B.DType.double{}, 1)) {
+                    rc = 5;
+                }
+                or {
+                    fin { nn.dnit(?mref); }
+                    val p1_0: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val p2_0: *nn.Parameter = nn.parameter(?m0, "p2", ?dv2[0], 1);
+                    val p3_0: *nn.Parameter = nn.parameter(?m0, "p3", ?dv2[0], 1);
+                    val p1_1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    val p2_1: *nn.Parameter = nn.parameter(?m1, "p2", ?dv2[0], 1);
+                    val p3_1: *nn.Parameter = nn.parameter(?m1, "p3", ?dv2[0], 1);
+                    val p1_r: *nn.Parameter = nn.parameter(?mref, "p1", ?dv2[0], 1);
+                    val p2_r: *nn.Parameter = nn.parameter(?mref, "p2", ?dv2[0], 1);
+                    val p3_r: *nn.Parameter = nn.parameter(?mref, "p3", ?dv2[0], 1);
+                    if (p1_0 == nil || p2_0 == nil || p3_0 == nil ||
+                        p1_1 == nil || p2_1 == nil || p3_1 == nil ||
+                        p1_r == nil || p2_r == nil || p3_r == nil ||
+                        !T.upload(p1_0.value, ?w1[0], 2) || !T.upload(p2_0.value, ?w2[0], 2) || !T.upload(p3_0.value, ?w3[0], 2) ||
+                        !T.upload(p1_1.value, ?w1[0], 2) || !T.upload(p2_1.value, ?w2[0], 2) || !T.upload(p3_1.value, ?w3[0], 2) ||
+                        !T.upload(p1_r.value, ?w1[0], 2) || !T.upload(p2_r.value, ?w2[0], 2) || !T.upload(p3_r.value, ?w3[0], 2)) {
+                        rc = 6;
+                    }
+                    or {
+                        var opt0:   optim.Optimizer;
+                        var opt1:   optim.Optimizer;
+                        var optref: optim.Optimizer;
+                        if (!optim.init(?opt0, ?m0, optim.adamw(0.1), 0.1)) {
+                            rc = 7;
+                        }
+                        or {
+                            fin { optim.dnit(?opt0); }
+                            if (!optim.init(?opt1, ?m1, optim.adamw(0.1), 0.1)) {
+                                rc = 8;
+                            }
+                            or {
+                                fin { optim.dnit(?opt1); }
+                                if (!optim.init(?optref, ?mref, optim.adamw(0.1), 0.1)) {
+                                    rc = 9;
+                                }
+                                or {
+                                    fin { optim.dnit(?optref); }
+                                    var e0: D.Error;
+                                    var e1: D.Error;
+                                    # Step 1: all ranks backward on p1, p2, p3 -> sync -> step
+                                    if (!sync_seed_vec(p1_0, ?g1a[0], 2) || !sync_seed_vec(p2_0, ?g2a[0], 2) || !sync_seed_vec(p3_0, ?g3a[0], 2) ||
+                                        !sync_seed_vec(p1_1, ?g1a[0], 2) || !sync_seed_vec(p2_1, ?g2a[0], 2) || !sync_seed_vec(p3_1, ?g3a[0], 2) ||
+                                        !sync_seed_vec(p1_r, ?g1a[0], 2) || !sync_seed_vec(p2_r, ?g2a[0], 2) || !sync_seed_vec(p3_r, ?g3a[0], 2) ||
+                                        !run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                        !optim.step(?opt0) || !optim.step(?opt1) || !optim.step(?optref)) {
+                                        rc = 10;
+                                    }
+                                    or {
+                                        val s1_0:  *optim.State = sync_find_state(?opt0, p1_0);
+                                        val s2_0:  *optim.State = sync_find_state(?opt0, p2_0);
+                                        val s3_0:  *optim.State = sync_find_state(?opt0, p3_0);
+                                        val s1_1:  *optim.State = sync_find_state(?opt1, p1_1);
+                                        val s2_1:  *optim.State = sync_find_state(?opt1, p2_1);
+                                        val s3_1:  *optim.State = sync_find_state(?opt1, p3_1);
+                                        var p3w0:  [2]f64;
+                                        var p3w1:  [2]f64;
+                                        var m3_0a: [2]f64;
+                                        var m3_0b: [2]f64;
+                                        var m3_1a: [2]f64;
+                                        var m3_1b: [2]f64;
+                                        if (s1_0 == nil || s2_0 == nil || s3_0 == nil ||
+                                            s1_1 == nil || s2_1 == nil || s3_1 == nil ||
+                                            p3_0.value.store.grad == nil || p3_1.value.store.grad == nil ||
+                                            s3_0.steps != 1 || s3_1.steps != 1 ||
+                                            !T.download(p3_0.value, ?p3w0[0], 2) || !T.download(p3_1.value, ?p3w1[0], 2) ||
+                                            !T.download(s3_0.slots[0], ?m3_0a[0], 2) || !T.download(s3_0.slots[1], ?m3_0b[0], 2) ||
+                                            !T.download(s3_1.slots[0], ?m3_1a[0], 2) || !T.download(s3_1.slots[1], ?m3_1b[0], 2) ||
+                                            (p3w0[0] == w3[0] && p3w0[1] == w3[1]) ||
+                                            (m3_0a[0] == 0.0 && m3_0a[1] == 0.0) || (m3_0b[0] == 0.0 && m3_0b[1] == 0.0)) {
+                                            rc = 11;
+                                        }
+                                        or {
+                                            val v3_0:  u64 = p3_0.value.store.version;
+                                            val gv3_0: u64 = p3_0.value.store.grad.store.version;
+                                            val s30v0: u64 = s3_0.slots[0].store.version;
+                                            val s30v1: u64 = s3_0.slots[1].store.version;
+                                            val v3_1:  u64 = p3_1.value.store.version;
+                                            val gv3_1: u64 = p3_1.value.store.grad.store.version;
+                                            val s31v0: u64 = s3_1.slots[0].store.version;
+                                            val s31v1: u64 = s3_1.slots[1].store.version;
+
+                                            # Step 2: Rank 0 touches only p1, Rank 1 touches only p2, both omit p3
+                                            optim.zero_grad(?m0);
+                                            optim.zero_grad(?m1);
+                                            optim.zero_grad(?mref);
+                                            if (!sync_seed_vec(p1_0, ?g1b[0], 2) || !sync_seed_vec(p2_1, ?g2b[0], 2) ||
+                                                !sync_seed_vec(p1_r, ?g1m[0], 2) || !sync_seed_vec(p2_r, ?g2m[0], 2) ||
+                                                !run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                                !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                                p3_0.value.store.grad == nil || p3_1.value.store.grad == nil ||
+                                                T.gradient(p3_0.value) != nil || T.gradient(p3_1.value) != nil ||
+                                                !sync_grad_eq(p1_0, ?g1m[0], 2) || !sync_grad_eq(p1_1, ?g1m[0], 2) ||
+                                                !sync_grad_eq(p2_0, ?g2m[0], 2) || !sync_grad_eq(p2_1, ?g2m[0], 2)) {
+                                                rc = 12;
+                                            }
+                                            or (!optim.step(?opt0) || !optim.step(?opt1) || !optim.step(?optref)) {
+                                                rc = 13;
+                                            }
+                                            or {
+                                                var r1w: [2]f64;
+                                                var r2w: [2]f64;
+                                                if (!T.download(p1_r.value, ?r1w[0], 2) || !T.download(p2_r.value, ?r2w[0], 2) ||
+                                                    T.gradient(p3_0.value) != nil || T.gradient(p3_1.value) != nil ||
+                                                    p3_0.value.store.grad == nil || p3_1.value.store.grad == nil ||
+                                                    !verify_tensor_values(p3_0.value, ?p3w0[0], 2) ||
+                                                    !verify_tensor_values(p3_1.value, ?p3w1[0], 2) ||
+                                                    p3_0.value.store.version != v3_0 || p3_1.value.store.version != v3_1 ||
+                                                    p3_0.value.store.grad.store.version != gv3_0 ||
+                                                    p3_1.value.store.grad.store.version != gv3_1 ||
+                                                    s3_0.steps != 1 || s3_1.steps != 1 ||
+                                                    s3_0.slots[0].store.version != s30v0 || s3_0.slots[1].store.version != s30v1 ||
+                                                    s3_1.slots[0].store.version != s31v0 || s3_1.slots[1].store.version != s31v1 ||
+                                                    !verify_tensor_values(s3_0.slots[0], ?m3_0a[0], 2) ||
+                                                    !verify_tensor_values(s3_0.slots[1], ?m3_0b[0], 2) ||
+                                                    !verify_tensor_values(s3_1.slots[0], ?m3_1a[0], 2) ||
+                                                    !verify_tensor_values(s3_1.slots[1], ?m3_1b[0], 2) ||
+                                                    s1_0.steps != 2 || s2_0.steps != 2 ||
+                                                    s1_1.steps != 2 || s2_1.steps != 2 ||
+                                                    !verify_tensor_values(p1_0.value, ?r1w[0], 2) ||
+                                                    !verify_tensor_values(p1_1.value, ?r1w[0], 2) ||
+                                                    !verify_tensor_values(p2_0.value, ?r2w[0], 2) ||
+                                                    !verify_tensor_values(p2_1.value, ?r2w[0], 2)) {
+                                                    rc = 14;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cluster_close(?c, ?chk) || rc != 0) {
+        if (rc != 0) { ret rc; }
+        ret 15;
+    }
+}
+
+test dist_rv__sync_gradients_local_norm_clipping_without_double_counting {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var c: TestCluster;
+    if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+    var rc: i32 = 0;
+
+    {
+        var dv2:   [1]usize = [1]usize{2};
+        var w0:    [2]f64   = [2]f64{10.0, 10.0};
+        var g1_r0: [2]f64   = [2]f64{6.0, 0.0};
+        var g2_r1: [2]f64   = [2]f64{0.0, 8.0};
+        var g1_m:  [2]f64   = [2]f64{3.0, 0.0};
+        var g2_m:  [2]f64   = [2]f64{0.0, 4.0};
+        val bad_s: f64      = 0.2 / F.sqrt_f64(2.0);
+        var bad1:  [2]f64   = [2]f64{10.0 - 3.0 * bad_s, 10.0};
+        var bad2:  [2]f64   = [2]f64{10.0, 10.0 - 4.0 * bad_s};
+
+        var m0:   nn.Model;
+        var m1:   nn.Model;
+        var mref: nn.Model;
+        if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+            rc = 3;
+        }
+        or {
+            fin { nn.dnit(?m0); }
+            if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 1)) {
+                rc = 4;
+            }
+            or {
+                fin { nn.dnit(?m1); }
+                if (!sync_model_init(?mref, ?cpu.HOST, B.DType.double{}, 1)) {
+                    rc = 5;
+                }
+                or {
+                    fin { nn.dnit(?mref); }
+                    val p1_0: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val p2_0: *nn.Parameter = nn.parameter(?m0, "p2", ?dv2[0], 1);
+                    val p1_1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    val p2_1: *nn.Parameter = nn.parameter(?m1, "p2", ?dv2[0], 1);
+                    val p1_r: *nn.Parameter = nn.parameter(?mref, "p1", ?dv2[0], 1);
+                    val p2_r: *nn.Parameter = nn.parameter(?mref, "p2", ?dv2[0], 1);
+                    if (p1_0 == nil || p2_0 == nil || p1_1 == nil || p2_1 == nil || p1_r == nil || p2_r == nil ||
+                        !T.upload(p1_0.value, ?w0[0], 2) || !T.upload(p2_0.value, ?w0[0], 2) ||
+                        !T.upload(p1_1.value, ?w0[0], 2) || !T.upload(p2_1.value, ?w0[0], 2) ||
+                        !T.upload(p1_r.value, ?w0[0], 2) || !T.upload(p2_r.value, ?w0[0], 2)) {
+                        rc = 6;
+                    }
+                    or {
+                        var opt0:   optim.Optimizer;
+                        var opt1:   optim.Optimizer;
+                        var optref: optim.Optimizer;
+                        if (!optim.init(?opt0, ?m0, optim.sgd(), 1.0)) {
+                            rc = 7;
+                        }
+                        or {
+                            fin { optim.dnit(?opt0); }
+                            if (!optim.init(?opt1, ?m1, optim.sgd(), 1.0)) {
+                                rc = 8;
+                            }
+                            or {
+                                fin { optim.dnit(?opt1); }
+                                if (!optim.init(?optref, ?mref, optim.sgd(), 1.0)) {
+                                    rc = 9;
+                                }
+                                or {
+                                    fin { optim.dnit(?optref); }
+                                    opt0.clip   = optim.Clip.norm{1.0};
+                                    opt1.clip   = optim.Clip.norm{1.0};
+                                    optref.clip = optim.Clip.norm{1.0};
+                                    var e0:  D.Error;
+                                    var e1:  D.Error;
+                                    var r1w: [2]f64;
+                                    var r2w: [2]f64;
+                                    if (!sync_seed_vec(p1_0, ?g1_r0[0], 2) || !sync_seed_vec(p2_1, ?g2_r1[0], 2) ||
+                                        !sync_seed_vec(p1_r, ?g1_m[0], 2) || !sync_seed_vec(p2_r, ?g2_m[0], 2) ||
+                                        !run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                                        !err_eq(e0, D.Error.ok{}) || !err_eq(e1, D.Error.ok{}) ||
+                                        !optim.step(?opt0) || !optim.step(?opt1) || !optim.step(?optref) ||
+                                        !T.download(p1_r.value, ?r1w[0], 2) || !T.download(p2_r.value, ?r2w[0], 2) ||
+                                        !sync_vals_close(p1_0.value, ?r1w[0], 2, 1.0e-12) ||
+                                        !sync_vals_close(p2_0.value, ?r2w[0], 2, 1.0e-12) ||
+                                        !sync_vals_close(p1_1.value, ?r1w[0], 2, 1.0e-12) ||
+                                        !sync_vals_close(p2_1.value, ?r2w[0], 2, 1.0e-12) ||
+                                        sync_vals_close(p1_0.value, ?bad1[0], 2, 1.0e-3) ||
+                                        sync_vals_close(p2_0.value, ?bad2[0], 2, 1.0e-3)) {
+                                        rc = 10;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!cluster_close(?c, ?chk) || rc != 0) {
+        if (rc != 0) { ret rc; }
+        ret 11;
+    }
+}
+
+test dist_rv__sync_gradients_late_reduction_failure_faults_group {
+    var chk:   testing.Testing;
+    var lt:    LockedTesting;
+    var alloc: A.Allocator;
+    if (!chk_init(?chk)) { ret 1; }
+    alloc = locked_alloc(?lt, ?chk);
+
+    var dv2: [1]usize = [1]usize{2};
+    var gb0: [2]f64   = [2]f64{2.0, 4.0};
+    var gb1: [2]f64   = [2]f64{6.0, 8.0};
+    var eb:  [2]f64   = [2]f64{4.0, 6.0};
+    var gp1: [2]f64   = [2]f64{10.0, -2.0};
+
+    # Subcase A: fail_upload_on = 6 (Stage-4 post-write failure on p1 after p0 published)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 2; }
+        var rc: i32 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                rc = 3;
+            }
+            or {
+                fin { nn.dnit(?m0); }
+                if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    rc = 4;
+                }
+                or {
+                    fin { nn.dnit(?m1); }
+                    val p0_0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                    val p1_0: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val p0_1: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    val p1_1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    if (p0_0 == nil || p1_0 == nil || p0_1 == nil || p1_1 == nil ||
+                        !sync_seed_vec(p0_0, ?gb0[0], 2) || !sync_seed_vec(p1_0, ?gp1[0], 2) ||
+                        !sync_seed_vec(p0_1, ?gb1[0], 2)) {
+                        rc = 5;
+                    }
+                    or {
+                        val p1_0_gver: u64 = p1_0.value.store.grad.store.version;
+                        c.ctxs[0].uploads        = 0;
+                        c.ctxs[0].downloads      = 0;
+                        c.ctxs[0].allocs         = 0;
+                        c.ctxs[1].uploads        = 0;
+                        c.ctxs[1].downloads      = 0;
+                        c.ctxs[1].allocs         = 0;
+                        c.ctxs[1].fail_upload_on = 6;
+                        var e0: D.Error;
+                        var e1: D.Error;
+                        if (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                            !err_eq(e0, D.Error.backend{}) || !err_eq(e1, D.Error.backend{}) ||
+                            !err_eq(c.groups[0].last_error, D.Error.backend{}) ||
+                            !err_eq(c.groups[1].last_error, D.Error.backend{}) ||
+                            D.faulted(?c.groups[0]) != 1 || D.faulted(?c.groups[1]) != 1 ||
+                            faulted(?c.r) != 1 ||
+                            !sync_grad_eq(p0_0, ?eb[0], 2) || !sync_grad_eq(p0_1, ?eb[0], 2) ||
+                            T.gradient(p1_1.value) != nil ||
+                            p1_0.value.store.grad == nil || p1_0.value.store.grad.store.unloaded != 1 ||
+                            p1_0.value.store.grad.store.version != p1_0_gver) {
+                            rc = 6;
+                        }
+                        or {
+                            val seq0: u64     = c.groups[0].seq;
+                            val seq1: u64     = c.groups[1].seq;
+                            val f0:   D.Error = D.sync_gradients(?c.groups[0], ?m0, nil);
+                            val f1:   D.Error = D.sync_gradients(?c.groups[1], ?m1, nil);
+                            if (!err_eq(f0, D.Error.faulted{}) || !err_eq(f1, D.Error.faulted{}) ||
+                                c.groups[0].seq != seq0 || c.groups[1].seq != seq1) {
+                                rc = 7;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 8;
+        }
+    }
+
+    # Subcase B: fail_download_on = 5 (Stage-1 recoverable download failure on Rank 1 p1 after p0 published)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 9; }
+        var rc: i32 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                rc = 10;
+            }
+            or {
+                fin { nn.dnit(?m0); }
+                if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    rc = 11;
+                }
+                or {
+                    fin { nn.dnit(?m1); }
+                    val p0_0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                    val p1_0: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val p0_1: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    val p1_1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    if (p0_0 == nil || p1_0 == nil || p0_1 == nil || p1_1 == nil ||
+                        !sync_seed_vec(p0_0, ?gb0[0], 2) || !sync_seed_vec(p1_0, ?gp1[0], 2) ||
+                        !sync_seed_vec(p0_1, ?gb1[0], 2)) {
+                        rc = 12;
+                    }
+                    or {
+                        val p1_0_gver: u64 = p1_0.value.store.grad.store.version;
+                        c.ctxs[0].uploads          = 0;
+                        c.ctxs[0].downloads        = 0;
+                        c.ctxs[0].allocs           = 0;
+                        c.ctxs[1].uploads          = 0;
+                        c.ctxs[1].downloads        = 0;
+                        c.ctxs[1].allocs           = 0;
+                        c.ctxs[1].fail_download_on = 5;
+                        var e0: D.Error;
+                        var e1: D.Error;
+                        if (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                            !err_eq(e1, D.Error.backend{}) || !err_eq(e0, D.Error.peer_rejected{}) ||
+                            D.faulted(?c.groups[0]) != 1 || D.faulted(?c.groups[1]) != 1 ||
+                            faulted(?c.r) != 0 ||
+                            !sync_grad_eq(p0_0, ?eb[0], 2) || !sync_grad_eq(p0_1, ?eb[0], 2) ||
+                            T.gradient(p1_1.value) != nil ||
+                            p1_0.value.store.grad == nil || p1_0.value.store.grad.store.unloaded != 0 ||
+                            p1_0.value.store.grad.store.version != p1_0_gver ||
+                            !sync_grad_eq(p1_0, ?gp1[0], 2)) {
+                            rc = 13;
+                        }
+                        or {
+                            val seq0: u64     = c.groups[0].seq;
+                            val seq1: u64     = c.groups[1].seq;
+                            val f0:   D.Error = D.sync_gradients(?c.groups[0], ?m0, nil);
+                            val f1:   D.Error = D.sync_gradients(?c.groups[1], ?m1, nil);
+                            if (!err_eq(f0, D.Error.faulted{}) || !err_eq(f1, D.Error.faulted{}) ||
+                                c.groups[0].seq != seq0 || c.groups[1].seq != seq1) {
+                                rc = 14;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 15;
+        }
+    }
+
+    # Subcase C: fail_fill = 1 (local (1, 0) K.fill failure on Rank 1 p1 after p0 published)
+    {
+        var c: TestCluster;
+        if (!cluster_open(?c, ?alloc, 2, 2000)) { ret 16; }
+        var rc: i32 = 0;
+        {
+            var m0: nn.Model;
+            var m1: nn.Model;
+            if (!sync_model_init(?m0, ?c.devs[0], B.DType.double{}, 1)) {
+                rc = 17;
+            }
+            or {
+                fin { nn.dnit(?m0); }
+                if (!sync_model_init(?m1, ?c.devs[1], B.DType.double{}, 2)) {
+                    rc = 18;
+                }
+                or {
+                    fin { nn.dnit(?m1); }
+                    val p0_0: *nn.Parameter = nn.parameter(?m0, "p0", ?dv2[0], 1);
+                    val p1_0: *nn.Parameter = nn.parameter(?m0, "p1", ?dv2[0], 1);
+                    val p0_1: *nn.Parameter = nn.parameter(?m1, "p0", ?dv2[0], 1);
+                    val p1_1: *nn.Parameter = nn.parameter(?m1, "p1", ?dv2[0], 1);
+                    if (p0_0 == nil || p1_0 == nil || p0_1 == nil || p1_1 == nil ||
+                        !sync_seed_vec(p0_0, ?gb0[0], 2) || !sync_seed_vec(p1_0, ?gp1[0], 2) ||
+                        !sync_seed_vec(p0_1, ?gb1[0], 2)) {
+                        rc = 19;
+                    }
+                    or {
+                        val p1_0_gver: u64 = p1_0.value.store.grad.store.version;
+                        c.ctxs[0].uploads   = 0;
+                        c.ctxs[0].downloads = 0;
+                        c.ctxs[0].allocs    = 0;
+                        c.ctxs[1].uploads   = 0;
+                        c.ctxs[1].downloads = 0;
+                        c.ctxs[1].allocs    = 0;
+                        c.ctxs[1].fail_fill = 1;
+                        var e0: D.Error;
+                        var e1: D.Error;
+                        if (!run_sync_pair(?c.groups[0], ?m0, nil, ?c.groups[1], ?m1, nil, ?e0, ?e1) ||
+                            !err_eq(e1, D.Error.backend{}) || !err_eq(e0, D.Error.peer_rejected{}) ||
+                            D.faulted(?c.groups[0]) != 1 || D.faulted(?c.groups[1]) != 1 ||
+                            faulted(?c.r) != 0 ||
+                            !sync_grad_eq(p0_0, ?eb[0], 2) || !sync_grad_eq(p0_1, ?eb[0], 2) ||
+                            T.gradient(p1_1.value) != nil || p1_1.value.store.grad != nil ||
+                            p1_0.value.store.grad == nil || p1_0.value.store.grad.store.unloaded != 0 ||
+                            p1_0.value.store.grad.store.version != p1_0_gver ||
+                            !sync_grad_eq(p1_0, ?gp1[0], 2)) {
+                            rc = 20;
+                        }
+                        or {
+                            val seq0: u64     = c.groups[0].seq;
+                            val seq1: u64     = c.groups[1].seq;
+                            val f0:   D.Error = D.sync_gradients(?c.groups[0], ?m0, nil);
+                            val f1:   D.Error = D.sync_gradients(?c.groups[1], ?m1, nil);
+                            if (!err_eq(f0, D.Error.faulted{}) || !err_eq(f1, D.Error.faulted{}) ||
+                                c.groups[0].seq != seq0 || c.groups[1].seq != seq1) {
+                                rc = 21;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!cluster_close(?c, ?chk) || rc != 0) {
+            if (rc != 0) { ret rc; }
+            ret 22;
+        }
     }
 }

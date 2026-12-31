@@ -2,7 +2,7 @@
 
 [SMLL](../README.md) · [API reference](smll/README.md) · [Examples](examples.md)
 
-`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `dnit`, `faulted`, and `name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
+`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `dnit`, `faulted`, and `name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
 
 ## Creating a rendezvous and joining ranks
 
@@ -78,6 +78,18 @@ For a row-parallel linear layer whose input activations and weight columns are s
 5. **Round 2 rejection vote:** Pass `ack` to in-place `dist.all_reduce(g, vote, vote, ReduceOp.sum{})`, substituting `nil` when `y == nil`. Peers receive recoverable `Error.peer_rejected`, while the failing rank maps `Error.configuration` to `Error.backend` without faulting the group. Publish `@out = y` only when Round 2 succeeds.
 
 See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-rank CPU example.
+
+## Gradient synchronization
+
+- **Signature and `backward` context:** `dist.sync_gradients(?g, ?model, backward)` runs after local backward and accumulation finish. `backward` is compared only by pointer identity against `?model.memory` (never dereferenced) and passed straight to `ops.gradient_type`: pass the step tape (`?step_tape`) or `nil` for standard cross-tape `tensor.bind` training (`backend.accumulation(model.memory.dtype)`), or `?model.memory` for same-tape backward (preserving `half`/`bfloat` or narrow autocast precision).
+- **Ordered manifest agreement before presence mask:** Walks `model.first` in registration order, skipping non-trainable parameters (`nn.buffer` and frozen parameters). Before exchanging the presence mask, all ranks agree via (1) `all_reduce(max)` on `[manifest_bytes, -manifest_bytes]` (bounded to `0x7fffffff` bytes), (2) `broadcast(root = 0)` of the LE64-framed manifest `(trainable_count, [name_len, name_bytes, rank, dims[0..rank], grad_dtype]*)` (integer fields LE64, `grad_dtype` as a 1-byte dtype tag), and (3) `all_reduce(max)` on the byte-exact comparison vote. Any disagreement latches fatal `Error.mismatch` on every participating `Group` before touching any gradient or entering the presence mask. Empty, all-frozen, or buffer-only models (`trainable_count == 0`) return `Error.ok` after the manifest vote without exchanging a presence mask.
+- **Presence mask and `(any, local)` rules:** Active trainable parameters are synchronized in registration order with `ReduceOp.mean`, so a gradient present on only 1 of `world` ranks is divided by `world` (not contributor count) on every rank:
+  - `(0, 0)` (globally absent): untouched — `tensor.gradient(p.value)` stays `nil` (even if `p.value.store.grad` holds an old stale allocation after `optim.zero_grad`), so `optim` skips slot updates, step bumps, and weight decay.
+  - `(1, 0)` (absent locally, present on a peer): reuses a valid exclusive stale `store.grad` matching `ops.gradient_type` and shape, or allocates a fresh `tensor.blank_as` tensor (resetting `model.memory.failure` on recoverable OOM so the model tape is never permanently poisoned), zeroes it with `kernel.fill(dst, 0.0)`, reduces with `ReduceOp.mean`, and on `ok` calls `tensor.persist` (for fresh allocations), sets `store.exclusive = 1`, and publishes `store.pass = model.memory.pass`.
+  - `(1, 1)` (present locally): reduces in place when `store.exclusive == 1`, or out-of-place into a freshly allocated exclusive buffer when `store.exclusive == 0` (leaving recorded-graph gradients untouched).
+- **Version accounting:** Only the gradient tensor's `store.version` bumps once (performed by `all_reduce`; `sync_gradients` adds no extra bump). `p.value.store.version` is never bumped, keeping `optim.current` master weights intact.
+- **Local norm clipping:** Because every rank holds the identical averaged replica gradient after `sync_gradients`, `optim.Clip.norm` runs locally without summing squared norms across ranks (no `sqrt(world)` double-counting).
+- **Failure semantics (`dist.faulted` vs `rendezvous.faulted`):** Single-rank preflight errors (including `model == nil`, wrong device, unloaded or invalid tensors, `manifest_t` read errors on `rank != 0`, `vote_t` unpack errors, and parameter-0 `(1, 0)` OOM/`fill` failure) enter scheduled collectives with `nil` so peers receive recoverable `Error.peer_rejected` without deadlocking or faulting. Protocol-level faults — manifest disagreement (`Error.mismatch`) and any failure after at least one parameter has already been published (whether transport-fatal or recoverable) — latch `g.faulted = 1` on every participating `Group` so callers abort instead of stepping on mixed averaged and local gradients; `rendezvous.faulted` latches only on transport-level faults. Header, vote, or mask read failures also latch `g.faulted = 1` locally on the failing rank.
 
 ## Failure handling
 

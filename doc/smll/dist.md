@@ -2,18 +2,19 @@
 
 # smll.dist
 
-synchronous collective and directed point-to-point communication contract over device-resident tensors. backend
-transports implement Group callbacks
+synchronous collective, gradient synchronization, and directed point-to-point communication contract over
+device-resident tensors. backend transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
 with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
 explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
+sync_gradients coordinates manifest agreement, presence masking, and mean gradient reduction across model parameters;
 send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
 sequence spaces disjoint from Group.seq; fatal errors latch faulted and leave the group permanently unusable
 
 Source: [`src/dist.mach`](../../src/dist.mach)
 
-Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
+Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.tensor`](tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -29,6 +30,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.tensor`](tensor.md).
 | [`broadcast`](#broadcast) | broadcast src from root across every rank of g and write the result into dst |
 | [`send`](#send) | send src directly to dst_rank on a per-pair sequence space disjoint from g.seq |
 | [`recv`](#recv) | receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq |
+| [`sync_gradients`](#sync_gradients) | average trainable parameter gradients across every rank of g using the host-driven collective sequence |
 | [`dnit`](#dnit) | detach g from its transport via leave and zero every field |
 | [`faulted`](#faulted) | whether a group is permanently faulted |
 | [`name`](#name) | static lowercase name of a collective error |
@@ -272,6 +274,32 @@ forwarding dst even when nil
 | `dst` | output tensor on g.device backed by owned storage, forwarded to transport preflight even when nil |
 | `src_rank` | source rank index in 0..g.world distinct from g.rank |
 | **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### sync_gradients
+
+```mach
+pub fun sync_gradients(g: *Group, model: *smll.nn.Model, backward: *smll.tensor.Tape) Error
+```
+
+average trainable parameter gradients across every rank of g using the host-driven collective sequence
+
+validates group readiness before any collective without modifying g.last_error or faulting, then runs local
+preflight and coordinates manifest length agreement, rank-0 manifest broadcast, manifest content agreement,
+presence-mask exchange, and per-parameter mean gradient all-reduction in model registration order. backward is
+compared only by pointer identity against ?model.memory (never dereferenced; nil is safe for cross-tape
+training via ops.gradient_type). manifest agreement completes before presence-mask exchange; any manifest
+mismatch latches g.faulted = 1 and returns mismatch on every participating group. protocol-level faults
+(manifest mismatch, header/vote/mask read failure, or a late recoverable failure after partial publication)
+latch g.faulted = 1 (locally on a read failure) while the transport's rendezvous.faulted latches only on
+transport-level faults; a manifest_t read failure on rank != 0 (or vote_t unpack failure) recovers via
+vote_arg = nil in the manifest-vote collective
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread with all_reduce, broadcast, and a usable device |
+| `model` | model whose trainable parameters reside on g.device and ?model.memory, nil joins preflight rejection cleanly |
+| `backward` | backward tape pointer compared only by identity against ?model.memory, nil for standard cross-tape gradients |
+| **returns** | ok on success, configuration/shape/dtype/device/allocation/backend/peer_rejected on rejection, or fatal error |
 
 ### dnit
 
