@@ -225,22 +225,44 @@ pub rec Group {
     factor: f64;
 }
 
+# return the effective update rule for one parameter state
+# ---
+# o:   optimizer owning the state
+# s:   parameter state belonging to o
+# ret: group method when assigned, otherwise the optimizer default method
+pub fun parameter_method(o: *Optimizer, s: *State) Method {
+    if (s.group.factor != 0.0) { ret s.group.method; }
+    ret o.method;
+}
+
+# clear cached gradient norm and slot-version proofs across all parameter states
+# ---
+# o: optimizer whose proofs should be invalidated
+pub fun reset_proofs(o: *Optimizer) {
+    if (o == nil) { ret; }
+    o.bound = 0.0;
+    var s: *State = o.first;
+    for (s != nil) {
+        s.left = FOREIGN;
+        s      = s.next;
+    }
+}
+
 # assign a group to one parameter without resetting its moments or step count
 # ---
 # o:     optimizer owning the parameter state
 # p:     registered parameter
-# group: update settings, recreated by the caller before resuming a checkpoint
+# group: update settings compatible with the parameter's current method
 # ret:   one if the parameter and settings are compatible
 pub fun assign(o: *Optimizer, p: *Parameter, group: Group) u1 {
-    if (o == nil || o.plan_active != 0) { ret 0; }
-    val a: Method = o.method;
-    val b: Method = group.method;
-    if (!(group.factor > 0.0) || !finite(group.factor) || !sound(b) || slots(a) != slots(b))                                   { ret 0; }
-    if (!(sel a.adam && sel b.adam || sel a.adamw && sel b.adamw || sel a.sgd && sel b.sgd || sel a.rmsprop && sel b.rmsprop)) { ret 0; }
+    if (o == nil || o.plan_active != 0)                                                { ret 0; }
+    if (!(group.factor > 0.0) || !finite(group.factor) || !valid_method(group.method)) { ret 0; }
 
     var s: *State = o.first;
     for (s != nil) {
         if (s.param == p) {
+            val current_method: Method = parameter_method(o, s);
+            if (!same_kind(current_method, group.method) || slots(current_method) != slots(group.method)) { ret 0; }
             s.group = group;
             ret 1;
         }
@@ -337,21 +359,36 @@ pub fun slots(method: Method) usize {
     ret 2;
 }
 
-fun sound(method: Method) u1 {
+# whether two methods select the same update rule variant
+# ---
+# a:   first method
+# b:   second method
+# ret: one if both methods share the same tag case
+pub fun same_kind(a: Method, b: Method) u1 {
+    ret sel a.adam && sel b.adam || sel a.adamw && sel b.adamw || sel a.sgd && sel b.sgd || sel a.rmsprop && sel b.rmsprop;
+}
+
+# whether a method holds finite, sound hyperparameters
+# ---
+# method: update rule to validate
+# ret:    one if all hyperparameters are valid
+pub fun valid_method(method: Method) u1 {
     if (sel method.sgd) {
         val s: Sgd = method.sgd;
-        ret s.momentum >= 0.0 && s.momentum < 1.0 && s.dampening >= 0.0 && s.dampening <= 1.0 && s.decay >= 0.0 &&
+        ret finite(s.decay) && s.momentum >= 0.0 && s.momentum < 1.0 && s.dampening >= 0.0 && s.dampening <= 1.0 && s.decay >= 0.0 &&
             (!s.nesterov || (s.momentum > 0.0 && s.dampening == 0.0));
     }
     if (sel method.rmsprop) {
         val r: RmsProp = method.rmsprop;
-        ret r.alpha >= 0.0 && r.alpha < 1.0 && r.epsilon > 0.0 && r.momentum >= 0.0 && r.momentum < 1.0 && r.decay >= 0.0;
+        ret finite(r.epsilon) && finite(r.decay) && r.alpha >= 0.0 && r.alpha < 1.0 && r.epsilon > 0.0 &&
+            r.momentum >= 0.0 && r.momentum < 1.0 && r.decay >= 0.0;
     }
 
     var a: Adam = Adam{};
     if (sel method.adam)  { a = method.adam; }
     or (sel method.adamw) { a = method.adamw; }
-    ret a.beta1 >= 0.0 && a.beta1 < 1.0 && a.beta2 >= 0.0 && a.beta2 < 1.0 && a.epsilon > 0.0 && a.decay >= 0.0;
+    ret finite(a.epsilon) && finite(a.decay) && a.beta1 >= 0.0 && a.beta1 < 1.0 && a.beta2 >= 0.0 && a.beta2 < 1.0 &&
+        a.epsilon > 0.0 && a.decay >= 0.0;
 }
 
 fun bounded(clip: Clip) u1 {
@@ -378,8 +415,7 @@ fun supports_adam(d: *B.Device, mem: B.DType, grad: B.DType) u1 {
     ret B.supports(d, ?check_q) && B.supports(d, ?update_q);
 }
 
-fun fused(o: *Optimizer) u1 {
-    if (!(sel o.method.adam || sel o.method.adamw)) { ret 0; }
+fun supports_fused_adam(o: *Optimizer) u1 {
     val d:      *B.Device = o.memory.device;
     val mem:    B.DType   = o.memory.dtype;
     val model:  B.DType   = o.model.memory.dtype;
@@ -392,10 +428,185 @@ fun fused(o: *Optimizer) u1 {
     ret 1;
 }
 
+fun uses_fused_adam(o: *Optimizer, method: Method) u1 {
+    ret o.status != nil && (sel method.adam || sel method.adamw);
+}
+
+fun effective_method(default_method: Method, group: Group) Method {
+    if (group.factor != 0.0) { ret group.method; }
+    ret default_method;
+}
+
 fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
     var flat: usize   = like.count;
     val part: *Tensor = T.slice(t, scratch, 0, 0, flat);
     ret T.reshape(t, part, like.dims, like.rank);
+}
+
+# allocate optimizer state with per-parameter group selection on the model's device
+#
+# when choose is non-nil it is called once per trainable parameter with Group{method: method, factor: 1.0}
+# pre-filled. returning zero, an invalid method or a non-positive or non-finite factor fails and zeroes o.
+# half and bfloat weights use single precision masters and slots. only the accepted update is rounded
+# into the model. single and double parameters serve as their own masters
+# ---
+# o:       uninitialized destination
+# m:       model that outlives the optimizer
+# method:  default update rule with sound hyperparameters
+# rate:    positive finite base learning rate
+# choose:  optional callback selecting each trainable parameter's group, or nil to leave all unassigned
+# context: opaque pointer forwarded to choose
+# ret:     one on success, zero on invalid configuration or allocation failure
+pub fun init_with(
+    o: *Optimizer,
+    m: *Model,
+    method: Method,
+    rate: f64,
+    choose: fun(ptr, *Parameter, *Group) u1,
+    context: ptr) u1 {
+    if (o == nil) { ret 0; }
+    if (m == nil || m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate) || !valid_method(method)) {
+        @o = Optimizer{};
+        ret 0;
+    }
+
+    @o = Optimizer{model: m, count: m.count, method: method, rate: rate};
+    if (!T.init(?o.memory, 0)) {
+        @o = Optimizer{};
+        ret 0;
+    }
+    if (!T.place(?o.memory, m.memory.device)) {
+        dnit(o);
+        ret 0;
+    }
+
+    val dtype:  B.DType = m.memory.dtype;
+    val narrow: u1      = sel dtype.half || sel dtype.bfloat;
+    o.memory.dtype = B.accumulation(dtype);
+    val cap_fused: u1 = supports_fused_adam(o);
+
+    # allocate state records in a single pass so choose runs exactly once per trainable parameter
+    var widest:          usize      = 1;
+    var unfused_widest:  usize      = 1;
+    var max_unfused:     usize      = 0;
+    var runs:            usize      = 1;
+    var trainable_count: usize      = 0;
+    var any_fused:       u1         = 0;
+    var any_unfused:     u1         = 0;
+    var tail:            **State    = ?o.first;
+    var p:               *Parameter = m.first;
+    for (p != nil) {
+        if (p.trainable) {
+            trainable_count = trainable_count + 1;
+            var group: Group = Group{};
+            if (choose != nil) {
+                group = Group{method: method, factor: 1.0};
+                if (!choose(context, p, ?group) || !valid_method(group.method) || !(group.factor > 0.0) || !finite(group.factor)) {
+                    dnit(o);
+                    ret 0;
+                }
+            }
+
+            val eff: Method = effective_method(method, group);
+            val s:   *State = T.reserve[State](?o.memory, 1);
+            if (s == nil) {
+                dnit(o);
+                ret 0;
+            }
+            @s    = State{param: p, version: FOREIGN, left: FOREIGN, group: group};
+            @tail = s;
+            tail  = ?s.next;
+
+            if (p.value.count > widest) { widest = p.value.count; }
+            runs = runs + p.value.count / RUN + 1;
+
+            val is_fused: u1 = cap_fused && (sel eff.adam || sel eff.adamw);
+            if (is_fused) {
+                any_fused = 1;
+            }
+            or {
+                any_unfused = 1;
+                if (p.value.count > unfused_widest) { unfused_widest = p.value.count; }
+                val ns: usize = slots(eff);
+                if (ns > max_unfused) { max_unfused = ns; }
+            }
+        }
+        p = p.next;
+    }
+
+    if (trainable_count == 0) {
+        if (cap_fused && (sel method.adam || sel method.adamw)) { any_fused = 1; }
+        or                                                      { any_unfused = 1; }
+    }
+
+    # fused and unfused scratch buffers coexist when a model mixes both paths
+    val work:      *Tensor = T.zeros(?o.memory, ?widest, 1, 0);
+    var candidate: *Tensor = nil;
+    var gradient:  *Tensor = nil;
+    var rounded:   *Tensor = nil;
+    var proposed:  [MAX_SLOTS]*Tensor;
+    if (any_fused) {
+        o.status = T.blank_as(?o.memory, nil, 0, 0, B.DType.int32{});
+    }
+    if (any_unfused) {
+        candidate = T.zeros(?o.memory, ?unfused_widest, 1, 0);
+        gradient  = T.zeros(?o.memory, ?unfused_widest, 1, 0);
+        var i: usize = 0;
+        for (i < max_unfused) {
+            proposed[i] = T.zeros(?o.memory, ?unfused_widest, 1, 0);
+            i           = i + 1;
+        }
+        if (narrow) { rounded = T.blank_as(?o.memory, ?unfused_widest, 1, 0, dtype); }
+        o.flag = T.zeros(?o.memory, nil, 0, 0);
+        o.zero = T.zeros(?o.memory, nil, 0, 0);
+    }
+
+    o.peak     = T.blank(?o.memory, nil, 0, 0);
+    o.norm     = T.blank(?o.memory, nil, 0, 0);
+    o.partials = T.blank(?o.memory, ?runs, 1, 0);
+    o.spare    = T.zeros(?o.memory, nil, 0, 0);
+    if (!sel o.memory.failure.ok || o.spare == nil || (any_fused && o.status == nil) ||
+        (any_unfused && (o.flag == nil || o.zero == nil))) {
+        dnit(o);
+        ret 0;
+    }
+
+    var s: *State = o.first;
+    for (s != nil) {
+        val pv:       *Tensor = s.param.value;
+        val eff:      Method  = parameter_method(o, s);
+        val use_adam: u1      = uses_fused_adam(o, eff);
+        val n:        usize   = slots(eff);
+        s.work = shaped(?o.memory, work, pv);
+        if (!use_adam) {
+            s.candidate = shaped(?o.memory, candidate, pv);
+            s.gradient  = shaped(?o.memory, gradient, pv);
+        }
+
+        if (narrow) {
+            if (!use_adam) { s.rounded = shaped(?o.memory, rounded, pv); }
+            s.master = T.blank(?o.memory, pv.dims, pv.rank, 0);
+            if (s.master == nil || !copy(s.master, pv, 1.0, 0.0)) {
+                dnit(o);
+                ret 0;
+            }
+            s.version = pv.store.version;
+        }
+
+        var i: usize = 0;
+        for (i < n) {
+            s.slots[i] = T.zeros(?o.memory, pv.dims, pv.rank, 0);
+            if (!use_adam) { s.proposed[i] = shaped(?o.memory, proposed[i], pv); }
+            i = i + 1;
+        }
+        if (!sel o.memory.failure.ok) {
+            dnit(o);
+            ret 0;
+        }
+        s = s.next;
+    }
+
+    ret 1;
 }
 
 # allocate optimizer state on the model's device for the current parameters
@@ -409,106 +620,7 @@ fun shaped(t: *T.Tape, scratch: *Tensor, like: *Tensor) *Tensor {
 # rate:   positive finite base learning rate
 # ret:    one on success, zero on invalid configuration or allocation failure
 pub fun init(o: *Optimizer, m: *Model, method: Method, rate: f64) u1 {
-    if (m.count == 0 || !sel m.memory.failure.ok || !(rate > 0.0) || !finite(rate) || !sound(method)) { ret 0; }
-
-    @o = Optimizer{model: m, count: m.count, method: method, rate: rate};
-    if (!T.init(?o.memory, 0)) { ret 0; }
-    if (!T.place(?o.memory, m.memory.device)) {
-        dnit(o);
-        ret 0;
-    }
-
-    val dtype:  B.DType = m.memory.dtype;
-    val narrow: u1      = sel dtype.half || sel dtype.bfloat;
-    o.memory.dtype = B.accumulation(dtype);
-
-    var widest: usize      = 1;
-    var runs:   usize      = 1;
-    var p:      *Parameter = m.first;
-    for (p != nil) {
-        if (p.trainable) {
-            if (p.value.count > widest) { widest = p.value.count; }
-            runs = runs + p.value.count / RUN + 1;
-        }
-        p = p.next;
-    }
-
-    # scratch is shared, so each parameter holds views shaped like itself
-    val use_adam:  u1      = fused(o);
-    val n:         usize   = slots(method);
-    val work:      *Tensor = T.zeros(?o.memory, ?widest, 1, 0);
-    var candidate: *Tensor = nil;
-    var gradient:  *Tensor = nil;
-    var rounded:   *Tensor = nil;
-    var proposed:  [MAX_SLOTS]*Tensor;
-    if (use_adam) {
-        o.status = T.blank_as(?o.memory, nil, 0, 0, B.DType.int32{});
-    }
-    or {
-        candidate = T.zeros(?o.memory, ?widest, 1, 0);
-        gradient  = T.zeros(?o.memory, ?widest, 1, 0);
-        var i: usize = 0;
-        for (i < n) {
-            proposed[i] = T.zeros(?o.memory, ?widest, 1, 0);
-            i           = i + 1;
-        }
-        if (narrow) { rounded = T.blank_as(?o.memory, ?widest, 1, 0, dtype); }
-        o.flag = T.zeros(?o.memory, nil, 0, 0);
-        o.zero = T.zeros(?o.memory, nil, 0, 0);
-    }
-
-    o.peak     = T.blank(?o.memory, nil, 0, 0);
-    o.norm     = T.blank(?o.memory, nil, 0, 0);
-    o.partials = T.blank(?o.memory, ?runs, 1, 0);
-    o.spare    = T.zeros(?o.memory, nil, 0, 0);
-    if (!sel o.memory.failure.ok || o.spare == nil || (use_adam && o.status == nil)) {
-        dnit(o);
-        ret 0;
-    }
-
-    var tail: **State = ?o.first;
-    p = m.first;
-    for (p != nil) {
-        if (p.trainable) {
-            val s: *State = T.reserve[State](?o.memory, 1);
-            if (s == nil) {
-                dnit(o);
-                ret 0;
-            }
-            @s     = State{param: p, version: FOREIGN, left: FOREIGN};
-            @tail  = s;
-            tail   = ?s.next;
-            s.work = shaped(?o.memory, work, p.value);
-            if (!use_adam) {
-                s.candidate = shaped(?o.memory, candidate, p.value);
-                s.gradient  = shaped(?o.memory, gradient, p.value);
-            }
-
-            if (narrow) {
-                if (!use_adam) { s.rounded = shaped(?o.memory, rounded, p.value); }
-                s.master = T.blank(?o.memory, p.value.dims, p.value.rank, 0);
-                if (s.master == nil || !copy(s.master, p.value, 1.0, 0.0)) {
-                    dnit(o);
-                    ret 0;
-                }
-                s.version = p.value.store.version;
-            }
-
-            var i: usize = 0;
-            for (i < n) {
-                s.slots[i] = T.zeros(?o.memory, p.value.dims, p.value.rank, 0);
-                if (!use_adam) { s.proposed[i] = shaped(?o.memory, proposed[i], p.value); }
-                i = i + 1;
-            }
-            if (!sel o.memory.failure.ok) {
-                dnit(o);
-                ret 0;
-            }
-        }
-        p = p.next;
-    }
-
-    ret 1;
+    ret init_with(o, m, method, rate, nil, nil);
 }
 
 # release optimizer state while preserving the model
@@ -649,7 +761,7 @@ fun apply(o: *Optimizer, s: *State, value: *Tensor, slots: *[MAX_SLOTS]*Tensor, 
     var c:      B.Adam  = terms(s, method, lr, scale);
     val first:  *Tensor = slots[0][0];
     val second: *Tensor = slots[0][1];
-    if (o.status != nil) { ret K.adam(value, first, second, g, flag, ?c); }
+    if (uses_fused_adam(o, method)) { ret K.adam(value, first, second, g, flag, ?c); }
 
     val d: *Tensor = effective(s, g, value, c.penalty, scale);
     if (d == nil)                                                                                                 { ret 0; }
@@ -909,7 +1021,8 @@ fun proven(o: *Optimizer, s: *State, lr: f64, scale: f64, bound: f64) u1 {
 }
 
 fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
-    if (o.status != nil) {
+    val method: Method = parameter_method(o, s);
+    if (uses_fused_adam(o, method)) {
         val x:     *Tensor = s.param.value;
         var value: *Tensor = x;
         if (s.master != nil) {
@@ -919,7 +1032,7 @@ fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
         ret apply(o, s, value, ?s.slots, lr, scale, o.status);
     }
 
-    val n: usize = slots(o.method);
+    val n: usize = slots(method);
     if (!copy(s.candidate, current(s), 1.0, 0.0)) { ret 0; }
 
     var i: usize = 0;
@@ -941,17 +1054,28 @@ fun propose(o: *Optimizer, s: *State, lr: f64, scale: f64) u1 {
     ret check(o, s.candidate);
 }
 
-# clear what the trials of a step raise
-fun reset(o: *Optimizer) u1 {
-    if (o.status != nil) { ret K.fill(o.status, 0.0); }
+# clear what fused Adam trials raise
+fun reset_fused(o: *Optimizer) u1 {
+    ret K.fill(o.status, 0.0);
+}
+
+# clear what unfused trials raise
+fun reset_unfused(o: *Optimizer) u1 {
     ret K.fill(o.flag, 0.0) && K.fill(o.zero, 0.0);
 }
 
-# read whether every trial of a step was finite
-fun settle(o: *Optimizer, clean: *u1) u1 {
-    if (o.status != nil) { @clean = T.get(o.status, 0) == 0.0; }
-    or                   { @clean = finite(T.get(o.flag, 0)); }
-    ret sel o.memory.failure.ok;
+# read whether every dispatched trial of a step was finite
+fun settle(o: *Optimizer, tried_fused: u1, tried_unfused: u1, clean: *u1) u1 {
+    @clean = 1;
+    if (tried_fused) {
+        if (T.get(o.status, 0) != 0.0) { @clean = 0; }
+        if (!sel o.memory.failure.ok)  { ret 0; }
+    }
+    if (@clean && tried_unfused) {
+        if (!finite(T.get(o.flag, 0))) { @clean = 0; }
+        if (!sel o.memory.failure.ok)  { ret 0; }
+    }
+    ret 1;
 }
 
 # apply updates to parameters that received gradients, or change nothing
@@ -1137,25 +1261,36 @@ pub fun prepare(o: *Optimizer, plan: *Plan) Prepared {
     }
 
     # every update that may leave a non-finite number is tried on the device before anything changes
-    var tried: u1     = 0;
-    var s:     *State = o.first;
+    var tried_fused:   u1     = 0;
+    var tried_unfused: u1     = 0;
+    var s:             *State = o.first;
     for (s != nil) {
         if (T.gradient(s.param.value) != nil && !proven(o, s, lr, scale, bound)) {
-            if (!tried && !reset(o)) {
-                clear_transient_failure(o);
-                ret Prepared.failed{};
+            val is_fused: u1 = uses_fused_adam(o, parameter_method(o, s));
+            if (is_fused && !tried_fused) {
+                if (!reset_fused(o)) {
+                    clear_transient_failure(o);
+                    ret Prepared.failed{};
+                }
+                tried_fused = 1;
+            }
+            or (!is_fused && !tried_unfused) {
+                if (!reset_unfused(o)) {
+                    clear_transient_failure(o);
+                    ret Prepared.failed{};
+                }
+                tried_unfused = 1;
             }
             if (!propose(o, s, lr, scale)) {
                 clear_transient_failure(o);
                 ret Prepared.failed{};
             }
-            tried = 1;
         }
         s = s.next;
     }
-    if (tried) {
+    if (tried_fused || tried_unfused) {
         var clean: u1;
-        if (!settle(o, ?clean)) {
+        if (!settle(o, tried_fused, tried_unfused, ?clean)) {
             clear_transient_failure(o);
             ret Prepared.failed{};
         }
@@ -2794,4 +2929,175 @@ test master_mid_commit_failure_branches {
     if (!seed(a, 0.5)) { ret 39; }
     val r_c2: Prepared = prepare(?o, ?p);
     if (!sel r_c2.ready || commit(?o, ?p) != 1 || current(o.first) != o.first.master) { ret 40; }
+}
+
+# test group selector state for mixed-method optimizer tests
+#[testing]
+rec HybridPick {
+    calls: usize;
+    mode:  u8;
+}
+
+#[testing]
+fun choose_hybrid(context: ptr, p: *Parameter, group: *Group) u1 {
+    val st: *HybridPick = context;
+    st.calls = st.calls + 1;
+    if (st.mode == 1) { ret 0; }
+    if (st.mode == 2) {
+        group.factor = 0.0;
+        ret 1;
+    }
+    if (st.mode == 3) {
+        group.method = Method.sgd{Sgd{nesterov: 1}};
+        ret 1;
+    }
+    if (st.mode == 4) {
+        group.factor = QUIET_NAN;
+        ret 1;
+    }
+    # mode 0 assigns SGD with momentum to "s" and keeps the pre-filled AdamW group for "a"
+    if (p.name[0] == 's') {
+        group.method = momentum(0.5);
+        group.factor = 0.5;
+    }
+    ret 1;
+}
+
+test init_with__mixed_methods_and_fused_fast_path {
+    var spy: AdamSpy;
+    var d:   B.Device = cpu.HOST;
+    d.context  = ?spy;
+    d.dispatch = spy_adam_dispatch;
+    d.memory   = B.Memory{};
+    d.users    = 0;
+
+    var m: Model;
+    if (!nn.init(?m, 1) || !nn.place(?m, ?d, B.DType.single{})) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    var a_dims: [1]usize   = [1]usize{8};
+    var s_dims: [1]usize   = [1]usize{2};
+    val a:      *Parameter = nn.parameter(?m, "a", ?a_dims[0], 1);
+    val s:      *Parameter = nn.parameter(?m, "s", ?s_dims[0], 1);
+    if (s == nil)                                       { ret 2; }
+    if (!K.fill(a.value, 1.0) || !K.fill(s.value, 2.0)) { ret 3; }
+
+    # invalid callback modes fail cleanly and zero the optimizer
+    var modes: [4]u8 = [4]u8{1, 2, 3, 4};
+    var mi:    usize = 0;
+    for (mi < 4) {
+        var bad_pick: HybridPick = HybridPick{mode: modes[mi]};
+        var bad_opt:  Optimizer  = Optimizer{rate: 9.0, steps: 7};
+        if (init_with(?bad_opt, ?m, adamw(ADAMW_DECAY), 0.1, choose_hybrid, ?bad_pick)) { ret 4 + mi::i32; }
+        if (bad_opt.model != nil || bad_opt.first != nil || bad_opt.status != nil ||
+            bad_opt.flag != nil || bad_opt.zero != nil || bad_opt.rate != 0.0 || bad_opt.steps != 0) {
+            ret 10 + mi::i32;
+        }
+        mi = mi + 1;
+    }
+
+    var pick: HybridPick;
+    var o:    Optimizer;
+    if (!init_with(?o, ?m, adamw(ADAMW_DECAY), 0.1, choose_hybrid, ?pick)) { ret 20; }
+    fin { dnit(?o); }
+    if (pick.calls != 2)                                   { ret 21; }
+    if (o.status == nil || o.flag == nil || o.zero == nil) { ret 22; }
+
+    # fused state keeps no unfused scratch and unfused scratch is sized strictly to unfused_widest
+    val sa: *State = o.first;
+    val ss: *State = o.first.next;
+    if (sa.candidate != nil || sa.gradient != nil || sa.proposed[0] != nil || sa.proposed[1] != nil) { ret 23; }
+    if (ss.candidate == nil || ss.candidate.store.root.count != 2 || ss.work.store.root.count != 8)  { ret 24; }
+    if (ss.proposed[0] == nil || ss.proposed[1] != nil)                                              { ret 25; }
+
+    # assign accepts same-variant overrides and rejects cross-variant or slot-count changes
+    if (assign(?o, a, Group{method: sgd(), factor: 1.0}))           { ret 26; }
+    if (assign(?o, a, Group{method: adam(), factor: 1.0}))          { ret 27; }
+    if (assign(?o, s, Group{method: sgd(), factor: 1.0}))           { ret 28; }
+    if (assign(?o, s, Group{method: adamw(0.0), factor: 1.0}))      { ret 29; }
+    if (!assign(?o, a, Group{method: adamw(0.0), factor: 1.0}))     { ret 30; }
+    if (!assign(?o, s, Group{method: momentum(0.25), factor: 0.5})) { ret 31; }
+
+    # step 1 trials both fused and unfused, step 2 skips the fused trial via proven
+    if (!seed(a, 0.5) || !seed(s, 1.0)) { ret 32; }
+    spy = AdamSpy{};
+    if (!step(?o) || spy.adam != 2) { ret 33; }
+    zero_grad(?m);
+    if (!seed(a, 0.5) || !seed(s, 1.0)) { ret 34; }
+    spy = AdamSpy{};
+    if (!step(?o) || spy.adam != 1) { ret 35; }
+
+    # zero trainable parameters never calls choose and sizes flags from o.method
+    var empty: Model;
+    if (!nn.init(?empty, 1)) { ret 36; }
+    fin { nn.dnit(?empty); }
+    val frozen: *Parameter = nn.parameter(?empty, "f", nil, 0);
+    if (frozen == nil) { ret 37; }
+    nn.freeze(frozen);
+    var empty_pick: HybridPick;
+    var empty_opt:  Optimizer;
+    if (!init_with(?empty_opt, ?empty, adamw(0.01), 0.1, choose_hybrid, ?empty_pick)) { ret 38; }
+    fin { dnit(?empty_opt); }
+    if (empty_pick.calls != 0 || empty_opt.status == nil || empty_opt.flag != nil) { ret 39; }
+}
+
+test mixed_prepare_commit_discard_and_skip {
+    var m: Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+
+    val a: *Parameter = nn.parameter(?m, "a", nil, 0);
+    val s: *Parameter = nn.parameter(?m, "s", nil, 0);
+    if (s == nil) { ret 2; }
+    T.write(a.value, 0, 1.0);
+    T.write(s.value, 0, 2.0);
+
+    var pick: HybridPick;
+    var o:    Optimizer;
+    if (!init_with(?o, ?m, adamw(0.01), 0.1, choose_hybrid, ?pick)) { ret 3; }
+    fin { dnit(?o); }
+
+    # establish proven state on the AdamW parameter
+    var k: usize = 0;
+    for (k < 2) {
+        zero_grad(?m);
+        if (!seed(a, 0.5) || !seed(s, 1.0) || !step(?o)) { ret 4; }
+        k = k + 1;
+    }
+    val wa:    f64 = T.get(a.value, 0);
+    val ws:    f64 = T.get(s.value, 0);
+    val sa0:   f64 = T.get(o.first.slots[0], 0);
+    val ss0:   f64 = T.get(o.first.next.slots[0], 0);
+    val steps: u64 = o.steps;
+    val bound: f64 = o.bound;
+    if (!(bound > 0.0)) { ret 5; }
+
+    # prepare and discard leave all parameters, slots, steps and bound untouched
+    zero_grad(?m);
+    if (!seed(a, 0.5) || !seed(s, 1.0)) { ret 6; }
+    var p:  Plan;
+    val pr: Prepared = prepare(?o, ?p);
+    if (!sel pr.ready) { ret 7; }
+    if (T.get(a.value, 0) != wa || T.get(s.value, 0) != ws || T.get(o.first.slots[0], 0) != sa0 ||
+        T.get(o.first.next.slots[0], 0) != ss0 || o.steps != steps || o.bound != bound) {
+        ret 8;
+    }
+    if (discard(?o, ?p) != 1 || o.steps != steps || o.bound != bound) { ret 9; }
+
+    # an unfused NaN skips the whole step without mutating the proven AdamW parameter
+    zero_grad(?m);
+    if (!seed(a, 0.5) || !seed(s, QUIET_NAN)) { ret 10; }
+    val p_skip: Prepared = prepare(?o, ?p);
+    if (!sel p_skip.skipped || o.plan_active != 0) { ret 11; }
+    if (T.get(a.value, 0) != wa || T.get(s.value, 0) != ws || T.get(o.first.slots[0], 0) != sa0 ||
+        T.get(o.first.next.slots[0], 0) != ss0 || o.steps != steps || o.bound != bound) {
+        ret 12;
+    }
+
+    # a clean step commits both parameters
+    zero_grad(?m);
+    if (!seed(a, 0.5) || !seed(s, 1.0)) { ret 13; }
+    val p_ok: Prepared = prepare(?o, ?p);
+    if (!sel p_ok.ready || commit(?o, ?p) != 1 || o.steps != steps + 1) { ret 14; }
+    if (T.get(a.value, 0) == wa || T.get(s.value, 0) == ws)             { ret 15; }
 }

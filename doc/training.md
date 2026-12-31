@@ -99,7 +99,9 @@ For custom activations, provide an `ops.Unary` value function and derivative to 
 
 ## Optimizers and schedules
 
-Use `optim.assign(?o, parameter, optim.Group{method: optim.adamw(0.0), factor: 0.5})` to exclude a parameter from AdamW decay and halve its scheduled rate. The method must use the optimizer’s algorithm and slot count. Assign the same settings before resuming a checkpoint. Global clipping considers all participating gradients together, and measures them again in units of the largest where a square overflows.
+Use `optim.init_with(?opt, ?model, default_method, rate, choose, context)` to assign update rules and rate multipliers per trainable parameter at initialization time. The callback receives `Group{method: default_method, factor: 1.0}` pre-filled and may select any compatible method, including mixing fused AdamW and unfused rules on the same optimizer. Returning zero, an invalid method or a non-positive or non-finite factor fails cleanly and zeroes `opt`. When `model` has zero trainable parameters, `choose` is never called.
+
+Use `optim.assign(?o, parameter, optim.Group{method: optim.adamw(0.0), factor: 0.5})` to update a parameter's group settings without resetting its moments or step count. The method must use the parameter's current algorithm variant and slot count. Global clipping considers all participating gradients together, and measures them again in units of the largest where a square overflows.
 
 `optim.init(?opt, ?model, method, rate)` takes one of these methods. The helpers use the conventional defaults.
 

@@ -125,12 +125,13 @@ pub fun checkpoint(t: *smll.tensor.Tape, o: *smll.optim.Optimizer) Bytes
 
 capture a training boundary after stepping and before accumulating new gradients
 
-the weight section stores unrounded master values where present, so resume preserves sub-precision updates
+emits v3 when no parameter has an assigned group and v4 otherwise. the weight section stores unrounded
+master values where present, so resume preserves sub-precision updates
 
 | Parameter | |
 | :--- | :--- |
 | `t` | scratch tape owning the result |
-| `o` | optimizer with a fixed parameter registry |
+| `o` | optimizer with a fixed parameter registry and no active plan |
 | **returns** | checkpoint or an empty span on failure, nil arguments or an active plan |
 
 ### restore
@@ -143,7 +144,7 @@ restore parameters, learning rate, step counts, optimizer state and model random
 
 | Parameter | |
 | :--- | :--- |
-| `o` | initialized optimizer with the original method, parameter names, shapes, precisions, training flags, optimizer membership and registration order |
+| `o` | initialized optimizer with no active plan, matching parameter names, shapes, precisions, training flags, optimizer membership, per-parameter method kinds and registration order |
 | `bytes` | immutable checkpoint data separate from the destination |
 | **returns** | one on success, zero without changes on nil arguments, an active plan or incompatible state |
 
@@ -171,7 +172,7 @@ restore a checkpoint before starting the next batch
 
 | Parameter | |
 | :--- | :--- |
-| `o` | initialized optimizer with matching model layout and method |
+| `o` | initialized optimizer with matching model layout and method kinds |
 | `path` | checkpoint file |
 | **returns** | one on success. file and layout errors leave the destination unchanged. a device failure may interrupt a restore |
 
