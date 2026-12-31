@@ -2,7 +2,7 @@
 
 [SMLL](../README.md) · [API reference](smll/README.md) · [Examples](examples.md)
 
-`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `dnit`, `faulted`, and `name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
+`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `StepOutcome`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `step`, `scaled_step`, `dnit`, `faulted`, `name`, and `step_name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
 
 ## Creating a rendezvous and joining ranks
 
@@ -90,6 +90,27 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 - **Version accounting:** Only the gradient tensor's `store.version` bumps once (performed by `all_reduce`; `sync_gradients` adds no extra bump). `p.value.store.version` is never bumped, keeping `optim.current` master weights intact.
 - **Local norm clipping:** Because every rank holds the identical averaged replica gradient after `sync_gradients`, `optim.Clip.norm` runs locally without summing squared norms across ranks (no `sqrt(world)` double-counting).
 - **Failure semantics (`dist.faulted` vs `rendezvous.faulted`):** Single-rank preflight errors (including `model == nil`, wrong device, unloaded or invalid tensors, incompatible present gradient dtype, `manifest_t` read errors on `rank != 0`, `vote_t` unpack errors, and any prep failure before the first published parameter, `published_any == 0`) enter scheduled collectives with `nil` so peers receive recoverable `Error.peer_rejected` without deadlocking or faulting. Host read failures on `hdr_t`, `vote_t`, or `mask_t` enter the following `hdr_ack`, `vote_ack`, or `mask_ack` collective with `nil` (while healthy peers pass the pre-zeroed/valid `vote_t`), returning `Error.backend` on the failing rank and recoverable `Error.peer_rejected` on healthy peers without faulting, hanging, branching to success, or mutating gradients. Protocol-level faults — manifest disagreement (`Error.mismatch`) and any failure after at least one parameter has already been published (whether transport-fatal or recoverable) — latch `g.faulted = 1` on every participating `Group` so callers abort instead of stepping on mixed averaged and local gradients; `rendezvous.faulted` latches only on transport-level faults.
+
+## Consensus optimizer stepping
+
+- **API and layering:** `dist.step(?g, ?opt)` and `dist.scaled_step(?g, ?opt, ?scaler)` return `dist.StepOutcome` (`failed_clean`, `skipped`, `applied`, `commit_uncertain`, `commit_failed`), and `dist.step_name(outcome)` returns the lowercase variant name. Stepping delegates directly to `optim.{prepare,commit,discard}` and `optim.{scaler_valid,scaler_update}`, keeping `src/dist/` strictly above `smll.optim` with zero reverse imports.
+- **Pre-vote validation and scratch setup:** Only `g.all_reduce` (plus a usable device with non-nil `dispatch`, `supports`, `allocate`, `release`, `transfer`, and `synchronize` when `pending != 0`) is required; `g.broadcast` may be `nil`. Four disjoint `[1]i32` scratch tensors — `out_t`, `zero_t` (`0`), `one_t` (`1`), and `two_t` (`2`), allocating `out_t` first — are created and unpacked on a temporary tape before Round 1. When scratch setup succeeds, `optim.scaler_valid(s)` (in `scaled_step`), `o != nil`, `o.model != nil`, device match (`o.memory.device == g.device` and `o.model.memory.device == g.device`), and `optim.prepare(o, ?plan)` run before Round 1, mapping `ready` to `0`, `skipped` to `1`, and invalid or `failed` to abort verdict `2`. Zero `T.unpack` calls occur after `optim.commit` / `B.sync` (or before `r1_ack`).
+- **Three-collective `ReduceOp.max` protocol:**
+  1. `r1_vote` (+1): `all_reduce(vote_src, out_t, ReduceOp.max{})` over `{0: ready, 1: skipped, 2: failed}` (passing `nil, nil` on scratch failure so peers receive `Error.peer_rejected`), then read `global_verdict` from `out_t`.
+  2. `r1_ack` (+2): `all_reduce(zero_t, out_t, ReduceOp.max{})` (passing `nil, nil` if the Round 1 host read failed) so every rank acknowledges the read before any rank branches, discards, commits, clears gradients, or updates `Scaler`.
+  3. Monotonicity check: require `local_verdict <= global_verdict <= 2`; any violation latches `g.faulted = 1`, records `Error.backend`, and returns `commit_uncertain`.
+  4. Commit and `r2_ack` (+3): on `global_verdict == 0`, run `optim.commit(o, ?plan)` and `B.sync(g.device)`, then run `all_reduce(zero_t, out_t, ReduceOp.max{})` (passing `nil, nil` with local `Error.backend` if commit or sync failed), with zero post-Round-2 host readback.
+- **Full-duration `g.busy` guard:** `g.busy` is acquired with `atomic.cas_u32` on entry and held across readiness validation, scratch allocation and unpack, preflight, `optim.prepare`, nested guarded `all_reduce` collectives, `optim.commit`, `B.sync`, `optim.discard`, and LIFO `T.dnit(?scratch)` teardown (exiting in reverse order: `optim.discard` if active, `T.dnit(?scratch)`, then `g.busy = 0`). Re-entrant calls return `failed_clean` immediately without touching `g.busy`, `g.seq`, or `g.last_error`.
+
+| Case / outcome | `g.seq` delta | `o.bound` / `Scaler` / weights | `g.faulted` / `rv.faulted` | `g.last_error` |
+| --- | --- | --- | --- | --- |
+| Layer-0 invalid or busy `g` (`failed_clean`) | `0` | Unchanged | Unchanged (`0` if healthy) / unchanged | Preserved |
+| Layer-0 `g.faulted != 0` (`commit_uncertain`) | `0` | Unchanged | `1` / unchanged | Preserved |
+| Agreed abort, `global_verdict == 2` (`failed_clean`) | `+2` | Unchanged (active `plan` discarded; grads untouched) | `0` / `0` | `ok` |
+| Consensus skip, `global_verdict == 1` (`skipped`) | `+2` | `o.bound` and weights unchanged (active `plan` discarded); `scaled_step` clears grads (`zero_grad`) and halves `Scaler` (floor `1.0`) | `0` / `0` | `ok` |
+| Scratch fail, dropped `r1_vote`, `r1_read` fail, dropped `r1_ack`, or monotonicity violation (`commit_uncertain`) | `+1` (`0` on `r1_vote` fault) or `+2` (`+1` on `r1_ack` fault) | Unchanged (active `plan` discarded; commit never ran) | `1` / transport faults only | Resolved error (`backend` on local read or monotonicity fail) |
+| Mid-commit fail, `B.sync` fail, or dropped `r2_ack` (`commit_failed`) | `+3` (`+2` on `r2_ack` fault) | Commit invoked (on mid-commit write failure: `o.bound = 0.0`, `version`/`left = FOREIGN`, and `p.value.store.version` bumps on potentially partial writes; already committed on `B.sync`/`r2_ack` fail); `Scaler` unchanged | `1` / transport faults only | Resolved error (`backend` on local commit/sync fail) |
+| Completed `r2_ack` (`applied`) | `+3` | Weights, slots, `o.steps`, and `o.bound` updated (`o.bound = 0.0` if `bound * bound >= room`); `scaled_step` advances `Scaler` only after Round 2 `ok` | `0` / `0` | `ok` |
 
 ## Failure handling
 
