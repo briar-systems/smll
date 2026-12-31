@@ -63,6 +63,7 @@ Uses types from [`smll.tensor`](tensor.md).
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `MAX_SLOTS` | `usize` | `2` | most state tensors one parameter keeps |
+| `MAX_MUON_STEPS` | `usize` | `64` | most Newton-Schulz iterations one Muon step accepts |
 
 ## Types
 
@@ -146,7 +147,7 @@ momentum with quintic Newton-Schulz orthogonalization for 2D weight matrices
 | `nesterov` | `u1` | look ahead along the momentum buffer |
 | `decay` | `f64` | decoupled weight decay |
 | `epsilon` | `f64` | positive stabilizer added to the Frobenius norm |
-| `steps` | `usize` | Newton-Schulz iteration count, at least one |
+| `steps` | `usize` | Newton-Schulz iteration count, between one and MAX_MUON_STEPS |
 
 ### Method
 
