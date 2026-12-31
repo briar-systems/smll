@@ -1,6 +1,6 @@
 # smll
 
-Version 0.25.0.
+Version 0.26.0.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |

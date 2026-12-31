@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-31
+
+### Added
+
+- `nn.grouped_conv1d` supports arbitrary channel groups and asymmetric left and right padding for depthwise causal 1D convolutions while keeping `nn.conv1d` and `nn.convolve1d` compatible ([#319](https://github.com/briar-systems/smll/issues/319)).
+- `io.restore_matching`, `io.RestoreOptions`, and `io.RestoreStats` provide opt-in name-matched subset checkpoint restore for v3 and v4 checkpoints while leaving `io.restore` and `io.load_checkpoint` unchanged and fail-closed. `optim.FOREIGN` is now exported as the shared sentinel version ([#318](https://github.com/briar-systems/smll/issues/318)).
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.23.0](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.23.0) or a later compatible release.
+
+### Fixed
+
+- `muon_norm` now triggers peak rescaling whenever `@norm < floor` so tiny `single` gradients whose squares underflow to exact zero still normalize properly while exact-zero gradients stay decay-only. Added `optim.MAX_MUON_STEPS = 64` and validated `u64` step counts before narrowing in `io.decode_method` ([#311](https://github.com/briar-systems/smll/issues/311), [#317](https://github.com/briar-systems/smll/pull/317)).
+
 ## [0.25.0] - 2026-12-31
 
 ### Added
