@@ -537,27 +537,323 @@ fun can_reuse_stale_grad(grad: *T.Tensor, param_val: *T.Tensor, home: *T.Tape, d
     ret 1;
 }
 
-# average trainable parameter gradients across every rank of g using the host-driven collective sequence
+# maximum payload bytes per multi-parameter gradient synchronization bucket
+val GRAD_BUCKET_BYTES: usize = 16 * 1024 * 1024;
+
+# prepared state for one trainable parameter within a multi-parameter gradient bucket
+# ---
+# index:           parameter index in the model's trainable list
+# offset:          element offset within the flattened bucket tensor
+# count:           element count of the parameter gradient
+# dst:             destination gradient tensor on the model's home tape
+# allocated_fresh: one when dst was allocated for this sync and must be persisted or dropped
+rec BucketSlot {
+    index:           usize;
+    offset:          usize;
+    count:           usize;
+    dst:             *T.Tensor;
+    allocated_fresh: u1;
+}
+
+# build a rank-one view header over dense tensor storage without modifying either tape
+# ---
+# base:   backing tensor whose store supplies the device buffer
+# offset: element offset from the start of base.store.buffer
+# count:  number of contiguous elements in the view
+# dim:    caller-owned storage for the single dimension extent
+# stride: caller-owned storage for the unit element stride
+# ret:    stack-local tensor view header usable with kernel.pointwise and kernel.fill
+fun flat_view(base: *T.Tensor, offset: usize, count: usize, dim: *usize, stride: *usize) T.Tensor {
+    @dim    = count;
+    @stride = 1;
+    ret T.Tensor{
+        tape:    base.tape,
+        store:   base.store,
+        offset:  offset,
+        count:   count,
+        rank:    1,
+        dims:    dim,
+        strides: stride,
+    };
+}
+
+# advance version on gradient storage and its root storage when distinct
+fun bump_grad_version(s: *T.Storage) {
+    if (s == nil) { ret; }
+    s.version = s.version + 1;
+    if (s.root != nil && s.root.store != nil && s.root.store != s) {
+        s.root.store.version = s.root.store.version + 1;
+    }
+}
+
+# prepare a parameter's destination gradient tensor, reusing exclusive storage when safe
+# ---
+# p:             parameter whose gradient is being synchronized
+# home:          model's owning tape for fresh allocations
+# dev:           group's bound device
+# gdt:           expected gradient element representation
+# present:       one when the parameter has a current-pass gradient
+# out_src:       existing gradient tensor to read when present is one, nil otherwise
+# out_dst:       destination gradient tensor on success, nil on allocation failure
+# out_allocated: one when out_dst was freshly allocated on home
+# ret:           ok on success or mapped tape allocation error
+fun prepare_grad_dst(
+    p: *N.Parameter,
+    home: *T.Tape,
+    dev: *B.Device,
+    gdt: B.DType,
+    present: u1,
+    out_src: **T.Tensor,
+    out_dst: **T.Tensor,
+    out_allocated: *u1,
+) Error {
+    val s: *T.Storage = p.value.store;
+    @out_src       = nil;
+    @out_dst       = nil;
+    @out_allocated = 0;
+
+    if (present != 0) {
+        if (s.exclusive != 0) {
+            @out_src = s.grad;
+            @out_dst = s.grad;
+            ret Error.ok{};
+        }
+        val fresh: *T.Tensor = T.blank_as(home, s.root.dims, s.root.rank, 0, gdt);
+        if (fresh == nil) {
+            val err: Error = map_tape_error(home.failure);
+            home.failure = T.Error.ok{};
+            ret err;
+        }
+        @out_src       = s.grad;
+        @out_dst       = fresh;
+        @out_allocated = 1;
+        ret Error.ok{};
+    }
+
+    if (s.grad != nil && s.exclusive != 0 && can_reuse_stale_grad(s.grad, p.value, home, dev, gdt)) {
+        @out_dst = s.grad;
+        ret Error.ok{};
+    }
+    val fresh: *T.Tensor = T.blank_as(home, s.root.dims, s.root.rank, 0, gdt);
+    if (fresh == nil) {
+        val err: Error = map_tape_error(home.failure);
+        home.failure = T.Error.ok{};
+        ret err;
+    }
+    @out_dst       = fresh;
+    @out_allocated = 1;
+    ret Error.ok{};
+}
+
+# publish a synchronized destination gradient onto a parameter's storage record
+fun commit_grad(s: *T.Storage, home: *T.Tape, dst_t: *T.Tensor, allocated_fresh: u1, present: u1, bump_version: u1) {
+    if (bump_version != 0) {
+        bump_grad_version(dst_t.store);
+    }
+    if (allocated_fresh != 0) {
+        T.persist(dst_t);
+        s.grad      = dst_t;
+        s.exclusive = 1;
+    }
+    if (present == 0) {
+        s.pass = home.pass;
+    }
+}
+
+# synchronize a single-parameter bucket directly without allocating or copying a scratch bucket
+fun sync_single_param(
+    g: *Group,
+    p: *N.Parameter,
+    home: *T.Tape,
+    gdt: B.DType,
+    present: u1,
+    published_any: *u1,
+) Error {
+    val s: *T.Storage = p.value.store;
+
+    var src_t:           *T.Tensor = nil;
+    var dst_t:           *T.Tensor = nil;
+    var allocated_fresh: u1        = 0;
+    var prep_err:        Error     = prepare_grad_dst(p, home, g.device, gdt, present, ?src_t, ?dst_t, ?allocated_fresh);
+
+    if (is_ok(prep_err) && present == 0) {
+        if (!K.fill(dst_t, 0.0)) { prep_err = Error.backend{}; }
+        or                       { src_t = dst_t; }
+    }
+
+    var call_src: *T.Tensor = src_t;
+    var call_dst: *T.Tensor = dst_t;
+    if (!sel prep_err.ok) {
+        call_src = nil;
+        call_dst = nil;
+    }
+    val r_err: Error = all_reduce_guarded(g, call_src, call_dst, ReduceOp.mean{});
+    if (!sel prep_err.ok || !sel r_err.ok) {
+        val out_err: Error = resolve_rejection_error(g, prep_err, r_err);
+        if (allocated_fresh != 0 && dst_t != nil && g.faulted == 0 && !home.leasing) {
+            T.drop(dst_t);
+        }
+        if (@published_any != 0) { g.faulted = 1; }
+        g.last_error = out_err;
+        ret out_err;
+    }
+
+    commit_grad(s, home, dst_t, allocated_fresh, present, 0);
+    @published_any = 1;
+    ret Error.ok{};
+}
+
+# synchronize a multi-parameter same-dtype bucket through one contiguous scratch tensor on device
+fun sync_multi_bucket(
+    g: *Group,
+    scratch: *T.Tape,
+    home: *T.Tape,
+    params: **N.Parameter,
+    present_host: *i32,
+    bucket_idxs: *usize,
+    bucket_len: usize,
+    total_elems: usize,
+    gdt: B.DType,
+    slots: *BucketSlot,
+    published_any: *u1,
+) Error {
+    var prep_err: Error     = Error.ok{};
+    var bucket:   *T.Tensor = nil;
+    var prepared: usize     = 0;
+
+    var b_dims: [1]usize = [1]usize{total_elems};
+    bucket = T.blank_as(scratch, ?b_dims[0], 1, 0, gdt);
+    if (bucket == nil) {
+        prep_err        = map_tape_error(scratch.failure);
+        scratch.failure = T.Error.ok{};
+    }
+
+    var off: usize = 0;
+    var j:   usize = 0;
+    for (is_ok(prep_err) && j < bucket_len) {
+        val idx:     usize        = bucket_idxs[j];
+        val p:       *N.Parameter = params[idx];
+        val present: u1           = present_host[idx] != 0;
+        val count:   usize        = p.value.count;
+
+        var src_t:           *T.Tensor = nil;
+        var dst_t:           *T.Tensor = nil;
+        var allocated_fresh: u1        = 0;
+        val slot_err:        Error     = prepare_grad_dst(p, home, g.device, gdt, present, ?src_t, ?dst_t, ?allocated_fresh);
+        if (!sel slot_err.ok) {
+            prep_err = slot_err;
+            brk;
+        }
+
+        slots[j] = BucketSlot{
+            index:           idx,
+            offset:          off,
+            count:           count,
+            dst:             dst_t,
+            allocated_fresh: allocated_fresh,
+        };
+        prepared = j + 1;
+
+        var b_dim:    usize;
+        var b_stride: usize;
+        var b_slice:  T.Tensor = flat_view(bucket, off, count, ?b_dim, ?b_stride);
+        if (present != 0) {
+            var s_dim:    usize;
+            var s_stride: usize;
+            var src_flat: T.Tensor = flat_view(src_t, src_t.offset, count, ?s_dim, ?s_stride);
+            if (!K.pointwise(B.Pointwise.copy{}, ?b_slice, ?src_flat, nil, 1.0, 0.0)) {
+                prep_err = Error.backend{};
+                brk;
+            }
+        }
+        or {
+            if (!K.fill(?b_slice, 0.0)) {
+                prep_err = Error.backend{};
+                brk;
+            }
+        }
+
+        off = off + count;
+        j   = j + 1;
+    }
+
+    var call_src: *T.Tensor = bucket;
+    var call_dst: *T.Tensor = bucket;
+    if (!sel prep_err.ok) {
+        call_src = nil;
+        call_dst = nil;
+    }
+    val r_err: Error = all_reduce_guarded(g, call_src, call_dst, ReduceOp.mean{});
+    if (!sel prep_err.ok || !sel r_err.ok) {
+        val out_err: Error = resolve_rejection_error(g, prep_err, r_err);
+        if (g.faulted == 0 && !home.leasing) {
+            var d: usize = 0;
+            for (d < prepared) {
+                if (slots[d].allocated_fresh != 0 && slots[d].dst != nil) {
+                    T.drop(slots[d].dst);
+                }
+                d = d + 1;
+            }
+        }
+        if (bucket != nil)       { T.drop(bucket); }
+        if (@published_any != 0) { g.faulted = 1; }
+        g.last_error = out_err;
+        ret out_err;
+    }
+
+    j = 0;
+    for (j < bucket_len) {
+        val slot:     BucketSlot = slots[j];
+        var b_dim:    usize;
+        var b_stride: usize;
+        var b_slice:  T.Tensor   = flat_view(bucket, slot.offset, slot.count, ?b_dim, ?b_stride);
+        var d_dim:    usize;
+        var d_stride: usize;
+        var dst_flat: T.Tensor   = flat_view(slot.dst, slot.dst.offset, slot.count, ?d_dim, ?d_stride);
+        if (!K.pointwise(B.Pointwise.copy{}, ?dst_flat, ?b_slice, nil, 1.0, 0.0)) {
+            T.drop(bucket);
+            g.faulted    = 1;
+            g.last_error = Error.backend{};
+            ret Error.backend{};
+        }
+        j = j + 1;
+    }
+
+    # commit metadata only after every slot in the bucket unpacks cleanly
+    j = 0;
+    for (j < bucket_len) {
+        val slot:    BucketSlot   = slots[j];
+        val p:       *N.Parameter = params[slot.index];
+        val present: u1           = present_host[slot.index] != 0;
+        commit_grad(p.value.store, home, slot.dst, slot.allocated_fresh, present, 1);
+        j = j + 1;
+    }
+    @published_any = 1;
+    T.drop(bucket);
+    ret Error.ok{};
+}
+
+# average trainable parameter gradients across every rank of g using deterministic dtype-grouped buckets
 #
 # holds g.busy across readiness validation, preflight, device callbacks, nested guarded collectives, and scratch
 # teardown (so re-entrant calls from callbacks fail with configuration without advancing seq or changing last_error).
-# manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence; present
+# manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence. present
 # storage whose dtype disagrees with ops.gradient_type fails coordinated preflight with dtype (peers receive
 # peer_rejected). runs a seven-collective control sequence (hdr, hdr_ack, broadcast, vote, vote_ack, mask, mask_ack)
-# before per-parameter mean gradient all-reduction in model registration order so any hdr_t, vote_t, or mask_t host
-# read failure returns backend on the failing rank and recoverable peer_rejected on healthy peers without faulting,
-# hanging, or letting peers branch to success or mutate gradients. backward is compared only by pointer identity
-# against ?model.memory (never dereferenced; nil is safe for cross-tape training via ops.gradient_type). manifest
-# agreement completes before presence-mask exchange; any manifest mismatch latches g.faulted = 1 and returns mismatch
-# on every participating group. protocol-level faults (manifest mismatch or any failure after at least one parameter
-# has been published) latch g.faulted = 1 while the transport's rendezvous.faulted latches only on transport-level
-# faults
+# before reducing active parameters grouped by gradient dtype in deterministic order (preserving model registration
+# order within each dtype) in buckets bounded by bucket_bytes. single-parameter buckets (including parameters larger
+# than bucket_bytes) reduce directly without extra bucket allocation or copy. multi-parameter buckets pack and unpack
+# on device through one scratch tensor per bucket with zero host copies. any hdr_t, vote_t, or mask_t host read
+# failure returns backend on the failing rank and recoverable peer_rejected on healthy peers without faulting, hanging,
+# or letting peers branch to success or mutate gradients. manifest mismatch, unpack failure, or any failure after at
+# least one bucket has published latches g.faulted = 1
 # ---
-# g:        active group handle owned exclusively by the calling thread with all_reduce, broadcast, and a usable device
-# model:    model whose trainable parameters reside on g.device and ?model.memory, nil joins preflight rejection cleanly
-# backward: backward tape pointer compared only by identity against ?model.memory, nil for standard cross-tape gradients
-# ret:      ok on success, configuration/shape/dtype/device/allocation/backend/peer_rejected on rejection, or fatal error
-pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
+# g:            active group handle owned exclusively by the calling thread with all_reduce, broadcast, and usable device
+# model:        model whose trainable parameters reside on g.device and ?model.memory, nil joins preflight rejection cleanly
+# backward:     backward tape pointer compared only by identity against ?model.memory, nil for standard cross-tape gradients
+# bucket_bytes: maximum byte payload per multi-parameter bucket (oversized single parameters form their own bucket)
+# ret:          ok on success, configuration/shape/dtype/device/allocation/backend/peer_rejected on rejection, or fatal error
+fun sync_gradients_bucketed(g: *Group, model: *N.Model, backward: *T.Tape, bucket_bytes: usize) Error {
     if (g == nil) { ret Error.configuration{}; }
     var expected: u32 = 0;
     if (!atomic.cas_u32(?g.busy, ?expected, 1)) { ret Error.configuration{}; }
@@ -582,6 +878,8 @@ pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
     var present_host:    *i32          = nil;
     var any_host:        *i32          = nil;
     var grad_dtypes:     *B.DType      = nil;
+    var bucket_idxs:     *usize        = nil;
+    var slots:           *BucketSlot   = nil;
     var hdr_t:           *T.Tensor     = nil;
     var vote_t:          *T.Tensor     = nil;
     var manifest_t:      *T.Tensor     = nil;
@@ -654,7 +952,10 @@ pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
         present_host = T.reserve[i32](?scratch, trainable_count);
         any_host     = T.reserve[i32](?scratch, trainable_count);
         grad_dtypes  = T.reserve[B.DType](?scratch, trainable_count);
-        if (params == nil || present_host == nil || any_host == nil || grad_dtypes == nil) {
+        bucket_idxs  = T.reserve[usize](?scratch, trainable_count);
+        slots        = T.reserve[BucketSlot](?scratch, trainable_count);
+        if (params == nil || present_host == nil || any_host == nil ||
+            grad_dtypes == nil || bucket_idxs == nil || slots == nil) {
             local_err = Error.allocation{};
         }
     }
@@ -795,93 +1096,86 @@ pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
     val ma_err:       Error = ack_control_read(g, vote_t, mask_read_ok);
     if (!sel ma_err.ok) { ret ma_err; }
 
-    var published_any: u1    = 0;
-    var i:             usize = 0;
-    for (i < trainable_count) {
-        if (any_host[i] == 0) {
+    var published_any: u1 = 0;
+    var code:          u8 = 1;
+    for (code <= 7) {
+        # collect active parameters for this dtype in model registration order so every rank builds the same buckets
+        var group_len: usize = 0;
+        var i:         usize = 0;
+        for (i < trainable_count) {
+            if (any_host[i] != 0 && dtype_code(grad_dtypes[i]) == code) {
+                bucket_idxs[group_len] = i;
+                group_len              = group_len + 1;
+            }
             i = i + 1;
+        }
+        if (group_len == 0) {
+            code = code + 1;
             cnt;
         }
 
-        val p:   *N.Parameter = params[i];
-        val s:   *T.Storage   = p.value.store;
-        val gdt: B.DType      = grad_dtypes[i];
+        val gdt:     B.DType = grad_dtypes[bucket_idxs[0]];
+        val elem_sz: usize   = B.size(gdt);
+        var b_start: usize   = 0;
+        for (b_start < group_len) {
+            val first:       usize = bucket_idxs[b_start];
+            var total_elems: usize = params[first].value.count;
+            var total_bytes: usize = total_elems * elem_sz;
+            var b_end:       usize = b_start + 1;
 
-        var src_t:           *T.Tensor = nil;
-        var dst_t:           *T.Tensor = nil;
-        var allocated_fresh: u1        = 0;
-        var prep_err:        Error     = Error.ok{};
+            for (b_end < group_len) {
+                val next_idx:   usize = bucket_idxs[b_end];
+                val next_elems: usize = params[next_idx].value.count;
+                val next_bytes: usize = next_elems * elem_sz;
+                if (total_bytes > bucket_bytes || next_bytes > bucket_bytes - total_bytes ||
+                    total_elems > MAX_USIZE - next_elems) {
+                    brk;
+                }
+                total_elems = total_elems + next_elems;
+                total_bytes = total_bytes + next_bytes;
+                b_end       = b_end + 1;
+            }
 
-        if (present_host[i] != 0) {
-            if (s.exclusive != 0) {
-                src_t = s.grad;
-                dst_t = s.grad;
+            val bucket_len: usize = b_end - b_start;
+            var b_err2:     Error = Error.ok{};
+            if (bucket_len == 1) {
+                b_err2 = sync_single_param(g, params[first], home, gdt, present_host[first] != 0, ?published_any);
             }
             or {
-                val fresh: *T.Tensor = T.blank_as(home, s.root.dims, s.root.rank, 0, gdt);
-                if (fresh == nil) {
-                    prep_err     = map_tape_error(home.failure);
-                    home.failure = T.Error.ok{};
-                }
-                or {
-                    src_t           = s.grad;
-                    dst_t           = fresh;
-                    allocated_fresh = 1;
-                }
+                b_err2 = sync_multi_bucket(g, ?scratch, home, params, present_host, ?bucket_idxs[b_start], bucket_len, total_elems, gdt, slots, ?published_any);
             }
-        }
-        or {
-            if (s.grad != nil && s.exclusive != 0 && can_reuse_stale_grad(s.grad, p.value, home, g.device, gdt)) {
-                dst_t = s.grad;
-            }
-            or {
-                val fresh: *T.Tensor = T.blank_as(home, s.root.dims, s.root.rank, 0, gdt);
-                if (fresh == nil) {
-                    prep_err     = map_tape_error(home.failure);
-                    home.failure = T.Error.ok{};
-                }
-                or {
-                    dst_t           = fresh;
-                    allocated_fresh = 1;
-                }
-            }
-            if (dst_t != nil) {
-                if (!K.fill(dst_t, 0.0)) { prep_err = Error.backend{}; }
-                or                       { src_t = dst_t; }
-            }
-        }
+            if (!sel b_err2.ok) { ret b_err2; }
 
-        var call_src: *T.Tensor = src_t;
-        var call_dst: *T.Tensor = dst_t;
-        if (!sel prep_err.ok) {
-            call_src = nil;
-            call_dst = nil;
+            b_start = b_end;
         }
-        val r_err: Error = all_reduce_guarded(g, call_src, call_dst, ReduceOp.mean{});
-        if (!sel prep_err.ok || !sel r_err.ok) {
-            val out_err: Error = resolve_rejection_error(g, prep_err, r_err);
-            if (allocated_fresh != 0 && dst_t != nil && g.faulted == 0 && !home.leasing) {
-                T.drop(dst_t);
-            }
-            if (published_any != 0) { g.faulted = 1; }
-            g.last_error = out_err;
-            ret out_err;
-        }
-
-        if (allocated_fresh != 0) {
-            T.persist(dst_t);
-            s.grad      = dst_t;
-            s.exclusive = 1;
-        }
-        if (present_host[i] == 0) {
-            s.pass = home.pass;
-        }
-        published_any = 1;
-        i             = i + 1;
+        code = code + 1;
     }
 
     g.last_error = Error.ok{};
     ret Error.ok{};
+}
+
+# average trainable parameter gradients across every rank of g using deterministic dtype-grouped buckets
+#
+# holds g.busy across readiness validation, preflight, device callbacks, nested guarded collectives, and scratch
+# teardown (so re-entrant calls from callbacks fail with configuration without advancing seq or changing last_error).
+# manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence. present
+# storage whose dtype disagrees with ops.gradient_type fails coordinated preflight with dtype (peers receive
+# peer_rejected). runs a seven-collective control sequence (hdr, hdr_ack, broadcast, vote, vote_ack, mask, mask_ack)
+# before reducing active parameters grouped by gradient dtype in deterministic order in buckets up to 16 MiB
+# (single-parameter and oversized buckets reduce directly with zero extra allocation or copy, while multi-parameter
+# buckets pack and unpack on device with zero host copies). backward is compared only by pointer identity against
+# ?model.memory (never dereferenced, nil is safe for cross-tape training via ops.gradient_type). manifest agreement
+# completes before presence-mask exchange. protocol-level faults (manifest mismatch, unpack failure, or any failure
+# after at least one bucket has been published) latch g.faulted = 1 while the transport's rendezvous.faulted latches
+# only on transport-level faults
+# ---
+# g:        active group handle owned exclusively by the calling thread with all_reduce, broadcast, and a usable device
+# model:    model whose trainable parameters reside on g.device and ?model.memory, nil joins preflight rejection cleanly
+# backward: backward tape pointer compared only by identity against ?model.memory, nil for standard cross-tape gradients
+# ret:      ok on success, configuration/shape/dtype/device/allocation/backend/peer_rejected on rejection, or fatal error
+pub fun sync_gradients(g: *Group, model: *N.Model, backward: *T.Tape) Error {
+    ret sync_gradients_bucketed(g, model, backward, GRAD_BUCKET_BYTES);
 }
 
 fun run_step(g: *Group, o: *optim.Optimizer, s: *optim.Scaler, scaled: u1) StepOutcome {
@@ -2280,7 +2574,7 @@ test dist_sync_gradients__mock_early_vs_late_recoverable_failure_and_empty_model
     if (bp0.value.store.version != bp0_ver || bp1.value.store.version != bp1_ver)      { ret 25; }
     if (bp1.value.store.grad == nil || bp1.value.store.grad.store.version != bp1_gver) { ret 26; }
 
-    # Arm C: late recoverable rejection on param 1 (published_any == 1) latches faulted even without transport fault
+    # Arm C: late recoverable rejection on bucket 2 after bucket 1 published latches faulted even without transport fault
     var mc: nn.Model;
     if (!nn.init(?mc, 1)) { ret 27; }
     fin { nn.dnit(?mc); }
@@ -2299,7 +2593,7 @@ test dist_sync_gradients__mock_early_vs_late_recoverable_failure_and_empty_model
     sc.fail_ar_at = 8;
     sc.fail_err   = Error.peer_rejected{};
     var gc: Group = make_sync_mock_group(?sc, ?cpu.HOST, 2, 0, 100, Error.ok{});
-    val rc: Error = sync_gradients(?gc, ?mc, nil);
+    val rc: Error = sync_gradients_bucketed(?gc, ?mc, nil, 16);
     if (!err_eq(rc, Error.peer_rejected{}) || !err_eq(gc.last_error, Error.peer_rejected{})) { ret 31; }
     if (gc.faulted != 1 || faulted(?gc) != 1 || gc.busy != 0)                                { ret 32; }
     if (sc.ar_calls != 8 || sc.bcast_calls != 1 || sc.bcast_root != 0 || sc.mask_wrote != 1) { ret 33; }
@@ -2316,6 +2610,436 @@ test dist_sync_gradients__mock_early_vs_late_recoverable_failure_and_empty_model
     if (!err_eq(rc2, Error.faulted{}) || !err_eq(gc.last_error, Error.peer_rejected{})) { ret 38; }
     if (gc.faulted != 1 || faulted(?gc) != 1 || gc.busy != 0)                           { ret 39; }
     if (sc.ar_calls != 8 || sc.bcast_calls != 1 || sc.leave_calls != 0)                 { ret 40; }
+}
+
+#[testing]
+rec BucketMockState {
+    ar_calls:      usize;
+    data_calls:    usize;
+    bcast_calls:   usize;
+    fail_ar_at:    usize;
+    fail_err:      Error;
+    mask_count:    usize;
+    mask_override: [8]i32;
+    has_mask:      u1;
+    data_counts:   [8]usize;
+    data_dtypes:   [8]u8;
+    data_srcs:     [8]*T.Tensor;
+    data_dsts:     [8]*T.Tensor;
+    peer_vals:     [8][8]f64;
+    peer_count:    [8]usize;
+    has_peer:      u1;
+}
+
+#[testing]
+fun mock_bucket_all_reduce(ctx: ptr, g: *Group, src: *T.Tensor, dst: *T.Tensor, op: ReduceOp, deadline: time.Instant) Error {
+    val s:   *BucketMockState = ctx;
+    val idx: usize            = s.ar_calls + 1;
+    s.ar_calls = idx;
+
+    if (s.fail_ar_at != 0 && idx == s.fail_ar_at) {
+        ret s.fail_err;
+    }
+    if (src == nil || dst == nil) {
+        ret Error.configuration{};
+    }
+
+    if (idx == 5 && s.has_mask != 0 && dst.count == s.mask_count &&
+        dst.store != nil && dst.store.buffer != nil && dst.store.buffer.mapped != nil) {
+        val vals: *i32  = dst.store.buffer.mapped::*i32;
+        var i:    usize = 0;
+        for (i < s.mask_count) {
+            vals[i] = s.mask_override[i];
+            i       = i + 1;
+        }
+    }
+    or (idx >= 7) {
+        val di: usize = s.data_calls;
+        if (di < 8) {
+            s.data_counts[di] = src.count;
+            s.data_dtypes[di] = dtype_code(src.store.buffer.dtype);
+            s.data_srcs[di]   = src;
+            s.data_dsts[di]   = dst;
+        }
+        s.data_calls = di + 1;
+        copy_mock_tensor(src, dst);
+        if (s.has_peer != 0 && di < 8 && dst.store.buffer.mapped != nil && sel op.mean) {
+            val dt:    B.DType = dst.store.buffer.dtype;
+            val n:     usize   = dst.count;
+            val limit: usize   = s.peer_count[di];
+            var k:     usize   = 0;
+            for (k < n && k < limit) {
+                val lv: f64 = B.load(dt, dst.store.buffer.mapped, k);
+                B.store(dt, dst.store.buffer.mapped, k, (lv + s.peer_vals[di][k]) * 0.5);
+                k = k + 1;
+            }
+        }
+    }
+    or {
+        copy_mock_tensor(src, dst);
+    }
+
+    bump_mock_version(dst.store);
+    ret Error.ok{};
+}
+
+#[testing]
+fun mock_bucket_broadcast(ctx: ptr, g: *Group, src: *T.Tensor, dst: *T.Tensor, root: usize, deadline: time.Instant) Error {
+    val s: *BucketMockState = ctx;
+    s.bcast_calls = s.bcast_calls + 1;
+    if (dst == nil || (g.rank == root && src == nil)) {
+        ret Error.configuration{};
+    }
+    if (g.rank == root) { copy_mock_tensor(src, dst); }
+    bump_mock_version(dst.store);
+    ret Error.ok{};
+}
+
+#[testing]
+fun make_bucket_mock_group(state: *BucketMockState, dev: *B.Device) Group {
+    ret Group{
+        context:    state,
+        device:     dev,
+        world:      2,
+        rank:       0,
+        timeout_ms: 100,
+        last_error: Error.ok{},
+        all_reduce: mock_bucket_all_reduce,
+        broadcast:  mock_bucket_broadcast,
+    };
+}
+
+#[testing]
+fun seed_param_vals(p: *nn.Parameter, vals: *f64, n: usize) u1 {
+    val m_tape: *T.Tape   = p.value.tape;
+    val gdt:    B.DType   = p.value.store.buffer.dtype;
+    val g:      *T.Tensor = T.blank_as(m_tape, p.value.dims, p.value.rank, 0, gdt);
+    if (g == nil || !T.upload(g, vals, n)) { ret 0; }
+    T.persist(g);
+    p.value.store.grad      = g;
+    p.value.store.exclusive = 1;
+    p.value.store.pass      = m_tape.pass;
+    ret 1;
+}
+
+#[testing]
+fun grad_matches(p: *nn.Parameter, want: *f64, n: usize) u1 {
+    val g: *T.Tensor = T.gradient(p.value);
+    if (g == nil || g.count != n) { ret 0; }
+    var i: usize = 0;
+    for (i < n) {
+        if (T.get(g, i) != want[i]) { ret 0; }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+#[testing]
+rec DispatchFailCtx {
+    copy_calls:  usize;
+    fail_copy_n: usize;
+}
+
+#[testing]
+fun dispatch_fail_copy(ctx: ptr, c: *B.Command) u1 {
+    val s: *DispatchFailCtx = ctx;
+    if (sel c.kind.pointwise && sel c.kind.pointwise.copy) {
+        s.copy_calls = s.copy_calls + 1;
+        if (s.fail_copy_n != 0 && s.copy_calls == s.fail_copy_n) { ret 0; }
+    }
+    ret cpu.HOST.dispatch(nil, c);
+}
+
+test dist_sync_gradients__buckets_same_dtype_params_with_exact_parity {
+    var m: nn.Model;
+    if (!nn.init(?m, 1)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+
+    var d2: [1]usize      = [1]usize{2};
+    var d3: [2]usize      = [2]usize{2, 1};
+    var d1: [1]usize      = [1]usize{3};
+    val p0: *nn.Parameter = nn.parameter(?m, "p0", ?d2[0], 1);
+    val p1: *nn.Parameter = nn.parameter(?m, "p1", ?d3[0], 2);
+    val p2: *nn.Parameter = nn.parameter(?m, "p2", nil, 0);
+    val p3: *nn.Parameter = nn.parameter(?m, "p3", ?d1[0], 1);
+    if (p0 == nil || p1 == nil || p2 == nil || p3 == nil) { ret 3; }
+
+    var l0: [2]f64 = [2]f64{1.0, 3.0};
+    var l1: [2]f64 = [2]f64{-2.0, 6.0};
+    var l2: [1]f64 = [1]f64{5.0};
+    var l3: [3]f64 = [3]f64{2.0, -4.0, 8.0};
+    if (!seed_param_vals(p0, ?l0[0], 2) || !seed_param_vals(p1, ?l1[0], 2) ||
+        !seed_param_vals(p2, ?l2[0], 1) || !seed_param_vals(p3, ?l3[0], 3)) { ret 4; }
+
+    val gv0: u64 = p0.value.store.grad.store.version;
+    val gv1: u64 = p1.value.store.grad.store.version;
+    val gv2: u64 = p2.value.store.grad.store.version;
+    val gv3: u64 = p3.value.store.grad.store.version;
+
+    var st: BucketMockState;
+    st.has_peer      = 1;
+    st.peer_count[0] = 8;
+    st.peer_vals[0]  = [8]f64{3.0, 7.0, 4.0, 2.0, -1.0, 6.0, 10.0, 0.0};
+
+    var g: Group = make_bucket_mock_group(?st, ?cpu.HOST);
+    val r: Error = sync_gradients(?g, ?m, ?m.memory);
+    if (!err_eq(r, Error.ok{}) || !err_eq(g.last_error, Error.ok{}) || g.faulted != 0) { ret 5; }
+    if (st.ar_calls != 7 || st.data_calls != 1 || st.bcast_calls != 1)                 { ret 6; }
+    if (st.data_counts[0] != 8 || st.data_dtypes[0] != 2)                              { ret 7; }
+
+    var w0: [2]f64 = [2]f64{2.0, 5.0};
+    var w1: [2]f64 = [2]f64{1.0, 4.0};
+    var w2: [1]f64 = [1]f64{2.0};
+    var w3: [3]f64 = [3]f64{4.0, 3.0, 4.0};
+    if (!grad_matches(p0, ?w0[0], 2) || !grad_matches(p1, ?w1[0], 2) ||
+        !grad_matches(p2, ?w2[0], 1) || !grad_matches(p3, ?w3[0], 3)) { ret 8; }
+    if (p0.value.store.grad.store.version != gv0 + 1 ||
+        p1.value.store.grad.store.version != gv1 + 1 ||
+        p2.value.store.grad.store.version != gv2 + 1 ||
+        p3.value.store.grad.store.version != gv3 + 1) { ret 9; }
+}
+
+test dist_sync_gradients__interleaved_mixed_dtypes_bucket_per_dtype {
+    var m: nn.Model;
+    if (!nn.init(?m, 2)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+    m.memory.autocast = T.Autocast.half{};
+
+    var d2: [1]usize      = [1]usize{2};
+    var d3: [1]usize      = [1]usize{3};
+    val s0: *nn.Parameter = nn.parameter(?m, "s0", ?d2[0], 1);
+    m.memory.dtype = B.DType.half{};
+    val h0: *nn.Parameter = nn.parameter(?m, "h0", ?d3[0], 1);
+    m.memory.dtype = B.DType.single{};
+    val s1: *nn.Parameter = nn.parameter(?m, "s1", ?d2[0], 1);
+    m.memory.dtype = B.DType.half{};
+    val h1: *nn.Parameter = nn.parameter(?m, "h1", ?d2[0], 1);
+    m.memory.dtype = B.DType.single{};
+    if (s0 == nil || h0 == nil || s1 == nil || h1 == nil) { ret 3; }
+
+    var ls0: [2]f64 = [2]f64{1.0, 2.0};
+    var lh0: [3]f64 = [3]f64{2.0, 4.0, 6.0};
+    var ls1: [2]f64 = [2]f64{3.0, 4.0};
+    var lh1: [2]f64 = [2]f64{8.0, 10.0};
+    if (!seed_param_vals(s0, ?ls0[0], 2) || !seed_param_vals(h0, ?lh0[0], 3) ||
+        !seed_param_vals(s1, ?ls1[0], 2) || !seed_param_vals(h1, ?lh1[0], 2)) { ret 4; }
+
+    var st: BucketMockState;
+    st.has_peer      = 1;
+    st.peer_count[0] = 4;
+    st.peer_vals[0]  = [8]f64{5.0, 6.0, 7.0, 8.0, 0.0, 0.0, 0.0, 0.0};
+    st.peer_count[1] = 5;
+    st.peer_vals[1]  = [8]f64{4.0, 8.0, 10.0, 12.0, 14.0, 0.0, 0.0, 0.0};
+
+    var g: Group = make_bucket_mock_group(?st, ?cpu.HOST);
+    val r: Error = sync_gradients(?g, ?m, ?m.memory);
+    if (!err_eq(r, Error.ok{}) || g.faulted != 0)         { ret 5; }
+    if (st.ar_calls != 8 || st.data_calls != 2)           { ret 6; }
+    if (st.data_dtypes[0] != 2 || st.data_counts[0] != 4) { ret 7; }
+    if (st.data_dtypes[1] != 3 || st.data_counts[1] != 5) { ret 8; }
+
+    var ws0: [2]f64 = [2]f64{3.0, 4.0};
+    var ws1: [2]f64 = [2]f64{5.0, 6.0};
+    var wh0: [3]f64 = [3]f64{3.0, 6.0, 8.0};
+    var wh1: [2]f64 = [2]f64{10.0, 12.0};
+    if (!grad_matches(s0, ?ws0[0], 2) || !grad_matches(s1, ?ws1[0], 2) ||
+        !grad_matches(h0, ?wh0[0], 3) || !grad_matches(h1, ?wh1[0], 2)) { ret 9; }
+}
+
+test dist_sync_gradients__bucket_partial_presence_zeroes_missing_slices {
+    var m: nn.Model;
+    if (!nn.init(?m, 3)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+
+    var d2: [1]usize      = [1]usize{2};
+    val p0: *nn.Parameter = nn.parameter(?m, "p0", ?d2[0], 1);
+    val p1: *nn.Parameter = nn.parameter(?m, "p1", ?d2[0], 1);
+    val p2: *nn.Parameter = nn.parameter(?m, "p2", ?d2[0], 1);
+    val p3: *nn.Parameter = nn.parameter(?m, "p3", ?d2[0], 1);
+    if (p0 == nil || p1 == nil || p2 == nil || p3 == nil) { ret 3; }
+
+    var l0: [2]f64 = [2]f64{4.0, 8.0};
+    var l1: [2]f64 = [2]f64{10.0, -6.0};
+    if (!seed_param_vals(p0, ?l0[0], 2) || !seed_param_vals(p1, ?l1[0], 2)) { ret 4; }
+
+    var st: BucketMockState;
+    st.has_mask         = 1;
+    st.mask_count       = 4;
+    st.mask_override[0] = 1;
+    st.mask_override[1] = 1;
+    st.mask_override[2] = 1;
+    st.mask_override[3] = 0;
+    st.has_peer         = 1;
+    st.peer_count[0]    = 6;
+    st.peer_vals[0]     = [8]f64{2.0, 6.0, 0.0, 0.0, 14.0, -2.0, 0.0, 0.0};
+
+    var g: Group = make_bucket_mock_group(?st, ?cpu.HOST);
+    val r: Error = sync_gradients(?g, ?m, ?m.memory);
+    if (!err_eq(r, Error.ok{}) || g.faulted != 0)         { ret 5; }
+    if (st.ar_calls != 7 || st.data_calls != 1)           { ret 6; }
+    if (st.data_counts[0] != 6 || st.data_dtypes[0] != 2) { ret 7; }
+
+    var w0: [2]f64 = [2]f64{3.0, 7.0};
+    var w1: [2]f64 = [2]f64{5.0, -3.0};
+    var w2: [2]f64 = [2]f64{7.0, -1.0};
+    if (!grad_matches(p0, ?w0[0], 2) || !grad_matches(p1, ?w1[0], 2) || !grad_matches(p2, ?w2[0], 2)) { ret 8; }
+    if (T.gradient(p3.value) != nil || p3.value.store.grad != nil)                                    { ret 9; }
+    if (p2.value.store.exclusive != 1 || p2.value.store.pass != m.memory.pass)                        { ret 10; }
+    if (p2.value.store.grad.store.version != 1)                                                       { ret 11; }
+}
+
+test dist_sync_gradients__small_bucket_splits_and_fault_latches_only_after_publish {
+    var d2: [1]usize = [1]usize{2};
+    var l0: [2]f64   = [2]f64{2.0, 4.0};
+    var l2: [2]f64   = [2]f64{6.0, 8.0};
+
+    # subcase 1: bucket_bytes = 16 splits 4 single[2] params into 2 buckets of 2 params each
+    {
+        var m: nn.Model;
+        if (!nn.init(?m, 4)) { ret 1; }
+        fin { nn.dnit(?m); }
+        if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+        val p0: *nn.Parameter = nn.parameter(?m, "p0", ?d2[0], 1);
+        val p1: *nn.Parameter = nn.parameter(?m, "p1", ?d2[0], 1);
+        val p2: *nn.Parameter = nn.parameter(?m, "p2", ?d2[0], 1);
+        val p3: *nn.Parameter = nn.parameter(?m, "p3", ?d2[0], 1);
+        if (p0 == nil || p1 == nil || p2 == nil || p3 == nil)                   { ret 3; }
+        if (!seed_param_vals(p0, ?l0[0], 2) || !seed_param_vals(p2, ?l2[0], 2)) { ret 4; }
+        val gv0: u64 = p0.value.store.grad.store.version;
+        val gv2: u64 = p2.value.store.grad.store.version;
+
+        var st_pre: BucketMockState;
+        st_pre.has_mask      = 1;
+        st_pre.mask_count    = 4;
+        st_pre.mask_override = [8]i32{1, 1, 1, 1, 0, 0, 0, 0};
+        st_pre.fail_ar_at    = 7;
+        st_pre.fail_err      = Error.peer_rejected{};
+        var g_pre: Group = make_bucket_mock_group(?st_pre, ?cpu.HOST);
+        val r_pre: Error = sync_gradients_bucketed(?g_pre, ?m, ?m.memory, 16);
+        if (!err_eq(r_pre, Error.peer_rejected{}) || g_pre.faulted != 0)            { ret 5; }
+        if (p0.value.store.grad.store.version != gv0 || p1.value.store.grad != nil) { ret 6; }
+        if (p2.value.store.grad.store.version != gv2 || p3.value.store.grad != nil) { ret 7; }
+
+        # retry on the same unfaulted group succeeds across 2 buckets
+        var st_ok: BucketMockState;
+        st_ok.has_mask      = 1;
+        st_ok.mask_count    = 4;
+        st_ok.mask_override = [8]i32{1, 1, 1, 1, 0, 0, 0, 0};
+        g_pre.context       = ?st_ok;
+        val r_ok: Error = sync_gradients_bucketed(?g_pre, ?m, ?m.memory, 16);
+        if (!err_eq(r_ok, Error.ok{}) || g_pre.faulted != 0)                                 { ret 8; }
+        if (st_ok.data_calls != 2 || st_ok.data_counts[0] != 4 || st_ok.data_counts[1] != 4) { ret 9; }
+        if (p0.value.store.grad.store.version != gv0 + 1 || p1.value.store.grad == nil)      { ret 10; }
+        if (p2.value.store.grad.store.version != gv2 + 1 || p3.value.store.grad == nil)      { ret 11; }
+    }
+
+    # subcase 2: failure in bucket 2 after bucket 1 published latches g.faulted = 1
+    {
+        var m: nn.Model;
+        if (!nn.init(?m, 5)) { ret 12; }
+        fin { nn.dnit(?m); }
+        if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 13; }
+        val p0: *nn.Parameter = nn.parameter(?m, "p0", ?d2[0], 1);
+        val p1: *nn.Parameter = nn.parameter(?m, "p1", ?d2[0], 1);
+        val p2: *nn.Parameter = nn.parameter(?m, "p2", ?d2[0], 1);
+        val p3: *nn.Parameter = nn.parameter(?m, "p3", ?d2[0], 1);
+        if (p0 == nil || p1 == nil || p2 == nil || p3 == nil)                   { ret 14; }
+        if (!seed_param_vals(p0, ?l0[0], 2) || !seed_param_vals(p2, ?l2[0], 2)) { ret 15; }
+        val gv0: u64 = p0.value.store.grad.store.version;
+        val gv2: u64 = p2.value.store.grad.store.version;
+
+        var st: BucketMockState;
+        st.has_mask      = 1;
+        st.mask_count    = 4;
+        st.mask_override = [8]i32{1, 1, 1, 1, 0, 0, 0, 0};
+        st.fail_ar_at    = 8;
+        st.fail_err      = Error.peer_rejected{};
+        var g: Group = make_bucket_mock_group(?st, ?cpu.HOST);
+        val r: Error = sync_gradients_bucketed(?g, ?m, ?m.memory, 16);
+        if (!err_eq(r, Error.peer_rejected{}) || g.faulted != 1 || !err_eq(g.last_error, Error.peer_rejected{})) { ret 16; }
+        if (p0.value.store.grad.store.version != gv0 + 1 || p1.value.store.grad == nil)                          { ret 17; }
+        if (p2.value.store.grad.store.version != gv2 || p3.value.store.grad != nil)                              { ret 18; }
+    }
+
+    # subcase 3: unpack copy failure in a multi-parameter bucket latches g.faulted = 1 and leaves metadata uncommitted
+    {
+        var dctx: DispatchFailCtx;
+        dctx.fail_copy_n = 2;
+        var fdev: B.Device = cpu.HOST;
+        fdev.context  = ?dctx;
+        fdev.dispatch = dispatch_fail_copy;
+
+        var m: nn.Model;
+        if (!nn.init(?m, 6)) { ret 19; }
+        fin { nn.dnit(?m); }
+        if (!nn.place(?m, ?fdev, B.DType.single{})) { ret 20; }
+        val p0: *nn.Parameter = nn.parameter(?m, "p0", ?d2[0], 1);
+        val p1: *nn.Parameter = nn.parameter(?m, "p1", ?d2[0], 1);
+        if (p0 == nil || p1 == nil || !seed_param_vals(p0, ?l0[0], 2)) { ret 21; }
+        val gv0: u64 = p0.value.store.grad.store.version;
+
+        var st: BucketMockState;
+        st.has_mask      = 1;
+        st.mask_count    = 2;
+        st.mask_override = [8]i32{1, 1, 0, 0, 0, 0, 0, 0};
+        var g: Group = make_bucket_mock_group(?st, ?fdev);
+        val r: Error = sync_gradients_bucketed(?g, ?m, ?m.memory, 16);
+        if (!err_eq(r, Error.backend{}) || g.faulted != 1 || !err_eq(g.last_error, Error.backend{})) { ret 22; }
+        if (p0.value.store.grad.store.version != gv0 || p1.value.store.grad != nil)                  { ret 23; }
+    }
+}
+
+test dist_sync_gradients__single_and_oversized_bucket_fast_path_and_reuse {
+    var d2: [1]usize = [1]usize{2};
+    var d4: [1]usize = [1]usize{4};
+    var m:  nn.Model;
+    if (!nn.init(?m, 7)) { ret 1; }
+    fin { nn.dnit(?m); }
+    if (!nn.place(?m, ?cpu.HOST, B.DType.single{})) { ret 2; }
+
+    val p_big:   *nn.Parameter = nn.parameter(?m, "p_big", ?d4[0], 1);
+    val p_nonex: *nn.Parameter = nn.parameter(?m, "p_nonex", ?d2[0], 1);
+    val p_stale: *nn.Parameter = nn.parameter(?m, "p_stale", ?d2[0], 1);
+    if (p_big == nil || p_nonex == nil || p_stale == nil) { ret 3; }
+
+    var lb: [4]f64 = [4]f64{1.0, 2.0, 3.0, 4.0};
+    var ln: [2]f64 = [2]f64{5.0, 7.0};
+    var ls: [2]f64 = [2]f64{99.0, 99.0};
+    if (!seed_param_vals(p_big, ?lb[0], 4) || !seed_param_vals(p_nonex, ?ln[0], 2) ||
+        !seed_param_vals(p_stale, ?ls[0], 2)) { ret 4; }
+
+    # mark p_nonex non-exclusive and p_stale as stale (previous pass)
+    val orig_nonex: *T.Tensor = p_nonex.value.store.grad;
+    p_nonex.value.store.exclusive = 0;
+    val orig_stale: *T.Tensor = p_stale.value.store.grad;
+    val orig_sver:  u64       = orig_stale.store.version;
+    p_stale.value.store.pass = m.memory.pass + 1;
+    m.memory.pass            = m.memory.pass + 2;
+    p_big.value.store.pass   = m.memory.pass;
+    p_nonex.value.store.pass = m.memory.pass;
+
+    var st: BucketMockState;
+    st.has_mask      = 1;
+    st.mask_count    = 3;
+    st.mask_override = [8]i32{1, 1, 1, 0, 0, 0, 0, 0};
+
+    T.lease(?m.memory);
+    var g: Group = make_bucket_mock_group(?st, ?cpu.HOST);
+    val r: Error = sync_gradients_bucketed(?g, ?m, ?m.memory, 8);
+    T.reclaim(?m.memory);
+    if (!err_eq(r, Error.ok{}) || g.faulted != 0)                                               { ret 5; }
+    if (st.data_calls != 3)                                                                     { ret 6; }
+    if (st.data_srcs[0] != p_big.value.store.grad || st.data_dsts[0] != p_big.value.store.grad) { ret 7; }
+    if (p_nonex.value.store.grad == orig_nonex || p_nonex.value.store.exclusive != 1)           { ret 8; }
+    if (p_nonex.value.store.grad.store.released != 0)                                           { ret 9; }
+    if (!grad_matches(p_nonex, ?ln[0], 2))                                                      { ret 10; }
+    if (p_stale.value.store.grad != orig_stale || st.data_srcs[2] != orig_stale)                { ret 11; }
+    if (orig_stale.store.version != orig_sver + 1 || p_stale.value.store.pass != m.memory.pass) { ret 12; }
+    var wz: [2]f64 = [2]f64{0.0, 0.0};
+    if (!grad_matches(p_stale, ?wz[0], 2)) { ret 13; }
 }
 
 #[testing]

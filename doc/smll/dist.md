@@ -32,7 +32,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.optim`]
 | [`broadcast`](#broadcast) | broadcast src from root across every rank of g and write the result into dst |
 | [`send`](#send) | send src directly to dst_rank on a per-pair sequence space disjoint from g.seq |
 | [`recv`](#recv) | receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq |
-| [`sync_gradients`](#sync_gradients) | average trainable parameter gradients across every rank of g using the host-driven collective sequence |
+| [`sync_gradients`](#sync_gradients) | average trainable parameter gradients across every rank of g using deterministic dtype-grouped buckets |
 | [`step`](#step) | run a consensus optimizer step across every rank of g |
 | [`scaled_step`](#scaled_step) | run a consensus dynamically scaled optimizer step across every rank of g |
 | [`dnit`](#dnit) | detach g from its transport via leave and zero every field |
@@ -308,21 +308,20 @@ forwarding dst even when nil
 pub fun sync_gradients(g: *Group, model: *smll.nn.Model, backward: *smll.tensor.Tape) Error
 ```
 
-average trainable parameter gradients across every rank of g using the host-driven collective sequence
+average trainable parameter gradients across every rank of g using deterministic dtype-grouped buckets
 
 holds g.busy across readiness validation, preflight, device callbacks, nested guarded collectives, and scratch
 teardown (so re-entrant calls from callbacks fail with configuration without advancing seq or changing last_error).
-manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence; present
+manifest gradient dtype always comes from ops.gradient_type(backward, p.value) regardless of presence. present
 storage whose dtype disagrees with ops.gradient_type fails coordinated preflight with dtype (peers receive
 peer_rejected). runs a seven-collective control sequence (hdr, hdr_ack, broadcast, vote, vote_ack, mask, mask_ack)
-before per-parameter mean gradient all-reduction in model registration order so any hdr_t, vote_t, or mask_t host
-read failure returns backend on the failing rank and recoverable peer_rejected on healthy peers without faulting,
-hanging, or letting peers branch to success or mutate gradients. backward is compared only by pointer identity
-against ?model.memory (never dereferenced; nil is safe for cross-tape training via ops.gradient_type). manifest
-agreement completes before presence-mask exchange; any manifest mismatch latches g.faulted = 1 and returns mismatch
-on every participating group. protocol-level faults (manifest mismatch or any failure after at least one parameter
-has been published) latch g.faulted = 1 while the transport's rendezvous.faulted latches only on transport-level
-faults
+before reducing active parameters grouped by gradient dtype in deterministic order in buckets up to 16 MiB
+(single-parameter and oversized buckets reduce directly with zero extra allocation or copy, while multi-parameter
+buckets pack and unpack on device with zero host copies). backward is compared only by pointer identity against
+?model.memory (never dereferenced, nil is safe for cross-tape training via ops.gradient_type). manifest agreement
+completes before presence-mask exchange. protocol-level faults (manifest mismatch, unpack failure, or any failure
+after at least one bucket has been published) latch g.faulted = 1 while the transport's rendezvous.faulted latches
+only on transport-level faults
 
 | Parameter | |
 | :--- | :--- |
