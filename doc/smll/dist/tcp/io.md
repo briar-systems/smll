@@ -11,6 +11,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | Type | | |
 | :--- | :--- | :--- |
 | [`PeerIo`](#peerio) | `rec` | per-peer socket and reusable header state kept at a fixed address across async operations |
+| [`P2PStream`](#p2pstream) | `rec` | per-peer directed TCP stream and reusable 64-byte header state for point-to-point transfers |
 | [`TcpState`](#tcpstate) | `rec` | heap-owned transport state backing one joined TCP collective group |
 
 | Functions | |
@@ -99,28 +100,62 @@ per-peer socket and reusable header state kept at a fixed address across async o
 | `drain_bytes` | `usize` | inbound bytes consumed during bounded post-shutdown fault draining |
 | `hdr` | `[64]u8` | fixed 64-byte header and fault-drain buffer pinned for async I/O |
 
+### P2PStream
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub rec P2PStream {
+    stream:      std.net.tcp.Stream;
+    has_stream:  u1;
+    write_clean: u1;
+    seq:         u64;
+    drain_bytes: usize;
+    tx_hdr:      [64]u8;
+    rx_hdr:      [64]u8;
+}
+```
+
+per-peer directed TCP stream and reusable 64-byte header state for point-to-point transfers
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `stream` | `std.net.tcp.Stream` | TCP stream handle owned by the async driver once admitted |
+| `has_stream` | `u1` | one while stream owns an unclosed socket handle |
+| `write_clean` | `u1` | one while the outbound stream boundary is aligned for a new frame |
+| `seq` | `u64` | next directed transfer sequence number on this stream |
+| `drain_bytes` | `usize` | inbound bytes consumed during bounded post-shutdown fault draining |
+| `tx_hdr` | `[64]u8` | fixed 64-byte outbound header buffer pinned for async I/O |
+| `rx_hdr` | `[64]u8` | fixed 64-byte inbound header and fault-drain buffer pinned for async I/O |
+
 ### TcpState
 
 Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
 
 ```mach
 pub rec TcpState {
-    alloc:                std.allocator.Allocator;
-    device:               *smll.backend.Device;
-    world:                usize;
-    rank:                 usize;
-    peer_count:           usize;
-    peers:                *PeerIo;
-    peer_ptrs:            **u64;
-    listener:             std.net.tcp.Listener;
-    has_listener:         u1;
-    listener_driver_seen: u1;
-    has_net:              u1;
-    net_quarantined:      u1;
-    attached:             u1;
-    rt:                   std.io.runtime.Runtime;
-    driver:               std.net.async.Driver;
-    close_scope:          std.sync.cancel.Scope;
+    alloc:                    std.allocator.Allocator;
+    device:                   *smll.backend.Device;
+    world:                    usize;
+    rank:                     usize;
+    peer_count:               usize;
+    peers:                    *PeerIo;
+    peer_ptrs:                **u64;
+    p2p_send:                 *P2PStream;
+    p2p_recv:                 *P2PStream;
+    listener:                 std.net.tcp.Listener;
+    has_listener:             u1;
+    listener_driver_seen:     u1;
+    p2p_listener:             std.net.tcp.Listener;
+    has_p2p_listener:         u1;
+    p2p_listener_driver_seen: u1;
+    has_net:                  u1;
+    net_quarantined:          u1;
+    attached:                 u1;
+    p2p_boot_tx:              [64]u8;
+    rt:                       std.io.runtime.Runtime;
+    driver:                   std.net.async.Driver;
+    close_scope:              std.sync.cancel.Scope;
 }
 ```
 
@@ -128,19 +163,25 @@ heap-owned transport state backing one joined TCP collective group
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `alloc` | `std.allocator.Allocator` | allocator owning peers, peer_ptrs, driver tables, and this record |
+| `alloc` | `std.allocator.Allocator` | allocator owning peers, peer_ptrs, p2p tables, driver tables, and this record |
 | `device` | `*smll.backend.Device` | bound device attached for the lifetime of the group |
 | `world` | `usize` | total number of ranks in the group |
 | `rank` | `usize` | this rank's zero-based index |
 | `peer_count` | `usize` | world - 1 on rank 0 (world > 1), 1 on workers, 0 when world == 1 |
 | `peers` | `*PeerIo` | fixed array of PeerIo entries (nil when world == 1) |
 | `peer_ptrs` | `**u64` | world-sized staging pointer array allocated on rank 0 for collective reductions (nil otherwise) |
+| `p2p_send` | `*P2PStream` | world-sized array of outbound directed P2P streams (nil when world == 1; slot rank unused) |
+| `p2p_recv` | `*P2PStream` | world-sized array of inbound directed P2P streams (nil when world == 1; slot rank unused) |
 | `listener` | `std.net.tcp.Listener` | rank 0's bootstrap listener until closed |
 | `has_listener` | `u1` | one while listener owns an unclosed socket handle |
 | `listener_driver_seen` | `u1` | one once listener has been passed to submit_accept |
+| `p2p_listener` | `std.net.tcp.Listener` | temporary listener used during P2P mesh setup until closed |
+| `has_p2p_listener` | `u1` | one while p2p_listener owns an unclosed socket handle |
+| `p2p_listener_driver_seen` | `u1` | one once p2p_listener has been passed to submit_accept |
 | `has_net` | `u1` | one while rt, driver, and close_scope are initialized |
 | `net_quarantined` | `u1` | one when non-quiescent teardown prevented destroying driver/runtime, keeping state and buffers alive |
 | `attached` | `u1` | one while device holds an active B.attach reference from this state |
+| `p2p_boot_tx` | `[64]u8` | heap-pinned 64-byte scratch buffer for worker MSG_BOOT_P2P_DONE async writes |
 | `rt` | `std.io.runtime.Runtime` | async I/O runtime owned by this group |
 | `driver` | `std.net.async.Driver` | async TCP driver registered on rt |
 | `close_scope` | `std.sync.cancel.Scope` | undeadlined root cancel scope dedicated to socket close operations |

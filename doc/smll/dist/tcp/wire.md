@@ -10,6 +10,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`P2PHello`](#p2phello) | `rec` | decoded fields from a directed point-to-point hello wire frame |
 | [`CollHello`](#collhello) | `rec` | decoded fields from a collective hello wire frame |
 
 | Functions | |
@@ -56,6 +57,24 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | [`decode_coll_data_hdr`](#decode_coll_data_hdr) | decode and validate a 24-byte collective data header frame |
 | [`decode_coll_ack_up`](#decode_coll_ack_up) | decode and strictly validate a 24-byte collective ack_up frame |
 | [`decode_coll_ack_down`](#decode_coll_ack_down) | decode and strictly validate a 24-byte collective ack_down frame |
+| [`unmap_v4`](#unmap_v4) | convert an IPv4-mapped IPv6 address (::ffff:a.b.c.d) to its plain IPv4 form |
+| [`is_link_local_v6`](#is_link_local_v6) | return one when a is an IPv6 link-local unicast address (fe80::/10) |
+| [`encode_p2p_addr_entry`](#encode_p2p_addr_entry) | encode an endpoint into a 24-byte wire IPv4 or IPv6 address entry with zeroed reserved bytes |
+| [`decode_p2p_addr_entry`](#decode_p2p_addr_entry) | decode and strictly validate a 24-byte wire IPv4 or IPv6 endpoint entry |
+| [`encode_boot_p2p_addr`](#encode_boot_p2p_addr) | encode a 40-byte bootstrap P2P address announcement frame into dst |
+| [`decode_boot_p2p_addr`](#decode_boot_p2p_addr) | decode and strictly validate a 40-byte bootstrap P2P address announcement frame |
+| [`encode_boot_p2p_table_hdr`](#encode_boot_p2p_table_hdr) | encode a 16-byte bootstrap P2P table header frame into dst |
+| [`decode_boot_p2p_table_hdr`](#decode_boot_p2p_table_hdr) | decode and validate a 16-byte bootstrap P2P table header frame |
+| [`encode_boot_p2p_done`](#encode_boot_p2p_done) | encode a 16-byte bootstrap P2P completion frame into dst |
+| [`decode_boot_p2p_done`](#decode_boot_p2p_done) | decode and strictly validate a 16-byte bootstrap P2P completion frame |
+| [`encode_p2p_link_hello`](#encode_p2p_link_hello) | encode a 32-byte P2P link hello frame into dst |
+| [`decode_p2p_link_hello`](#decode_p2p_link_hello) | decode and strictly validate a 32-byte P2P link hello frame |
+| [`encode_p2p_hello`](#encode_p2p_hello) | encode a 32-byte P2P transfer hello frame into dst |
+| [`decode_p2p_hello`](#decode_p2p_hello) | decode and strictly validate a 32-byte P2P transfer hello frame |
+| [`encode_p2p_data_hdr`](#encode_p2p_data_hdr) | encode a 24-byte P2P data header frame into dst |
+| [`decode_p2p_data_hdr`](#decode_p2p_data_hdr) | decode and validate a 24-byte P2P data header frame |
+| [`encode_p2p_ack`](#encode_p2p_ack) | encode a 24-byte P2P ack frame into dst |
+| [`decode_p2p_ack`](#decode_p2p_ack) | decode and strictly validate a 24-byte P2P ack frame |
 
 ---
 
@@ -64,7 +83,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `MAX_USIZE` | `usize` | `~(0::usize)` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum representable usize value |
-| `MAX_PEER_COUNT` | `usize` | `(0x3fffffff - 8) / 2` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum peer count supported by bootstrap and collective context encoding |
+| `MAX_PEER_COUNT` | `usize` | `(0x20000000 - 16) / 3` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum peer count supported by bootstrap and collective context encoding (below Windows IOCP rounding ceiling) |
 | `LISTEN_BACKLOG` | `i32` | `128` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | listen backlog passed when binding rank 0's bootstrap listener |
 | `NSEC_PER_SEC` | `i64` | `1000000000` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | nanoseconds in one second for monotonic instant validation |
 | `CTX_TAG_SHIFT` | `usize` | `56` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` and `$mach.build.pointer_width == 8`; `28` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | bit shift placing the operation tag in an async completion context word |
@@ -83,6 +102,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | `CTX_DRAIN` | `usize` | `12` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | async context tag for collective fault bounded inbound drain reads |
 | `CTX_BOOT_SHUTDOWN` | `usize` | `13` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | async context tag for bootstrap fault write-side shutdown operations |
 | `CTX_BOOT_DRAIN` | `usize` | `14` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | async context tag for bootstrap fault bounded inbound drain reads |
+| `CTX_MAX_TAG` | `usize` | `CTX_BOOT_DRAIN` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | highest async completion context tag allocated by smll.dist.tcp |
 | `BOOT_MAGIC_0` | `u8` | `'S'` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | first magic byte of TCP bootstrap and collective wire frames |
 | `BOOT_MAGIC_1` | `u8` | `'M'` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | second magic byte of TCP bootstrap and collective wire frames |
 | `BOOT_MAGIC_2` | `u8` | `'L'` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | third magic byte of TCP bootstrap and collective wire frames |
@@ -135,8 +155,51 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | `ERR_CODE_ALLOCATION` | `u8` | `12` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | wire error code for allocation errors |
 | `REDUCE_CHUNK_BYTES` | `usize` | `65536` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | chunk size in bytes used for staged reduction streaming |
 | `MAX_IO_CHUNK_BYTES` | `usize` | `16 << 20` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum byte count submitted in a single async read or write |
+| `ADDR_FAMILY_V4` | `u8` | `4` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | wire address family byte for IPv4 P2P endpoint entries |
+| `ADDR_FAMILY_V6` | `u8` | `6` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | wire address family byte for IPv6 P2P endpoint entries |
+| `P2P_ADDR_ENTRY_LEN` | `usize` | `24` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a P2P endpoint address entry |
+| `MSG_BOOT_P2P_ADDR` | `u8` | `4` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | bootstrap wire message type announcing a rank's P2P listener endpoint |
+| `BOOT_P2P_ADDR_LEN` | `usize` | `40` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a bootstrap P2P address announcement frame |
+| `MSG_BOOT_P2P_TABLE` | `u8` | `5` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | bootstrap wire message type starting the coordinator's P2P address table |
+| `BOOT_P2P_TABLE_HDR_LEN` | `usize` | `16` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a bootstrap P2P address table header frame |
+| `MSG_BOOT_P2P_DONE` | `u8` | `6` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | bootstrap wire message type reporting P2P mesh setup completion |
+| `BOOT_P2P_DONE_LEN` | `usize` | `16` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a bootstrap P2P completion frame |
+| `MSG_P2P_LINK_HELLO` | `u8` | `20` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P wire message type authenticating a directed peer TCP link |
+| `P2P_LINK_HELLO_LEN` | `usize` | `32` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a P2P link hello frame |
+| `P2P_ROLE_SEND` | `u8` | `1` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P hello role byte identifying the sending endpoint |
+| `P2P_ROLE_RECV` | `u8` | `2` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P hello role byte identifying the receiving endpoint |
+| `MSG_P2P_HELLO` | `u8` | `21` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P wire message type carrying per-transfer endpoint metadata |
+| `P2P_HELLO_LEN` | `usize` | `32` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a P2P transfer hello frame |
+| `MSG_P2P_DATA` | `u8` | `22` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P wire message type introducing a raw tensor payload |
+| `P2P_DATA_HDR_LEN` | `usize` | `24` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a P2P data header frame |
+| `MSG_P2P_ACK` | `u8` | `23` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | P2P wire message type acknowledging receiver upload completion or failure |
+| `P2P_ACK_LEN` | `usize` | `24` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | encoded byte length of a P2P ack frame |
 
 ## Types
+
+### P2PHello
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub rec P2PHello {
+    role:       u8;
+    local_err:  u8;
+    meta_valid: u1;
+    dtype:      u8;
+    count:      u64;
+}
+```
+
+decoded fields from a directed point-to-point hello wire frame
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `role` | `u8` | endpoint role byte (P2P_ROLE_SEND or P2P_ROLE_RECV) |
+| `local_err` | `u8` | local wire error code when meta_valid is zero |
+| `meta_valid` | `u1` | one when local preflight and device sync succeeded |
+| `dtype` | `u8` | wire dtype code in 1..=7 when meta_valid is one |
+| `count` | `u64` | tensor element count when meta_valid is one |
 
 ### CollHello
 
@@ -857,5 +920,305 @@ decode and strictly validate a 24-byte collective ack_down frame
 | `expect_seq` | expected collective sequence number |
 | `out_status` | destination receiving ACK_* status byte on success |
 | `out_err` | destination receiving ok or the decoded fatal error on success |
+| **returns** | one if valid, zero otherwise |
+
+### unmap_v4
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun unmap_v4(a: std.net.ip.Addr) std.net.ip.Addr
+```
+
+convert an IPv4-mapped IPv6 address (::ffff:a.b.c.d) to its plain IPv4 form
+
+| Parameter | |
+| :--- | :--- |
+| `a` | address to normalize |
+| **returns** | plain IPv4 address when a is IPv4-mapped, otherwise a unchanged |
+
+### is_link_local_v6
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun is_link_local_v6(a: std.net.ip.Addr) u1
+```
+
+return one when a is an IPv6 link-local unicast address (fe80::/10)
+
+| Parameter | |
+| :--- | :--- |
+| `a` | address to inspect |
+| **returns** | one if a is IPv6 in fe80::/10, zero otherwise |
+
+### encode_p2p_addr_entry
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_p2p_addr_entry(dst: *u8, ep: std.net.ip.Endpoint)
+```
+
+encode an endpoint into a 24-byte wire IPv4 or IPv6 address entry with zeroed reserved bytes
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least P2P_ADDR_ENTRY_LEN bytes |
+| `ep` | endpoint to encode (scope is host-local and never written on the wire) |
+
+### decode_p2p_addr_entry
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_p2p_addr_entry(src: *u8, allow_unspecified: u1, out: *std.net.ip.Endpoint) u1
+```
+
+decode and strictly validate a 24-byte wire IPv4 or IPv6 endpoint entry
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least P2P_ADDR_ENTRY_LEN bytes |
+| `allow_unspecified` | nonzero to accept 0.0.0.0 and ::, zero to reject them |
+| `out` | destination endpoint written with scope zero on success |
+| **returns** | one if valid, zero otherwise |
+
+### encode_boot_p2p_addr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_boot_p2p_addr(dst: *u8, world: u64, ep: std.net.ip.Endpoint)
+```
+
+encode a 40-byte bootstrap P2P address announcement frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least BOOT_P2P_ADDR_LEN bytes |
+| `world` | group world size |
+| `ep` | announced P2P listener endpoint |
+
+### decode_boot_p2p_addr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_boot_p2p_addr(src: *u8, expect_world: u64, out: *std.net.ip.Endpoint) u1
+```
+
+decode and strictly validate a 40-byte bootstrap P2P address announcement frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least BOOT_P2P_ADDR_LEN bytes |
+| `expect_world` | local expected group world size |
+| `out` | destination endpoint written with scope zero on success |
+| **returns** | one if envelope, flags, world, and address entry are valid; zero otherwise |
+
+### encode_boot_p2p_table_hdr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_boot_p2p_table_hdr(dst: *u8, world: u64)
+```
+
+encode a 16-byte bootstrap P2P table header frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least BOOT_P2P_TABLE_HDR_LEN bytes |
+| `world` | group world size |
+
+### decode_boot_p2p_table_hdr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_boot_p2p_table_hdr(src: *u8, expect_world: u64) u1
+```
+
+decode and validate a 16-byte bootstrap P2P table header frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least BOOT_P2P_TABLE_HDR_LEN bytes |
+| `expect_world` | local expected group world size |
+| **returns** | one if envelope, BOOT_OK flag, and world match; zero otherwise |
+
+### encode_boot_p2p_done
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_boot_p2p_done(dst: *u8, status: u8, world: u64)
+```
+
+encode a 16-byte bootstrap P2P completion frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least BOOT_P2P_DONE_LEN bytes |
+| `status` | bootstrap status byte in BOOT_OK..=BOOT_INTERNAL |
+| `world` | group world size |
+
+### decode_boot_p2p_done
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_boot_p2p_done(src: *u8, expect_world: u64, out_status: *u8) u1
+```
+
+decode and strictly validate a 16-byte bootstrap P2P completion frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least BOOT_P2P_DONE_LEN bytes |
+| `expect_world` | local expected group world size |
+| `out_status` | destination receiving validated BOOT_* status byte on success |
+| **returns** | one if envelope, world, and status byte are valid; zero otherwise |
+
+### encode_p2p_link_hello
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_p2p_link_hello(dst: *u8, world: u64, src_rank: u64, dst_rank: u64)
+```
+
+encode a 32-byte P2P link hello frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least P2P_LINK_HELLO_LEN bytes |
+| `world` | group world size |
+| `src_rank` | connecting sender rank |
+| `dst_rank` | target listener rank |
+
+### decode_p2p_link_hello
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_p2p_link_hello(src: *u8, expect_world: u64, expect_dst_rank: u64, out_src_rank: *u64) u1
+```
+
+decode and strictly validate a 32-byte P2P link hello frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least P2P_LINK_HELLO_LEN bytes |
+| `expect_world` | local expected group world size |
+| `expect_dst_rank` | local rank accepting the link |
+| `out_src_rank` | destination receiving validated peer rank on success |
+| **returns** | one if envelope, flags, world, dst_rank, and src_rank are valid; zero otherwise |
+
+### encode_p2p_hello
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_p2p_hello(dst: *u8, seq: u64, role: u8, meta_valid: u1, lerr: u8, dtype: u8, count: u64)
+```
+
+encode a 32-byte P2P transfer hello frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least P2P_HELLO_LEN bytes |
+| `seq` | directed pair sequence number |
+| `role` | P2P_ROLE_SEND or P2P_ROLE_RECV |
+| `meta_valid` | one when local preflight and device sync succeeded |
+| `lerr` | local wire error code when meta_valid is zero |
+| `dtype` | wire dtype code in 1..=7 when meta_valid is one |
+| `count` | tensor element count when meta_valid is one |
+
+### decode_p2p_hello
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_p2p_hello(src: *u8, expect_seq: u64, expect_role: u8, out: *P2PHello) u1
+```
+
+decode and strictly validate a 32-byte P2P transfer hello frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least P2P_HELLO_LEN bytes |
+| `expect_seq` | expected directed pair sequence number |
+| `expect_role` | expected peer role (P2P_ROLE_SEND or P2P_ROLE_RECV) |
+| `out` | destination receiving validated hello fields on success |
+| **returns** | one if valid, zero otherwise |
+
+### encode_p2p_data_hdr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_p2p_data_hdr(dst: *u8, seq: u64, payload_bytes: u64)
+```
+
+encode a 24-byte P2P data header frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least P2P_DATA_HDR_LEN bytes |
+| `seq` | directed pair sequence number |
+| `payload_bytes` | byte length of the following raw tensor payload |
+
+### decode_p2p_data_hdr
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_p2p_data_hdr(src: *u8, expect_seq: u64, expect_bytes: u64) u1
+```
+
+decode and validate a 24-byte P2P data header frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least P2P_DATA_HDR_LEN bytes |
+| `expect_seq` | expected directed pair sequence number |
+| `expect_bytes` | exact expected payload length in bytes |
+| **returns** | one if envelope, flags, and byte length match; zero otherwise |
+
+### encode_p2p_ack
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun encode_p2p_ack(dst: *u8, seq: u64, write_ok: u1, err_code: u8)
+```
+
+encode a 24-byte P2P ack frame into dst
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination buffer of at least P2P_ACK_LEN bytes |
+| `seq` | directed pair sequence number |
+| `write_ok` | one on successful receiver upload and sync, zero on failure |
+| `err_code` | ERR_CODE_OK when write_ok is one, or ERR_CODE_TIMEOUT/ERR_CODE_BACKEND when zero |
+
+### decode_p2p_ack
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun decode_p2p_ack(src: *u8, expect_seq: u64, out_write_ok: *u1, out_err_code: *u8) u1
+```
+
+decode and strictly validate a 24-byte P2P ack frame
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source buffer of at least P2P_ACK_LEN bytes |
+| `expect_seq` | expected directed pair sequence number |
+| `out_write_ok` | destination receiving one on upload success or zero on failure |
+| `out_err_code` | destination receiving ERR_CODE_OK or ERR_CODE_TIMEOUT/ERR_CODE_BACKEND |
 | **returns** | one if valid, zero otherwise |
 

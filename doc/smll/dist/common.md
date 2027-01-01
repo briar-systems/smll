@@ -5,9 +5,9 @@
 shared internal transport helpers used by smll.dist.rendezvous and smll.dist.tcp
 
 provides group emptiness checks, deadline creation and monotonic classification, sizing and bfloat conversion helpers,
-reduction operator and arithmetic dtype helpers, tensor descriptor validation, local collective preflight, storage
-invalidation and versioning, and fixed-rank-order host-staged buffer reduction over double, single, half, bfloat, and
-int32 across contiguous pointer arrays and strided record fields
+reduction operator and arithmetic dtype helpers, tensor descriptor validation, local collective and point-to-point
+preflight, shared P2P chunk size, storage invalidation and versioning, and fixed-rank-order host-staged buffer
+reduction over double, single, half, bfloat, and int32 across contiguous pointer arrays and strided record fields
 
 Source: [`src/dist/common.mach`](../../../src/dist/common.mach)
 
@@ -29,6 +29,8 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`sm
 | [`is_arith_dtype`](#is_arith_dtype) | whether dtype participates in arithmetic reductions (all backend dtypes except int8 and uint8) |
 | [`check_tensor_desc`](#check_tensor_desc) | validate pointer chain, backing device, and checked element reach for one tensor |
 | [`preflight_local`](#preflight_local) | validate collective operation arguments, src, and dst locally so every rank can still join preflight |
+| [`preflight_p2p_src`](#preflight_p2p_src) | validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted) |
+| [`preflight_p2p_dst`](#preflight_p2p_dst) | validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src) |
 | [`mark_unusable`](#mark_unusable) | mark dst, its root storage, and every severed view chained off root as unloaded (never released) |
 | [`bump_storage_version`](#bump_storage_version) | advance version on s and its root storage when distinct |
 | [`reduce_staged`](#reduce_staged) | reduce world host-staged rank buffers in fixed rank order 0..world-1 into rank 0's buffer |
@@ -50,6 +52,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`sm
 | `DEADLINE_OK` | `u8` | `0` | deadline classification indicating the monotonic clock is strictly before the deadline |
 | `DEADLINE_EXPIRED` | `u8` | `1` | deadline classification indicating the monotonic clock has reached or passed the deadline |
 | `DEADLINE_CLOCK_ERR` | `u8` | `2` | deadline classification indicating the monotonic clock could not be read or returned invalid bounds |
+| `P2P_CHUNK_BYTES` | `usize` | `65536` | maximum byte count transferred per chunk in directed point-to-point staging |
 
 ## Types
 
@@ -227,6 +230,36 @@ validate collective operation arguments, src, and dst locally so every rank can 
 | `dst_desc` | output destination descriptor |
 | `per_rank_count` | output per-rank element count |
 | **returns** | ok on success, or configuration, device, dtype, alias, or shape on local rejection |
+
+### preflight_p2p_src
+
+```mach
+pub fun preflight_p2p_src(src: *smll.tensor.Tensor, device: *smll.backend.Device, out_desc: *TensorDesc) smll.dist.Error
+```
+
+validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted)
+
+| Parameter | |
+| :--- | :--- |
+| `src` | source tensor to validate |
+| `device` | expected backing device for this rank |
+| `out_desc` | output source descriptor written only on ok |
+| **returns** | ok on success, or configuration, device, or shape on local rejection |
+
+### preflight_p2p_dst
+
+```mach
+pub fun preflight_p2p_dst(dst: *smll.tensor.Tensor, device: *smll.backend.Device, out_desc: *TensorDesc) smll.dist.Error
+```
+
+validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src)
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | destination tensor to validate |
+| `device` | expected backing device for this rank |
+| `out_desc` | output destination descriptor written only on ok |
+| **returns** | ok on success, or configuration, device, or shape on local rejection |
 
 ### mark_unusable
 

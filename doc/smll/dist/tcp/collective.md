@@ -14,7 +14,7 @@ Uses types from [`smll.dist`](../../dist.md).
 
 | Functions | |
 | :--- | :--- |
-| [`bind`](#bind) | bind collective callbacks on a joined TCP group handle while leaving send and recv nil |
+| [`bind`](#bind) | bind collective callbacks on a joined TCP group handle while leaving send and recv untouched |
 
 ---
 
@@ -28,7 +28,7 @@ Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_
 pub fun bind(g: *smll.dist.Group)
 ```
 
-bind collective callbacks on a joined TCP group handle while leaving send and recv nil
+bind collective callbacks on a joined TCP group handle while leaving send and recv untouched
 
 | Parameter | |
 | :--- | :--- |
