@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-31
+
+### Added
+
+- Blocking multi-process TCP bootstrap rendezvous and collectives (`smll.dist.tcp`: `listen`, `close_listener`, `join_listener`, `join`, `Config`, `Listener`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast` over star topology with `smll.dist.common` fixed-rank-order reductions, `r2_ack`, and fault-reply RST mitigation) ([#297](https://github.com/briar-systems/smll/issues/297), [#323](https://github.com/briar-systems/smll/pull/323)).
+- For version-based installs with Vulkan, use [smll-be-vulkan 0.24.0](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.24.0) or a later compatible release.
+
+### Changed
+
+- `dist.sync_gradients` now buckets eligible same-dtype gradients into deterministic 16 MiB device-side buffers with zero host copies while taking a direct fast path for single or oversized parameters ([#326](https://github.com/briar-systems/smll/issues/326), [#327](https://github.com/briar-systems/smll/pull/327)).
+- Staged reductions in `smll.dist.common` now iterate over 256-element cache blocks one rank at a time with comptime operator specialization, zero-scratch pair fast paths, and exact scalar overlap fallbacks, enabling auto-vectorization on `x86-64` and `x86-64-v3` while preserving bit-exact results ([#329](https://github.com/briar-systems/smll/issues/329), [#330](https://github.com/briar-systems/smll/pull/330)).
+
 ## [0.26.0] - 2026-12-31
 
 ### Added
