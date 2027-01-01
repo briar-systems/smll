@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-01
+
+### Added
+
+- TCP groups now support blocking `dist.send` and `dist.recv` between two ranks. Transfers preserve the bits of all seven tensor types and do not advance the collective sequence ([#297](https://github.com/briar-systems/smll/issues/297), [#333](https://github.com/briar-systems/smll/pull/333)).
+
+### Changed
+
+- Joining a multi-rank TCP group now opens a stream in each direction between every pair of ranks, even for collective-only jobs. Upgrade all ranks together and allow connections to temporary ports on every rank. Use only loopback or a trusted private network. See [TCP bootstrap](https://github.com/briar-systems/smll/blob/v0.28.0/doc/dist.md#bootstrap-p2p-mesh-setup).
+- The Vulkan demos now use smll-be-vulkan 0.24.0 ([#332](https://github.com/briar-systems/smll/pull/332)). For version-based installs with SMLL 0.28.x, use [smll-be-vulkan 0.24.1](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.24.1) or a later compatible release.
+
 ## [0.27.0] - 2026-12-31
 
 ### Added
