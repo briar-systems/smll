@@ -2,7 +2,7 @@
 
 [SMLL](../README.md) · [API reference](smll/README.md) · [Examples](examples.md)
 
-`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `StepOutcome`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `step`, `scaled_step`, `dnit`, `faulted`, `name`, and `step_name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process.
+`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `StepOutcome`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `step`, `scaled_step`, `dnit`, `faulted`, `name`, and `step_name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process, and `smll.dist.tcp` provides the built-in blocking multi-process TCP collective transport (`send` and `recv` stay `nil` and return `Error.configuration` until TCP point-to-point lands). Shared internal transport helpers live in `smll.dist.common`.
 
 ## Creating a rendezvous and joining ranks
 
@@ -119,6 +119,53 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 - **Recoverable preflight failure:** Descriptor count and dtype agreement are checked only after all participating ranks pass local preflight. If any rank passes invalid tensors (`configuration`, `shape`, `dtype`, `alias`, `device`), agrees on an out-of-range `broadcast` `root >= world`, or fails pre-vote device sync, staging allocation, or download (`backend`, `allocation`), that rank receives its local error and healthy peers receive `Error.peer_rejected` (even when tensor counts differ). Every participating rank advances its collective or pair sequence, `dst` is left untouched, neither `Group` nor `Rendezvous` is faulted, and subsequent operations can continue.
 - **Fatal failure and two-way cross-faulting:** Descriptor, op, reduction kind, or `broadcast` `root` disagreement (`mismatch`), deadline expiry (`timeout`), peer departure (`peer_lost`), or transfer/upload/drain failure (`backend`) permanently latches `faulted` on the rendezvous and participating groups. Faulting a collective or a point-to-point transfer cross-faults every other active pending collective generation and point-to-point transfer with `Error.faulted` (or `Error.peer_lost` on departure/close) without mutating already-settled `OUTCOME_OK`/`OUTCOME_REJECTED` slots; unrelated late callers also see `Error.faulted` rather than another operation's `mismatch`. The earliest participating rank's deadline governs each operation across rejection, compute/streaming, output writes, and completion drain, so an expired deadline faults with `Error.timeout` even when a rank hit a local rejection or a draining sync succeeded late. Later calls on a faulted group return `Error.faulted` without consuming `seq` or pair counters.
 - **Unusable output after writes begin:** Once output writes begin on a collective or point-to-point destination, any fatal failure skips version publication and marks `dst.store`, `dst.store.root.store`, and every `.severed` view chained off the root as `unloaded` (never `released`). Those tensors must not be read again.
+
+## Multi-process TCP transport (`smll.dist.tcp`)
+
+`smll.dist.tcp` coordinates ranks across processes (or loopback threads) over TCP sockets while keeping the `smll.dist` public API synchronous and blocking. It is guarded at compile time by `std.system.capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`. Internally, `smll.dist.tcp` is organized into `wire`, `io`, `bootstrap`, and `collective` submodules under `src/dist/tcp/`, keeping `src/dist/tcp.mach` as a thin public facade.
+
+### Bootstrap API and ephemeral ports
+
+- `Config` specifies `endpoint` (ignored by `join_listener` and when `world == 1`, where port `0` is permitted; `join` requires a non-zero port when `world >= 2`), `world`, `rank`, `timeout_ms` (`1..=dist.MAX_TIMEOUT_MS`), and `startup_timeout_ms` (`0..=dist.MAX_TIMEOUT_MS`, where `0` defaults to `timeout_ms`).
+- `listen(?ln, endpoint, bound)` binds a nonblocking bootstrap `Listener` for rank 0. Port `0` requests an ephemeral port, and `bound` may be `nil` or receive the resolved bound `std.net.ip.Endpoint`.
+- `close_listener(?ln)` closes an active `Listener` and clears its state idempotently (safe when `nil` or already inactive).
+- `join_listener(?ln, ?g, ?alloc, device, cfg)` bootstraps rank 0 for `world >= 2` (`rank == 0`) using a pre-bound `Listener` (`cfg.endpoint` is ignored). It leaves `ln` untouched on validation, deadline, or `B.attach(device)` failure, and consumes `ln` (clearing it, and closing the socket on later failure) once those checks pass.
+- `join(?g, ?alloc, device, cfg)` bootstraps workers, single-rank groups (`world == 1`, where `cfg.endpoint` is ignored and port `0` is permitted), or rank 0 on a fixed non-zero port (port `0` is rejected when `world >= 2`; use `listen` + `join_listener` for ephemeral ports).
+- When `world == 1`, `join` opens zero sockets and skips `io_runtime.Runtime` and `net_async.Driver` initialization.
+- Workers retry `ECONNREFUSED` (`io_error.REFUSED`) with bounded exponential backoff (`10 ms` initial, doubling up to `100 ms`) up to `startup_timeout_ms`.
+- Duplicate or invalid ranks, `world` or protocol mismatches, or early disconnect of an already-acked worker abort bootstrap fail-fast across waiting ranks.
+- Bootstrap is unauthenticated and intended only for loopback or a trusted private network (any single unauthenticated peer sending malformed bytes aborts bootstrap).
+- `g.send` and `g.recv` remain `nil` until TCP point-to-point lands, so `dist.send` and `dist.recv` return `Error.configuration` without faulting the group.
+
+### Topology, deadlines, and async-backed I/O
+
+- Communication uses a star topology (`rank 0 <-> rank r`). Reductions accumulate in fixed rank order `0..world-1`, producing bit-for-bit identical results to `smll.dist.rendezvous` via shared `smll.dist.common` helpers and the same dtype matrix: 5 arithmetic dtypes (`double`, `single`, `half`, `bfloat`, `int32`) for `all_reduce` and `reduce_scatter`, and all 7 dtypes raw byte-preserving for `all_gather` and `broadcast`.
+- `broadcast` with `root != 0` relays `root`'s payload through rank 0 to every other worker and sends a 0-byte `COLL_DATA` confirmation header back to `root`.
+- The public API stays 100% blocking with zero public async handles. Internally, the transport drives nonblocking sockets through `std.net.async.Driver`, `std.io.runtime.Runtime`, and `std.sync.cancel.Scope` under a single local monotonic deadline covering accept, connect, read, and write.
+- `TCP_NODELAY` is applied best-effort on connected sockets, and `SIGPIPE` is suppressed by `std` (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on Darwin; Windows does not raise `SIGPIPE`).
+
+### Wire framing and `writes_started` boundary
+
+- Every collective frame uses a fixed little-endian binary envelope beginning with magic `'SMLT'`, version `1`, message type, flag byte, and `seq` (bootstrap frames carry `world` at bytes 8..15 instead of `seq`). Decoders require zero reserved bytes, closed-set enum and flag values, strict fault error-code whitelists (`DEC_FAULT` / `ACK_FAULT`: `mismatch`, `timeout`, `peer_lost`, `backend`, `allocation`; `COLL_ACK_UP(0)`: `timeout`, `backend` only), `seq == g.seq` on collective frames, and `payload_bytes == expected_bytes` on `COLL_DATA` before reading payload bytes.
+- On best-effort fault replies (both bootstrap and collective), the sender writes the fault frame, half-closes writes (`submit_shutdown_write`), and briefly drains bounded unread inbound bytes (up to 64 KiB within `min(now + 50 ms, caller_deadline)`) before closing abortively so TCP does not emit an `RST` that wipes the fault frame.
+- Stage 1 pre-allocates all staging buffers before sending or awaiting `COLL_HELLO` (`result_buf` and, on rank 0 for reductions, `chunk_pool`; on workers, `local_buf`), so local OOM votes recoverably (`Error.allocation` on the failing rank and `Error.peer_rejected` on healthy peers).
+- **Before writes begin (`writes_started == 0`):** truncation, EOF, framing errors, mismatches, and timeouts latch `g.faulted = 1`, close all sockets immediately, and leave `dst` untouched (`unloaded == 0`, `version` unchanged).
+- **After writes begin (`writes_started == 1`):** upload or `B.sync` failures, timeouts, rank 0 `COLL_ACK_UP` failures, and lost, malformed, or faulted `COLL_ACK_DOWN` frames skip the version bump, run one best-effort cleanup `B.sync` when `device.pending != 0` and no drain ran yet, mark `dst.store`, `dst.store.root.store`, and every `.severed` view `unloaded = 1`, latch `g.faulted = 1`, close all sockets immediately, and return a fatal error (never `ok` or `peer_rejected`).
+
+### Asymmetric final-ACK split and process abort rule
+
+Collectives conclude with two acknowledgments after upload and `B.sync`: `COLL_ACK_UP(seq, write_ok)` (worker to rank 0) and `COLL_ACK_DOWN(seq, ACK_COMMIT_OK | ACK_FAULT)` (rank 0 to workers).
+
+- On an asymmetric `r2_ack` split in `dist.step` or `dist.scaled_step`, `StepOutcome.applied` on rank 0 means every peer completed commit and sent `COLL_ACK_UP`, not that rank 0 verified peer receipt of `COLL_ACK_DOWN`. Any worker that loses `COLL_ACK_DOWN` fails closed (`commit_failed`, `dst` unusable where applicable, `g.faulted = 1`, sockets closed) and must exit non-zero.
+- On an asymmetric `r1_ack` split on the commit path (`global_verdict == 0`), the uncertain rank returns `commit_uncertain` without committing and closes its sockets, and peers fail `r2_ack` with `commit_failed` (no rank returns `applied`).
+- **Process abort rule:** Any rank observing `g.faulted != 0` must abort immediately — never step again, never publish a checkpoint, call `dist.dnit(?g)` to tear down sockets, and exit non-zero.
+- **Preventing partial-cluster checkpoints:**
+  - *Replicated checkpoint (rank 0 writes full checkpoint):* run one post-step `all_reduce` / barrier before writing.
+  - *Sharded / per-rank checkpoints (two-phase stage + single atomic manifest commit):* healthy `applied` ranks durably write unpublished staging shards (`step_K/rank_r.ckpt.tmp`), run an `all_reduce(max)` staging vote (`0 = staged_ok`, `1 = failed`), and only rank 0 atomically publishes the manifest when the vote returns `ok` with `global == 0`. Once rank 0 publishes the manifest, every shard is already durable on disk even if a worker loses the final `COLL_ACK_DOWN` ACK and exits non-zero.
+
+### TCP teardown
+
+`dist.dnit(?g)` closes all driver-owned sockets via `submit_stream_close` (`lifecycle.ABORTIVE`) and `submit_listener_close` (with a post-`dnit` fallback for handles the driver never admitted), drains cancellations and completions until `awaiting_cancellations == 0 && pending == 0` (safe on Windows IOCP), runs `cancel.dnit_wait` on `close_scope`, destroys `Driver` and `Runtime` (`net_async.dnit` and `io_runtime.dnit`), detaches `device`, and frees internal buffers. If a fatal `wait` error or refused `dnit` prevents quiescence, runtime teardown fails closed — cancelling and non-blockingly calling `cancel.dnit` on `close_scope`, setting `net_quarantined`, and quarantining live state, handles, and borrowed buffers instead of closing driver-tracked sockets directly or freeing borrowed memory.
 
 ## Teardown
 

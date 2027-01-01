@@ -1,0 +1,1544 @@
+# async runtime state, socket lifecycle, batch I/O driver, and shared test helpers for smll.dist.tcp
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS) {
+    use B: smll.backend;
+    use D: smll.dist;
+    use C: smll.dist.common;
+    use smll.dist.tcp.wire;
+    use A: std.allocator;
+    use std.chrono.time;
+    use io_error:  std.io.error;
+    use io_handle: std.io.handle;
+    use std.io.lifecycle;
+    use io_runtime: std.io.runtime;
+    use net_async:  std.net.async;
+    use std.net.ip;
+    use sock_api: std.net.socket;
+    use net_tcp:  std.net.tcp;
+    use std.sync.cancel;
+    use std.types.bool.true;
+    use std.types.error.err;
+    use std.types.option.opt;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    #[testing]
+    use smll.backend.cpu;
+    #[testing]
+    use std.allocator.testing;
+    #[testing]
+    use std.chrono.duration;
+    #[testing]
+    use std.sync.condition;
+    #[testing]
+    use std.sync.condition.Condition;
+    #[testing]
+    use std.sync.mutex;
+    #[testing]
+    use std.sync.mutex.Mutex;
+    #[testing]
+    use std.system.os;
+
+    # per-peer socket and reusable header state kept at a fixed address across async operations
+    # ---
+    # stream:           TCP stream handle owned by the async driver once admitted
+    # has_stream:       one while stream owns an unclosed socket handle
+    # write_clean:      one while the outbound stream boundary is aligned for a new frame
+    # acked:            one after rank 0 finishes sending BOOT_ACK(BOOT_OK) to this worker
+    # write_live:       one while an async bootstrap write is in flight on stream
+    # watch_live:       one while an async bootstrap readable watch is in flight on stream
+    # msg_len:          total byte length of the active bootstrap frame in hdr
+    # msg_sent:         bytes of the active bootstrap frame written so far
+    # op_hdr:           header buffer for the active collective I/O operation
+    # op_hdr_len:       total byte length of the active collective header
+    # op_hdr_done:      header bytes transferred so far in the active collective operation
+    # op_pay:           optional payload buffer for the active collective I/O operation
+    # op_pay_len:       total payload byte length of the active collective operation
+    # op_pay_done:      payload bytes transferred so far in the active collective operation
+    # op_expected_seq:  collective sequence number validated on COLL_DATA header reads
+    # op_is_write:      one for outbound collective operations, zero for inbound reads
+    # op_validate_data: one when inbound header completion must pass COLL_DATA validation before reading payload
+    # op_live:          one while a collective async read or write is in flight on stream
+    # op_active:        one while this peer participates in the current collective I/O batch
+    # drain_bytes:      inbound bytes consumed during bounded post-shutdown fault draining
+    # hdr:              fixed 64-byte header and fault-drain buffer pinned for async I/O
+    pub rec PeerIo {
+        stream:           net_tcp.Stream;
+        has_stream:       u1;
+        write_clean:      u1;
+        acked:            u1;
+        write_live:       u1;
+        watch_live:       u1;
+        msg_len:          usize;
+        msg_sent:         usize;
+        op_hdr:           *u8;
+        op_hdr_len:       usize;
+        op_hdr_done:      usize;
+        op_pay:           *u8;
+        op_pay_len:       usize;
+        op_pay_done:      usize;
+        op_expected_seq:  u64;
+        op_is_write:      u1;
+        op_validate_data: u1;
+        op_live:          u1;
+        op_active:        u1;
+        drain_bytes:      usize;
+        hdr:              [64]u8;
+    }
+
+    # heap-owned transport state backing one joined TCP collective group
+    # ---
+    # alloc:                allocator owning peers, peer_ptrs, driver tables, and this record
+    # device:               bound device attached for the lifetime of the group
+    # world:                total number of ranks in the group
+    # rank:                 this rank's zero-based index
+    # peer_count:           world - 1 on rank 0 (world > 1), 1 on workers, 0 when world == 1
+    # peers:                fixed array of PeerIo entries (nil when world == 1)
+    # peer_ptrs:            world-sized staging pointer array allocated on rank 0 for collective reductions (nil otherwise)
+    # listener:             rank 0's bootstrap listener until closed
+    # has_listener:         one while listener owns an unclosed socket handle
+    # listener_driver_seen: one once listener has been passed to submit_accept
+    # has_net:              one while rt, driver, and close_scope are initialized
+    # net_quarantined:      one when non-quiescent teardown prevented destroying driver/runtime, keeping state and buffers alive
+    # attached:             one while device holds an active B.attach reference from this state
+    # rt:                   async I/O runtime owned by this group
+    # driver:               async TCP driver registered on rt
+    # close_scope:          undeadlined root cancel scope dedicated to socket close operations
+    pub rec TcpState {
+        alloc:                A.Allocator;
+        device:               *B.Device;
+        world:                usize;
+        rank:                 usize;
+        peer_count:           usize;
+        peers:                *PeerIo;
+        peer_ptrs:            **u64;
+        listener:             net_tcp.Listener;
+        has_listener:         u1;
+        listener_driver_seen: u1;
+        has_net:              u1;
+        net_quarantined:      u1;
+        attached:             u1;
+        rt:                   io_runtime.Runtime;
+        driver:               net_async.Driver;
+        close_scope:          cancel.Scope;
+    }
+
+    # disable Nagle best-effort; macOS can return EINVAL if the peer already sent RST
+    # ---
+    # s: TCP stream whose socket receives TCP_NODELAY when valid
+    pub fun apply_nodelay(s: net_tcp.Stream) {
+        if (!io_handle.socket_is_valid(s.handle)) { ret; }
+        sock_api.set_bool(s.handle, sock_api.NO_DELAY, true);
+    }
+
+    # abortively close a transient accepted stream through the async driver, falling back to direct close if unadmitted
+    # ---
+    # st: transport state owning the driver and close_scope
+    # s:  transient stream pointer to close
+    pub fun close_transient_stream(st: *TcpState, s: *net_tcp.Stream) {
+        if (s == nil || !io_handle.socket_is_valid(s.handle)) { ret; }
+        net_async.submit_stream_close(?st.driver, ?st.close_scope, s, lifecycle.ABORTIVE, wire.make_ctx(wire.CTX_CLOSE, 0));
+        if (io_handle.socket_is_valid(s.handle)) {
+            net_tcp.stream_close(s);
+        }
+    }
+
+    # wait for at least one async completion on st, retrying interrupted waits
+    # ---
+    # st:    transport state owning the driver and runtime
+    # comps: caller completion buffer
+    # cap:   maximum number of completions to collect
+    # out_n: destination receiving the collected completion count on success
+    # ret:   one on collected completions, zero on non-interrupted error or closed runtime
+    pub fun wait_batch(st: *TcpState, comps: *io_runtime.Completion, cap: usize, out_n: *usize) u1 {
+        for {
+            val wr: res[usize, io_error.Error] = net_async.wait(?st.driver, comps, cap, -1);
+            if (sel wr.err) {
+                if (wr.err.kind == io_error.INTERRUPTED) { cnt; }
+                @out_n = 0;
+                ret 0;
+            }
+            if (wr.ok == 0) {
+                if (io_runtime.snapshot(?st.rt).state != io_runtime.OPEN) {
+                    @out_n = 0;
+                    ret 0;
+                }
+                cnt;
+            }
+            @out_n = wr.ok;
+            ret 1;
+        }
+        @out_n = 0;
+        ret 0;
+    }
+
+    # wait for a single async completion on st
+    # ---
+    # st:  transport state owning the driver and runtime
+    # out: destination receiving the single completion
+    # ret: ok when a completion was collected, or backend on fatal error or closed runtime
+    pub fun wait_one_completion(st: *TcpState, out: *io_runtime.Completion) D.Error {
+        var n: usize = 0;
+        if (wait_batch(st, out, 1, ?n) == 0 || n == 0) { ret D.Error.backend{}; }
+        ret D.Error.ok{};
+    }
+
+    # drain remaining completions from a closing or closed runtime without a driver
+    # ---
+    # rt:  I/O runtime to drain
+    # ret: one when pending reaches zero cleanly, zero on fatal error or stalled open runtime
+    pub fun drain_rt_only(rt: *io_runtime.Runtime) u1 {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (io_runtime.pending(rt) != 0) {
+            val wr: res[usize, io_error.Error] = io_runtime.wait(rt, ?comps[0], wire.DRAIN_BATCH, -1);
+            if (sel wr.err) {
+                if (wr.err.kind == io_error.INTERRUPTED) { cnt; }
+                ret 0;
+            }
+            if (wr.ok == 0) {
+                val rstate: u8 = io_runtime.snapshot(rt).state;
+                if (rstate == io_runtime.CLOSED)  { ret io_runtime.pending(rt) == 0; }
+                if (rstate == io_runtime.CLOSING) { cnt; }
+                ret 0;
+            }
+        }
+        ret 1;
+    }
+
+    # close, drain, and destroy an async I/O runtime
+    # ---
+    # rt:  I/O runtime to tear down
+    # ret: one iff drained cleanly, dnit succeeded, and pending reached zero
+    pub fun close_and_dnit_rt(rt: *io_runtime.Runtime) u1 {
+        io_runtime.close(rt);
+        val rt_drained: u1                  = drain_rt_only(rt);
+        val dnit_err:   err[io_error.Error] = io_runtime.dnit(rt);
+        ret rt_drained != 0 && sel dnit_err.ok && io_runtime.pending(rt) == 0;
+    }
+
+    # drain all pending driver cancellations and runtime completions during shutdown
+    # ---
+    # st:  transport state being shut down
+    # ret: one when quiescent, zero on fatal wait error or closed runtime
+    pub fun drain_shutdown(st: *TcpState) u1 {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (net_async.awaiting_cancellations(?st.driver) != 0 || io_runtime.pending(?st.rt) != 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) { ret 0; }
+            var k: usize = 0;
+            for (k < n) {
+                val c:       *io_runtime.Completion = ?comps[k];
+                val acc_opt: opt[net_tcp.Stream]    = net_async.accepted(c);
+                if (sel acc_opt.some) {
+                    var acc: net_tcp.Stream = acc_opt.some;
+                    close_transient_stream(st, ?acc);
+                }
+                k = k + 1;
+            }
+        }
+        ret 1;
+    }
+
+    # close all group sockets, drain and tear down driver and runtime, or quarantine state if non-quiescent
+    # ---
+    # st:  transport state to shut down (nil or net-less states succeed immediately)
+    # ret: one when network resources are completely released, zero if quarantined
+    pub fun shutdown_net(st: *TcpState) u1 {
+        if (st == nil)               { ret 1; }
+        if (st.net_quarantined != 0) { ret 0; }
+        if (st.has_net == 0)         { ret 1; }
+
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            if (st.peers[p].has_stream != 0 && io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                net_async.submit_stream_close(?st.driver, ?st.close_scope, ?st.peers[p].stream, lifecycle.ABORTIVE, wire.make_ctx(wire.CTX_CLOSE, p));
+                if (!io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                    st.peers[p].has_stream = 0;
+                }
+            }
+            p = p + 1;
+        }
+
+        if (st.has_listener != 0 && st.listener_driver_seen != 0 && io_handle.socket_is_valid(st.listener.handle)) {
+            net_async.submit_listener_close(?st.driver, ?st.close_scope, ?st.listener, wire.make_ctx(wire.CTX_CLOSE, 0));
+            if (!io_handle.socket_is_valid(st.listener.handle)) {
+                st.has_listener = 0;
+            }
+        }
+
+        val drained: u1 = drain_shutdown(st);
+        if (drained != 0) {
+            cancel.dnit_wait(?st.close_scope);
+            val drv_err: err[io_error.Error] = net_async.dnit(?st.driver);
+            if (sel drv_err.ok && net_async.awaiting_cancellations(?st.driver) == 0) {
+                if (close_and_dnit_rt(?st.rt) != 0) {
+                    # post-dnit fallback for handles the driver never admitted (OOM in submit_control or unused listener)
+                    p = 0;
+                    for (p < st.peer_count) {
+                        if (st.peers[p].has_stream != 0 && io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                            net_tcp.stream_close(?st.peers[p].stream);
+                        }
+                        st.peers[p].has_stream    = 0;
+                        st.peers[p].stream.handle = io_handle.invalid_socket();
+                        p                         = p + 1;
+                    }
+                    if (st.has_listener != 0 && io_handle.socket_is_valid(st.listener.handle)) {
+                        net_tcp.listener_close(?st.listener);
+                    }
+                    st.has_listener         = 0;
+                    st.listener_driver_seen = 0;
+                    st.listener.handle      = io_handle.invalid_socket();
+                    st.has_net              = 0;
+                    ret 1;
+                }
+            }
+        }
+        or {
+            cancel.cancel(?st.close_scope);
+            cancel.dnit(?st.close_scope);
+        }
+
+        st.net_quarantined = 1;
+        ret 0;
+    }
+
+    # free peer tables and the TcpState allocation once network teardown has quiesced
+    # ---
+    # st: transport state to deallocate (safe when nil)
+    pub fun state_free(st: *TcpState) {
+        if (st == nil) { ret; }
+        var a: A.Allocator = st.alloc;
+        if (st.peers != nil) {
+            A.deallocate[PeerIo](?a, st.peers, st.peer_count);
+            st.peers = nil;
+        }
+        if (st.peer_ptrs != nil) {
+            A.deallocate[*u64](?a, st.peer_ptrs, st.world);
+            st.peer_ptrs = nil;
+        }
+        A.deallocate[TcpState](?a, st, 1);
+    }
+
+    # shut down network resources, detach the device, and free state when quiesced
+    # ---
+    # st: transport state to destroy (safe when nil)
+    pub fun state_destroy(st: *TcpState) {
+        if (st == nil) { ret; }
+        val quiesced: u1 = shutdown_net(st);
+        if (st.attached != 0) {
+            B.detach(st.device);
+            st.attached = 0;
+        }
+        if (quiesced != 0) {
+            state_free(st);
+        }
+    }
+
+    # group leave callback destroying the heap-owned TcpState
+    # ---
+    # ctx: opaque TcpState pointer stored on D.Group
+    # g:   group handle being torn down
+    pub fun leave(ctx: ptr, g: *D.Group) {
+        if (ctx == nil) { ret; }
+        state_destroy(ctx::*TcpState);
+    }
+
+    # allocate and initialize a heap-owned TcpState record for one rank, including world == 1
+    # ---
+    # alloc:    allocator owning state and peer tables
+    # device:   already-attached device bound for the lifetime of the state
+    # world:    total number of ranks in the group
+    # rank:     this rank's zero-based index
+    # is_coord: one for rank 0 of a multi-rank group, zero otherwise
+    # ret:      initialized state pointer, or allocation on allocator exhaustion
+    pub fun state_create(
+        alloc: *A.Allocator,
+        device: *B.Device,
+        world: usize,
+        rank: usize,
+        is_coord: u1,
+    ) res[*TcpState, D.Error] {
+        val st_res: res[*TcpState, A.Error] = A.zallocate[TcpState](alloc, 1);
+        if (sel st_res.err) { ret res[*TcpState, D.Error].err{D.Error.allocation{}}; }
+        val st: *TcpState = st_res.ok;
+        st.alloc           = @alloc;
+        st.device          = device;
+        st.world           = world;
+        st.rank            = rank;
+        st.attached        = 1;
+        st.listener.handle = io_handle.invalid_socket();
+
+        if (world == 1) {
+            st.peer_count = 0;
+            st.peers      = nil;
+            st.peer_ptrs  = nil;
+            ret res[*TcpState, D.Error].ok{st};
+        }
+
+        var peer_count: usize = 1;
+        if (is_coord != 0) { peer_count = world - 1; }
+        val peers_res: res[*PeerIo, A.Error] = A.zallocate[PeerIo](?st.alloc, peer_count);
+        if (sel peers_res.err) {
+            A.deallocate[TcpState](?st.alloc, st, 1);
+            ret res[*TcpState, D.Error].err{D.Error.allocation{}};
+        }
+        st.peers      = peers_res.ok;
+        st.peer_count = peer_count;
+        var p: usize = 0;
+        for (p < peer_count) {
+            st.peers[p].stream.handle = io_handle.invalid_socket();
+            st.peers[p].has_stream    = 0;
+            p                         = p + 1;
+        }
+
+        if (is_coord != 0) {
+            val ptrs_res: res[**u64, A.Error] = A.zallocate[*u64](?st.alloc, world);
+            if (sel ptrs_res.err) {
+                A.deallocate[PeerIo](?st.alloc, st.peers, st.peer_count);
+                A.deallocate[TcpState](?st.alloc, st, 1);
+                ret res[*TcpState, D.Error].err{D.Error.allocation{}};
+            }
+            st.peer_ptrs = ptrs_res.ok;
+        }
+
+        ret res[*TcpState, D.Error].ok{st};
+    }
+
+    # initialize the async I/O runtime, TCP driver, and dedicated close cancel scope
+    # ---
+    # st:  transport state whose network fields are initialized
+    # ret: ok on success, allocation on resource exhaustion, or backend on runtime/driver/scope error
+    pub fun net_init(st: *TcpState) D.Error {
+        var initial: usize = 2 * st.peer_count + 8;
+        if (initial < 16) { initial = 16; }
+
+        val rt_err: err[io_error.Error] = io_runtime.init(?st.rt, ?st.alloc, initial);
+        if (sel rt_err.err) {
+            if (rt_err.err.kind == io_error.RESOURCE_EXHAUSTED) { ret D.Error.allocation{}; }
+            ret D.Error.backend{};
+        }
+
+        val drv_err: err[io_error.Error] = net_async.init(?st.driver, ?st.rt);
+        if (sel drv_err.err) {
+            if (close_and_dnit_rt(?st.rt) == 0) {
+                st.net_quarantined = 1;
+            }
+            if (drv_err.err.kind == io_error.RESOURCE_EXHAUSTED) { ret D.Error.allocation{}; }
+            ret D.Error.backend{};
+        }
+
+        val scope_err: cancel.Operation = cancel.make_root(?st.close_scope, opt[time.Instant].none{});
+        if (sel scope_err.err) {
+            val d_err: err[io_error.Error] = net_async.dnit(?st.driver);
+            if (sel d_err.ok && net_async.awaiting_cancellations(?st.driver) == 0) {
+                if (close_and_dnit_rt(?st.rt) == 0) {
+                    st.net_quarantined = 1;
+                }
+            }
+            or {
+                st.net_quarantined = 1;
+            }
+            ret D.Error.backend{};
+        }
+
+        st.has_net = 1;
+        ret D.Error.ok{};
+    }
+
+    # arm one peer slot for a batched header-plus-optional-payload read or write
+    # ---
+    # p:             peer slot to arm
+    # hdr:           header buffer pointer
+    # hdr_len:       header byte length
+    # pay:           optional payload buffer pointer
+    # pay_len:       payload byte length
+    # is_write:      one for outbound write, zero for inbound read
+    # validate_data: one to validate COLL_DATA header before starting payload read
+    # expect_seq:    collective sequence number expected in COLL_DATA headers
+    pub fun peer_arm_io(
+        p: *PeerIo,
+        hdr: *u8,
+        hdr_len: usize,
+        pay: *u8,
+        pay_len: usize,
+        is_write: u1,
+        validate_data: u1,
+        expect_seq: u64,
+    ) {
+        p.op_hdr           = hdr;
+        p.op_hdr_len       = hdr_len;
+        p.op_hdr_done      = 0;
+        p.op_pay           = pay;
+        p.op_pay_len       = pay_len;
+        p.op_pay_done      = 0;
+        p.op_expected_seq  = expect_seq;
+        p.op_is_write      = is_write;
+        p.op_validate_data = validate_data;
+        p.op_live          = 0;
+        p.op_active        = 1;
+    }
+
+    # submit the next chunk of an armed peer's header or payload I/O operation
+    # ---
+    # st:    transport state owning driver and peers
+    # scope: cancel scope governing the operation
+    # idx:   peer index in st.peers
+    # ret:   ok on submission (or already complete), or mapped submit error
+    pub fun submit_peer(st: *TcpState, scope: *cancel.Scope, idx: usize) D.Error {
+        val p:   *PeerIo = ?st.peers[idx];
+        var buf: *u8     = nil;
+        var rem: usize   = 0;
+        if (p.op_hdr_done < p.op_hdr_len) {
+            buf = ?p.op_hdr[p.op_hdr_done];
+            rem = p.op_hdr_len - p.op_hdr_done;
+        }
+        or (p.op_pay_done < p.op_pay_len) {
+            buf = ?p.op_pay[p.op_pay_done];
+            rem = p.op_pay_len - p.op_pay_done;
+        }
+        or {
+            ret D.Error.ok{};
+        }
+
+        if (rem > wire.MAX_IO_CHUNK_BYTES) { rem = wire.MAX_IO_CHUNK_BYTES; }
+        if (p.op_is_write != 0) {
+            p.write_clean = 0;
+            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                ?st.driver,
+                scope,
+                ?p.stream,
+                buf,
+                rem,
+                wire.make_ctx(wire.CTX_WRITE, idx),
+            );
+            if (sel wsub.err) { ret wire.map_submit_io_err(wsub.err); }
+        }
+        or {
+            val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+                ?st.driver,
+                scope,
+                ?p.stream,
+                buf,
+                rem,
+                wire.make_ctx(wire.CTX_READ, idx),
+            );
+            if (sel rsub.err) { ret wire.map_submit_io_err(rsub.err); }
+        }
+        p.op_live = 1;
+        ret D.Error.ok{};
+    }
+
+    # drain all pending collective operations after cancelling a failed batch scope
+    # ---
+    # st:  transport state owning driver and peers
+    # ret: one when drained cleanly, zero on fatal wait error or closed runtime
+    pub fun drain_batch_abort(st: *TcpState) u1 {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (net_async.awaiting_cancellations(?st.driver) != 0 || io_runtime.pending(?st.rt) != 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) { ret 0; }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        close_transient_stream(st, ?acc);
+                    }
+                }
+                or ((tag == wire.CTX_READ || tag == wire.CTX_WRITE) && idx < st.peer_count) {
+                    st.peers[idx].op_live = 0;
+                }
+                k = k + 1;
+            }
+        }
+        ret 1;
+    }
+
+    # process one read or write completion for a peer in an active collective batch
+    # ---
+    # st:        transport state owning driver and peers
+    # scope:     cancel scope governing follow-up chunk submissions
+    # idx:       peer index in st.peers
+    # c:         completion record for this peer
+    # in_flight: counter incremented when a follow-up chunk is submitted
+    # fault_err: destination latching the first batch fault error
+    # has_fault: flag indicating whether a fault has been latched
+    pub fun handle_batch_completion(
+        st: *TcpState,
+        scope: *cancel.Scope,
+        idx: usize,
+        c: *io_runtime.Completion,
+        in_flight: *usize,
+        fault_err: *D.Error,
+        has_fault: *u1,
+    ) {
+        val p: *PeerIo = ?st.peers[idx];
+        if (c.has_error) {
+            wire.record_coll_fault(fault_err, has_fault, wire.map_io_err(c.error));
+            ret;
+        }
+        if (c.bytes == 0) {
+            wire.record_coll_fault(fault_err, has_fault, D.Error.peer_lost{});
+            ret;
+        }
+
+        if (p.op_hdr_done < p.op_hdr_len) {
+            val rem: usize = p.op_hdr_len - p.op_hdr_done;
+            if (c.bytes > rem) {
+                wire.record_coll_fault(fault_err, has_fault, D.Error.backend{});
+                ret;
+            }
+            p.op_hdr_done = p.op_hdr_done + c.bytes;
+            if (p.op_hdr_done < p.op_hdr_len) {
+                if (p.op_is_write == 0 && c.end_of_stream) {
+                    wire.record_coll_fault(fault_err, has_fault, D.Error.peer_lost{});
+                    ret;
+                }
+                if (@has_fault == 0) {
+                    val se: D.Error = submit_peer(st, scope, idx);
+                    if (!sel se.ok) { wire.record_coll_fault(fault_err, has_fault, se); }
+                    or              { @in_flight = @in_flight + 1; }
+                }
+                ret;
+            }
+            if (p.op_is_write == 0 && p.op_validate_data != 0 &&
+                wire.decode_coll_data_hdr(p.op_hdr, p.op_expected_seq, p.op_pay_len) == 0) {
+                wire.record_coll_fault(fault_err, has_fault, D.Error.mismatch{});
+                ret;
+            }
+            if (p.op_pay_done < p.op_pay_len) {
+                if (p.op_is_write == 0 && c.end_of_stream) {
+                    wire.record_coll_fault(fault_err, has_fault, D.Error.peer_lost{});
+                    ret;
+                }
+                if (@has_fault == 0) {
+                    val se: D.Error = submit_peer(st, scope, idx);
+                    if (!sel se.ok) { wire.record_coll_fault(fault_err, has_fault, se); }
+                    or              { @in_flight = @in_flight + 1; }
+                }
+                ret;
+            }
+            if (p.op_is_write != 0) { p.write_clean = 1; }
+            p.op_active = 0;
+            ret;
+        }
+
+        val rem: usize = p.op_pay_len - p.op_pay_done;
+        if (c.bytes > rem) {
+            wire.record_coll_fault(fault_err, has_fault, D.Error.backend{});
+            ret;
+        }
+        p.op_pay_done = p.op_pay_done + c.bytes;
+        if (p.op_pay_done < p.op_pay_len) {
+            if (p.op_is_write == 0 && c.end_of_stream) {
+                wire.record_coll_fault(fault_err, has_fault, D.Error.peer_lost{});
+                ret;
+            }
+            if (@has_fault == 0) {
+                val se: D.Error = submit_peer(st, scope, idx);
+                if (!sel se.ok) { wire.record_coll_fault(fault_err, has_fault, se); }
+                or              { @in_flight = @in_flight + 1; }
+            }
+            ret;
+        }
+        if (p.op_is_write != 0) { p.write_clean = 1; }
+        p.op_active = 0;
+    }
+
+    # run all armed peer I/O operations concurrently under scope, cancelling and draining on first fault
+    # ---
+    # st:           transport state owning driver and peers
+    # scope:        cancel scope governing the batch
+    # out_drain_ok: destination receiving one if completions drained cleanly, zero otherwise
+    # ret:          ok on full batch completion, or the first latched fault error
+    pub fun run_batch(st: *TcpState, scope: *cancel.Scope, out_drain_ok: *u1) D.Error {
+        var in_flight: usize   = 0;
+        var fault_err: D.Error = D.Error.ok{};
+        var has_fault: u1      = 0;
+        var drain_ok:  u1      = 1;
+
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            if (st.peers[p].op_active == 0) {
+                p = p + 1;
+                cnt;
+            }
+            if (st.peers[p].has_stream == 0 || !io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                wire.record_coll_fault(?fault_err, ?has_fault, D.Error.peer_lost{});
+                brk;
+            }
+            if (st.peers[p].op_hdr_done == st.peers[p].op_hdr_len &&
+                st.peers[p].op_pay_done == st.peers[p].op_pay_len) {
+                st.peers[p].op_active = 0;
+                p                     = p + 1;
+                cnt;
+            }
+            val se: D.Error = submit_peer(st, scope, p);
+            if (!sel se.ok) {
+                wire.record_coll_fault(?fault_err, ?has_fault, se);
+                brk;
+            }
+            in_flight = in_flight + 1;
+            p         = p + 1;
+        }
+
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (has_fault == 0 && in_flight > 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                drain_ok = 0;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        close_transient_stream(st, ?acc);
+                    }
+                }
+                or ((tag == wire.CTX_READ || tag == wire.CTX_WRITE) && idx < st.peer_count) {
+                    in_flight             = in_flight - 1;
+                    st.peers[idx].op_live = 0;
+                    handle_batch_completion(st, scope, idx, c, ?in_flight, ?fault_err, ?has_fault);
+                }
+                k = k + 1;
+            }
+        }
+
+        if (has_fault != 0) {
+            cancel.cancel(scope);
+            if (drain_batch_abort(st) == 0) { drain_ok = 0; }
+            p = 0;
+            for (p < st.peer_count) {
+                st.peers[p].op_active = 0;
+                st.peers[p].op_live   = 0;
+                p                     = p + 1;
+            }
+            @out_drain_ok = drain_ok;
+            ret fault_err;
+        }
+
+        @out_drain_ok = 1;
+        ret D.Error.ok{};
+    }
+
+    # destroy a cancel scope using dnit_wait when drained cleanly or dnit otherwise
+    # ---
+    # scope:    cancel scope to destroy
+    # drain_ok: one when all operations registered on scope have already drained
+    pub fun finish_scope(scope: *cancel.Scope, drain_ok: u1) {
+        if (drain_ok != 0) { cancel.dnit_wait(scope); }
+        or                 { cancel.dnit(scope); }
+    }
+
+    # compute a best-effort fault-reply deadline clamped to min(deadline, now + FAULT_REPLY_MS)
+    # ---
+    # deadline: caller collective deadline
+    # out:      destination receiving the clamped deadline on success
+    # ret:      one if budget remains, zero if deadline expired or clock failed
+    pub fun clamped_reply_deadline(deadline: time.Instant, out: *time.Instant) u1 {
+        val now_res: time.InstantClock = time.instant();
+        if (sel now_res.err)                                                                   { ret 0; }
+        if (now_res.ok.sec < 0 || now_res.ok.nsec < 0 || now_res.ok.nsec >= wire.NSEC_PER_SEC) { ret 0; }
+        if (!time.instant_before(now_res.ok, deadline))                                        { ret 0; }
+
+        var reply_dl: time.Instant;
+        val dl_err:   D.Error = C.make_deadline(wire.FAULT_REPLY_MS, ?reply_dl);
+        if (!sel dl_err.ok) { ret 0; }
+        if (time.instant_before(deadline, reply_dl)) {
+            reply_dl = deadline;
+        }
+        @out = reply_dl;
+        ret 1;
+    }
+
+    # begin bounded inbound draining into a peer's pinned 64-byte header buffer after half-close
+    # ---
+    # st:    transport state owning driver and peers
+    # scope: cancel scope governing the drain read
+    # idx:   peer index in st.peers
+    # ret:   one if the initial drain read was submitted, zero otherwise
+    pub fun peer_begin_fault_drain(st: *TcpState, scope: *cancel.Scope, idx: usize) u1 {
+        if (st == nil || scope == nil || idx >= st.peer_count) { ret 0; }
+        if (st.peers[idx].has_stream == 0 || !io_handle.socket_is_valid(st.peers[idx].stream.handle)) {
+            ret 0;
+        }
+        st.peers[idx].drain_bytes = 0;
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            ?st.peers[idx].stream,
+            ?st.peers[idx].hdr[0],
+            64,
+            wire.make_ctx(wire.CTX_DRAIN, idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # continue a peer's bounded post-shutdown inbound drain until EOF, error, or FAULT_DRAIN_MAX_BYTES
+    # ---
+    # st:    transport state owning driver and peers
+    # scope: cancel scope governing the drain read
+    # idx:   peer index in st.peers
+    # c:     completed CTX_DRAIN read event
+    # ret:   one if another drain read was submitted, zero when draining ends
+    pub fun peer_step_fault_drain(st: *TcpState, scope: *cancel.Scope, idx: usize, c: *io_runtime.Completion) u1 {
+        if (st == nil || scope == nil || c == nil || idx >= st.peer_count) { ret 0; }
+        if (c.has_error || c.bytes == 0 || c.end_of_stream)                { ret 0; }
+        if (st.peers[idx].drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES)       { ret 0; }
+        val rem: usize = wire.FAULT_DRAIN_MAX_BYTES - st.peers[idx].drain_bytes;
+        if (c.bytes > rem) { ret 0; }
+        st.peers[idx].drain_bytes = st.peers[idx].drain_bytes + c.bytes;
+        if (st.peers[idx].drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES) { ret 0; }
+        if (st.peers[idx].has_stream == 0 || !io_handle.socket_is_valid(st.peers[idx].stream.handle)) {
+            ret 0;
+        }
+        var want: usize = wire.FAULT_DRAIN_MAX_BYTES - st.peers[idx].drain_bytes;
+        if (want > 64) { want = 64; }
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            ?st.peers[idx].stream,
+            ?st.peers[idx].hdr[0],
+            want,
+            wire.make_ctx(wire.CTX_DRAIN, idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # send a best-effort collective fault control frame to clean peers, half-close write, and drain inbound bounded
+    # ---
+    # st:       transport state owning driver and peers
+    # seq:      collective sequence number placed in the control frame
+    # msg_type: collective control message type byte
+    # flag:     control flag byte
+    # err_code: wire error code byte
+    # deadline: caller collective deadline bounding the reply and drain scope
+    pub fun send_coll_ctrl_best_effort(
+        st: *TcpState,
+        seq: u64,
+        msg_type: u8,
+        flag: u8,
+        err_code: u8,
+        deadline: time.Instant,
+    ) {
+        var reply_dl: time.Instant;
+        if (clamped_reply_deadline(deadline, ?reply_dl) == 0) { ret; }
+
+        var reply_scope: cancel.Scope;
+        val made:        cancel.Operation = cancel.make_root(?reply_scope, opt[time.Instant].some{reply_dl});
+        if (sel made.err) { ret; }
+
+        var in_flight: usize = 0;
+        var p:         usize = 0;
+        for (p < st.peer_count) {
+            if (st.peers[p].has_stream != 0 && st.peers[p].write_clean != 0 &&
+                io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                wire.encode_coll_ctrl(?st.peers[p].hdr[0], msg_type, flag, seq, err_code);
+                peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_CTRL_LEN, nil, 0, 1, 0, seq);
+                val se: D.Error = submit_peer(st, ?reply_scope, p);
+                if (sel se.ok) {
+                    in_flight = in_flight + 1;
+                }
+                or {
+                    st.peers[p].op_active = 0;
+                }
+            }
+            p = p + 1;
+        }
+
+        var comps:    [wire.DRAIN_BATCH]io_runtime.Completion;
+        var fatal_io: u1 = 0;
+        for (in_flight > 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                fatal_io = 1;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_WRITE && idx < st.peer_count) {
+                    in_flight             = in_flight - 1;
+                    st.peers[idx].op_live = 0;
+                    val pr: *PeerIo = ?st.peers[idx];
+                    if (!c.has_error && c.bytes > 0 && c.bytes <= pr.op_hdr_len - pr.op_hdr_done) {
+                        pr.op_hdr_done = pr.op_hdr_done + c.bytes;
+                        if (pr.op_hdr_done < pr.op_hdr_len) {
+                            val se: D.Error = submit_peer(st, ?reply_scope, idx);
+                            if (sel se.ok) { in_flight = in_flight + 1; }
+                            or             { pr.op_active = 0; }
+                        }
+                        or {
+                            pr.op_active   = 0;
+                            pr.write_clean = 0;
+                            val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+                                ?st.driver,
+                                ?reply_scope,
+                                ?st.peers[idx].stream,
+                                wire.make_ctx(wire.CTX_SHUTDOWN, idx),
+                            );
+                            if (sel ssub.ok) {
+                                in_flight = in_flight + 1;
+                            }
+                        }
+                    }
+                    or {
+                        pr.op_active = 0;
+                    }
+                }
+                or (tag == wire.CTX_SHUTDOWN && idx < st.peer_count) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && peer_begin_fault_drain(st, ?reply_scope, idx) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_DRAIN && idx < st.peer_count) {
+                    in_flight = in_flight - 1;
+                    if (peer_step_fault_drain(st, ?reply_scope, idx, c) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                k = k + 1;
+            }
+        }
+
+        p = 0;
+        for (p < st.peer_count) {
+            st.peers[p].op_active = 0;
+            st.peers[p].op_live   = 0;
+            p                     = p + 1;
+        }
+
+        if (fatal_io != 0) {
+            cancel.cancel(?reply_scope);
+            cancel.dnit(?reply_scope);
+        }
+        or {
+            cancel.dnit_wait(?reply_scope);
+        }
+    }
+
+    # default read timeout in milliseconds applied to rogue test client sockets
+    #[testing]
+    pub val TEST_IO_TIMEOUT_MS: u64 = 1500;
+
+    # reusable condition-variable gate for synchronizing test threads
+    # ---
+    # lock: mutex protecting open
+    # cond: condition variable signalled when open transitions to one
+    # open: one once gate_signal has been called
+    #[testing]
+    pub rec TestGate {
+        lock: Mutex;
+        cond: Condition;
+        open: u1;
+    }
+
+    # initialize a closed TestGate
+    # ---
+    # g: gate storage to initialize
+    #[testing]
+    pub fun gate_init(g: *TestGate) {
+        @g = TestGate{lock: mutex.make(), cond: condition.make()};
+    }
+
+    # clear a TestGate once no threads are waiting on it
+    # ---
+    # g: gate storage to clear
+    #[testing]
+    pub fun gate_dnit(g: *TestGate) {
+        @g = TestGate{};
+    }
+
+    # open a TestGate and wake all waiting threads
+    # ---
+    # g: gate to open
+    #[testing]
+    pub fun gate_signal(g: *TestGate) {
+        mutex.lock(?g.lock);
+        g.open = 1;
+        condition.broadcast(?g.cond);
+        mutex.unlock(?g.lock);
+    }
+
+    # return one when two dist error tags represent the same case
+    # ---
+    # a:   first dist error
+    # b:   second dist error
+    # ret: one if both hold the same tag case, zero otherwise
+    #[testing]
+    pub fun err_eq(a: D.Error, b: D.Error) u1 {
+        ret (sel a.ok && sel b.ok) ||
+            (sel a.configuration && sel b.configuration) ||
+            (sel a.shape && sel b.shape) ||
+            (sel a.dtype && sel b.dtype) ||
+            (sel a.alias && sel b.alias) ||
+            (sel a.device && sel b.device) ||
+            (sel a.peer_rejected && sel b.peer_rejected) ||
+            (sel a.mismatch && sel b.mismatch) ||
+            (sel a.timeout && sel b.timeout) ||
+            (sel a.peer_lost && sel b.peer_lost) ||
+            (sel a.faulted && sel b.faulted) ||
+            (sel a.backend && sel b.backend) ||
+            (sel a.allocation && sel b.allocation);
+    }
+
+    # initialize a std.allocator.testing checker
+    # ---
+    # chk: testing allocator state to initialize
+    # ret: one on success, zero on initialization error
+    #[testing]
+    pub fun chk_init(chk: *testing.Testing) u1 {
+        val began: err[A.Error] = testing.init(chk);
+        ret !sel began.err;
+    }
+
+    # return a monotonic instant offset ms milliseconds into the future
+    # ---
+    # ms:  milliseconds to add to the current monotonic clock
+    # ret: resulting instant, or zeroed instant on clock error
+    #[testing]
+    pub fun deadline_after_ms(ms: i64) time.Instant {
+        val now: time.InstantClock = time.instant();
+        if (sel now.err) { ret time.Instant{}; }
+        ret time.instant_add(now.ok, ms * duration.MILLISECOND);
+    }
+
+    # return elapsed milliseconds since start, or -1 on clock error
+    # ---
+    # start: earlier monotonic instant
+    # ret:   elapsed duration in milliseconds, or -1 on error
+    #[testing]
+    pub fun elapsed_ms(start: time.Instant) i64 {
+        val el: time.Elapsed = time.elapsed(start);
+        if (sel el.err) { ret -1; }
+        ret duration.duration_msec(el.ok);
+    }
+
+    # sleep for approximately ms milliseconds using a timed condition wait
+    # ---
+    # ms: sleep duration in milliseconds
+    #[testing]
+    pub fun sleep_ms(ms: i64) {
+        var lock: Mutex        = mutex.make();
+        var cond: Condition    = condition.make();
+        val dl:   time.Instant = deadline_after_ms(ms);
+        mutex.lock(?lock);
+        for {
+            val st: condition.WaitStatus = condition.wait_until(?cond, ?lock, dl);
+            if (sel st.timed_out || sel st.invalid || sel st.failed) { brk; }
+        }
+        mutex.unlock(?lock);
+    }
+
+    # wait up to ms milliseconds for a TestGate to open
+    # ---
+    # g:   gate to await
+    # ms:  maximum wait time in milliseconds
+    # ret: one if the gate opened, zero on timeout or wait failure
+    #[testing]
+    pub fun gate_wait_ms(g: *TestGate, ms: i64) u1 {
+        val dl: time.Instant = deadline_after_ms(ms);
+        mutex.lock(?g.lock);
+        for (!g.open) {
+            val st: condition.WaitStatus = condition.wait_until(?g.cond, ?g.lock, dl);
+            if (sel st.timed_out || sel st.invalid || sel st.failed) {
+                val got: u1 = g.open;
+                mutex.unlock(?g.lock);
+                ret got;
+            }
+        }
+        mutex.unlock(?g.lock);
+        ret 1;
+    }
+
+    # spy device context allowing tests to count transfers/syncs and inject failures or delays
+    # ---
+    # syncs:                       number of synchronize calls observed
+    # downloads:                   number of device-to-host transfers observed
+    # uploads:                     number of host-to-device transfers observed
+    # closes:                      number of device close calls observed
+    # fail_sync_on:                1-based synchronize call index to fail (zero disables)
+    # sleep_sync_on:               1-based synchronize call index to sleep (zero disables)
+    # sleep_sync_ms:               milliseconds to sleep when sleep_sync_on triggers
+    # fail_download_on:            1-based download call index to fail (zero disables)
+    # fail_upload_on:              1-based upload call index to fail (zero disables)
+    # mark_pending_on_fail_upload: one to mark device.pending when fail_upload_on fires
+    # sync_entered_gate:           optional gate signalled upon entering synchronize
+    # download_done_gate:          optional gate signalled upon completing download
+    #[testing]
+    pub rec SpyDevCtx {
+        syncs:                       usize;
+        downloads:                   usize;
+        uploads:                     usize;
+        closes:                      usize;
+        fail_sync_on:                usize;
+        sleep_sync_on:               usize;
+        sleep_sync_ms:               i64;
+        fail_download_on:            usize;
+        fail_upload_on:              usize;
+        mark_pending_on_fail_upload: u1;
+        sync_entered_gate:           *TestGate;
+        download_done_gate:          *TestGate;
+    }
+
+    # delegate capability query to cpu.HOST
+    # ---
+    # ctx: unused spy context pointer
+    # q:   backend query record
+    # ret: cpu.HOST supports result
+    #[testing]
+    fun spy_supports(ctx: ptr, q: *B.Query) u1 {
+        ret cpu.HOST.supports(cpu.HOST.context, q);
+    }
+
+    # delegate buffer allocation to cpu.HOST
+    # ---
+    # ctx: unused spy context pointer
+    # a:   allocator passed to cpu.HOST
+    # b:   buffer record to populate
+    # ret: cpu.HOST allocate result
+    #[testing]
+    fun spy_allocate(ctx: ptr, a: *A.Allocator, b: *B.Buffer) u1 {
+        ret cpu.HOST.allocate(cpu.HOST.context, a, b);
+    }
+
+    # delegate buffer release to cpu.HOST
+    # ---
+    # ctx: unused spy context pointer
+    # b:   buffer record to release
+    #[testing]
+    fun spy_release(ctx: ptr, b: *B.Buffer) {
+        cpu.HOST.release(cpu.HOST.context, b);
+    }
+
+    # delegate command dispatch to cpu.HOST
+    # ---
+    # ctx: unused spy context pointer
+    # c:   backend command record
+    # ret: cpu.HOST dispatch result
+    #[testing]
+    fun spy_dispatch(ctx: ptr, c: *B.Command) u1 {
+        ret cpu.HOST.dispatch(cpu.HOST.context, c);
+    }
+
+    # record synchronize call, signal optional gate, optionally sleep, and inject failure
+    # ---
+    # ctx: SpyDevCtx pointer
+    # ret: one on success, zero when fail_sync_on triggers
+    #[testing]
+    fun spy_sync(ctx: ptr) u1 {
+        val s: *SpyDevCtx = ctx;
+        s.syncs = s.syncs + 1;
+        if (s.sync_entered_gate != nil) { gate_signal(s.sync_entered_gate); }
+        if (s.sleep_sync_on != 0 && s.syncs == s.sleep_sync_on && s.sleep_sync_ms > 0) {
+            sleep_ms(s.sleep_sync_ms);
+        }
+        if (s.fail_sync_on != 0 && s.syncs == s.fail_sync_on) { ret 0; }
+        ret 1;
+    }
+
+    # record upload/download transfer calls, inject failures, and signal download_done_gate
+    # ---
+    # ctx:    SpyDevCtx pointer
+    # b:      target or source buffer
+    # offset: byte offset into b
+    # host:   host staging pointer
+    # size:   byte count to transfer
+    # upload: one for host-to-device upload, zero for download
+    # ret:    one on success, zero on injected or backend failure
+    #[testing]
+    fun spy_transfer(ctx: ptr, b: *B.Buffer, offset: usize, host: ptr, size: usize, upload: u1) u1 {
+        val s: *SpyDevCtx = ctx;
+        if (upload) {
+            s.uploads = s.uploads + 1;
+            if (s.fail_upload_on != 0 && s.uploads == s.fail_upload_on) {
+                if (s.mark_pending_on_fail_upload != 0 && b != nil && b.device != nil) {
+                    b.device.pending = 1;
+                }
+                ret 0;
+            }
+            ret cpu.HOST.transfer(cpu.HOST.context, b, offset, host, size, upload);
+        }
+        s.downloads = s.downloads + 1;
+        if (s.fail_download_on != 0 && s.downloads == s.fail_download_on) {
+            if (s.download_done_gate != nil) { gate_signal(s.download_done_gate); }
+            ret 0;
+        }
+        val ok: u1 = cpu.HOST.transfer(cpu.HOST.context, b, offset, host, size, upload);
+        if (s.download_done_gate != nil) { gate_signal(s.download_done_gate); }
+        ret ok;
+    }
+
+    # record device close calls on a spy device
+    # ---
+    # ctx: SpyDevCtx pointer
+    #[testing]
+    fun spy_close(ctx: ptr) {
+        val s: *SpyDevCtx = ctx;
+        s.closes = s.closes + 1;
+    }
+
+    # build a host-backed spy B.Device bound to ctx
+    # ---
+    # ctx: spy context record owned by the caller
+    # ret: populated B.Device descriptor
+    #[testing]
+    pub fun spy_device(ctx: *SpyDevCtx) B.Device {
+        ret B.Device{
+            context:     ctx,
+            supports:    spy_supports,
+            allocate:    spy_allocate,
+            release:     spy_release,
+            transfer:    spy_transfer,
+            dispatch:    spy_dispatch,
+            synchronize: spy_sync,
+            close:       spy_close,
+        };
+    }
+
+    # mutex-synchronized wrapper around a single std.allocator.testing allocator
+    # ---
+    # lock:  mutex serializing allocator callbacks
+    # inner: underlying testing allocator descriptor
+    #[testing]
+    pub rec LockedTesting {
+        lock:  Mutex;
+        inner: A.Allocator;
+    }
+
+    # serialized allocate callback for LockedTesting
+    # ---
+    # ctx:   LockedTesting pointer
+    # size:  requested byte size
+    # align: requested alignment
+    # ret:   allocated pointer or none
+    #[testing]
+    fun lt_allocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+        val lt: *LockedTesting = ctx;
+        mutex.lock(?lt.lock);
+        val r: opt[ptr] = lt.inner.fn_allocate(lt.inner.ctx, size, align);
+        mutex.unlock(?lt.lock);
+        ret r;
+    }
+
+    # serialized reallocate callback for LockedTesting
+    # ---
+    # ctx:      LockedTesting pointer
+    # p:        existing allocation pointer
+    # old_size: previous byte size
+    # new_size: requested byte size
+    # align:    requested alignment
+    # ret:      reallocated pointer or none
+    #[testing]
+    fun lt_reallocate(ctx: ptr, p: ptr, old_size: usize, new_size: usize, align: usize) opt[ptr] {
+        val lt: *LockedTesting = ctx;
+        mutex.lock(?lt.lock);
+        val r: opt[ptr] = lt.inner.fn_reallocate(lt.inner.ctx, p, old_size, new_size, align);
+        mutex.unlock(?lt.lock);
+        ret r;
+    }
+
+    # serialized deallocate callback for LockedTesting
+    # ---
+    # ctx:   LockedTesting pointer
+    # p:     allocation pointer to release
+    # size:  byte size of the allocation
+    # align: alignment of the allocation
+    # ret:   ok or release error
+    #[testing]
+    fun lt_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) err[A.Error] {
+        val lt: *LockedTesting = ctx;
+        mutex.lock(?lt.lock);
+        val r: err[A.Error] = lt.inner.fn_deallocate(lt.inner.ctx, p, size, align);
+        mutex.unlock(?lt.lock);
+        ret r;
+    }
+
+    # serialized zeroed allocate callback for LockedTesting
+    # ---
+    # ctx:   LockedTesting pointer
+    # size:  requested byte size
+    # align: requested alignment
+    # ret:   allocated zeroed pointer or none
+    #[testing]
+    fun lt_zallocate(ctx: ptr, size: usize, align: usize) opt[ptr] {
+        val lt: *LockedTesting = ctx;
+        mutex.lock(?lt.lock);
+        val r: opt[ptr] = lt.inner.fn_zallocate(lt.inner.ctx, size, align);
+        mutex.unlock(?lt.lock);
+        ret r;
+    }
+
+    # build a mutex-locked A.Allocator wrapping chk for multi-threaded tests
+    # ---
+    # lt:  wrapper state owned by the caller
+    # chk: initialized testing allocator to serialize
+    # ret: thread-safe A.Allocator descriptor
+    #[testing]
+    pub fun locked_alloc(lt: *LockedTesting, chk: *testing.Testing) A.Allocator {
+        @lt = LockedTesting{lock: mutex.make(), inner: @testing.allocator_of(chk)};
+        var out: A.Allocator = A.Allocator{
+            ctx:           lt,
+            fn_allocate:   lt_allocate,
+            fn_reallocate: lt_reallocate,
+            fn_deallocate: lt_deallocate,
+            retains:       lt.inner.retains,
+        };
+        if (lt.inner.fn_zallocate != nil) { out.fn_zallocate = lt_zallocate; }
+        ret out;
+    }
+
+    # write all len bytes from buf to a blocking test TCP stream
+    # ---
+    # s:   connected TCP stream
+    # buf: source byte buffer
+    # len: exact number of bytes to write
+    # ret: one if all bytes were written, zero on error or short write
+    #[testing]
+    pub fun write_all(s: *net_tcp.Stream, buf: *u8, len: usize) u1 {
+        var sent: usize = 0;
+        for (sent < len) {
+            val wr: res[usize, io_error.Error] = net_tcp.stream_write(s, ?buf[sent], len - sent);
+            if (sel wr.err) {
+                if (wr.err.kind == io_error.INTERRUPTED) { cnt; }
+                ret 0;
+            }
+            if (wr.ok == 0) { ret 0; }
+            sent = sent + wr.ok;
+        }
+        ret 1;
+    }
+
+    # read up to len bytes until len reached, EOF, or error
+    # ---
+    # s:               connected TCP stream
+    # buf:             destination byte buffer
+    # len:             maximum bytes to read
+    # got:             destination receiving bytes stored in buf
+    # reset_or_closed: destination set to one on RESET, CLOSED, or ABORTED error
+    # ret:             one when got bytes were read cleanly, zero on I/O error
+    #[testing]
+    pub fun read_up_to(s: *net_tcp.Stream, buf: *u8, len: usize, got: *usize, reset_or_closed: *u1) u1 {
+        var total: usize = 0;
+        @reset_or_closed = 0;
+        for (total < len) {
+            val rd: res[usize, io_error.Error] = net_tcp.stream_read(s, ?buf[total], len - total);
+            if (sel rd.err) {
+                if (rd.err.kind == io_error.INTERRUPTED) { cnt; }
+                if (rd.err.kind == io_error.RESET || rd.err.kind == io_error.CLOSED || rd.err.kind == io_error.ABORTED) {
+                    @reset_or_closed = 1;
+                }
+                @got = total;
+                ret 0;
+            }
+            if (rd.ok == 0) { brk; }
+            total = total + rd.ok;
+        }
+        @got = total;
+        ret 1;
+    }
+
+    # read exactly len bytes from a blocking test TCP stream
+    # ---
+    # s:   connected TCP stream
+    # buf: destination byte buffer
+    # len: exact number of bytes required
+    # ret: one if all len bytes were read cleanly, zero otherwise
+    #[testing]
+    pub fun read_exact(s: *net_tcp.Stream, buf: *u8, len: usize) u1 {
+        var got: usize = 0;
+        var rst: u1    = 0;
+        ret read_up_to(s, buf, len, ?got, ?rst) != 0 && got == len;
+    }
+
+    # connect to ep with retries until timeout_ms elapses and apply the default test read timeout
+    # ---
+    # ep:         target loopback endpoint
+    # timeout_ms: retry budget in milliseconds
+    # out:        destination receiving the connected stream on success
+    # ret:        one on success, zero on timeout or fatal error
+    #[testing]
+    pub fun connect_retry(ep: ip.Endpoint, timeout_ms: i64, out: *net_tcp.Stream) u1 {
+        val dl: time.Instant = deadline_after_ms(timeout_ms);
+        for {
+            val cr: res[net_tcp.Stream, io_error.Error] = net_tcp.connect(ep);
+            if (sel cr.ok) {
+                var s:    net_tcp.Stream      = cr.ok;
+                val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, TEST_IO_TIMEOUT_MS);
+                if (sel tset.err) {
+                    net_tcp.stream_close(?s);
+                    ret 0;
+                }
+                @out = s;
+                ret 1;
+            }
+            val kind: io_error.Kind = cr.err.kind;
+            if (kind != io_error.REFUSED && kind != io_error.WOULD_BLOCK && kind != io_error.INTERRUPTED) {
+                ret 0;
+            }
+            if (C.check_deadline(dl) != C.DEADLINE_OK) { ret 0; }
+            sleep_ms(5);
+        }
+        ret 0;
+    }
+
+    # bound-but-unlistening loopback socket reserving a port guaranteed to refuse TCP connects
+    # ---
+    # handle: socket handle held open without calling listen
+    # active: one while handle is owned by this guard
+    #[testing]
+    pub rec RefusedGuard {
+        handle: io_handle.SocketHandle;
+        active: u1;
+    }
+
+    # bind an ephemeral loopback TCP socket without listening so connects reliably refuse while open
+    # ---
+    # out_guard: destination guard owning the reserved socket
+    # out_ep:    destination receiving the resolved loopback endpoint with nonzero port
+    # ret:       one on success, zero on failure
+    #[testing]
+    pub fun open_refused_guard(out_guard: *RefusedGuard, out_ep: *ip.Endpoint) u1 {
+        if (out_guard == nil || out_ep == nil) { ret 0; }
+        @out_guard = RefusedGuard{handle: io_handle.invalid_socket(), active: 0};
+        @out_ep    = ip.Endpoint{};
+
+        val req_ep:  ip.Endpoint                                 = ip.endpoint(127, 0, 0, 1, 0);
+        val created: res[io_handle.SocketHandle, io_error.Error] = sock_api.create(
+            ip.endpoint_family(req_ep),
+            os.SOCK_STREAM,
+            0,
+            sock_api.blocking_flags(),
+        );
+        if (sel created.err) { ret 0; }
+        val handle: io_handle.SocketHandle = created.ok;
+
+        var sa:     [128]u8;
+        val sa_len: usize = ip.to_sockaddr(req_ep, ?sa[0]);
+        if (os.sock_bind(handle.value, ?sa[0], sa_len) < 0) {
+            os.sock_close(handle.value);
+            ret 0;
+        }
+
+        val ep_res: res[ip.Endpoint, io_error.Error] = sock_api.local_endpoint(handle);
+        if (sel ep_res.err) {
+            os.sock_close(handle.value);
+            ret 0;
+        }
+        if (ep_res.ok.port == 0) {
+            os.sock_close(handle.value);
+            ret 0;
+        }
+
+        @out_guard = RefusedGuard{handle: handle, active: 1};
+        @out_ep    = ep_res.ok;
+        ret 1;
+    }
+
+    # close a RefusedGuard socket idempotently and reset its handle
+    # ---
+    # rg: guard record to close (safe when nil or already inactive)
+    #[testing]
+    pub fun close_refused_guard(rg: *RefusedGuard) {
+        if (rg == nil) { ret; }
+        if (rg.active != 0 && io_handle.socket_is_valid(rg.handle) && rg.handle.opening != 0) {
+            os.sock_close(rg.handle.value);
+        }
+        rg.active = 0;
+        rg.handle = io_handle.invalid_socket();
+    }
+
+    test io__drain_rt_only_and_clamped_reply_deadline {
+        var chk: testing.Testing;
+        if (chk_init(?chk) == 0) { ret 1; }
+        fin { testing.dnit(?chk); }
+
+        var rt:     io_runtime.Runtime;
+        val rt_err: err[io_error.Error] = io_runtime.init(?rt, testing.allocator_of(?chk), 16);
+        if (sel rt_err.err)               { ret 2; }
+        if (close_and_dnit_rt(?rt) == 0)  { ret 3; }
+        if (io_runtime.pending(?rt) != 0) { ret 4; }
+        if (!testing.clean(?chk))         { ret 5; }
+
+        var rt2:     io_runtime.Runtime;
+        val rt2_err: err[io_error.Error] = io_runtime.init(?rt2, testing.allocator_of(?chk), 16);
+        if (sel rt2_err.err) { ret 6; }
+        val far_timer: time.Instant                          = deadline_after_ms(5000);
+        val tsub:      res[io_runtime.Token, io_error.Error] = io_runtime.submit_timer(?rt2, far_timer, 1);
+        if (sel tsub.err) {
+            close_and_dnit_rt(?rt2);
+            ret 7;
+        }
+        if (io_runtime.pending(?rt2) == 0) {
+            close_and_dnit_rt(?rt2);
+            ret 8;
+        }
+        if (close_and_dnit_rt(?rt2) == 0)  { ret 9; }
+        if (io_runtime.pending(?rt2) != 0) { ret 10; }
+        if (!testing.clean(?chk))          { ret 11; }
+
+        val t0: time.InstantClock = time.instant();
+        if (sel t0.err) { ret 12; }
+        val past: time.Instant = time.instant_add(t0.ok, -10 * duration.MILLISECOND);
+        var out:  time.Instant = time.Instant{sec: 123, nsec: 456};
+        if (clamped_reply_deadline(past, ?out) != 0) { ret 13; }
+        if (out.sec != 123 || out.nsec != 456)       { ret 14; }
+
+        val t1: time.InstantClock = time.instant();
+        if (sel t1.err) { ret 15; }
+        val short_dl: time.Instant = time.instant_add(t1.ok, 25 * duration.MILLISECOND);
+        out = time.Instant{};
+        if (clamped_reply_deadline(short_dl, ?out) != 1) { ret 16; }
+        if (!time.instant_equal(out, short_dl))          { ret 17; }
+
+        val before: time.InstantClock = time.instant();
+        if (sel before.err) { ret 18; }
+        val far_dl: time.Instant = time.instant_add(before.ok, 5000 * duration.MILLISECOND);
+        out = time.Instant{};
+        val far_ok: u1                = clamped_reply_deadline(far_dl, ?out);
+        val after:  time.InstantClock = time.instant();
+        if (sel after.err) { ret 19; }
+        if (far_ok != 1)   { ret 20; }
+        val min_dl: time.Instant = time.instant_add(before.ok, wire.FAULT_REPLY_MS::i64 * duration.MILLISECOND);
+        val max_dl: time.Instant = time.instant_add(after.ok, wire.FAULT_REPLY_MS::i64 * duration.MILLISECOND);
+        if (time.instant_before(out, min_dl))  { ret 21; }
+        if (time.instant_after(out, max_dl))   { ret 22; }
+        if (!time.instant_before(out, far_dl)) { ret 23; }
+
+        var rg: RefusedGuard;
+        var ep: ip.Endpoint;
+        if (open_refused_guard(?rg, ?ep) == 0) { ret 24; }
+        fin { close_refused_guard(?rg); }
+        if (ep.port == 0)                          { ret 25; }
+        if (rg.active != 1)                        { ret 26; }
+        if (!io_handle.socket_is_valid(rg.handle)) { ret 27; }
+        close_refused_guard(?rg);
+        if (rg.active != 0)                       { ret 28; }
+        if (io_handle.socket_is_valid(rg.handle)) { ret 29; }
+        close_refused_guard(?rg);
+        if (rg.active != 0)                       { ret 30; }
+        if (io_handle.socket_is_valid(rg.handle)) { ret 31; }
+        close_refused_guard(nil);
+
+        ret 0;
+    }
+}
+$or {
+    $error("smll.dist.tcp.io needs sockets, clock, io_queue, pages, and threads capabilities");
+}

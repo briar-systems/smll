@@ -1,0 +1,4214 @@
+# host-staged TCP collective execution engine for smll.dist groups
+#
+# implements all_reduce, all_gather, reduce_scatter, and broadcast over joined TcpState handles
+# using four-stage preflight/agreement/chunked-exchange/two-phase-commit coordination while
+# leaving send and recv untouched
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS) {
+    use B: smll.backend;
+    use D: smll.dist;
+    use C: smll.dist.common;
+    use smll.dist.tcp.io;
+    use smll.dist.tcp.wire;
+    use T: smll.tensor;
+    use A: std.allocator;
+    use std.chrono.time;
+    use std.sync.cancel;
+    use std.types.option.opt;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    #[testing]
+    use smll.backend.cpu;
+    #[testing]
+    use RV:   smll.dist.rendezvous;
+    #[testing]
+    use boot: smll.dist.tcp.bootstrap;
+    #[testing]
+    use std.allocator.testing;
+    #[testing]
+    use io_error: std.io.error;
+    #[testing]
+    use std.memory;
+    #[testing]
+    use std.net.ip;
+    #[testing]
+    use net_tcp: std.net.tcp;
+    #[testing]
+    use std.sync.thread;
+    #[testing]
+    use std.types.error.err;
+
+    # validated local descriptors, error state, and host staging buffers produced by stage 1
+    # ---
+    # src_desc:           validated source tensor descriptor
+    # dst_desc:           validated destination tensor descriptor
+    # per_rank:           element count contributed per rank
+    # local_error:        local preflight, sync, allocation, or download error when meta_valid is zero
+    # meta_valid:         one when local preflight, sync, allocation, and download all succeeded
+    # buf:                host staging buffer sized to max(src_desc.bytes, dst_desc.bytes)
+    # buf_words:          u64 word count allocated for buf
+    # chunk_pool:         coordinator-only peer reduction chunk pool (nil on workers and non-reducing ops)
+    # chunk_pool_words:   u64 word count allocated for chunk_pool
+    # chunk_stride_words: u64 word stride between peer chunks inside chunk_pool
+    rec Stage1 {
+        src_desc:           C.TensorDesc;
+        dst_desc:           C.TensorDesc;
+        per_rank:           usize;
+        local_error:        D.Error;
+        meta_valid:         u1;
+        buf:                *u64;
+        buf_words:          usize;
+        chunk_pool:         *u64;
+        chunk_pool_words:   usize;
+        chunk_stride_words: usize;
+    }
+
+    # run local preflight, device sync, staging allocation, optional coordinator pool allocation, and download
+    # ---
+    # st:       transport state owning allocator, world, and rank
+    # g:        group handle supplying the bound device
+    # src:      source tensor for the collective
+    # dst:      destination tensor for the collective
+    # op:       collective operation code
+    # root:     broadcast root rank (zero for non-broadcast ops)
+    # is_coord: one for coordinator reducing collectives needing chunk_pool, zero otherwise
+    # out:      destination Stage1 record initialized before returning
+    fun stage1_prepare(
+        st: *io.TcpState,
+        g: *D.Group,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        op: u8,
+        root: usize,
+        is_coord: u1,
+        out: *Stage1,
+    ) {
+        @out            = Stage1{};
+        out.local_error = C.preflight_local(
+            op, st.rank, st.world, root, src, dst, g.device, ?out.src_desc, ?out.dst_desc, ?out.per_rank,
+        );
+        var stage_ok:  u1 = sel out.local_error.ok;
+        val needs_src: u1 = op != C.OP_BROADCAST || st.rank == root;
+
+        if (stage_ok != 0 && !B.sync(g.device)) {
+            out.local_error = D.Error.backend{};
+            stage_ok        = 0;
+        }
+        if (stage_ok != 0) {
+            val want_words: usize              = C.bytes_to_words(wire.max_usize(out.src_desc.bytes, out.dst_desc.bytes));
+            val rres:       res[*u64, A.Error] = A.allocate[u64](?st.alloc, want_words);
+            if (sel rres.err) {
+                out.local_error = D.Error.allocation{};
+                stage_ok        = 0;
+            }
+            or {
+                out.buf       = rres.ok;
+                out.buf_words = want_words;
+            }
+        }
+        if (stage_ok != 0 && is_coord != 0 && (op == C.OP_ALL_REDUCE || op == C.OP_REDUCE_SCATTER)) {
+            var chunk_cap: usize = out.src_desc.bytes;
+            if (chunk_cap > wire.REDUCE_CHUNK_BYTES) { chunk_cap = wire.REDUCE_CHUNK_BYTES; }
+            val stride_words: usize = C.bytes_to_words(chunk_cap);
+            var pool_words:   usize = 0;
+            if (wire.checked_mul_usize(st.peer_count, stride_words, ?pool_words) == 0) {
+                if (out.buf != nil) {
+                    A.deallocate[u64](?st.alloc, out.buf, out.buf_words);
+                    out.buf       = nil;
+                    out.buf_words = 0;
+                }
+                out.local_error = D.Error.allocation{};
+                stage_ok        = 0;
+            }
+            or {
+                val pres: res[*u64, A.Error] = A.allocate[u64](?st.alloc, pool_words);
+                if (sel pres.err) {
+                    if (out.buf != nil) {
+                        A.deallocate[u64](?st.alloc, out.buf, out.buf_words);
+                        out.buf       = nil;
+                        out.buf_words = 0;
+                    }
+                    out.local_error = D.Error.allocation{};
+                    stage_ok        = 0;
+                }
+                or {
+                    out.chunk_pool         = pres.ok;
+                    out.chunk_pool_words   = pool_words;
+                    out.chunk_stride_words = stride_words;
+                }
+            }
+        }
+        if (stage_ok != 0 && needs_src != 0) {
+            if (!B.transfer(src.store.buffer, 0, out.buf::ptr, out.src_desc.bytes, 0)) {
+                out.local_error = D.Error.backend{};
+                stage_ok        = 0;
+            }
+        }
+        out.meta_valid = stage_ok;
+    }
+
+    # free stage 1 staging buffers when network operations have quiesced and state is not quarantined
+    # ---
+    # st:          transport state owning the allocator and quarantine flag
+    # s1:          stage 1 record whose buffers are freed and cleared
+    # op_quiesced: one when all async operations touching the buffers have drained
+    fun stage1_free(st: *io.TcpState, s1: *Stage1, op_quiesced: u1) {
+        if (op_quiesced == 0 || st.net_quarantined != 0) { ret; }
+        if (s1.chunk_pool != nil) {
+            A.deallocate[u64](?st.alloc, s1.chunk_pool, s1.chunk_pool_words);
+            s1.chunk_pool       = nil;
+            s1.chunk_pool_words = 0;
+        }
+        if (s1.buf != nil) {
+            A.deallocate[u64](?st.alloc, s1.buf, s1.buf_words);
+            s1.buf       = nil;
+            s1.buf_words = 0;
+        }
+    }
+
+    # wait briefly for a coordinator ACK_DOWN after a worker reports a stage 4 upload or sync failure
+    # ---
+    # st:       transport state owning the coordinator peer slot
+    # seq:      collective sequence number
+    # deadline: caller collective deadline bounding the reply wait
+    fun worker_wait_fault_ack_down(st: *io.TcpState, seq: u64, deadline: time.Instant) {
+        var reply_dl: time.Instant;
+        if (io.clamped_reply_deadline(deadline, ?reply_dl) == 0) { ret; }
+
+        var reply_scope: cancel.Scope;
+        val made:        cancel.Operation = cancel.make_root(?reply_scope, opt[time.Instant].some{reply_dl});
+        if (sel made.err) { ret; }
+
+        io.peer_arm_io(?st.peers[0], ?st.peers[0].hdr[0], wire.COLL_CTRL_LEN, nil, 0, 0, 0, seq);
+        var drain_ok: u1 = 1;
+        io.run_batch(st, ?reply_scope, ?drain_ok);
+        io.finish_scope(?reply_scope, drain_ok);
+    }
+
+    # upload the reduced or gathered host buffer to dst and synchronize the bound device
+    # ---
+    # g:                   group handle supplying the bound device
+    # dst:                 destination tensor receiving the uploaded bytes
+    # host_buf:            host staging buffer containing dst bytes
+    # bytes:               byte count to upload
+    # deadline:            caller collective deadline checked before upload, after upload, and after sync
+    # out_writes_started:  set to one immediately before initiating the device upload
+    # out_drain_attempted: set to one immediately before invoking B.sync
+    # ret:                 ok on success, timeout on expired deadline, or backend on transfer/sync/clock error
+    fun stage4_upload_and_sync(
+        g: *D.Group,
+        dst: *T.Tensor,
+        host_buf: *u64,
+        bytes: usize,
+        deadline: time.Instant,
+        out_writes_started: *u1,
+        out_drain_attempted: *u1,
+    ) D.Error {
+        val dl_pre: u8 = C.check_deadline(deadline);
+        if (dl_pre == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_pre == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        @out_writes_started = 1;
+        if (!B.transfer(dst.store.buffer, 0, host_buf::ptr, bytes, 1)) {
+            ret D.Error.backend{};
+        }
+        val dl_u: u8 = C.check_deadline(deadline);
+        if (dl_u == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_u == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        @out_drain_attempted = 1;
+        if (!B.sync(g.device)) {
+            ret D.Error.backend{};
+        }
+        val dl_s: u8 = C.check_deadline(deadline);
+        if (dl_s == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_s == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        ret D.Error.ok{};
+    }
+
+    # drain pending device work when needed and mark dst unusable after a post-write fault
+    # ---
+    # g:               group handle supplying the bound device
+    # dst:             destination tensor whose storage is marked unusable
+    # writes_started:  one if host-to-device upload was attempted
+    # drain_attempted: one if B.sync was already invoked after upload started
+    fun cleanup_post_write_fault(g: *D.Group, dst: *T.Tensor, writes_started: u1, drain_attempted: u1) {
+        if (writes_started == 0) { ret; }
+        if (drain_attempted == 0 && g.device.pending != 0) {
+            B.sync(g.device);
+        }
+        C.mark_unusable(dst);
+    }
+
+    # perform shared fatal-fault cleanup, optional control notification, network shutdown, and group latching
+    # ---
+    # st:              transport state to shut down
+    # g:               group handle to latch as faulted
+    # dst:             destination tensor for post-write cleanup
+    # writes_started:  one if host-to-device upload was attempted
+    # drain_attempted: one if B.sync was already invoked after upload started
+    # op_scope:        optional active cancel scope to finish
+    # drain_ok:        one when operations registered on op_scope already drained cleanly
+    # send_ctrl:       one to broadcast a best-effort control frame with err_val before shutdown
+    # msg_type:        collective control message type when send_ctrl is one
+    # flag:            collective control flag byte when send_ctrl is one
+    # seq:             collective sequence number when send_ctrl is one
+    # deadline:        caller collective deadline bounding the best-effort control frame
+    # out_quiesced:    destination updated with io.shutdown_net(st)
+    # err_val:         fatal error to propagate and return
+    # ret:             err_val unchanged
+    fun fault_collective(
+        st: *io.TcpState,
+        g: *D.Group,
+        dst: *T.Tensor,
+        writes_started: u1,
+        drain_attempted: u1,
+        op_scope: *cancel.Scope,
+        drain_ok: u1,
+        send_ctrl: u1,
+        msg_type: u8,
+        flag: u8,
+        seq: u64,
+        deadline: time.Instant,
+        out_quiesced: *u1,
+        err_val: D.Error,
+    ) D.Error {
+        cleanup_post_write_fault(g, dst, writes_started, drain_attempted);
+        if (op_scope != nil) {
+            io.finish_scope(op_scope, drain_ok);
+        }
+        if (send_ctrl != 0) {
+            io.send_coll_ctrl_best_effort(st, seq, msg_type, flag, wire.err_to_wire(err_val), deadline);
+        }
+        @out_quiesced = io.shutdown_net(st);
+        g.faulted     = 1;
+        ret err_val;
+    }
+
+    # execute a collective locally for a socketless world == 1 group
+    # ---
+    # st:       transport state owning the allocator
+    # g:        group handle supplying device, sequence counter, and fault latch
+    # src:      source tensor for the collective
+    # dst:      destination tensor for the collective
+    # op:       collective operation code
+    # rop:      reduction operator wire code
+    # root:     broadcast root rank
+    # deadline: caller collective deadline
+    # ret:      ok on success, or local/deadline/backend error
+    fun tcp_collective_single(
+        st: *io.TcpState,
+        g: *D.Group,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        op: u8,
+        rop: u8,
+        root: usize,
+        deadline: time.Instant,
+    ) D.Error {
+        var s1: Stage1;
+        fin { stage1_free(st, ?s1, 1); }
+        stage1_prepare(st, g, src, dst, op, root, 0, ?s1);
+
+        val dl_st: u8 = C.check_deadline(deadline);
+        if (dl_st == C.DEADLINE_EXPIRED) {
+            g.faulted = 1;
+            ret D.Error.timeout{};
+        }
+        if (dl_st == C.DEADLINE_CLOCK_ERR) {
+            g.faulted = 1;
+            ret D.Error.backend{};
+        }
+
+        if (s1.meta_valid == 0) {
+            g.seq = g.seq + 1;
+            ret s1.local_error;
+        }
+
+        if (op == C.OP_ALL_REDUCE || op == C.OP_REDUCE_SCATTER) {
+            var ptr0: *u64 = s1.buf;
+            if (!C.reduce_staged((?ptr0)::*u8, $size_of(*u64), 1, s1.per_rank, s1.dst_desc.dtype, wire.decode_reduce_op(rop))) {
+                g.faulted = 1;
+                ret D.Error.backend{};
+            }
+        }
+
+        var writes_started:  u1      = 0;
+        var drain_attempted: u1      = 0;
+        val w_err:           D.Error = stage4_upload_and_sync(
+            g, dst, s1.buf, s1.dst_desc.bytes, deadline, ?writes_started, ?drain_attempted,
+        );
+        if (!sel w_err.ok) {
+            cleanup_post_write_fault(g, dst, writes_started, drain_attempted);
+            g.faulted = 1;
+            ret w_err;
+        }
+
+        C.bump_storage_version(dst.store);
+        g.seq = g.seq + 1;
+        ret D.Error.ok{};
+    }
+
+    # encode and arm one outbound collective control frame on every coordinator peer slot
+    # ---
+    # st:       coordinator transport state owning peer slots
+    # msg_type: collective control message type byte
+    # flag:     control flag byte
+    # seq:      collective sequence number
+    # err_code: wire error code byte
+    fun coord_arm_ctrl_all(st: *io.TcpState, msg_type: u8, flag: u8, seq: u64, err_code: u8) {
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            wire.encode_coll_ctrl(?st.peers[p].hdr[0], msg_type, flag, seq, err_code);
+            io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_CTRL_LEN, nil, 0, 1, 0, seq);
+            p = p + 1;
+        }
+    }
+
+    # validate all received COLL_HELLO frames in one pass and decide proceed, reject, or fatal error
+    #
+    # framing, seq, op, reduce_op, and root mismatches fail immediately; descriptor mismatches are deferred
+    # until after the loop so deadline errors and recoverable rejections take precedence
+    # ---
+    # st:             coordinator transport state owning received peer headers
+    # seq:            expected collective sequence number
+    # op:             expected collective operation code
+    # rop:            expected reduction operator code
+    # root:           expected broadcast root rank
+    # meta_valid:     one when rank 0 completed stage 1 successfully
+    # src_desc:       rank 0 source descriptor (read only when meta_valid is one)
+    # dst_desc:       rank 0 destination descriptor (read only when meta_valid is one)
+    # per_rank:       rank 0 per-rank element count (read only when meta_valid is one)
+    # deadline:       caller collective deadline
+    # out_any_reject: set to one when ok is returned for a recoverable group rejection
+    # ret:            ok to proceed or reject, mismatch on protocol or descriptor mismatch, timeout, or backend
+    fun coord_stage2_resolve(
+        st: *io.TcpState,
+        seq: u64,
+        op: u8,
+        rop: u8,
+        root: usize,
+        meta_valid: u1,
+        src_desc: *C.TensorDesc,
+        dst_desc: *C.TensorDesc,
+        per_rank: usize,
+        deadline: time.Instant,
+        out_any_reject: *u1,
+    ) D.Error {
+        var any_reject:    u1 = meta_valid == 0;
+        var desc_mismatch: u1 = 0;
+        var sdt_code:      u8 = 0;
+        var ddt_code:      u8 = 0;
+        if (meta_valid != 0) {
+            sdt_code = wire.dtype_to_wire(src_desc.dtype);
+            ddt_code = wire.dtype_to_wire(dst_desc.dtype);
+        }
+
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            var h: wire.CollHello;
+            if (wire.decode_coll_hello(?st.peers[p].hdr[0], seq, st.world, ?h) == 0) {
+                ret D.Error.mismatch{};
+            }
+            if (h.op != op || h.reduce_op != rop || h.root != root::u64) {
+                ret D.Error.mismatch{};
+            }
+            if (h.meta_valid == 0) {
+                any_reject = 1;
+            }
+            or (meta_valid != 0 && (h.src_dtype != sdt_code || h.dst_dtype != ddt_code || h.per_rank_count != per_rank::u64)) {
+                desc_mismatch = 1;
+            }
+            p = p + 1;
+        }
+
+        val dl_st: u8 = C.check_deadline(deadline);
+        if (dl_st == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_st == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        if (any_reject != 0) {
+            @out_any_reject = 1;
+            ret D.Error.ok{};
+        }
+        if (desc_mismatch != 0) {
+            ret D.Error.mismatch{};
+        }
+
+        @out_any_reject = 0;
+        ret D.Error.ok{};
+    }
+
+    # run coordinator stage 3 chunked gather, fixed-rank-order reduction, scatter, or broadcast exchange
+    # ---
+    # st:                 coordinator transport state owning peers and peer_ptrs
+    # scope:              cancel scope governing all stage 3 batches
+    # seq:                collective sequence number
+    # op:                 collective operation code
+    # rop:                reduction operator wire code
+    # root:               broadcast root rank
+    # src_desc:           validated source descriptor
+    # dst_desc:           validated destination descriptor
+    # result_buf:         coordinator host staging buffer holding rank 0 input and final output
+    # chunk_pool:         peer reduction chunk pool for reducing ops
+    # chunk_stride_words: u64 word stride between peer slots in chunk_pool
+    # out_drain_ok:       destination updated by io.run_batch
+    # ret:                ok on success, or the first transport/mismatch/backend error
+    fun coord_stage3_exchange(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        seq: u64,
+        op: u8,
+        rop: u8,
+        root: usize,
+        src_desc: *C.TensorDesc,
+        dst_desc: *C.TensorDesc,
+        result_buf: *u64,
+        chunk_pool: *u64,
+        chunk_stride_words: usize,
+        out_drain_ok: *u1,
+    ) D.Error {
+        val result_bytes: *u8 = result_buf::*u8;
+        var p:            usize;
+
+        if (op == C.OP_ALL_REDUCE || op == C.OP_REDUCE_SCATTER) {
+            val elem_bytes:      usize      = B.size(dst_desc.dtype);
+            val total_elems:     usize      = src_desc.bytes / elem_bytes;
+            val max_chunk_elems: usize      = wire.REDUCE_CHUNK_BYTES / elem_bytes;
+            val rop_tag:         D.ReduceOp = wire.decode_reduce_op(rop);
+            var elem_off:        usize      = 0;
+
+            for (elem_off < total_elems) {
+                var chunk_elems: usize = total_elems - elem_off;
+                if (chunk_elems > max_chunk_elems) { chunk_elems = max_chunk_elems; }
+                val byte_off:    usize = elem_off * elem_bytes;
+                val chunk_bytes: usize = chunk_elems * elem_bytes;
+
+                p = 0;
+                for (p < st.peer_count) {
+                    val dst_chunk: *u8 = (?chunk_pool[p * chunk_stride_words])::*u8;
+                    io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, dst_chunk, chunk_bytes, 0, 1, seq);
+                    p = p + 1;
+                }
+                val r_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+                if (!sel r_err.ok) { ret r_err; }
+
+                # arithmetic elem_bytes is in {2, 4, 8}, all dividing REDUCE_CHUNK_BYTES = 65536,
+                # so every non-final chunk advances byte_off by 65536 (an exact multiple of 8),
+                # keeping byte_off / 8 8-byte aligned for *u64
+                st.peer_ptrs[0] = ?result_buf[byte_off / 8];
+                p               = 0;
+                for (p < st.peer_count) {
+                    st.peer_ptrs[p + 1] = ?chunk_pool[p * chunk_stride_words];
+                    p                   = p + 1;
+                }
+                if (!C.reduce_staged((?st.peer_ptrs[0])::*u8, $size_of(*u64), st.world, chunk_elems, dst_desc.dtype, rop_tag)) {
+                    @out_drain_ok = 1;
+                    ret D.Error.backend{};
+                }
+                elem_off = elem_off + chunk_elems;
+            }
+
+            p = 0;
+            for (p < st.peer_count) {
+                var send_off: usize = 0;
+                if (op == C.OP_REDUCE_SCATTER) {
+                    send_off = (p + 1) * dst_desc.bytes;
+                }
+                wire.encode_coll_data_hdr(?st.peers[p].hdr[0], seq, dst_desc.bytes::u64);
+                io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, ?result_bytes[send_off], dst_desc.bytes, 1, 0, seq);
+                p = p + 1;
+            }
+            ret io.run_batch(st, scope, out_drain_ok);
+        }
+
+        if (op == C.OP_ALL_GATHER) {
+            p = 0;
+            for (p < st.peer_count) {
+                val recv_off: usize = (p + 1) * src_desc.bytes;
+                io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, ?result_bytes[recv_off], src_desc.bytes, 0, 1, seq);
+                p = p + 1;
+            }
+            val r_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+            if (!sel r_err.ok) { ret r_err; }
+
+            p = 0;
+            for (p < st.peer_count) {
+                wire.encode_coll_data_hdr(?st.peers[p].hdr[0], seq, dst_desc.bytes::u64);
+                io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, result_bytes, dst_desc.bytes, 1, 0, seq);
+                p = p + 1;
+            }
+            ret io.run_batch(st, scope, out_drain_ok);
+        }
+
+        if (root != 0) {
+            val root_p: usize = root - 1;
+            p = 0;
+            for (p < st.peer_count) {
+                st.peers[p].op_active = 0;
+                p                     = p + 1;
+            }
+            io.peer_arm_io(?st.peers[root_p], ?st.peers[root_p].hdr[0], wire.COLL_DATA_HDR_LEN, result_bytes, dst_desc.bytes, 0, 1, seq);
+            val r_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+            if (!sel r_err.ok) { ret r_err; }
+        }
+
+        p = 0;
+        for (p < st.peer_count) {
+            if (root != 0 && p == root - 1) {
+                wire.encode_coll_data_hdr(?st.peers[p].hdr[0], seq, 0);
+                io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, nil, 0, 1, 0, seq);
+            }
+            or {
+                wire.encode_coll_data_hdr(?st.peers[p].hdr[0], seq, dst_desc.bytes::u64);
+                io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_DATA_HDR_LEN, result_bytes, dst_desc.bytes, 1, 0, seq);
+            }
+            p = p + 1;
+        }
+        ret io.run_batch(st, scope, out_drain_ok);
+    }
+
+    # coordinate rank 0 through all four stages of a multi-rank TCP collective
+    # ---
+    # st:       coordinator transport state
+    # g:        rank 0 group handle
+    # src:      source tensor
+    # dst:      destination tensor
+    # op:       collective operation code
+    # rop:      reduction operator wire code
+    # root:     broadcast root rank
+    # deadline: caller collective deadline
+    # ret:      ok on commit, peer_rejected/local error on recoverable rejection, or fatal dist error
+    fun tcp_collective_coord(
+        st: *io.TcpState,
+        g: *D.Group,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        op: u8,
+        rop: u8,
+        root: usize,
+        deadline: time.Instant,
+    ) D.Error {
+        val seq: u64 = g.seq;
+
+        var s1:          Stage1;
+        var op_quiesced: u1 = 1;
+        fin { stage1_free(st, ?s1, op_quiesced); }
+        stage1_prepare(st, g, src, dst, op, root, 1, ?s1);
+
+        var op_scope: cancel.Scope;
+        val made:     cancel.Operation = cancel.make_root(?op_scope, opt[time.Instant].some{deadline});
+        if (sel made.err) {
+            ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.backend{});
+        }
+
+        var drain_ok: u1    = 1;
+        var p:        usize = 0;
+        for (p < st.peer_count) {
+            io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_HELLO_LEN, nil, 0, 0, 0, seq);
+            p = p + 1;
+        }
+        val hello_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel hello_io.ok) {
+            ret fault_collective(
+                st, g, dst, 0, 0, ?op_scope, drain_ok, drain_ok, wire.MSG_COLL_DECISION, wire.DEC_FAULT, seq, deadline, ?op_quiesced, hello_io,
+            );
+        }
+
+        var any_reject: u1      = 0;
+        val res_err:    D.Error = coord_stage2_resolve(
+            st, seq, op, rop, root, s1.meta_valid, ?s1.src_desc, ?s1.dst_desc, s1.per_rank, deadline, ?any_reject,
+        );
+        if (!sel res_err.ok) {
+            ret fault_collective(
+                st, g, dst, 0, 0, ?op_scope, 1, 1, wire.MSG_COLL_DECISION, wire.DEC_FAULT, seq, deadline, ?op_quiesced, res_err,
+            );
+        }
+
+        if (any_reject != 0) {
+            coord_arm_ctrl_all(st, wire.MSG_COLL_DECISION, wire.DEC_REJECT, seq, 0);
+            val rej_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+            io.finish_scope(?op_scope, drain_ok);
+            if (!sel rej_io.ok) {
+                ret fault_collective(st, g, dst, 0, 0, nil, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, rej_io);
+            }
+            val dl_rej: u8 = C.check_deadline(deadline);
+            if (dl_rej == C.DEADLINE_EXPIRED) {
+                ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.timeout{});
+            }
+            if (dl_rej == C.DEADLINE_CLOCK_ERR) {
+                ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.backend{});
+            }
+            g.seq = g.seq + 1;
+            if (s1.meta_valid == 0) { ret s1.local_error; }
+            ret D.Error.peer_rejected{};
+        }
+
+        coord_arm_ctrl_all(st, wire.MSG_COLL_DECISION, wire.DEC_PROCEED, seq, 0);
+        val dec_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel dec_io.ok) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, dec_io);
+        }
+
+        val stage3_err: D.Error = coord_stage3_exchange(
+            st, ?op_scope, seq, op, rop, root, ?s1.src_desc, ?s1.dst_desc, s1.buf, s1.chunk_pool, s1.chunk_stride_words, ?drain_ok,
+        );
+        if (!sel stage3_err.ok) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, stage3_err);
+        }
+
+        var writes_started:  u1      = 0;
+        var drain_attempted: u1      = 0;
+        val r0_err:          D.Error = stage4_upload_and_sync(
+            g, dst, s1.buf, s1.dst_desc.bytes, deadline, ?writes_started, ?drain_attempted,
+        );
+        if (!sel r0_err.ok) {
+            ret fault_collective(
+                st, g, dst, writes_started, drain_attempted, ?op_scope, 1, 1, wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, seq, deadline, ?op_quiesced, r0_err,
+            );
+        }
+
+        p = 0;
+        for (p < st.peer_count) {
+            io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.COLL_CTRL_LEN, nil, 0, 0, 0, seq);
+            p = p + 1;
+        }
+        val ack_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel ack_io.ok) {
+            ret fault_collective(
+                st, g, dst, writes_started, drain_attempted, ?op_scope, drain_ok, drain_ok, wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, seq, deadline, ?op_quiesced, ack_io,
+            );
+        }
+
+        var ack_fault:     D.Error = D.Error.ok{};
+        var has_ack_fault: u1      = 0;
+        p = 0;
+        for (p < st.peer_count) {
+            var wok:  u8      = 0;
+            var aerr: D.Error = D.Error.ok{};
+            if (wire.decode_coll_ack_up(?st.peers[p].hdr[0], seq, ?wok, ?aerr) == 0) {
+                ack_fault     = D.Error.mismatch{};
+                has_ack_fault = 1;
+                brk;
+            }
+            if (wok == 0) {
+                wire.record_coll_fault(?ack_fault, ?has_ack_fault, aerr);
+            }
+            p = p + 1;
+        }
+        if (has_ack_fault == 0) {
+            val dl_ack: u8 = C.check_deadline(deadline);
+            if (dl_ack == C.DEADLINE_EXPIRED) {
+                ack_fault     = D.Error.timeout{};
+                has_ack_fault = 1;
+            }
+            or (dl_ack == C.DEADLINE_CLOCK_ERR) {
+                ack_fault     = D.Error.backend{};
+                has_ack_fault = 1;
+            }
+        }
+        if (has_ack_fault != 0) {
+            ret fault_collective(
+                st, g, dst, writes_started, drain_attempted, ?op_scope, 1, 1, wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, seq, deadline, ?op_quiesced, ack_fault,
+            );
+        }
+
+        coord_arm_ctrl_all(st, wire.MSG_COLL_ACK_DOWN, wire.ACK_COMMIT_OK, seq, 0);
+        val commit_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel commit_io.ok) {
+            ret fault_collective(st, g, dst, writes_started, drain_attempted, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, commit_io);
+        }
+
+        io.finish_scope(?op_scope, 1);
+        C.bump_storage_version(dst.store);
+        g.seq = g.seq + 1;
+        ret D.Error.ok{};
+    }
+
+    # run worker stage 3 chunked payload exchange with rank 0
+    # ---
+    # st:           worker transport state owning peer slot 0
+    # scope:        cancel scope governing all stage 3 batches
+    # seq:          collective sequence number
+    # op:           collective operation code
+    # root:         broadcast root rank
+    # src_desc:     validated source descriptor
+    # dst_desc:     validated destination descriptor
+    # local_buf:    worker host staging buffer
+    # out_drain_ok: destination updated by io.run_batch
+    # ret:          ok on success, or the first transport/mismatch/backend error
+    fun worker_stage3_exchange(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        seq: u64,
+        op: u8,
+        root: usize,
+        src_desc: *C.TensorDesc,
+        dst_desc: *C.TensorDesc,
+        local_buf: *u64,
+        out_drain_ok: *u1,
+    ) D.Error {
+        val buf_bytes: *u8        = local_buf::*u8;
+        val p:         *io.PeerIo = ?st.peers[0];
+
+        if (op == C.OP_ALL_REDUCE || op == C.OP_REDUCE_SCATTER) {
+            val elem_bytes:      usize = B.size(dst_desc.dtype);
+            val total_elems:     usize = src_desc.bytes / elem_bytes;
+            val max_chunk_elems: usize = wire.REDUCE_CHUNK_BYTES / elem_bytes;
+            var elem_off:        usize = 0;
+
+            for (elem_off < total_elems) {
+                var chunk_elems: usize = total_elems - elem_off;
+                if (chunk_elems > max_chunk_elems) { chunk_elems = max_chunk_elems; }
+                val byte_off:    usize = elem_off * elem_bytes;
+                val chunk_bytes: usize = chunk_elems * elem_bytes;
+
+                wire.encode_coll_data_hdr(?p.hdr[0], seq, chunk_bytes::u64);
+                io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, ?buf_bytes[byte_off], chunk_bytes, 1, 0, seq);
+                val w_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+                if (!sel w_err.ok) { ret w_err; }
+                elem_off = elem_off + chunk_elems;
+            }
+
+            io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, buf_bytes, dst_desc.bytes, 0, 1, seq);
+            ret io.run_batch(st, scope, out_drain_ok);
+        }
+
+        if (op == C.OP_ALL_GATHER) {
+            wire.encode_coll_data_hdr(?p.hdr[0], seq, src_desc.bytes::u64);
+            io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, buf_bytes, src_desc.bytes, 1, 0, seq);
+            val w_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+            if (!sel w_err.ok) { ret w_err; }
+
+            io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, buf_bytes, dst_desc.bytes, 0, 1, seq);
+            ret io.run_batch(st, scope, out_drain_ok);
+        }
+
+        if (st.rank == root) {
+            wire.encode_coll_data_hdr(?p.hdr[0], seq, dst_desc.bytes::u64);
+            io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, buf_bytes, dst_desc.bytes, 1, 0, seq);
+            val w_err: D.Error = io.run_batch(st, scope, out_drain_ok);
+            if (!sel w_err.ok) { ret w_err; }
+
+            io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, nil, 0, 0, 1, seq);
+            ret io.run_batch(st, scope, out_drain_ok);
+        }
+
+        io.peer_arm_io(p, ?p.hdr[0], wire.COLL_DATA_HDR_LEN, buf_bytes, dst_desc.bytes, 0, 1, seq);
+        ret io.run_batch(st, scope, out_drain_ok);
+    }
+
+    # drive a non-zero worker rank through all four stages of a multi-rank TCP collective
+    # ---
+    # st:       worker transport state
+    # g:        worker group handle
+    # src:      source tensor
+    # dst:      destination tensor
+    # op:       collective operation code
+    # rop:      reduction operator wire code
+    # root:     broadcast root rank
+    # deadline: caller collective deadline
+    # ret:      ok on commit, peer_rejected/local error on recoverable rejection, or fatal dist error
+    fun tcp_collective_worker(
+        st: *io.TcpState,
+        g: *D.Group,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        op: u8,
+        rop: u8,
+        root: usize,
+        deadline: time.Instant,
+    ) D.Error {
+        val seq: u64 = g.seq;
+
+        var s1:          Stage1;
+        var op_quiesced: u1 = 1;
+        fin { stage1_free(st, ?s1, op_quiesced); }
+        stage1_prepare(st, g, src, dst, op, root, 0, ?s1);
+
+        var op_scope: cancel.Scope;
+        val made:     cancel.Operation = cancel.make_root(?op_scope, opt[time.Instant].some{deadline});
+        if (sel made.err) {
+            ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.backend{});
+        }
+
+        val p: *io.PeerIo = ?st.peers[0];
+        if (s1.meta_valid != 0) {
+            wire.encode_coll_hello(
+                ?p.hdr[0],
+                seq,
+                op,
+                rop,
+                1,
+                wire.ERR_CODE_OK,
+                wire.dtype_to_wire(s1.src_desc.dtype),
+                wire.dtype_to_wire(s1.dst_desc.dtype),
+                root::u64,
+                s1.per_rank::u64,
+            );
+        }
+        or {
+            wire.encode_coll_hello(
+                ?p.hdr[0],
+                seq,
+                op,
+                rop,
+                0,
+                wire.err_to_wire(s1.local_error),
+                0,
+                0,
+                root::u64,
+                0,
+            );
+        }
+
+        var drain_ok: u1 = 1;
+        io.peer_arm_io(p, ?p.hdr[0], wire.COLL_HELLO_LEN, nil, 0, 1, 0, seq);
+        val hello_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel hello_io.ok) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, hello_io);
+        }
+
+        io.peer_arm_io(p, ?p.hdr[0], wire.COLL_CTRL_LEN, nil, 0, 0, 0, seq);
+        val dec_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel dec_io.ok) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, dec_io);
+        }
+
+        var dec:     u8      = 0;
+        var dec_err: D.Error = D.Error.ok{};
+        if (wire.decode_coll_decision(?p.hdr[0], seq, ?dec, ?dec_err) == 0) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.mismatch{});
+        }
+        if (dec == wire.DEC_FAULT) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, 1, 0, 0, 0, seq, deadline, ?op_quiesced, dec_err);
+        }
+        if (dec == wire.DEC_REJECT) {
+            io.finish_scope(?op_scope, 1);
+            val dl_rej: u8 = C.check_deadline(deadline);
+            if (dl_rej == C.DEADLINE_EXPIRED) {
+                ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.timeout{});
+            }
+            if (dl_rej == C.DEADLINE_CLOCK_ERR) {
+                ret fault_collective(st, g, dst, 0, 0, nil, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.backend{});
+            }
+            g.seq = g.seq + 1;
+            if (s1.meta_valid == 0) { ret s1.local_error; }
+            ret D.Error.peer_rejected{};
+        }
+        if (s1.meta_valid == 0) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.mismatch{});
+        }
+
+        val stage3_err: D.Error = worker_stage3_exchange(
+            st, ?op_scope, seq, op, root, ?s1.src_desc, ?s1.dst_desc, s1.buf, ?drain_ok,
+        );
+        if (!sel stage3_err.ok) {
+            ret fault_collective(st, g, dst, 0, 0, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, stage3_err);
+        }
+
+        var writes_started:  u1      = 0;
+        var drain_attempted: u1      = 0;
+        val w_err:           D.Error = stage4_upload_and_sync(
+            g, dst, s1.buf, s1.dst_desc.bytes, deadline, ?writes_started, ?drain_attempted,
+        );
+        if (!sel w_err.ok) {
+            cleanup_post_write_fault(g, dst, writes_started, drain_attempted);
+            var scope_ptr: *cancel.Scope = ?op_scope;
+            if (C.check_deadline(deadline) == C.DEADLINE_OK) {
+                wire.encode_coll_ctrl(?p.hdr[0], wire.MSG_COLL_ACK_UP, 0, seq, wire.err_to_wire(w_err));
+                io.peer_arm_io(p, ?p.hdr[0], wire.COLL_CTRL_LEN, nil, 0, 1, 0, seq);
+                val nack_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+                if (sel nack_io.ok) {
+                    io.finish_scope(?op_scope, 1);
+                    scope_ptr = nil;
+                    worker_wait_fault_ack_down(st, seq, deadline);
+                }
+            }
+            ret fault_collective(st, g, dst, 0, 0, scope_ptr, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, w_err);
+        }
+
+        wire.encode_coll_ctrl(?p.hdr[0], wire.MSG_COLL_ACK_UP, 1, seq, wire.ERR_CODE_OK);
+        io.peer_arm_io(p, ?p.hdr[0], wire.COLL_CTRL_LEN, nil, 0, 1, 0, seq);
+        val ack_up_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel ack_up_io.ok) {
+            ret fault_collective(st, g, dst, writes_started, drain_attempted, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, ack_up_io);
+        }
+
+        io.peer_arm_io(p, ?p.hdr[0], wire.COLL_CTRL_LEN, nil, 0, 0, 0, seq);
+        val ack_down_io: D.Error = io.run_batch(st, ?op_scope, ?drain_ok);
+        if (!sel ack_down_io.ok) {
+            ret fault_collective(st, g, dst, writes_started, drain_attempted, ?op_scope, drain_ok, 0, 0, 0, seq, deadline, ?op_quiesced, ack_down_io);
+        }
+
+        var ack_status: u8      = 0;
+        var ack_err:    D.Error = D.Error.ok{};
+        if (wire.decode_coll_ack_down(?p.hdr[0], seq, ?ack_status, ?ack_err) == 0) {
+            ret fault_collective(st, g, dst, writes_started, drain_attempted, ?op_scope, 1, 0, 0, 0, seq, deadline, ?op_quiesced, D.Error.mismatch{});
+        }
+        if (ack_status == wire.ACK_FAULT) {
+            ret fault_collective(st, g, dst, writes_started, drain_attempted, ?op_scope, 1, 0, 0, 0, seq, deadline, ?op_quiesced, ack_err);
+        }
+
+        io.finish_scope(?op_scope, 1);
+        C.bump_storage_version(dst.store);
+        g.seq = g.seq + 1;
+        ret D.Error.ok{};
+    }
+
+    # validate group-to-state ownership and dispatch a TCP collective to single, coordinator, or worker path
+    # ---
+    # ctx:      opaque TcpState pointer stored on D.Group
+    # g:        group handle invoking the collective
+    # src:      source tensor
+    # dst:      destination tensor
+    # op:       collective operation code
+    # rop:      reduction operator wire code
+    # root:     broadcast root rank
+    # deadline: caller collective deadline
+    # ret:      ok on success, configuration on mismatched/nil state, or collective error
+    fun tcp_collective(
+        ctx: ptr,
+        g: *D.Group,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        op: u8,
+        rop: u8,
+        root: usize,
+        deadline: time.Instant,
+    ) D.Error {
+        val st: *io.TcpState = ctx::*io.TcpState;
+        if (st == nil || g == nil || g.world != st.world || g.rank != st.rank || g.device != st.device) {
+            ret D.Error.configuration{};
+        }
+        if (st.world == 1) {
+            ret tcp_collective_single(st, g, src, dst, op, rop, root, deadline);
+        }
+        if (st.has_net == 0 || st.net_quarantined != 0) {
+            g.faulted = 1;
+            ret D.Error.peer_lost{};
+        }
+        if (st.rank == 0) {
+            ret tcp_collective_coord(st, g, src, dst, op, rop, root, deadline);
+        }
+        ret tcp_collective_worker(st, g, src, dst, op, rop, root, deadline);
+    }
+
+    # group callback executing all_reduce over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # src:      source tensor
+    # dst:      destination tensor
+    # op:       reduction operator
+    # deadline: collective deadline
+    # ret:      ok on success or dist error
+    fun tcp_all_reduce(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, op: D.ReduceOp, deadline: time.Instant) D.Error {
+        ret tcp_collective(ctx, g, src, dst, C.OP_ALL_REDUCE, C.reduce_op_code(op), 0, deadline);
+    }
+
+    # group callback executing all_gather over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # src:      source tensor
+    # dst:      destination tensor
+    # deadline: collective deadline
+    # ret:      ok on success or dist error
+    fun tcp_all_gather(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, deadline: time.Instant) D.Error {
+        ret tcp_collective(ctx, g, src, dst, C.OP_ALL_GATHER, 0, 0, deadline);
+    }
+
+    # group callback executing reduce_scatter over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # src:      source tensor
+    # dst:      destination tensor
+    # op:       reduction operator
+    # deadline: collective deadline
+    # ret:      ok on success or dist error
+    fun tcp_reduce_scatter(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, op: D.ReduceOp, deadline: time.Instant) D.Error {
+        ret tcp_collective(ctx, g, src, dst, C.OP_REDUCE_SCATTER, C.reduce_op_code(op), 0, deadline);
+    }
+
+    # group callback executing broadcast over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # src:      source tensor (ignored on non-root ranks)
+    # dst:      destination tensor
+    # root:     broadcast root rank
+    # deadline: collective deadline
+    # ret:      ok on success or dist error
+    fun tcp_broadcast(ctx: ptr, g: *D.Group, src: *T.Tensor, dst: *T.Tensor, root: usize, deadline: time.Instant) D.Error {
+        ret tcp_collective(ctx, g, src, dst, C.OP_BROADCAST, 0, root, deadline);
+    }
+
+    # bind collective callbacks on a joined TCP group handle while leaving send and recv nil
+    # ---
+    # g: group handle initialized by bootstrap
+    pub fun bind(g: *D.Group) {
+        g.all_reduce     = tcp_all_reduce;
+        g.all_gather     = tcp_all_gather;
+        g.reduce_scatter = tcp_reduce_scatter;
+        g.broadcast      = tcp_broadcast;
+    }
+
+    #[testing]
+    val TEST_MAX_RANKS:      usize = 3;
+    #[testing]
+    val ROGUE_IO_TIMEOUT_MS: u64   = 5000;
+    #[testing]
+    val TEST_WAIT_MS:        i64   = 10000;
+
+    #[testing]
+    val ROGUE_BAD_MAGIC:         u8 = 0;
+    #[testing]
+    val ROGUE_BAD_SEQ:           u8 = 1;
+    #[testing]
+    val ROGUE_DEC_FAULT_CONFIG:  u8 = 2;
+    #[testing]
+    val ROGUE_DEC_FAULT_FAULTED: u8 = 3;
+    #[testing]
+    val ROGUE_OVERSIZED_LEN:     u8 = 4;
+    #[testing]
+    val ROGUE_SHORT_LEN:         u8 = 5;
+    #[testing]
+    val ROGUE_TRUNCATED_DATA:    u8 = 6;
+    #[testing]
+    val ROGUE_STALL_DATA:        u8 = 7;
+    #[testing]
+    val ROGUE_DROP_ACK_DOWN:     u8 = 10;
+    #[testing]
+    val ROGUE_STALL_ACK_DOWN:    u8 = 11;
+    #[testing]
+    val ROGUE_FAULT_ACK_DOWN:    u8 = 12;
+    #[testing]
+    val ROGUE_BAD_ACK_SEQ:       u8 = 13;
+    #[testing]
+    val ROGUE_BAD_ACK_STATUS:    u8 = 14;
+    #[testing]
+    val ROGUE_ACK_FAULT_CONFIG:  u8 = 15;
+    #[testing]
+    val ROGUE_ACK_FAULT_FAULTED: u8 = 16;
+
+    #[testing]
+    val RW_HELLO_BAD_MAGIC:     u8 = 0;
+    #[testing]
+    val RW_HELLO_BAD_SEQ:       u8 = 1;
+    #[testing]
+    val RW_HELLO_BAD_FLAGS:     u8 = 2;
+    #[testing]
+    val RW_HELLO_BAD_LOCAL_ERR: u8 = 3;
+    #[testing]
+    val RW_DATA_BAD_SEQ:        u8 = 10;
+    #[testing]
+    val RW_DATA_OVERSIZED_LEN:  u8 = 11;
+    #[testing]
+    val RW_DATA_SHORT_LEN:      u8 = 12;
+    #[testing]
+    val RW_ACK_BAD_SEQ:         u8 = 20;
+    #[testing]
+    val RW_ACK_BAD_WOK:         u8 = 21;
+    #[testing]
+    val RW_ACK_ERR_CONFIG:      u8 = 22;
+    #[testing]
+    val RW_ACK_ERR_FAULTED:     u8 = 23;
+    #[testing]
+    val RW_ACK_ERR_PEER_LOST:   u8 = 24;
+    #[testing]
+    val RW_ACK_ERR_TIMEOUT:     u8 = 25;
+
+    #[testing]
+    val F64_QUIET_NAN:  u64 = 0x7ff8000000000000u64;
+    #[testing]
+    val F32_QUIET_NAN:  u32 = 0x7fc00000u32;
+    #[testing]
+    val F16_QUIET_NAN:  u16 = 0x7e00u16;
+    #[testing]
+    val BF16_QUIET_NAN: u16 = 0x7fc0u16;
+
+    # snapshot of mutable tensor storage metadata before a collective call
+    # ---
+    # version:  storage version counter prior to the call
+    # writes:   underlying buffer write counter prior to the call
+    # unloaded: unloaded flag prior to the call
+    #[testing]
+    rec TensorSnap {
+        version:  u64;
+        writes:   u64;
+        unloaded: u1;
+    }
+
+    # capture storage metadata for x into out
+    # ---
+    # x:   tensor whose storage metadata is recorded
+    # out: destination snapshot record
+    #[testing]
+    fun snap_tensor(x: *T.Tensor, out: *TensorSnap) {
+        @out = TensorSnap{
+            version:  x.store.version,
+            writes:   x.store.buffer.writes,
+            unloaded: x.store.unloaded,
+        };
+    }
+
+    # fill n bytes at buf with a deterministic sequence starting at seed
+    # ---
+    # buf:  destination byte buffer
+    # n:    byte count to write
+    # seed: starting byte value
+    #[testing]
+    fun fill_bytes(buf: *u8, n: usize, seed: u8) {
+        var i: usize = 0;
+        for (i < n) {
+            buf[i] = seed + i::u8;
+            i      = i + 1;
+        }
+    }
+
+    # initialize a tensor tape bound to dev with default dtype dt
+    # ---
+    # t:   tape storage to initialize
+    # dev: device to bind
+    # dt:  default tape dtype
+    # ret: one on success, zero on initialization or placement failure
+    #[testing]
+    fun make_tape(t: *T.Tape, dev: *B.Device, dt: B.DType) u1 {
+        if (!T.init(t, 0)) { ret 0; }
+        t.dtype = dt;
+        if (!T.place(t, dev)) {
+            T.dnit(t);
+            ret 0;
+        }
+        ret 1;
+    }
+
+    # allocate a 1-D tensor on t populated with raw element bytes from data
+    # ---
+    # t:     tape owning the tensor
+    # dt:    element dtype
+    # data:  source raw element pointer
+    # count: number of elements
+    # ret:   initialized tensor pointer or nil on failure
+    #[testing]
+    fun raw_vec(t: *T.Tape, dt: B.DType, data: ptr, count: usize) *T.Tensor {
+        var dims: [1]usize  = [1]usize{count};
+        val x:    *T.Tensor = T.blank_as(t, ?dims[0], 1, 0, dt);
+        if (x == nil)                      { ret nil; }
+        if (!T.unpack(x, dt, data, count)) { ret nil; }
+        ret x;
+    }
+
+    # allocate a scalar tensor on t populated with raw element bytes from data
+    # ---
+    # t:    tape owning the tensor
+    # dt:   element dtype
+    # data: source raw element pointer
+    # ret:  initialized tensor pointer or nil on failure
+    #[testing]
+    fun raw_scalar(t: *T.Tape, dt: B.DType, data: ptr) *T.Tensor {
+        val x: *T.Tensor = T.blank_as(t, nil, 0, 0, dt);
+        if (x == nil)                  { ret nil; }
+        if (!T.unpack(x, dt, data, 1)) { ret nil; }
+        ret x;
+    }
+
+    # return one when x's mapped bytes match expected exactly after device sync
+    # ---
+    # x:        tensor to inspect
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if all bytes match, zero otherwise
+    #[testing]
+    fun verify_raw(x: *T.Tensor, expected: ptr, bytes: usize) u1 {
+        if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret 0; }
+        if (!B.sync(x.store.buffer.device))                                                      { ret 0; }
+        val off: usize = x.offset * B.size(x.store.buffer.dtype);
+        val got: *u8   = x.store.buffer.mapped;
+        val exp: *u8   = expected;
+        var i:   usize = 0;
+        for (i < bytes) {
+            if (got[off + i] != exp[i]) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    # return one when two tensors hold identical raw bytes after syncing both devices
+    # ---
+    # a:     first tensor
+    # b:     second tensor
+    # bytes: byte count to compare
+    # ret:   one if all bytes match, zero otherwise
+    #[testing]
+    fun tensors_raw_eq(a: *T.Tensor, b: *T.Tensor, bytes: usize) u1 {
+        if (a == nil || b == nil || a.store == nil || b.store == nil ||
+            a.store.buffer == nil || b.store.buffer == nil ||
+            a.store.buffer.mapped == nil || b.store.buffer.mapped == nil) {
+            ret 0;
+        }
+        if (!B.sync(a.store.buffer.device) || !B.sync(b.store.buffer.device)) { ret 0; }
+        val a_off: usize = a.offset * B.size(a.store.buffer.dtype);
+        val b_off: usize = b.offset * B.size(b.store.buffer.dtype);
+        val pa:    *u8   = a.store.buffer.mapped;
+        val pb:    *u8   = b.store.buffer.mapped;
+        var i:     usize = 0;
+        for (i < bytes) {
+            if (pa[a_off + i] != pb[b_off + i]) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    # verify x's version, write count, unloaded flag, and raw bytes remain unchanged from snap
+    # ---
+    # x:        tensor to check
+    # snap:     baseline metadata snapshot
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if untouched, zero otherwise
+    #[testing]
+    fun verify_untouched_raw(x: *T.Tensor, snap: *TensorSnap, expected: ptr, bytes: usize) u1 {
+        if (x.store.version != snap.version)      { ret 0; }
+        if (x.store.buffer.writes != snap.writes) { ret 0; }
+        if (x.store.unloaded != 0)                { ret 0; }
+        ret verify_raw(x, expected, bytes);
+    }
+
+    # verify x and its severed view sev remain valid and untouched from snap
+    # ---
+    # tape:     tape owning x and sev
+    # x:        root tensor to check
+    # sev:      severed view sharing x's storage
+    # snap:     baseline metadata snapshot
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if valid and untouched, zero otherwise
+    #[testing]
+    fun verify_untouched_sev(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, snap: *TensorSnap, expected: ptr, bytes: usize) u1 {
+        if (x.store.version != snap.version)      { ret 0; }
+        if (x.store.buffer.writes != snap.writes) { ret 0; }
+        if (x.store.unloaded != 0)                { ret 0; }
+        if (x.store.root.store.unloaded != 0)     { ret 0; }
+        if (sev.store.unloaded != 0)              { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (!T.valid(tape, x) || !T.valid(tape, sev)) { ret 0; }
+        ret verify_raw(x, expected, bytes);
+    }
+
+    # verify x, its root, and severed view sev were marked unloaded without bumping version or releasing
+    # ---
+    # tape: tape owning x and sev
+    # x:    root tensor to check
+    # sev:  severed view sharing x's storage
+    # snap: baseline metadata snapshot
+    # ret:  one if unloaded consistently, zero otherwise
+    #[testing]
+    fun verify_unloaded_sev(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, snap: *TensorSnap) u1 {
+        if (x.store.version != snap.version)  { ret 0; }
+        if (x.store.unloaded != 1)            { ret 0; }
+        if (x.store.root.store.unloaded != 1) { ret 0; }
+        if (sev.store.unloaded != 1)          { ret 0; }
+        if (x.store.released != 0)            { ret 0; }
+        if (x.store.root.store.released != 0) { ret 0; }
+        if (sev.store.released != 0)          { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (T.valid(tape, x) || !sel tape.failure.unloaded) { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (T.valid(tape, sev) || !sel tape.failure.unloaded) { ret 0; }
+        tape.failure = T.Error.ok{};
+        ret 1;
+    }
+
+    # return all seven backend dtypes in wire order
+    # ---
+    # ret: array of all seven B.DType tags
+    #[testing]
+    fun all_7_dts() [7]B.DType {
+        ret [7]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+            B.DType.int8{},
+            B.DType.uint8{},
+        };
+    }
+
+    # return all five arithmetic backend dtypes
+    # ---
+    # ret: array of double, single, half, bfloat, and int32
+    #[testing]
+    fun arith_5_dts() [5]B.DType {
+        ret [5]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+        };
+    }
+
+    # return all four collective reduction operators
+    # ---
+    # ret: array of sum, mean, min, and max
+    #[testing]
+    fun all_4_ops() [4]D.ReduceOp {
+        ret [4]D.ReduceOp{
+            D.ReduceOp.sum{},
+            D.ReduceOp.mean{},
+            D.ReduceOp.min{},
+            D.ReduceOp.max{},
+        };
+    }
+
+    # pack three raw edge-case values (including sNaN and -0.0 for floats) for dt and tag into out
+    # ---
+    # dt:  element dtype
+    # tag: per-rank discriminator
+    # out: destination raw buffer sized for 3 elements
+    #[testing]
+    fun pack_payload3(dt: B.DType, tag: usize, out: *u8) {
+        if (sel dt.double) {
+            var vals: [3]u64 = [3]u64{0x7ff0000000000001u64 + tag::u64, 0x8000000000000000u64, (tag + 1)::f64:~u64};
+            memory.raw_copy(out, ?vals[0], 24);
+        }
+        or (sel dt.single) {
+            var vals: [3]u32 = [3]u32{0x7f800001u32 + tag::u32, 0x80000000u32, (tag + 1)::f32:~u32};
+            memory.raw_copy(out, ?vals[0], 12);
+        }
+        or (sel dt.half) {
+            var vals: [3]u16 = [3]u16{0x7c01u16 + tag::u16, 0x8000u16, (tag + 1)::f16:~u16};
+            memory.raw_copy(out, ?vals[0], 6);
+        }
+        or (sel dt.bfloat) {
+            var vals: [3]u16 = [3]u16{0x7f81u16 + tag::u16, 0x8000u16, (((tag + 1)::f32):~u32 >> 16)::u16};
+            memory.raw_copy(out, ?vals[0], 6);
+        }
+        or (sel dt.int32) {
+            val i32_min: i32    = (-2147483648i64)::i32;
+            var vals:    [3]i32 = [3]i32{i32_min + tag::i32, -1i32 - tag::i32, 2147483647i32 - tag::i32};
+            memory.raw_copy(out, ?vals[0], 12);
+        }
+        or (sel dt.int8) {
+            var vals: [3]i8 = [3]i8{(-128i64 + tag::i64)::i8, (0i64 - tag::i64)::i8, (127i64 - tag::i64)::i8};
+            memory.raw_copy(out, ?vals[0], 3);
+        }
+        or {
+            var vals: [3]u8 = [3]u8{tag::u8, (128 + tag)::u8, (255 - tag)::u8};
+            memory.raw_copy(out, ?vals[0], 3);
+        }
+    }
+
+    # pack ten edge-case reduction elements for world == 3 covering rounding, signed zeros, saturation, and sNaN
+    # ---
+    # dt:   arithmetic element dtype
+    # rank: rank index in 0..3
+    # out:  destination raw buffer sized for 10 elements
+    #[testing]
+    fun pack_reduce10(dt: B.DType, rank: usize, out: *u8) {
+        if (sel dt.double) {
+            val snan: u64 = 0x7ff0000000000001u64;
+            val pz:   u64 = 0x0000000000000000u64;
+            val nz:   u64 = 0x8000000000000000u64;
+            val one:  u64 = (1.0f64):~u64;
+            val two:  u64 = (2.0f64):~u64;
+            val big:  u64 = (1.0e20f64):~u64;
+            val nbig: u64 = (-1.0e20f64):~u64;
+            var v:    [10]u64;
+            if (rank == 0) {
+                v = [10]u64{big, one, (3.5f64):~u64, nz, pz, nz, snan, one, one, pz};
+            }
+            or (rank == 1) {
+                v = [10]u64{nbig, (0.25f64):~u64, (-1.25f64):~u64, pz, nz, nz, one, snan, two, pz};
+            }
+            or {
+                v = [10]u64{one, (0.5f64):~u64, (2.25f64):~u64, pz, pz, nz, two, two, snan, nz};
+            }
+            memory.raw_copy(out, ?v[0], 80);
+        }
+        or (sel dt.single) {
+            val snan: u32 = 0x7f800001u32;
+            val pz:   u32 = 0x00000000u32;
+            val nz:   u32 = 0x80000000u32;
+            val one:  u32 = (1.0f32):~u32;
+            val two:  u32 = (2.0f32):~u32;
+            val big:  u32 = (1.0e20f32):~u32;
+            val nbig: u32 = (-1.0e20f32):~u32;
+            var v:    [10]u32;
+            if (rank == 0) {
+                v = [10]u32{big, one, (3.5f32):~u32, nz, pz, nz, snan, one, one, pz};
+            }
+            or (rank == 1) {
+                v = [10]u32{nbig, (0.25f32):~u32, (-1.25f32):~u32, pz, nz, nz, one, snan, two, pz};
+            }
+            or {
+                v = [10]u32{one, (0.5f32):~u32, (2.25f32):~u32, pz, pz, nz, two, two, snan, nz};
+            }
+            memory.raw_copy(out, ?v[0], 40);
+        }
+        or (sel dt.half) {
+            val snan: u16 = 0x7c01u16;
+            val pz:   u16 = 0x0000u16;
+            val nz:   u16 = 0x8000u16;
+            val one:  u16 = 0x3c00u16;
+            val two:  u16 = 0x4000u16;
+            val eps:  u16 = 0x1000u16;
+            var v:    [10]u16;
+            if (rank == 0) {
+                v = [10]u16{one, (2048.0f16):~u16, (3.5f16):~u16, nz, pz, nz, snan, one, one, pz};
+            }
+            or (rank == 1) {
+                v = [10]u16{eps, (-2048.0f16):~u16, (-1.25f16):~u16, pz, nz, nz, one, snan, two, pz};
+            }
+            or {
+                v = [10]u16{eps, one, (2.25f16):~u16, pz, pz, nz, two, two, snan, nz};
+            }
+            memory.raw_copy(out, ?v[0], 20);
+        }
+        or (sel dt.bfloat) {
+            val snan: u16 = 0x7f81u16;
+            val pz:   u16 = 0x0000u16;
+            val nz:   u16 = 0x8000u16;
+            val one:  u16 = 0x3f80u16;
+            val two:  u16 = 0x4000u16;
+            val eps:  u16 = 0x3b80u16;
+            var v:    [10]u16;
+            if (rank == 0) {
+                v = [10]u16{one, 0x4380u16, 0x4060u16, nz, pz, nz, snan, one, one, pz};
+            }
+            or (rank == 1) {
+                v = [10]u16{eps, 0xc380u16, 0xbfa0u16, pz, nz, nz, one, snan, two, pz};
+            }
+            or {
+                v = [10]u16{eps, one, 0x4010u16, pz, pz, nz, two, two, snan, nz};
+            }
+            memory.raw_copy(out, ?v[0], 20);
+        }
+        or {
+            val imin: i32 = (-2147483648i64)::i32;
+            val imax: i32 = 2147483647i32;
+            var v:    [10]i32;
+            if (rank == 0) {
+                v = [10]i32{imax, imax, imin, -3, -2, imax, imin, imin, 0, 7};
+            }
+            or (rank == 1) {
+                v = [10]i32{10, 1, -1, 0, 0, 1, -1, 0, imax, -5};
+            }
+            or {
+                v = [10]i32{-20, 0, 0, 0, 0, 0, 0, imax, imin, 3};
+            }
+            memory.raw_copy(out, ?v[0], 40);
+        }
+    }
+
+    # worker join thread payload for TcpCluster
+    # ---
+    # cfg: bootstrap config for this worker rank
+    # g:   destination group handle
+    # chk: testing allocator backing this rank
+    # dev: spy device bound to this rank
+    # rc:  outcome returned by boot.join_with
+    #[testing]
+    rec TcpJoinJob {
+        cfg: boot.Config;
+        g:   *D.Group;
+        chk: *testing.Testing;
+        dev: *B.Device;
+        rc:  D.Error;
+    }
+
+    # thread entry joining one worker rank with collective callbacks bound
+    # ---
+    # arg: pointer to TcpJoinJob
+    #[testing]
+    fun run_tcp_join(arg: *u8) {
+        val j: *TcpJoinJob = arg::*TcpJoinJob;
+        j.rc = boot.join_with(j.g, testing.allocator_of(j.chk), j.dev, j.cfg, bind);
+    }
+
+    # multi-rank loopback TCP cluster owning per-rank testing allocators, spy devices, groups, and tapes
+    # ---
+    # world:    number of ranks initialized in this cluster
+    # chks:     per-rank testing allocators
+    # ctxs:     per-rank spy device contexts
+    # devs:     per-rank spy devices
+    # groups:   per-rank joined group handles
+    # tapes:    per-rank tensor tapes
+    # has_chk:  per-rank allocator initialization flag
+    # has_tape: per-rank tape initialization flag
+    #[testing]
+    rec TcpCluster {
+        world:    usize;
+        chks:     [TEST_MAX_RANKS]testing.Testing;
+        ctxs:     [TEST_MAX_RANKS]io.SpyDevCtx;
+        devs:     [TEST_MAX_RANKS]B.Device;
+        groups:   [TEST_MAX_RANKS]D.Group;
+        tapes:    [TEST_MAX_RANKS]T.Tape;
+        has_chk:  [TEST_MAX_RANKS]u1;
+        has_tape: [TEST_MAX_RANKS]u1;
+    }
+
+    # tear down a TcpCluster, optionally asserting every rank's testing allocator is clean
+    # ---
+    # c:           cluster to close
+    # check_clean: one to require testing.clean on every rank
+    # ret:         one if all devices closed cleanly and requested checks passed, zero otherwise
+    #[testing]
+    fun tcp_close(c: *TcpCluster, check_clean: u1) u1 {
+        var ok: u1    = 1;
+        var r:  usize = 0;
+        for (r < c.world) {
+            if (c.has_tape[r] != 0) {
+                T.dnit(?c.tapes[r]);
+                c.has_tape[r] = 0;
+            }
+            r = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            D.dnit(?c.groups[r]);
+            r = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            if (c.devs[r].users != 0)                           { ok = 0; }
+            if (c.devs[r].close != nil && !B.close(?c.devs[r])) { ok = 0; }
+            c.devs[r] = B.Device{};
+            r         = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            if (c.has_chk[r] != 0) {
+                if (check_clean != 0 && !testing.clean(?c.chks[r])) { ok = 0; }
+                testing.dnit(?c.chks[r]);
+                c.has_chk[r] = 0;
+            }
+            r = r + 1;
+        }
+        c.world = 0;
+        ret ok;
+    }
+
+    # bootstrap a multi-rank loopback TCP cluster with collective callbacks bound
+    # ---
+    # c:          destination cluster storage
+    # world:      number of ranks in 1..=TEST_MAX_RANKS
+    # timeout_ms: per-call collective timeout budget in milliseconds
+    # ret:        one on success, zero on setup or bootstrap failure
+    #[testing]
+    fun tcp_open(c: *TcpCluster, world: usize, timeout_ms: u64) u1 {
+        @c = TcpCluster{world: world};
+        var r: usize = 0;
+        for (r < world) {
+            if (!io.chk_init(?c.chks[r])) {
+                tcp_close(c, 0);
+                ret 0;
+            }
+            c.has_chk[r] = 1;
+            c.devs[r]    = io.spy_device(?c.ctxs[r]);
+            r            = r + 1;
+        }
+
+        var ln: boot.Listener;
+        var ep: ip.Endpoint;
+        if (!io.err_eq(boot.listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{})) {
+            tcp_close(c, 0);
+            ret 0;
+        }
+        fin { boot.close_listener(?ln); }
+
+        var jobs:    [TEST_MAX_RANKS]TcpJoinJob;
+        var threads: [TEST_MAX_RANKS]thread.Thread;
+        var started: [TEST_MAX_RANKS]u1;
+        r = 1;
+        for (r < world) {
+            jobs[r] = TcpJoinJob{
+                cfg: boot.Config{
+                    endpoint:           ep,
+                    world:              world,
+                    rank:               r,
+                    timeout_ms:         timeout_ms,
+                    startup_timeout_ms: 5000,
+                },
+                g:   ?c.groups[r],
+                chk: ?c.chks[r],
+                dev: ?c.devs[r],
+            };
+            val sp: thread.Operation = thread.spawn_with(run_tcp_join, (?jobs[r])::*u8, ?threads[r]);
+            if (sel sp.err) {
+                boot.close_listener(?ln);
+                var k: usize = 1;
+                for (k < r) {
+                    if (started[k] != 0) { thread.join(?threads[k]); }
+                    k = k + 1;
+                }
+                tcp_close(c, 0);
+                ret 0;
+            }
+            started[r] = 1;
+            r          = r + 1;
+        }
+
+        val rc0: D.Error = boot.join_listener_with(
+            ?ln,
+            ?c.groups[0],
+            testing.allocator_of(?c.chks[0]),
+            ?c.devs[0],
+            boot.Config{endpoint: ep, world: world, rank: 0, timeout_ms: timeout_ms, startup_timeout_ms: 5000},
+            bind,
+        );
+        boot.close_listener(?ln);
+
+        var ok: u1 = io.err_eq(rc0, D.Error.ok{});
+        r = 1;
+        for (r < world) {
+            if (started[r] != 0) {
+                val jn: thread.Operation = thread.join(?threads[r]);
+                if (sel jn.err || !io.err_eq(jobs[r].rc, D.Error.ok{})) { ok = 0; }
+            }
+            r = r + 1;
+        }
+        if (!ok) {
+            tcp_close(c, 0);
+            ret 0;
+        }
+
+        r = 0;
+        for (r < world) {
+            if (!make_tape(?c.tapes[r], ?c.devs[r], B.DType.single{})) {
+                tcp_close(c, 0);
+                ret 0;
+            }
+            c.has_tape[r] = 1;
+            r             = r + 1;
+        }
+        ret 1;
+    }
+
+    # reset per-rank tapes and failure latches in c
+    # ---
+    # c: cluster whose tapes are reset
+    #[testing]
+    fun tcp_reset_tapes(c: *TcpCluster) {
+        var r: usize = 0;
+        for (r < c.world) {
+            T.reset(?c.tapes[r]);
+            c.tapes[r].failure = T.Error.ok{};
+            r                  = r + 1;
+        }
+    }
+
+    # reference rendezvous cluster used for bit-exact collective comparisons
+    # ---
+    # world:  number of ranks in this cluster
+    # chk:    shared testing allocator backing rv
+    # lt:     mutex wrapper around chk
+    # alloc:  allocator interface pointing at lt
+    # rv:     rendezvous handle
+    # ctxs:   per-rank spy device contexts
+    # devs:   per-rank spy devices
+    # groups: per-rank joined group handles
+    # tapes:  per-rank tensor tapes
+    #[testing]
+    rec RvCluster {
+        world:  usize;
+        chk:    testing.Testing;
+        lt:     io.LockedTesting;
+        alloc:  A.Allocator;
+        rv:     RV.Rendezvous;
+        ctxs:   [TEST_MAX_RANKS]io.SpyDevCtx;
+        devs:   [TEST_MAX_RANKS]B.Device;
+        groups: [TEST_MAX_RANKS]D.Group;
+        tapes:  [TEST_MAX_RANKS]T.Tape;
+    }
+
+    # tear down an RvCluster and confirm zero leaks
+    # ---
+    # c:   cluster to close
+    # ret: one if rv, devices, and testing allocator closed cleanly, zero otherwise
+    #[testing]
+    fun rv_close(c: *RvCluster) u1 {
+        var r: usize = 0;
+        for (r < c.world) {
+            T.dnit(?c.tapes[r]);
+            r = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            D.dnit(?c.groups[r]);
+            r = r + 1;
+        }
+        var ok: u1 = RV.close(?c.rv);
+        r = 0;
+        for (r < c.world) {
+            if (c.devs[r].users != 0 || !B.close(?c.devs[r])) { ok = 0; }
+            r = r + 1;
+        }
+        if (!testing.clean(?c.chk)) { ok = 0; }
+        testing.dnit(?c.chk);
+        c.world = 0;
+        ret ok;
+    }
+
+    # initialize a multi-rank rendezvous reference cluster
+    # ---
+    # c:          destination cluster storage
+    # world:      number of ranks in 1..=TEST_MAX_RANKS
+    # timeout_ms: per-call timeout budget in milliseconds
+    # ret:        one on success, zero on failure
+    #[testing]
+    fun rv_open(c: *RvCluster, world: usize, timeout_ms: u64) u1 {
+        @c = RvCluster{world: world};
+        if (!io.chk_init(?c.chk)) { ret 0; }
+        c.alloc = io.locked_alloc(?c.lt, ?c.chk);
+        if (!io.err_eq(RV.init(?c.rv, ?c.alloc, world), D.Error.ok{})) {
+            testing.dnit(?c.chk);
+            ret 0;
+        }
+        var r: usize = 0;
+        for (r < world) {
+            c.devs[r] = io.spy_device(?c.ctxs[r]);
+            if (!io.err_eq(RV.join(?c.rv, ?c.groups[r], r, ?c.devs[r], timeout_ms), D.Error.ok{})) {
+                rv_close(c);
+                ret 0;
+            }
+            if (!make_tape(?c.tapes[r], ?c.devs[r], B.DType.single{})) {
+                rv_close(c);
+                ret 0;
+            }
+            r = r + 1;
+        }
+        ret 1;
+    }
+
+    # reset per-rank tapes and failure latches in c
+    # ---
+    # c: cluster whose tapes are reset
+    #[testing]
+    fun rv_reset_tapes(c: *RvCluster) {
+        var r: usize = 0;
+        for (r < c.world) {
+            T.reset(?c.tapes[r]);
+            c.tapes[r].failure = T.Error.ok{};
+            r                  = r + 1;
+        }
+    }
+
+    # descriptor for running one rank's collective operation in a test thread
+    # ---
+    # g:    group handle for this rank
+    # src:  source tensor
+    # dst:  destination tensor
+    # kind: 0 all_reduce, 1 all_gather, 2 reduce_scatter, 3 broadcast
+    # op:   reduction operator for reducing kinds
+    # root: broadcast root rank
+    # err:  returned collective error
+    #[testing]
+    rec CollJob {
+        g:    *D.Group;
+        src:  *T.Tensor;
+        dst:  *T.Tensor;
+        kind: u8;
+        op:   D.ReduceOp;
+        root: usize;
+        err:  D.Error;
+    }
+
+    # execute one CollJob synchronously on the calling thread
+    # ---
+    # j: job descriptor to execute
+    #[testing]
+    fun exec_coll_job(j: *CollJob) {
+        if (j.kind == 0) {
+            j.err = D.all_reduce(j.g, j.src, j.dst, j.op);
+        }
+        or (j.kind == 1) {
+            j.err = D.all_gather(j.g, j.src, j.dst);
+        }
+        or (j.kind == 2) {
+            j.err = D.reduce_scatter(j.g, j.src, j.dst, j.op);
+        }
+        or {
+            j.err = D.broadcast(j.g, j.src, j.dst, j.root);
+        }
+    }
+
+    # thread entry executing one CollJob
+    # ---
+    # arg: pointer to CollJob
+    #[testing]
+    fun run_coll_job_thread(arg: *u8) {
+        exec_coll_job(arg::*CollJob);
+    }
+
+    # run jobs[1..world] on worker threads and jobs[0] on the calling thread, joining all workers
+    # ---
+    # jobs:  array of world CollJob records
+    # world: number of ranks to run
+    # ret:   one if all threads spawned and joined cleanly, zero otherwise
+    #[testing]
+    fun run_jobs(jobs: *CollJob, world: usize) u1 {
+        var threads: [TEST_MAX_RANKS]thread.Thread;
+        var started: [TEST_MAX_RANKS]u1;
+        var r:       usize = 1;
+        for (r < world) {
+            val sp: thread.Operation = thread.spawn_with(run_coll_job_thread, (?jobs[r])::*u8, ?threads[r]);
+            if (sel sp.err) {
+                var k: usize = 1;
+                for (k < r) {
+                    if (started[k] != 0) { thread.join(?threads[k]); }
+                    k = k + 1;
+                }
+                ret 0;
+            }
+            started[r] = 1;
+            r          = r + 1;
+        }
+        exec_coll_job(?jobs[0]);
+        var ok: u1 = 1;
+        r = 1;
+        for (r < world) {
+            if (started[r] != 0) {
+                val jn: thread.Operation = thread.join(?threads[r]);
+                if (sel jn.err) { ok = 0; }
+            }
+            r = r + 1;
+        }
+        ret ok;
+    }
+
+    # complete a raw-TCP coordinator-side bootstrap handshake with one rank-1 worker (world == 2)
+    # ---
+    # s:   accepted TCP stream
+    # ret: one if BOOT_HELLO validated and BOOT_ACK/BOOT_READY were written, zero otherwise
+    #[testing]
+    fun rogue_boot_worker(s: *net_tcp.Stream) u1 {
+        var hello: [wire.BOOT_HELLO_LEN]u8;
+        if (!io.read_exact(s, ?hello[0], wire.BOOT_HELLO_LEN)) { ret 0; }
+        var flag: u8 = 0;
+        if (wire.decode_boot_env(?hello[0], wire.MSG_BOOT_HELLO, ?flag) == 0 || flag != 0) { ret 0; }
+        if (wire.read_u64_le(?hello[8]) != 2u64 || wire.read_u64_le(?hello[16]) != 1u64)   { ret 0; }
+
+        var ack: [wire.BOOT_ACK_LEN]u8;
+        wire.encode_boot_ctrl(?ack[0], wire.MSG_BOOT_ACK, wire.BOOT_OK, 2u64);
+        if (!io.write_all(s, ?ack[0], wire.BOOT_ACK_LEN)) { ret 0; }
+
+        var rdy: [wire.BOOT_READY_LEN]u8;
+        wire.encode_boot_ctrl(?rdy[0], wire.MSG_BOOT_READY, wire.BOOT_OK, 2u64);
+        ret io.write_all(s, ?rdy[0], wire.BOOT_READY_LEN);
+    }
+
+    # complete a raw-TCP worker-side bootstrap handshake claiming rank 1 of world
+    # ---
+    # s:     connected TCP stream to rank 0
+    # world: group world size
+    # ret:   one if BOOT_HELLO sent and BOOT_ACK/BOOT_READY validated, zero otherwise
+    #[testing]
+    fun rogue_boot_to_coord(s: *net_tcp.Stream, world: usize) u1 {
+        var hello: [wire.BOOT_HELLO_LEN]u8;
+        wire.encode_boot_hello(?hello[0], world::u64, 1u64);
+        if (!io.write_all(s, ?hello[0], wire.BOOT_HELLO_LEN)) { ret 0; }
+
+        var ack:  [wire.BOOT_ACK_LEN]u8;
+        var flag: u8 = 0;
+        if (!io.read_exact(s, ?ack[0], wire.BOOT_ACK_LEN)) { ret 0; }
+        if (wire.decode_boot_env(?ack[0], wire.MSG_BOOT_ACK, ?flag) == 0 ||
+            flag != wire.BOOT_OK ||
+            wire.read_u64_le(?ack[8]) != world::u64) {
+            ret 0;
+        }
+
+        var rdy: [wire.BOOT_READY_LEN]u8;
+        if (!io.read_exact(s, ?rdy[0], wire.BOOT_READY_LEN)) { ret 0; }
+        if (wire.decode_boot_env(?rdy[0], wire.MSG_BOOT_READY, ?flag) == 0 ||
+            flag != wire.BOOT_OK ||
+            wire.read_u64_le(?rdy[8]) != world::u64) {
+            ret 0;
+        }
+        ret 1;
+    }
+
+    # state shared with the rogue raw-TCP coordinator thread
+    # ---
+    # mode:       ROGUE_* wire fault scenario to inject
+    # ep:         bound loopback endpoint published once listening
+    # ready_gate: gate opened once listener bind finishes (or fails)
+    # done_gate:  gate waited on by stall scenarios until the worker exits
+    # listen_ok:  one when listener bind succeeded
+    # boot_ok:    one when bootstrap handshake succeeded
+    # hello_ok:   one when COLL_HELLO validated
+    # ack_up_ok:  one when COLL_ACK_UP(1, ok) validated on post-write scenarios
+    # io_ok:      one when injected fault bytes were transmitted cleanly
+    #[testing]
+    rec RogueCoordJob {
+        mode:       u8;
+        ep:         ip.Endpoint;
+        ready_gate: io.TestGate;
+        done_gate:  io.TestGate;
+        listen_ok:  u1;
+        boot_ok:    u1;
+        hello_ok:   u1;
+        ack_up_ok:  u1;
+        io_ok:      u1;
+    }
+
+    # thread entry acting as a rogue raw-TCP coordinator against a real worker
+    # ---
+    # arg: pointer to RogueCoordJob
+    #[testing]
+    fun run_rogue_coord(arg: *u8) {
+        val j:    *RogueCoordJob                        = arg::*RogueCoordJob;
+        val lres: res[net_tcp.Listener, io_error.Error] = net_tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+        if (sel lres.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        var ln: net_tcp.Listener = lres.ok;
+        fin { net_tcp.listener_close(?ln); }
+        val ep_res: res[ip.Endpoint, io_error.Error] = net_tcp.listener_local_endpoint(?ln);
+        if (sel ep_res.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        j.ep        = ep_res.ok;
+        j.listen_ok = 1;
+        io.gate_signal(?j.ready_gate);
+
+        val ares: res[net_tcp.Stream, io_error.Error] = net_tcp.accept(?ln);
+        if (sel ares.err) { ret; }
+        var s: net_tcp.Stream = ares.ok;
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+
+        if (!rogue_boot_worker(?s)) { ret; }
+        j.boot_ok = 1;
+
+        var hbuf: [wire.COLL_HELLO_LEN]u8;
+        if (!io.read_exact(?s, ?hbuf[0], wire.COLL_HELLO_LEN)) { ret; }
+        var h: wire.CollHello;
+        if (wire.decode_coll_hello(?hbuf[0], 0, 2, ?h) == 0) { ret; }
+        j.hello_ok = 1;
+
+        var ctrl: [wire.COLL_CTRL_LEN]u8;
+        if (j.mode == ROGUE_BAD_MAGIC) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_DECISION, wire.DEC_PROCEED, 0, wire.ERR_CODE_OK);
+            ctrl[0] = 'X';
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_BAD_SEQ) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_DECISION, wire.DEC_PROCEED, 1, wire.ERR_CODE_OK);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_DEC_FAULT_CONFIG) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_DECISION, wire.DEC_FAULT, 0, wire.ERR_CODE_CONFIGURATION);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_DEC_FAULT_FAULTED) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_DECISION, wire.DEC_FAULT, 0, wire.ERR_CODE_FAULTED);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+
+        wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_DECISION, wire.DEC_PROCEED, 0, wire.ERR_CODE_OK);
+        if (!io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN)) { ret; }
+
+        var dh:   [wire.COLL_DATA_HDR_LEN]u8;
+        var in_b: [16]u8;
+        if (!io.read_exact(?s, ?dh[0], wire.COLL_DATA_HDR_LEN)) { ret; }
+        if (wire.decode_coll_data_hdr(?dh[0], 0, 16) == 0)      { ret; }
+        if (!io.read_exact(?s, ?in_b[0], 16))                   { ret; }
+
+        if (j.mode == ROGUE_OVERSIZED_LEN) {
+            wire.encode_coll_data_hdr(?dh[0], 0, 0xffffffffffffffffu64);
+            j.io_ok = io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_SHORT_LEN) {
+            wire.encode_coll_data_hdr(?dh[0], 0, 12u64);
+            j.io_ok = io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_TRUNCATED_DATA) {
+            var half: [8]u8 = [8]u8{1, 2, 3, 4, 5, 6, 7, 8};
+            wire.encode_coll_data_hdr(?dh[0], 0, 16u64);
+            j.io_ok = io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN) && io.write_all(?s, ?half[0], 8);
+            ret;
+        }
+        if (j.mode == ROGUE_STALL_DATA) {
+            var half: [8]u8 = [8]u8{1, 2, 3, 4, 5, 6, 7, 8};
+            wire.encode_coll_data_hdr(?dh[0], 0, 16u64);
+            j.io_ok = io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN) && io.write_all(?s, ?half[0], 8);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+
+        var payload: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        wire.encode_coll_data_hdr(?dh[0], 0, 16u64);
+        if (!io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN) || !io.write_all(?s, (?payload[0])::*u8, 16)) {
+            ret;
+        }
+
+        var abuf: [wire.COLL_CTRL_LEN]u8;
+        if (!io.read_exact(?s, ?abuf[0], wire.COLL_CTRL_LEN)) { ret; }
+        var wok:  u8      = 0;
+        var aerr: D.Error = D.Error.ok{};
+        j.ack_up_ok = wire.decode_coll_ack_up(?abuf[0], 0, ?wok, ?aerr) != 0 && wok == 1 && sel aerr.ok;
+
+        if (j.mode == ROGUE_DROP_ACK_DOWN) {
+            j.io_ok = 1;
+            ret;
+        }
+        if (j.mode == ROGUE_STALL_ACK_DOWN) {
+            j.io_ok = 1;
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+        if (j.mode == ROGUE_FAULT_ACK_DOWN) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, 0, wire.ERR_CODE_BACKEND);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_BAD_ACK_SEQ) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_ACK_DOWN, wire.ACK_COMMIT_OK, 1, wire.ERR_CODE_OK);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_BAD_ACK_STATUS) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_ACK_DOWN, 99u8, 0, wire.ERR_CODE_OK);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_ACK_FAULT_CONFIG) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, 0, wire.ERR_CODE_CONFIGURATION);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+        if (j.mode == ROGUE_ACK_FAULT_FAULTED) {
+            wire.encode_coll_ctrl(?ctrl[0], wire.MSG_COLL_ACK_DOWN, wire.ACK_FAULT, 0, wire.ERR_CODE_FAULTED);
+            j.io_ok = io.write_all(?s, ?ctrl[0], wire.COLL_CTRL_LEN);
+            ret;
+        }
+    }
+
+    # run one rogue-coordinator -> real-worker wire fault scenario and verify error, faulted, and dst state
+    # ---
+    # mode:       ROGUE_* fault mode
+    # timeout_ms: worker collective timeout in milliseconds
+    # expect_err: expected dist error returned by worker
+    # post_write: one when dst must be unloaded, zero when dst must stay untouched
+    # ret:        zero on pass, or 1..15 identifying the failed step
+    #[testing]
+    fun run_rogue_worker_case(mode: u8, timeout_ms: u64, expect_err: D.Error, post_write: u1) i32 {
+        var rj: RogueCoordJob = RogueCoordJob{mode: mode};
+        io.gate_init(?rj.ready_gate);
+        io.gate_init(?rj.done_gate);
+        var rt: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_rogue_coord, (?rj)::*u8, ?rt);
+        if (sel sp.err) { ret 1; }
+        if (!io.gate_wait_ms(?rj.ready_gate, TEST_WAIT_MS) || !rj.listen_ok) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            ret 2;
+        }
+
+        var chk: testing.Testing;
+        if (!io.chk_init(?chk)) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            ret 3;
+        }
+        fin { testing.dnit(?chk); }
+
+        var dctx: io.SpyDevCtx;
+        var dev:  B.Device = io.spy_device(?dctx);
+        var g:    D.Group;
+        val jerr: D.Error  = boot.join_with(
+            ?g,
+            testing.allocator_of(?chk),
+            ?dev,
+            boot.Config{endpoint: rj.ep, world: 2, rank: 1, timeout_ms: timeout_ms, startup_timeout_ms: 5000},
+            bind,
+        );
+        if (!io.err_eq(jerr, D.Error.ok{})) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 4;
+        }
+
+        var tape: T.Tape;
+        if (!make_tape(?tape, ?dev, B.DType.single{})) {
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 5;
+        }
+
+        var in_vals: [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var sent:    [16]u8;
+        fill_bytes(?sent[0], 16, 0x5au8);
+        val src: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?in_vals[0], 4);
+        val dst: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?sent[0], 4);
+        val sev: *T.Tensor = T.sever(?tape, dst);
+        if (src == nil || dst == nil || sev == nil) {
+            T.dnit(?tape);
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 6;
+        }
+        var snap: TensorSnap;
+        snap_tensor(dst, ?snap);
+
+        val rc: D.Error = D.all_reduce(?g, src, dst, D.ReduceOp.sum{});
+        io.gate_signal(?rj.done_gate);
+        val jn: thread.Operation = thread.join(?rt);
+
+        var bad: i32 = 0;
+        if (sel jn.err)                                                                     { bad = 7; }
+        or (!io.err_eq(rc, expect_err))                                                     { bad = 10; }
+        or (!rj.boot_ok || !rj.hello_ok || !rj.io_ok)                                       { bad = 8; }
+        or (post_write != 0 && !rj.ack_up_ok)                                               { bad = 9; }
+        or (D.faulted(?g) != 1)                                                             { bad = 11; }
+        or (post_write == 0 && !verify_untouched_sev(?tape, dst, sev, ?snap, ?sent[0], 16)) { bad = 12; }
+        or (post_write != 0 && !verify_unloaded_sev(?tape, dst, sev, ?snap))                { bad = 13; }
+
+        T.dnit(?tape);
+        D.dnit(?g);
+        if (!B.close(?dev) && bad == 0)       { bad = 14; }
+        if (!testing.clean(?chk) && bad == 0) { bad = 15; }
+        ret bad;
+    }
+
+    # state shared with the rogue raw-TCP worker thread talking to a real coordinator
+    # ---
+    # ep:              coordinator loopback endpoint
+    # world:           group world size (2 or 3)
+    # mode:            RW_* fault mode
+    # expect_ctrl_err: expected error code carried in DEC_FAULT or ACK_FAULT
+    # boot_ok:         one when worker bootstrap succeeded
+    # io_ok:           one when injected fault frame was written cleanly
+    # ctrl_ok:         one when expected DEC_FAULT or ACK_FAULT frame was received and validated
+    #[testing]
+    rec RogueWorkerJob {
+        ep:              ip.Endpoint;
+        world:           usize;
+        mode:            u8;
+        expect_ctrl_err: D.Error;
+        boot_ok:         u1;
+        io_ok:           u1;
+        ctrl_ok:         u1;
+    }
+
+    # thread entry acting as a rogue raw-TCP worker (rank 1) against a real coordinator
+    # ---
+    # arg: pointer to RogueWorkerJob
+    #[testing]
+    fun run_rogue_worker(arg: *u8) {
+        val j: *RogueWorkerJob = arg::*RogueWorkerJob;
+        var s: net_tcp.Stream;
+        if (io.connect_retry(j.ep, ROGUE_IO_TIMEOUT_MS::i64, ?s) == 0) { ret; }
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+
+        if (!rogue_boot_to_coord(?s, j.world)) { ret; }
+        j.boot_ok = 1;
+
+        var hbuf: [wire.COLL_HELLO_LEN]u8;
+        if (j.mode < 10) {
+            if (j.mode == RW_HELLO_BAD_MAGIC) {
+                wire.encode_coll_hello(?hbuf[0], 0, C.OP_ALL_REDUCE, C.REDUCE_SUM, 1, wire.ERR_CODE_OK, 2, 2, 0, 4);
+                hbuf[0] = 'X';
+            }
+            or (j.mode == RW_HELLO_BAD_SEQ) {
+                wire.encode_coll_hello(?hbuf[0], 1, C.OP_ALL_REDUCE, C.REDUCE_SUM, 1, wire.ERR_CODE_OK, 2, 2, 0, 4);
+            }
+            or (j.mode == RW_HELLO_BAD_FLAGS) {
+                wire.encode_coll_hello(?hbuf[0], 0, C.OP_ALL_REDUCE, C.REDUCE_SUM, 1, wire.ERR_CODE_OK, 2, 2, 0, 4);
+                hbuf[7] = 2;
+            }
+            or {
+                wire.encode_coll_hello(?hbuf[0], 0, C.OP_ALL_REDUCE, C.REDUCE_SUM, 0, wire.ERR_CODE_FAULTED, 0, 0, 0, 0);
+            }
+            j.io_ok = io.write_all(?s, ?hbuf[0], wire.COLL_HELLO_LEN);
+            if (j.io_ok == 0) { ret; }
+
+            var dbuf:  [wire.COLL_CTRL_LEN]u8;
+            var dflag: u8      = 0;
+            var derr:  D.Error = D.Error.ok{};
+            if (io.read_exact(?s, ?dbuf[0], wire.COLL_CTRL_LEN) &&
+                wire.decode_coll_decision(?dbuf[0], 0, ?dflag, ?derr) != 0 &&
+                dflag == wire.DEC_FAULT &&
+                io.err_eq(derr, j.expect_ctrl_err)) {
+                j.ctrl_ok = 1;
+            }
+            ret;
+        }
+
+        wire.encode_coll_hello(?hbuf[0], 0, C.OP_ALL_REDUCE, C.REDUCE_SUM, 1, wire.ERR_CODE_OK, 2, 2, 0, 4);
+        if (!io.write_all(?s, ?hbuf[0], wire.COLL_HELLO_LEN)) { ret; }
+
+        var dbuf:  [wire.COLL_CTRL_LEN]u8;
+        var dflag: u8      = 0;
+        var derr:  D.Error = D.Error.ok{};
+        if (!io.read_exact(?s, ?dbuf[0], wire.COLL_CTRL_LEN) ||
+            wire.decode_coll_decision(?dbuf[0], 0, ?dflag, ?derr) == 0 ||
+            dflag != wire.DEC_PROCEED || !sel derr.ok) {
+            ret;
+        }
+
+        var dh: [wire.COLL_DATA_HDR_LEN]u8;
+        if (j.mode < 20) {
+            if (j.mode == RW_DATA_BAD_SEQ) {
+                wire.encode_coll_data_hdr(?dh[0], 1, 16u64);
+            }
+            or (j.mode == RW_DATA_OVERSIZED_LEN) {
+                wire.encode_coll_data_hdr(?dh[0], 0, 0xffffffffffffffffu64);
+            }
+            or {
+                wire.encode_coll_data_hdr(?dh[0], 0, 8u64);
+            }
+            j.io_ok   = io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN);
+            j.ctrl_ok = 1;
+            ret;
+        }
+
+        var pay: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        wire.encode_coll_data_hdr(?dh[0], 0, 16u64);
+        if (!io.write_all(?s, ?dh[0], wire.COLL_DATA_HDR_LEN) ||
+            !io.write_all(?s, (?pay[0])::*u8, 16)) {
+            ret;
+        }
+
+        var rbuf: [16]u8;
+        if (!io.read_exact(?s, ?dh[0], wire.COLL_DATA_HDR_LEN) ||
+            wire.decode_coll_data_hdr(?dh[0], 0, 16) == 0 ||
+            !io.read_exact(?s, ?rbuf[0], 16)) {
+            ret;
+        }
+
+        var abuf: [wire.COLL_CTRL_LEN]u8;
+        if (j.mode == RW_ACK_BAD_SEQ) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 1, 1, wire.ERR_CODE_OK);
+        }
+        or (j.mode == RW_ACK_BAD_WOK) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 2, 0, wire.ERR_CODE_OK);
+        }
+        or (j.mode == RW_ACK_ERR_CONFIG) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 0, 0, wire.ERR_CODE_CONFIGURATION);
+        }
+        or (j.mode == RW_ACK_ERR_FAULTED) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 0, 0, wire.ERR_CODE_FAULTED);
+        }
+        or (j.mode == RW_ACK_ERR_PEER_LOST) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 0, 0, wire.ERR_CODE_PEER_LOST);
+        }
+        or {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_COLL_ACK_UP, 0, 0, wire.ERR_CODE_TIMEOUT);
+        }
+        j.io_ok = io.write_all(?s, ?abuf[0], wire.COLL_CTRL_LEN);
+        if (j.io_ok == 0) { ret; }
+
+        var adbuf: [wire.COLL_CTRL_LEN]u8;
+        var aflag: u8      = 0;
+        var aerr:  D.Error = D.Error.ok{};
+        if (io.read_exact(?s, ?adbuf[0], wire.COLL_CTRL_LEN) &&
+            wire.decode_coll_ack_down(?adbuf[0], 0, ?aflag, ?aerr) != 0 &&
+            aflag == wire.ACK_FAULT &&
+            io.err_eq(aerr, j.expect_ctrl_err)) {
+            j.ctrl_ok = 1;
+        }
+    }
+
+    # run one rogue-worker (rank 1) -> real-coordinator (rank 0) scenario with optional healthy rank 2
+    # ---
+    # world:      2 or 3
+    # mode:       RW_* fault mode
+    # expect_err: expected dist error on rank 0 (and healthy rank 2 when world == 3)
+    # post_write: one when dst must be unloaded, zero when dst must stay untouched
+    # ret:        zero on pass, or 1..15 identifying the failed step
+    #[testing]
+    fun run_rogue_worker_to_coord_case(world: usize, mode: u8, expect_err: D.Error, post_write: u1) i32 {
+        var chk0: testing.Testing;
+        if (!io.chk_init(?chk0)) { ret 1; }
+        fin { testing.dnit(?chk0); }
+        var chk2:     testing.Testing;
+        var has_chk2: u1 = 0;
+        fin {
+            if (has_chk2 != 0) { testing.dnit(?chk2); }
+        }
+        if (world == 3) {
+            if (!io.chk_init(?chk2)) { ret 2; }
+            has_chk2 = 1;
+        }
+
+        var dctx0: io.SpyDevCtx;
+        var dev0:  B.Device = io.spy_device(?dctx0);
+        var dctx2: io.SpyDevCtx;
+        var dev2:  B.Device = io.spy_device(?dctx2);
+        var g0:    D.Group;
+        var g2:    D.Group;
+
+        var ln: boot.Listener;
+        var ep: ip.Endpoint;
+        if (!io.err_eq(boot.listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{})) {
+            ret 3;
+        }
+        fin { boot.close_listener(?ln); }
+
+        var rw: RogueWorkerJob = RogueWorkerJob{
+            ep:              ep,
+            world:           world,
+            mode:            mode,
+            expect_ctrl_err: expect_err,
+        };
+        var rt1: thread.Thread;
+        val sp1: thread.Operation = thread.spawn_with(run_rogue_worker, (?rw)::*u8, ?rt1);
+        if (sel sp1.err) {
+            boot.close_listener(?ln);
+            ret 4;
+        }
+
+        var j2:      TcpJoinJob;
+        var rt2:     thread.Thread;
+        var has_rt2: u1 = 0;
+        if (world == 3) {
+            j2 = TcpJoinJob{
+                cfg: boot.Config{
+                    endpoint:           ep,
+                    world:              3,
+                    rank:               2,
+                    timeout_ms:         5000,
+                    startup_timeout_ms: 5000,
+                },
+                g:   ?g2,
+                chk: ?chk2,
+                dev: ?dev2,
+            };
+            val sp2: thread.Operation = thread.spawn_with(run_tcp_join, (?j2)::*u8, ?rt2);
+            if (sel sp2.err) {
+                boot.close_listener(?ln);
+                thread.join(?rt1);
+                ret 5;
+            }
+            has_rt2 = 1;
+        }
+
+        val rc0_boot: D.Error = boot.join_listener_with(
+            ?ln,
+            ?g0,
+            testing.allocator_of(?chk0),
+            ?dev0,
+            boot.Config{endpoint: ep, world: world, rank: 0, timeout_ms: 5000, startup_timeout_ms: 5000},
+            bind,
+        );
+        boot.close_listener(?ln);
+
+        var r2_join_ok: u1 = 1;
+        if (has_rt2 != 0) {
+            val jn2: thread.Operation = thread.join(?rt2);
+            if (sel jn2.err || !io.err_eq(j2.rc, D.Error.ok{})) { r2_join_ok = 0; }
+        }
+        if (!io.err_eq(rc0_boot, D.Error.ok{}) || r2_join_ok == 0) {
+            D.dnit(?g0);
+            D.dnit(?g2);
+            thread.join(?rt1);
+            B.close(?dev0);
+            if (world == 3) { B.close(?dev2); }
+            ret 6;
+        }
+
+        var t0:  T.Tape;
+        var t2:  T.Tape;
+        var ht0: u1  = 0;
+        var ht2: u1  = 0;
+        var bad: i32 = 0;
+        if (!make_tape(?t0, ?dev0, B.DType.single{})) {
+            bad = 7;
+        }
+        or {
+            ht0 = 1;
+            if (world == 3) {
+                if (!make_tape(?t2, ?dev2, B.DType.single{})) {
+                    bad = 7;
+                }
+                or {
+                    ht2 = 1;
+                }
+            }
+        }
+
+        var in0:  [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var in2:  [4]f32 = [4]f32{100.0, 200.0, 300.0, 400.0};
+        var sent: [16]u8;
+        fill_bytes(?sent[0], 16, 0x5au8);
+        var src0: *T.Tensor = nil;
+        var dst0: *T.Tensor = nil;
+        var sev0: *T.Tensor = nil;
+        var src2: *T.Tensor = nil;
+        var dst2: *T.Tensor = nil;
+        var sev2: *T.Tensor = nil;
+        var sn0:  TensorSnap;
+        var sn2:  TensorSnap;
+        if (bad == 0) {
+            src0 = raw_vec(?t0, B.DType.single{}, ?in0[0], 4);
+            dst0 = raw_vec(?t0, B.DType.single{}, ?sent[0], 4);
+            sev0 = T.sever(?t0, dst0);
+            if (src0 == nil || dst0 == nil || sev0 == nil) { bad = 7; }
+            or                                             { snap_tensor(dst0, ?sn0); }
+        }
+        if (bad == 0 && world == 3) {
+            src2 = raw_vec(?t2, B.DType.single{}, ?in2[0], 4);
+            dst2 = raw_vec(?t2, B.DType.single{}, ?sent[0], 4);
+            sev2 = T.sever(?t2, dst2);
+            if (src2 == nil || dst2 == nil || sev2 == nil) { bad = 7; }
+            or                                             { snap_tensor(dst2, ?sn2); }
+        }
+
+        var c2:      CollJob;
+        var ct2:     thread.Thread;
+        var has_ct2: u1      = 0;
+        var rc0:     D.Error = D.Error.ok{};
+        if (bad == 0 && world == 3) {
+            c2 = CollJob{g: ?g2, src: src2, dst: dst2, kind: 0, op: D.ReduceOp.sum{}};
+            val spc2: thread.Operation = thread.spawn_with(run_coll_job_thread, (?c2)::*u8, ?ct2);
+            if (sel spc2.err) { bad = 7; }
+            or                { has_ct2 = 1; }
+        }
+
+        if (bad == 0) {
+            rc0 = D.all_reduce(?g0, src0, dst0, D.ReduceOp.sum{});
+        }
+        or {
+            D.dnit(?g0);
+        }
+
+        var c2_join_ok: u1 = 1;
+        if (has_ct2 != 0) {
+            val jnc2: thread.Operation = thread.join(?ct2);
+            if (sel jnc2.err) { c2_join_ok = 0; }
+        }
+        if (bad != 0) {
+            D.dnit(?g2);
+            thread.join(?rt1);
+        }
+        or {
+            val jn1: thread.Operation = thread.join(?rt1);
+            if (sel jn1.err || c2_join_ok == 0)                                                { bad = 8; }
+            or (!rw.boot_ok || !rw.io_ok || !rw.ctrl_ok)                                       { bad = 9; }
+            or (!io.err_eq(rc0, expect_err))                                                   { bad = 10; }
+            or (D.faulted(?g0) != 1)                                                           { bad = 11; }
+            or (post_write == 0 && !verify_untouched_sev(?t0, dst0, sev0, ?sn0, ?sent[0], 16)) { bad = 12; }
+            or (post_write != 0 && !verify_unloaded_sev(?t0, dst0, sev0, ?sn0))                { bad = 12; }
+            or (world == 3 && !io.err_eq(c2.err, expect_err))                                  { bad = 13; }
+            or (world == 3 && D.faulted(?g2) != 1)                                             { bad = 13; }
+            or (world == 3 && post_write == 0 &&
+                !verify_untouched_sev(?t2, dst2, sev2, ?sn2, ?sent[0], 16)) { bad = 13; }
+            or (world == 3 && post_write != 0 &&
+                !verify_unloaded_sev(?t2, dst2, sev2, ?sn2)) { bad = 13; }
+        }
+
+        if (ht0 != 0) { T.dnit(?t0); }
+        if (ht2 != 0) { T.dnit(?t2); }
+        D.dnit(?g0);
+        D.dnit(?g2);
+        if (!B.close(?dev0) && bad == 0)                     { bad = 14; }
+        if (world == 3 && !B.close(?dev2) && bad == 0)       { bad = 14; }
+        if (!testing.clean(?chk0) && bad == 0)               { bad = 15; }
+        if (world == 3 && !testing.clean(?chk2) && bad == 0) { bad = 15; }
+        ret bad;
+    }
+
+    # run one recoverable 2-rank rejection row and verify a following valid all_reduce succeeds
+    # ---
+    # tc:           2-rank cluster
+    # j0:           rank 0 job
+    # j1:           rank 1 job
+    # fail_rank:    rank index expected to receive expect_local
+    # expect_local: expected local error on fail_rank
+    # d0:           optional rank 0 destination to verify untouched
+    # d0_exp:       expected raw bytes for d0
+    # d1:           optional rank 1 destination to verify untouched
+    # d1_exp:       expected raw bytes for d1
+    # s0_ok:        rank 0 recovery source
+    # d0_ok:        rank 0 recovery destination
+    # s1_ok:        rank 1 recovery source
+    # d1_ok:        rank 1 recovery destination
+    # ret:          one if both rejection and recovery matched expectations, zero otherwise
+    #[testing]
+    fun check_recoverable_row(
+        tc: *TcpCluster,
+        j0: CollJob,
+        j1: CollJob,
+        fail_rank: usize,
+        expect_local: D.Error,
+        d0: *T.Tensor,
+        d0_exp: ptr,
+        d1: *T.Tensor,
+        d1_exp: ptr,
+        s0_ok: *T.Tensor,
+        d0_ok: *T.Tensor,
+        s1_ok: *T.Tensor,
+        d1_ok: *T.Tensor,
+    ) u1 {
+        var sn0: TensorSnap;
+        var sn1: TensorSnap;
+        if (d0 != nil) { snap_tensor(d0, ?sn0); }
+        if (d1 != nil) { snap_tensor(d1, ?sn1); }
+        val seq0: u64 = tc.groups[0].seq;
+        val seq1: u64 = tc.groups[1].seq;
+
+        var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{j0, j1, CollJob{}};
+        if (!run_jobs(?js[0], 2)) { ret 0; }
+        val e_fail: D.Error = js[fail_rank].err;
+        val e_peer: D.Error = js[1 - fail_rank].err;
+        if (!io.err_eq(e_fail, expect_local) || !io.err_eq(e_peer, D.Error.peer_rejected{})) { ret 0; }
+        if (tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1)                    { ret 0; }
+        if (D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0)                  { ret 0; }
+        if (d0 != nil && !verify_untouched_raw(d0, ?sn0, d0_exp, 16))                        { ret 0; }
+        if (d1 != nil && !verify_untouched_raw(d1, ?sn1, d1_exp, 16))                        { ret 0; }
+
+        var rjs: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+            CollJob{g: ?tc.groups[0], src: s0_ok, dst: d0_ok, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: s1_ok, dst: d1_ok, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{},
+        };
+        var want: [4]f32 = [4]f32{11.0, 22.0, 33.0, 44.0};
+        if (!run_jobs(?rjs[0], 2) ||
+            !io.err_eq(rjs[0].err, D.Error.ok{}) || !io.err_eq(rjs[1].err, D.Error.ok{}) ||
+            !verify_raw(d0_ok, ?want[0], 16) || !verify_raw(d1_ok, ?want[0], 16)) {
+            ret 0;
+        }
+        ret 1;
+    }
+
+    test tcp_collective__world_one_all_four_ops_and_canonical_nan {
+        var chk: testing.Testing;
+        if (!io.chk_init(?chk)) { ret 1; }
+        fin { testing.dnit(?chk); }
+        val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+        var dctx: io.SpyDevCtx;
+        var dev:  B.Device = io.spy_device(?dctx);
+        var g:    D.Group;
+        if (!io.err_eq(boot.join_with(?g, alloc, ?dev, boot.Config{endpoint: ip.Endpoint{}, world: 1, rank: 0, timeout_ms: 5000}, bind), D.Error.ok{})) {
+            ret 2;
+        }
+        var tape: T.Tape;
+        if (!make_tape(?tape, ?dev, B.DType.single{})) {
+            D.dnit(?g);
+            B.close(?dev);
+            ret 3;
+        }
+        var g_open: u1 = 1;
+        fin {
+            if (g_open != 0) {
+                T.dnit(?tape);
+                D.dnit(?g);
+                B.close(?dev);
+            }
+        }
+
+        # all_reduce across sum/mean/min/max on all 5 arith dtypes incl. sNaN->qNaN and -0.0
+        val ops: [4]D.ReduceOp = all_4_ops();
+        val dts: [5]B.DType    = arith_5_dts();
+        var di:  usize         = 0;
+        for (di < 5) {
+            val dt:     B.DType = dts[di];
+            val es:     usize   = B.size(dt);
+            var in_buf: [16]u8;
+            var qnan_b: [8]u8;
+            var sent:   [16]u8;
+            fill_bytes(?sent[0], 16, 0x55u8);
+            if (sel dt.double) {
+                var vals: [2]u64 = [2]u64{0x7ff0000000000001u64, 0x8000000000000000u64};
+                memory.raw_copy(?in_buf[0], ?vals[0], 16);
+                val q: u64 = F64_QUIET_NAN;
+                memory.raw_copy(?qnan_b[0], ?q, 8);
+            }
+            or (sel dt.single) {
+                var vals: [2]u32 = [2]u32{0x7f800001u32, 0x80000000u32};
+                memory.raw_copy(?in_buf[0], ?vals[0], 8);
+                val q: u32 = F32_QUIET_NAN;
+                memory.raw_copy(?qnan_b[0], ?q, 4);
+            }
+            or (sel dt.half) {
+                var vals: [2]u16 = [2]u16{0x7c01u16, 0x8000u16};
+                memory.raw_copy(?in_buf[0], ?vals[0], 4);
+                val q: u16 = F16_QUIET_NAN;
+                memory.raw_copy(?qnan_b[0], ?q, 2);
+            }
+            or (sel dt.bfloat) {
+                var vals: [2]u16 = [2]u16{0x7f81u16, 0x8000u16};
+                memory.raw_copy(?in_buf[0], ?vals[0], 4);
+                val q: u16 = BF16_QUIET_NAN;
+                memory.raw_copy(?qnan_b[0], ?q, 2);
+            }
+            or {
+                var vals: [2]i32 = [2]i32{-7i32, 42i32};
+                memory.raw_copy(?in_buf[0], ?vals[0], 8);
+            }
+
+            val src: *T.Tensor = raw_vec(?tape, dt, ?in_buf[0], 2);
+            val dst: *T.Tensor = raw_vec(?tape, dt, ?sent[0], 2);
+            if (src == nil || dst == nil) { ret 4; }
+            var oi: usize = 0;
+            for (oi < 4) {
+                var dsnap: TensorSnap;
+                var ssnap: TensorSnap;
+                snap_tensor(dst, ?dsnap);
+                snap_tensor(src, ?ssnap);
+                val seq_before: u64 = g.seq;
+                if (!io.err_eq(D.all_reduce(?g, src, dst, ops[oi]), D.Error.ok{})) { ret (10 + di)::i32; }
+                if (g.seq != seq_before + 1 || D.faulted(?g) != 0)                 { ret (15 + di)::i32; }
+                if (dst.store.version != dsnap.version + 1 || src.store.version != ssnap.version) {
+                    ret (20 + di)::i32;
+                }
+                if (sel dt.int32) {
+                    if (!verify_raw(dst, ?in_buf[0], 8)) { ret 25; }
+                }
+                or (oi >= 2) {
+                    var exp_buf: [16]u8;
+                    memory.raw_copy(?exp_buf[0], ?qnan_b[0], es);
+                    memory.raw_copy(?exp_buf[es], ?in_buf[es], es);
+                    if (!verify_raw(dst, ?exp_buf[0], 2 * es)) { ret (30 + di * 2 + (oi - 2))::i32; }
+                }
+                or {
+                    val got_p: *u8   = dst.store.buffer.mapped;
+                    var bi:    usize = 0;
+                    for (bi < es) {
+                        if (got_p[es + bi] != in_buf[es + bi]) { ret (40 + di)::i32; }
+                        bi = bi + 1;
+                    }
+                }
+                oi = oi + 1;
+            }
+            di = di + 1;
+        }
+
+        # reduce_scatter: in-place -> alias (recoverable), out-of-place -> ok
+        var fraw:  [2]u32    = [2]u32{0x7f800001u32, 0x80000000u32};
+        var fsent: [2]u32    = [2]u32{0x3f800000u32, 0x40000000u32};
+        val rs_s:  *T.Tensor = raw_vec(?tape, B.DType.single{}, ?fraw[0], 2);
+        val rs_d:  *T.Tensor = raw_vec(?tape, B.DType.single{}, ?fsent[0], 2);
+        if (rs_s == nil || rs_d == nil) { ret 50; }
+        var snap_rs: TensorSnap;
+        snap_tensor(rs_d, ?snap_rs);
+        var seq_before: u64 = g.seq;
+        if (!io.err_eq(D.reduce_scatter(?g, rs_d, rs_d, D.ReduceOp.sum{}), D.Error.alias{})) { ret 51; }
+        if (g.seq != seq_before + 1 || D.faulted(?g) != 0)                                   { ret 52; }
+        if (!verify_untouched_raw(rs_d, ?snap_rs, ?fsent[0], 8))                             { ret 53; }
+        if (!io.err_eq(D.reduce_scatter(?g, rs_s, rs_d, D.ReduceOp.sum{}), D.Error.ok{}))    { ret 54; }
+        if (rs_d.store.version != snap_rs.version + 1)                                       { ret 55; }
+        val rs_dp: *u32 = rs_d.store.buffer.mapped;
+        if (rs_dp[1] != 0x80000000u32) { ret 56; }
+
+        # all_gather: in-place -> alias, out-of-place preserves raw -0.0 and sNaN
+        snap_tensor(rs_d, ?snap_rs);
+        seq_before = g.seq;
+        if (!io.err_eq(D.all_gather(?g, rs_d, rs_d), D.Error.alias{})) { ret 57; }
+        if (g.seq != seq_before + 1 || D.faulted(?g) != 0)             { ret 58; }
+        if (!io.err_eq(D.all_gather(?g, rs_s, rs_d), D.Error.ok{}))    { ret 59; }
+        if (!verify_raw(rs_d, ?fraw[0], 8))                            { ret 60; }
+
+        # broadcast(root=0): in-place (uploads bumped) and out-of-place raw -0.0 & sNaN preserved
+        val bc_ip: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?fraw[0], 2);
+        val bc_d:  *T.Tensor = raw_vec(?tape, B.DType.single{}, ?fsent[0], 2);
+        if (bc_ip == nil || bc_d == nil) { ret 61; }
+        var snap_bc: TensorSnap;
+        snap_tensor(bc_ip, ?snap_bc);
+        val up_before: usize = dctx.uploads;
+        if (!io.err_eq(D.broadcast(?g, bc_ip, bc_ip, 0), D.Error.ok{})) { ret 62; }
+        if (dctx.uploads != up_before + 1)                              { ret 63; }
+        if (bc_ip.store.version != snap_bc.version + 1)                 { ret 64; }
+        if (!verify_raw(bc_ip, ?fraw[0], 8))                            { ret 65; }
+        if (!io.err_eq(D.broadcast(?g, rs_s, bc_d, 0), D.Error.ok{}))   { ret 66; }
+        if (!verify_raw(bc_d, ?fraw[0], 8))                             { ret 67; }
+
+        # agreed out-of-range broadcast(root=1) -> recoverable configuration, then valid collective ok
+        snap_tensor(bc_d, ?snap_bc);
+        seq_before = g.seq;
+        if (!io.err_eq(D.broadcast(?g, rs_s, bc_d, 1), D.Error.configuration{}))      { ret 68; }
+        if (g.seq != seq_before + 1 || D.faulted(?g) != 0)                            { ret 69; }
+        if (!verify_untouched_raw(bc_d, ?snap_bc, ?fraw[0], 8))                       { ret 70; }
+        if (!io.err_eq(D.all_reduce(?g, rs_s, bc_d, D.ReduceOp.sum{}), D.Error.ok{})) { ret 71; }
+
+        # send/recv -> configuration without faulting
+        val seq_p2p: u64 = g.seq;
+        if (!io.err_eq(D.send(?g, rs_s, 0), D.Error.configuration{})) { ret 72; }
+        if (!io.err_eq(D.recv(?g, bc_d, 0), D.Error.configuration{})) { ret 73; }
+        if (D.faulted(?g) != 0 || g.seq != seq_p2p)                   { ret 74; }
+
+        # group-to-state ownership mismatch checks (world == 1)
+        val seq_own: u64 = g.seq;
+        g.world = 2;
+        if (!io.err_eq(D.all_reduce(?g, rs_s, bc_d, D.ReduceOp.sum{}), D.Error.configuration{})) { ret 92; }
+        if (D.faulted(?g) != 0 || g.seq != seq_own)                                              { ret 93; }
+        g.world  = 1;
+        g.device = ?cpu.HOST;
+        if (!io.err_eq(D.all_reduce(?g, rs_s, bc_d, D.ReduceOp.sum{}), D.Error.configuration{})) { ret 94; }
+        if (D.faulted(?g) != 0 || g.seq != seq_own)                                              { ret 95; }
+        g.device = ?dev;
+        if (!io.err_eq(D.all_reduce(?g, rs_s, bc_d, D.ReduceOp.sum{}), D.Error.ok{})) { ret 96; }
+        if (D.faulted(?g) != 0 || g.seq != seq_own + 1)                               { ret 97; }
+
+        # deadline-before-reject check (timeout_ms = 1, spy B.sync sleeps 10ms and fails)
+        {
+            var dl_ctx: io.SpyDevCtx;
+            var dl_dev: B.Device = io.spy_device(?dl_ctx);
+            var dl_g:   D.Group;
+            if (!io.err_eq(boot.join_with(?dl_g, alloc, ?dl_dev, boot.Config{endpoint: ip.Endpoint{}, world: 1, rank: 0, timeout_ms: 1}, bind), D.Error.ok{})) {
+                ret 75;
+            }
+            var dl_t: T.Tape;
+            if (!make_tape(?dl_t, ?dl_dev, B.DType.single{})) {
+                D.dnit(?dl_g);
+                B.close(?dl_dev);
+                ret 76;
+            }
+            var xvals:   [2]f32    = [2]f32{1.0, 2.0};
+            val s_dl:    *T.Tensor = raw_vec(?dl_t, B.DType.single{}, ?xvals[0], 2);
+            val d_dl:    *T.Tensor = raw_vec(?dl_t, B.DType.single{}, ?fsent[0], 2);
+            var snap_dl: TensorSnap;
+            snap_tensor(d_dl, ?snap_dl);
+            dl_dev.pending       = 1;
+            dl_ctx.syncs         = 0;
+            dl_ctx.sleep_sync_on = 1;
+            dl_ctx.sleep_sync_ms = 10;
+            dl_ctx.fail_sync_on  = 1;
+            val dl_seq: u64     = dl_g.seq;
+            val dl_rc:  D.Error = D.all_reduce(?dl_g, s_dl, d_dl, D.ReduceOp.sum{});
+            val dl_rc2: D.Error = D.all_reduce(?dl_g, s_dl, d_dl, D.ReduceOp.sum{});
+            var bad_dl: i32     = 0;
+            if (!io.err_eq(dl_rc, D.Error.timeout{}))                { bad_dl = 78; }
+            or (D.faulted(?dl_g) != 1)                               { bad_dl = 79; }
+            or (!io.err_eq(dl_g.last_error, D.Error.timeout{}))      { bad_dl = 80; }
+            or (!io.err_eq(dl_rc2, D.Error.faulted{}))               { bad_dl = 81; }
+            or (dl_g.seq != dl_seq)                                  { bad_dl = 82; }
+            or (!verify_untouched_raw(d_dl, ?snap_dl, ?fsent[0], 8)) { bad_dl = 83; }
+            T.dnit(?dl_t);
+            D.dnit(?dl_g);
+            if (!B.close(?dl_dev) && bad_dl == 0) { bad_dl = 84; }
+            if (bad_dl != 0)                      { ret bad_dl; }
+        }
+
+        # post-writes_started cleanup check (pending = 1, fail_upload_on = 1)
+        {
+            var cu_ctx: io.SpyDevCtx;
+            var cu_dev: B.Device = io.spy_device(?cu_ctx);
+            var cu_g:   D.Group;
+            if (!io.err_eq(boot.join_with(?cu_g, alloc, ?cu_dev, boot.Config{endpoint: ip.Endpoint{}, world: 1, rank: 0, timeout_ms: 5000}, bind), D.Error.ok{})) {
+                ret 85;
+            }
+            var cu_t: T.Tape;
+            if (!make_tape(?cu_t, ?cu_dev, B.DType.single{})) {
+                D.dnit(?cu_g);
+                B.close(?cu_dev);
+                ret 86;
+            }
+            var xvals:   [2]f32    = [2]f32{1.0, 2.0};
+            val s_cu:    *T.Tensor = raw_vec(?cu_t, B.DType.single{}, ?xvals[0], 2);
+            val d_cu:    *T.Tensor = raw_vec(?cu_t, B.DType.single{}, ?fsent[0], 2);
+            val sev_cu:  *T.Tensor = T.sever(?cu_t, d_cu);
+            var snap_cu: TensorSnap;
+            snap_tensor(d_cu, ?snap_cu);
+            cu_dev.pending                     = 1;
+            cu_ctx.syncs                       = 0;
+            cu_ctx.uploads                     = 0;
+            cu_ctx.fail_upload_on              = 1;
+            cu_ctx.mark_pending_on_fail_upload = 1;
+            val cu_rc:  D.Error = D.all_reduce(?cu_g, s_cu, d_cu, D.ReduceOp.sum{});
+            var bad_cu: i32     = 0;
+            if (!io.err_eq(cu_rc, D.Error.backend{}))                { bad_cu = 87; }
+            or (cu_ctx.syncs != 2)                                   { bad_cu = 88; }
+            or (D.faulted(?cu_g) != 1)                               { bad_cu = 89; }
+            or (!verify_unloaded_sev(?cu_t, d_cu, sev_cu, ?snap_cu)) { bad_cu = 90; }
+            T.dnit(?cu_t);
+            D.dnit(?cu_g);
+            if (!B.close(?cu_dev) && bad_cu == 0) { bad_cu = 91; }
+            if (bad_cu != 0)                      { ret bad_cu; }
+        }
+
+        T.dnit(?tape);
+        D.dnit(?g);
+        g_open = 0;
+        if (!B.close(?dev))       { ret 99; }
+        if (!testing.clean(?chk)) { ret 100; }
+    }
+
+    test tcp_collective__all_reduce_bit_exact_vs_rendezvous {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 3, 5000)) { ret 1; }
+        var rc: RvCluster;
+        if (!rv_open(?rc, 3, 5000)) {
+            tcp_close(?tc, 0);
+            ret 2;
+        }
+
+        var round_dts: [7]B.DType = [7]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+            B.DType.int32{},
+            B.DType.double{},
+        };
+        var round_ops: [7]D.ReduceOp = [7]D.ReduceOp{
+            D.ReduceOp.sum{},
+            D.ReduceOp.min{},
+            D.ReduceOp.sum{},
+            D.ReduceOp.sum{},
+            D.ReduceOp.sum{},
+            D.ReduceOp.mean{},
+            D.ReduceOp.max{},
+        };
+        var bad: i32   = 0;
+        var ri:  usize = 0;
+        for (bad == 0 && ri < 7) {
+            val dt:    B.DType    = round_dts[ri];
+            val op:    D.ReduceOp = round_ops[ri];
+            val es:    usize      = B.size(dt);
+            val bytes: usize      = 10 * es;
+            var sent:  [80]u8;
+            fill_bytes(?sent[0], bytes, 0x5au8);
+            tcp_reset_tapes(?tc);
+            rv_reset_tapes(?rc);
+            var tjobs:  [TEST_MAX_RANKS]CollJob;
+            var rjobs:  [TEST_MAX_RANKS]CollJob;
+            var ssnaps: [TEST_MAX_RANKS]TensorSnap;
+            var dsnaps: [TEST_MAX_RANKS]TensorSnap;
+            var r:      usize = 0;
+            for (r < 3) {
+                var in_b: [80]u8;
+                pack_reduce10(dt, r, ?in_b[0]);
+                val tsrc: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?in_b[0], 10);
+                val tdst: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?sent[0], 10);
+                val rsrc: *T.Tensor = raw_vec(?rc.tapes[r], dt, ?in_b[0], 10);
+                val rdst: *T.Tensor = raw_vec(?rc.tapes[r], dt, ?sent[0], 10);
+                if (tsrc == nil || tdst == nil || rsrc == nil || rdst == nil) {
+                    bad = 10 + ri::i32;
+                    brk;
+                }
+                snap_tensor(tsrc, ?ssnaps[r]);
+                snap_tensor(tdst, ?dsnaps[r]);
+                tjobs[r] = CollJob{g: ?tc.groups[r], src: tsrc, dst: tdst, kind: 0, op: op};
+                rjobs[r] = CollJob{g: ?rc.groups[r], src: rsrc, dst: rdst, kind: 0, op: op};
+                r        = r + 1;
+            }
+            if (bad == 0) {
+                if (!run_jobs(?rjobs[0], 3) || !run_jobs(?tjobs[0], 3)) {
+                    bad = 20 + ri::i32;
+                }
+                or {
+                    r = 0;
+                    for (r < 3) {
+                        if (!io.err_eq(rjobs[r].err, D.Error.ok{}) || !io.err_eq(tjobs[r].err, D.Error.ok{})) {
+                            bad = 30 + ri::i32;
+                            brk;
+                        }
+                        if (!tensors_raw_eq(tjobs[r].dst, rjobs[r].dst, bytes)) {
+                            bad = 40 + ri::i32;
+                            brk;
+                        }
+                        if (tjobs[r].dst.store.version != dsnaps[r].version + 1 ||
+                            tjobs[r].src.store.version != ssnaps[r].version) {
+                            bad = 50 + ri::i32;
+                            brk;
+                        }
+                        r = r + 1;
+                    }
+                    if (bad == 0 && ri == 2) {
+                        val hp: *u16 = tjobs[0].dst.store.buffer.mapped;
+                        if (hp[0] != 0x3c01u16) { bad = 60; }
+                    }
+                    if (bad == 0 && ri == 3) {
+                        val bp: *u16 = tjobs[0].dst.store.buffer.mapped;
+                        if (bp[0] != 0x3f81u16) { bad = 61; }
+                    }
+                    if (bad == 0 && ri == 4) {
+                        val ip32: *i32 = tjobs[0].dst.store.buffer.mapped;
+                        val imin: i32  = (-2147483648i64)::i32;
+                        val imax: i32  = 2147483647i32;
+                        if (ip32[0] != imax - 10 || ip32[1] != imax || ip32[2] != imin) { bad = 62; }
+                    }
+                    if (bad == 0 && ri == 5) {
+                        val ip32: *i32 = tjobs[0].dst.store.buffer.mapped;
+                        if (ip32[3] != -1 || ip32[4] != 0) { bad = 63; }
+                    }
+                    if (bad == 0 && ri == 6) {
+                        val dp: *u64 = tjobs[0].dst.store.buffer.mapped;
+                        if (dp[3] != 0u64 ||
+                            dp[4] != 0u64 ||
+                            dp[5] != 0x8000000000000000u64 ||
+                            dp[6] != F64_QUIET_NAN ||
+                            dp[7] != F64_QUIET_NAN ||
+                            dp[8] != F64_QUIET_NAN ||
+                            dp[9] != 0u64) {
+                            bad = 64;
+                        }
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+
+        # rank-0 scalar and exact full-dense in-place T.sever view
+        if (bad == 0) {
+            tcp_reset_tapes(?tc);
+            rv_reset_tapes(?rc);
+            var sc_in:   [3]u32 = [3]u32{0x80000000u32, 0x80000000u32, 0x80000000u32};
+            var sc_sent: u32    = 0x3f800000u32;
+            var tjs:     [TEST_MAX_RANKS]CollJob;
+            var rjs:     [TEST_MAX_RANKS]CollJob;
+            var r:       usize  = 0;
+            for (r < 3) {
+                tjs[r] = CollJob{
+                    g:    ?tc.groups[r],
+                    src:  raw_scalar(?tc.tapes[r], B.DType.single{}, ?sc_in[r]),
+                    dst:  raw_scalar(?tc.tapes[r], B.DType.single{}, ?sc_sent),
+                    kind: 0,
+                    op:   D.ReduceOp.sum{},
+                };
+                rjs[r] = CollJob{
+                    g:    ?rc.groups[r],
+                    src:  raw_scalar(?rc.tapes[r], B.DType.single{}, ?sc_in[r]),
+                    dst:  raw_scalar(?rc.tapes[r], B.DType.single{}, ?sc_sent),
+                    kind: 0,
+                    op:   D.ReduceOp.sum{},
+                };
+                r = r + 1;
+            }
+            if (!run_jobs(?rjs[0], 3) || !run_jobs(?tjs[0], 3) ||
+                !io.err_eq(tjs[0].err, D.Error.ok{}) || !io.err_eq(tjs[1].err, D.Error.ok{}) ||
+                !io.err_eq(tjs[2].err, D.Error.ok{}) ||
+                !tensors_raw_eq(tjs[0].dst, rjs[0].dst, 4) ||
+                !tensors_raw_eq(tjs[1].dst, rjs[1].dst, 4) ||
+                !tensors_raw_eq(tjs[2].dst, rjs[2].dst, 4)) {
+                bad = 65;
+            }
+        }
+        if (bad == 0) {
+            tcp_reset_tapes(?tc);
+            rv_reset_tapes(?rc);
+            var v0:          [4]f32                  = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var v1:          [4]f32                  = [4]f32{10.0, 20.0, 30.0, 40.0};
+            var v2:          [4]f32                  = [4]f32{100.0, 200.0, 300.0, 400.0};
+            val x0:          *T.Tensor               = raw_vec(?tc.tapes[0], B.DType.single{}, ?v0[0], 4);
+            val x1:          *T.Tensor               = raw_vec(?tc.tapes[1], B.DType.single{}, ?v1[0], 4);
+            val x2:          *T.Tensor               = raw_vec(?tc.tapes[2], B.DType.single{}, ?v2[0], 4);
+            val s0:          *T.Tensor               = T.sever(?tc.tapes[0], x0);
+            val s1:          *T.Tensor               = T.sever(?tc.tapes[1], x1);
+            val s2:          *T.Tensor               = T.sever(?tc.tapes[2], x2);
+            var rx0:         *T.Tensor               = raw_vec(?rc.tapes[0], B.DType.single{}, ?v0[0], 4);
+            var rx1:         *T.Tensor               = raw_vec(?rc.tapes[1], B.DType.single{}, ?v1[0], 4);
+            var rx2:         *T.Tensor               = raw_vec(?rc.tapes[2], B.DType.single{}, ?v2[0], 4);
+            val v0_root_ver: u64                     = x0.store.version;
+            val v0_sev_ver:  u64                     = s0.store.version;
+            var tjs:         [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: s0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: s1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[2], src: s2, dst: s2, kind: 0, op: D.ReduceOp.sum{}},
+            };
+            var rjs: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?rc.groups[0], src: rx0, dst: rx0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?rc.groups[1], src: rx1, dst: rx1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?rc.groups[2], src: rx2, dst: rx2, kind: 0, op: D.ReduceOp.sum{}},
+            };
+            if (!run_jobs(?rjs[0], 3) || !run_jobs(?tjs[0], 3) ||
+                !io.err_eq(tjs[0].err, D.Error.ok{}) || !io.err_eq(tjs[1].err, D.Error.ok{}) ||
+                !io.err_eq(tjs[2].err, D.Error.ok{}) ||
+                !tensors_raw_eq(s0, rx0, 16) || !tensors_raw_eq(s1, rx1, 16) || !tensors_raw_eq(s2, rx2, 16) ||
+                s0.store.version != v0_sev_ver + 1 || x0.store.version != v0_root_ver + 1) {
+                bad = 66;
+            }
+        }
+
+        if (!rv_close(?rc) && bad == 0)     { bad = 67; }
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 68; }
+        if (bad != 0)                       { ret bad; }
+    }
+
+    test tcp_collective__reduce_scatter_and_alias_rejection {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 3, 5000)) { ret 1; }
+        var rc: RvCluster;
+        if (!rv_open(?rc, 3, 5000)) {
+            tcp_close(?tc, 0);
+            ret 2;
+        }
+
+        var round_dts: [5]B.DType = [5]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+        };
+        var round_ops: [5]D.ReduceOp = [5]D.ReduceOp{
+            D.ReduceOp.sum{},
+            D.ReduceOp.mean{},
+            D.ReduceOp.min{},
+            D.ReduceOp.max{},
+            D.ReduceOp.sum{},
+        };
+        var bad: i32   = 0;
+        var ri:  usize = 0;
+        for (bad == 0 && ri < 5) {
+            val dt:    B.DType    = round_dts[ri];
+            val op:    D.ReduceOp = round_ops[ri];
+            val es:    usize      = B.size(dt);
+            val s_len: usize      = 6;
+            val d_len: usize      = 2;
+            var sent:  [48]u8;
+            fill_bytes(?sent[0], s_len * es, 0x3cu8);
+            tcp_reset_tapes(?tc);
+            rv_reset_tapes(?rc);
+            var tjobs:  [TEST_MAX_RANKS]CollJob;
+            var rjobs:  [TEST_MAX_RANKS]CollJob;
+            var ssnaps: [TEST_MAX_RANKS]TensorSnap;
+            var dsnaps: [TEST_MAX_RANKS]TensorSnap;
+            var r:      usize = 0;
+            for (r < 3) {
+                var full: [80]u8;
+                pack_reduce10(dt, r, ?full[0]);
+                val tsrc: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?full[0], s_len);
+                val tdst: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?sent[0], d_len);
+                val rsrc: *T.Tensor = raw_vec(?rc.tapes[r], dt, ?full[0], s_len);
+                val rdst: *T.Tensor = raw_vec(?rc.tapes[r], dt, ?sent[0], d_len);
+                if (tsrc == nil || tdst == nil || rsrc == nil || rdst == nil) {
+                    bad = 10 + ri::i32;
+                    brk;
+                }
+                snap_tensor(tsrc, ?ssnaps[r]);
+                snap_tensor(tdst, ?dsnaps[r]);
+                tjobs[r] = CollJob{g: ?tc.groups[r], src: tsrc, dst: tdst, kind: 2, op: op};
+                rjobs[r] = CollJob{g: ?rc.groups[r], src: rsrc, dst: rdst, kind: 2, op: op};
+                r        = r + 1;
+            }
+            if (bad == 0) {
+                if (!run_jobs(?rjobs[0], 3) || !run_jobs(?tjobs[0], 3)) {
+                    bad = 20 + ri::i32;
+                }
+                or {
+                    r = 0;
+                    for (r < 3) {
+                        if (!io.err_eq(rjobs[r].err, D.Error.ok{}) || !io.err_eq(tjobs[r].err, D.Error.ok{}) ||
+                            !tensors_raw_eq(tjobs[r].dst, rjobs[r].dst, d_len * es) ||
+                            tjobs[r].dst.store.version != dsnaps[r].version + 1 ||
+                            tjobs[r].src.store.version != ssnaps[r].version) {
+                            bad = 30 + ri::i32;
+                            brk;
+                        }
+                        r = r + 1;
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+
+        # recoverable in-place alias rejection on rank 1 vs peer_rejected on ranks 0 and 2, then recovery ok
+        if (bad == 0) {
+            tcp_reset_tapes(?tc);
+            var in6:  [6]f32    = [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+            var snt2: [2]f32    = [2]f32{-9.0, -9.0};
+            val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?in6[0], 6);
+            val d0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt2[0], 2);
+            val s1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?in6[0], 6);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt2[0], 2);
+            val s2:   *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?in6[0], 6);
+            val d2:   *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?snt2[0], 2);
+            var sn0:  TensorSnap;
+            var sn1:  TensorSnap;
+            var sn2:  TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            snap_tensor(d2, ?sn2);
+            val seq0: u64                     = tc.groups[0].seq;
+            val seq1: u64                     = tc.groups[1].seq;
+            val seq2: u64                     = tc.groups[2].seq;
+            var js:   [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 2, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: d1, dst: d1, kind: 2, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[2], src: s2, dst: d2, kind: 2, op: D.ReduceOp.sum{}},
+            };
+            if (!run_jobs(?js[0], 3) ||
+                !io.err_eq(js[0].err, D.Error.peer_rejected{}) ||
+                !io.err_eq(js[1].err, D.Error.alias{}) ||
+                !io.err_eq(js[2].err, D.Error.peer_rejected{}) ||
+                D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0 || D.faulted(?tc.groups[2]) != 0 ||
+                tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1 || tc.groups[2].seq != seq2 + 1 ||
+                !verify_untouched_raw(d0, ?sn0, ?snt2[0], 8) ||
+                !verify_untouched_raw(d1, ?sn1, ?snt2[0], 8) ||
+                !verify_untouched_raw(d2, ?sn2, ?snt2[0], 8)) {
+                bad = 40;
+            }
+            or {
+                js[1].src = s1;
+                var w0: [2]f32 = [2]f32{3.0, 6.0};
+                var w1: [2]f32 = [2]f32{9.0, 12.0};
+                var w2: [2]f32 = [2]f32{15.0, 18.0};
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(d0, ?w0[0], 8) || !verify_raw(d1, ?w1[0], 8) || !verify_raw(d2, ?w2[0], 8)) {
+                    bad = 41;
+                }
+            }
+        }
+
+        if (!rv_close(?rc) && bad == 0)     { bad = 42; }
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 43; }
+        if (bad != 0)                       { ret bad; }
+    }
+
+    test tcp_collective__all_gather_raw_bits_and_alias {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 3, 5000)) { ret 1; }
+
+        val dts: [7]B.DType = all_7_dts();
+        var bad: i32        = 0;
+        var di:  usize      = 0;
+        for (bad == 0 && di < 7) {
+            tcp_reset_tapes(?tc);
+            val dt:     B.DType = dts[di];
+            val per_b:  usize   = 3 * B.size(dt);
+            val full_b: usize   = 3 * per_b;
+            var want:   [72]u8;
+            var sent:   [72]u8;
+            fill_bytes(?sent[0], full_b, 0x44u8);
+            var jobs:   [TEST_MAX_RANKS]CollJob;
+            var ssnaps: [TEST_MAX_RANKS]TensorSnap;
+            var dsnaps: [TEST_MAX_RANKS]TensorSnap;
+            var r:      usize = 0;
+            for (r < 3) {
+                var p: [24]u8;
+                pack_payload3(dt, r, ?p[0]);
+                memory.raw_copy(?want[r * per_b], ?p[0], per_b);
+                val src: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?p[0], 3);
+                val dst: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?sent[0], 9);
+                if (src == nil || dst == nil) {
+                    bad = 10 + di::i32;
+                    brk;
+                }
+                snap_tensor(src, ?ssnaps[r]);
+                snap_tensor(dst, ?dsnaps[r]);
+                jobs[r] = CollJob{g: ?tc.groups[r], src: src, dst: dst, kind: 1};
+                r       = r + 1;
+            }
+            if (bad == 0) {
+                if (!run_jobs(?jobs[0], 3)) {
+                    bad = 20 + di::i32;
+                }
+                or {
+                    r = 0;
+                    for (r < 3) {
+                        if (!io.err_eq(jobs[r].err, D.Error.ok{}) ||
+                            !verify_raw(jobs[r].dst, ?want[0], full_b) ||
+                            jobs[r].dst.store.version != dsnaps[r].version + 1 ||
+                            jobs[r].src.store.version != ssnaps[r].version) {
+                            bad = 30 + di::i32;
+                            brk;
+                        }
+                        r = r + 1;
+                    }
+                }
+            }
+            di = di + 1;
+        }
+
+        # recoverable in-place alias rejection on rank 1 vs peer_rejected on ranks 0 and 2, then recovery ok
+        if (bad == 0) {
+            tcp_reset_tapes(?tc);
+            var a0:   [2]f32    = [2]f32{1.0, 2.0};
+            var a1:   [2]f32    = [2]f32{3.0, 4.0};
+            var a2:   [2]f32    = [2]f32{5.0, 6.0};
+            var s6:   [6]f32    = [6]f32{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
+            val src0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?a0[0], 2);
+            val dst0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?s6[0], 6);
+            val src1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?a1[0], 2);
+            val dst1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?s6[0], 6);
+            val src2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?a2[0], 2);
+            val dst2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?s6[0], 6);
+            var sn0:  TensorSnap;
+            var sn1:  TensorSnap;
+            var sn2:  TensorSnap;
+            snap_tensor(dst0, ?sn0);
+            snap_tensor(dst1, ?sn1);
+            snap_tensor(dst2, ?sn2);
+            val seq0: u64                     = tc.groups[0].seq;
+            val seq1: u64                     = tc.groups[1].seq;
+            val seq2: u64                     = tc.groups[2].seq;
+            var js:   [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: src0, dst: dst0, kind: 1},
+                CollJob{g: ?tc.groups[1], src: dst1, dst: dst1, kind: 1},
+                CollJob{g: ?tc.groups[2], src: src2, dst: dst2, kind: 1},
+            };
+            if (!run_jobs(?js[0], 3) ||
+                !io.err_eq(js[0].err, D.Error.peer_rejected{}) ||
+                !io.err_eq(js[1].err, D.Error.alias{}) ||
+                !io.err_eq(js[2].err, D.Error.peer_rejected{}) ||
+                D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0 || D.faulted(?tc.groups[2]) != 0 ||
+                tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1 || tc.groups[2].seq != seq2 + 1 ||
+                !verify_untouched_raw(dst0, ?sn0, ?s6[0], 24) ||
+                !verify_untouched_raw(dst1, ?sn1, ?s6[0], 24) ||
+                !verify_untouched_raw(dst2, ?sn2, ?s6[0], 24)) {
+                bad = 50;
+            }
+            or {
+                js[1].src = src1;
+                var want6: [6]f32 = [6]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(dst0, ?want6[0], 24) || !verify_raw(dst1, ?want6[0], 24) ||
+                    !verify_raw(dst2, ?want6[0], 24)) {
+                    bad = 51;
+                }
+            }
+        }
+
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 60; }
+        if (bad != 0)                       { ret bad; }
+    }
+
+    test tcp_collective__broadcast_roots_and_non_root_src_ignored {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 3, 5000)) { ret 1; }
+
+        val dts:   [7]B.DType = all_7_dts();
+        var bogus: T.Tensor   = T.Tensor{rank: 99, count: 999};
+        var bad:   i32        = 0;
+        var di:    usize      = 0;
+        for (bad == 0 && di < 7) {
+            val dt:    B.DType = dts[di];
+            val bytes: usize   = 3 * B.size(dt);
+            val root:  usize   = di % 3;
+            val mode:  usize   = (di / 3) % 2;
+            tcp_reset_tapes(?tc);
+            var payload: [24]u8;
+            pack_payload3(dt, root, ?payload[0]);
+            var sent: [24]u8;
+            fill_bytes(?sent[0], bytes, 0x62u8);
+            var jobs:      [TEST_MAX_RANKS]CollJob;
+            var dsnaps:    [TEST_MAX_RANKS]TensorSnap;
+            var rsrc_snap: TensorSnap;
+            var wrong_d64: [3]f64 = [3]f64{1.0, 2.0, 3.0};
+            var r:         usize  = 0;
+            for (r < 3) {
+                var dst: *T.Tensor = raw_vec(?tc.tapes[r], dt, ?sent[0], 3);
+                var src: *T.Tensor = nil;
+                if (r == root) {
+                    if (mode == 0) {
+                        src = raw_vec(?tc.tapes[r], dt, ?payload[0], 3);
+                        snap_tensor(src, ?rsrc_snap);
+                    }
+                    or {
+                        dst = raw_vec(?tc.tapes[r], dt, ?payload[0], 3);
+                        src = dst;
+                    }
+                }
+                or {
+                    val nr: usize = (r + root + mode) % 3;
+                    if (nr == 1) {
+                        src = raw_vec(?tc.tapes[r], B.DType.double{}, ?wrong_d64[0], 3);
+                    }
+                    or (nr == 2) {
+                        src = ?bogus;
+                    }
+                }
+                snap_tensor(dst, ?dsnaps[r]);
+                jobs[r] = CollJob{g: ?tc.groups[r], src: src, dst: dst, kind: 3, root: root};
+                r       = r + 1;
+            }
+            val up_before: usize = tc.ctxs[root].uploads;
+            if (!run_jobs(?jobs[0], 3)) {
+                bad = 10 + di::i32;
+            }
+            or {
+                r = 0;
+                for (r < 3) {
+                    if (!io.err_eq(jobs[r].err, D.Error.ok{}) ||
+                        !verify_raw(jobs[r].dst, ?payload[0], bytes) ||
+                        jobs[r].dst.store.version != dsnaps[r].version + 1) {
+                        bad = 30 + di::i32;
+                        brk;
+                    }
+                    r = r + 1;
+                }
+                if (bad == 0 && mode == 0 && !verify_untouched_raw(jobs[root].src, ?rsrc_snap, ?payload[0], bytes)) {
+                    bad = 40;
+                }
+                if (bad == 0 && mode == 1 && tc.ctxs[root].uploads != up_before + 1) {
+                    bad = 41;
+                }
+            }
+            di = di + 1;
+        }
+
+        # agreed out-of-range root == 3 -> recoverable configuration on all 3 ranks, then valid broadcast(root=1) ok
+        if (bad == 0) {
+            tcp_reset_tapes(?tc);
+            var p1:  [3]f32    = [3]f32{7.0, 8.0, 9.0};
+            var snt: [3]f32    = [3]f32{-5.0, -5.0, -5.0};
+            val d0:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 3);
+            val s1:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?p1[0], 3);
+            val d1:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 3);
+            val d2:  *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?snt[0], 3);
+            var sn0: TensorSnap;
+            var sn1: TensorSnap;
+            var sn2: TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            snap_tensor(d2, ?sn2);
+            val seq0: u64                     = tc.groups[0].seq;
+            val seq1: u64                     = tc.groups[1].seq;
+            val seq2: u64                     = tc.groups[2].seq;
+            var js:   [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: nil, dst: d0, kind: 3, root: 3},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 3, root: 3},
+                CollJob{g: ?tc.groups[2], src: nil, dst: d2, kind: 3, root: 3},
+            };
+            if (!run_jobs(?js[0], 3) ||
+                !io.err_eq(js[0].err, D.Error.configuration{}) ||
+                !io.err_eq(js[1].err, D.Error.configuration{}) ||
+                !io.err_eq(js[2].err, D.Error.configuration{}) ||
+                D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0 || D.faulted(?tc.groups[2]) != 0 ||
+                tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1 || tc.groups[2].seq != seq2 + 1 ||
+                !verify_untouched_raw(d0, ?sn0, ?snt[0], 12) ||
+                !verify_untouched_raw(d1, ?sn1, ?snt[0], 12) ||
+                !verify_untouched_raw(d2, ?sn2, ?snt[0], 12)) {
+                bad = 50;
+            }
+            or {
+                js[0].root = 1;
+                js[1].root = 1;
+                js[2].root = 1;
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(d0, ?p1[0], 12) || !verify_raw(d1, ?p1[0], 12) || !verify_raw(d2, ?p1[0], 12)) {
+                    bad = 51;
+                }
+            }
+        }
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 52; }
+        if (bad != 0)                       { ret bad; }
+
+        # disagreed root (0 vs 1, even when rank 1 passes nil dst) -> fatal mismatch on all 3 ranks, dst untouched
+        var tc2: TcpCluster;
+        if (!tcp_open(?tc2, 3, 5000)) { ret 53; }
+        var p0:  [3]f32    = [3]f32{1.0, 2.0, 3.0};
+        var snt: [3]f32    = [3]f32{-6.0, -6.0, -6.0};
+        val s0:  *T.Tensor = raw_vec(?tc2.tapes[0], B.DType.single{}, ?p0[0], 3);
+        val d0:  *T.Tensor = raw_vec(?tc2.tapes[0], B.DType.single{}, ?snt[0], 3);
+        val d2:  *T.Tensor = raw_vec(?tc2.tapes[2], B.DType.single{}, ?snt[0], 3);
+        var sn0: TensorSnap;
+        var sn2: TensorSnap;
+        snap_tensor(d0, ?sn0);
+        snap_tensor(d2, ?sn2);
+        var js2: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+            CollJob{g: ?tc2.groups[0], src: s0, dst: d0, kind: 3, root: 0},
+            CollJob{g: ?tc2.groups[1], src: nil, dst: nil, kind: 3, root: 1},
+            CollJob{g: ?tc2.groups[2], src: nil, dst: d2, kind: 3, root: 0},
+        };
+        if (!run_jobs(?js2[0], 3) ||
+            !io.err_eq(js2[0].err, D.Error.mismatch{}) ||
+            !io.err_eq(js2[1].err, D.Error.mismatch{}) ||
+            !io.err_eq(js2[2].err, D.Error.mismatch{}) ||
+            D.faulted(?tc2.groups[0]) != 1 || D.faulted(?tc2.groups[1]) != 1 || D.faulted(?tc2.groups[2]) != 1 ||
+            !verify_untouched_raw(d0, ?sn0, ?snt[0], 12) ||
+            !verify_untouched_raw(d2, ?sn2, ?snt[0], 12)) {
+            bad = 54;
+        }
+        if (!tcp_close(?tc2, 1) && bad == 0) { bad = 55; }
+        if (bad != 0)                        { ret bad; }
+    }
+
+    test tcp_collective__large_multi_chunk_payload_no_deadlock {
+        var hchk: testing.Testing;
+        if (!io.chk_init(?hchk)) { ret 1; }
+        fin { testing.dnit(?hchk); }
+        val halloc: *A.Allocator = testing.allocator_of(?hchk);
+
+        val n_big:  usize = 262144;
+        val n_odd:  usize = 70001;
+        val n_rs_d: usize = 23335;
+        val n_rs_s: usize = 70005;
+        val n_ag_d: usize = 3 * n_odd;
+
+        var bad: i32 = 0;
+        {
+            val b0_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel b0_r.err) { ret 2; }
+            val b0: *f32 = b0_r.ok;
+            fin { A.deallocate[f32](halloc, b0, n_big); }
+            val b1_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel b1_r.err) { ret 2; }
+            val b1: *f32 = b1_r.ok;
+            fin { A.deallocate[f32](halloc, b1, n_big); }
+            val b2_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel b2_r.err) { ret 2; }
+            val b2: *f32 = b2_r.ok;
+            fin { A.deallocate[f32](halloc, b2, n_big); }
+            val bw_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel bw_r.err) { ret 2; }
+            val bw: *f32 = bw_r.ok;
+            fin { A.deallocate[f32](halloc, bw, n_big); }
+            val ag_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel ag_r.err) { ret 2; }
+            val ag: *f32 = ag_r.ok;
+            fin { A.deallocate[f32](halloc, ag, n_big); }
+
+            var i: usize = 0;
+            for (i < n_big) {
+                val m: f32 = (i % 97)::f32;
+                b0[i] = 1000.0 + m;
+                b1[i] = 2000.0 + m;
+                b2[i] = 3000.0 + m;
+                bw[i] = 6000.0 + 3.0 * m;
+                i     = i + 1;
+            }
+
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 5000)) { ret 3; }
+
+            var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: raw_vec(?tc.tapes[0], B.DType.single{}, b0, n_big), dst: raw_vec(?tc.tapes[0], B.DType.single{}, ag, n_big), kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: raw_vec(?tc.tapes[1], B.DType.single{}, b1, n_big), dst: raw_vec(?tc.tapes[1], B.DType.single{}, ag, n_big), kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[2], src: raw_vec(?tc.tapes[2], B.DType.single{}, b2, n_big), dst: raw_vec(?tc.tapes[2], B.DType.single{}, ag, n_big), kind: 0, op: D.ReduceOp.sum{}},
+            };
+            if (!run_jobs(?js[0], 3) ||
+                !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) || !io.err_eq(js[2].err, D.Error.ok{}) ||
+                !verify_raw(js[0].dst, bw, n_big * 4) ||
+                !verify_raw(js[1].dst, bw, n_big * 4) ||
+                !verify_raw(js[2].dst, bw, n_big * 4)) {
+                bad = 10;
+            }
+
+            if (bad == 0) {
+                js[0] = CollJob{g: ?tc.groups[0], src: nil, dst: js[0].dst, kind: 3, root: 2};
+                js[1] = CollJob{g: ?tc.groups[1], src: nil, dst: js[1].dst, kind: 3, root: 2};
+                js[2] = CollJob{g: ?tc.groups[2], src: js[2].src, dst: js[2].dst, kind: 3, root: 2};
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) || !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(js[0].dst, b2, n_big * 4) ||
+                    !verify_raw(js[1].dst, b2, n_big * 4) ||
+                    !verify_raw(js[2].dst, b2, n_big * 4)) {
+                    bad = 11;
+                }
+            }
+
+            if (bad == 0) {
+                tcp_reset_tapes(?tc);
+                js[0] = CollJob{g: ?tc.groups[0], src: raw_vec(?tc.tapes[0], B.DType.single{}, b0, n_odd), dst: raw_vec(?tc.tapes[0], B.DType.single{}, ag, n_odd), kind: 0, op: D.ReduceOp.sum{}};
+                js[1] = CollJob{g: ?tc.groups[1], src: raw_vec(?tc.tapes[1], B.DType.single{}, b1, n_odd), dst: raw_vec(?tc.tapes[1], B.DType.single{}, ag, n_odd), kind: 0, op: D.ReduceOp.sum{}};
+                js[2] = CollJob{g: ?tc.groups[2], src: raw_vec(?tc.tapes[2], B.DType.single{}, b2, n_odd), dst: raw_vec(?tc.tapes[2], B.DType.single{}, ag, n_odd), kind: 0, op: D.ReduceOp.sum{}};
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) || !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(js[0].dst, bw, n_odd * 4) ||
+                    !verify_raw(js[1].dst, bw, n_odd * 4) ||
+                    !verify_raw(js[2].dst, bw, n_odd * 4)) {
+                    bad = 12;
+                }
+            }
+
+            if (bad == 0) {
+                memory.raw_copy(?ag[0], b0, n_odd * 4);
+                memory.raw_copy(?ag[n_odd], b1, n_odd * 4);
+                memory.raw_copy(?ag[2 * n_odd], b2, n_odd * 4);
+                val d0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, bw, n_ag_d);
+                val d1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, bw, n_ag_d);
+                val d2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, bw, n_ag_d);
+                js[0].dst  = d0;
+                js[1].dst  = d1;
+                js[2].dst  = d2;
+                js[0].kind = 1;
+                js[1].kind = 1;
+                js[2].kind = 1;
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) || !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(d0, ag, n_ag_d * 4) ||
+                    !verify_raw(d1, ag, n_ag_d * 4) ||
+                    !verify_raw(d2, ag, n_ag_d * 4)) {
+                    bad = 13;
+                }
+            }
+
+            if (bad == 0) {
+                tcp_reset_tapes(?tc);
+                i = 0;
+                for (i < n_rs_s) {
+                    bw[i] = 2000.0 + (i % 97)::f32;
+                    i     = i + 1;
+                }
+                js[0] = CollJob{g: ?tc.groups[0], src: raw_vec(?tc.tapes[0], B.DType.single{}, b0, n_rs_s), dst: raw_vec(?tc.tapes[0], B.DType.single{}, ag, n_rs_d), kind: 2, op: D.ReduceOp.mean{}};
+                js[1] = CollJob{g: ?tc.groups[1], src: raw_vec(?tc.tapes[1], B.DType.single{}, b1, n_rs_s), dst: raw_vec(?tc.tapes[1], B.DType.single{}, ag, n_rs_d), kind: 2, op: D.ReduceOp.mean{}};
+                js[2] = CollJob{g: ?tc.groups[2], src: raw_vec(?tc.tapes[2], B.DType.single{}, b2, n_rs_s), dst: raw_vec(?tc.tapes[2], B.DType.single{}, ag, n_rs_d), kind: 2, op: D.ReduceOp.mean{}};
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) || !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(js[0].dst, ?bw[0], n_rs_d * 4) ||
+                    !verify_raw(js[1].dst, ?bw[n_rs_d], n_rs_d * 4) ||
+                    !verify_raw(js[2].dst, ?bw[2 * n_rs_d], n_rs_d * 4)) {
+                    bad = 14;
+                }
+            }
+
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 15; }
+        }
+        if (!testing.clean(?hchk) && bad == 0) { bad = 16; }
+        if (bad != 0)                          { ret bad; }
+    }
+
+    test tcp_collective__recoverable_preflight_rejections_and_oom {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+
+        var a:    [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var b:    [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var sent: [4]f32 = [4]f32{-9.0, -9.0, -9.0, -9.0};
+        var ov6:  [6]f32 = [6]f32{10.0, 20.0, 30.0, 40.0, 50.0, 60.0};
+        var b8:   [8]f32 = [8]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+
+        val s0:    *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?a[0], 4);
+        val d0:    *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?sent[0], 4);
+        val d0_2:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?sent[0], 2);
+        val d0_ok: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?sent[0], 4);
+        val s1:    *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?b[0], 4);
+        val d1:    *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent[0], 4);
+        val d1_ok: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent[0], 4);
+        val s0_8:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?b8[0], 8);
+        val d0_8:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?b8[0], 8);
+
+        var host_t:  T.Tape;
+        var param_t: T.Tape;
+        if (!make_tape(?host_t, ?cpu.HOST, B.DType.single{}) || !make_tape(?param_t, ?tc.devs[1], B.DType.single{})) {
+            if (host_t.device != nil) { T.dnit(?host_t); }
+            tcp_close(?tc, 0);
+            ret 2;
+        }
+
+        val wrong_dev_s1: *T.Tensor = raw_vec(?host_t, B.DType.single{}, ?b[0], 4);
+        var raw_u8:       [8]u8;
+        val i8_s1:        *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 4);
+        val i8_d1:        *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 2);
+        val i8_s1_4:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 4);
+        val i8_d1_4:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 4);
+        val u8_s1_4:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.uint8{}, ?raw_u8[0], 4);
+        val u8_d1_4:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.uint8{}, ?raw_u8[0], 4);
+        val u8_d1_2:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.uint8{}, ?raw_u8[0], 2);
+        val param1:       *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?sent[0], 4);
+        val bound_d1:     *T.Tensor = T.bind(?tc.tapes[1], param1);
+        val ov_base:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?ov6[0], 6);
+        val ov_s1:        *T.Tensor = T.slice(?tc.tapes[1], ov_base, 0, 0, 4);
+        val ov_d1:        *T.Tensor = T.slice(?tc.tapes[1], ov_base, 0, 2, 4);
+        val i8_s1_8:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 8);
+        val i8_d1_8:      *T.Tensor = raw_vec(?tc.tapes[1], B.DType.int8{}, ?raw_u8[0], 8);
+
+        var bad: i32 = 0;
+        # (a) nil tensor on rank 1, plus flipped nil dst on rank 0
+        if (!check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: nil, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.configuration{}, d0, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 10; }
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: nil, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+            0, D.Error.configuration{}, nil, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 11; }
+
+        # (b) wrong device on rank 1
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: wrong_dev_s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.device{}, d0, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 12; }
+
+        # (c) unsupported int8/uint8 on all_reduce and reduce_scatter
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: i8_s1_4, dst: i8_d1_4, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.dtype{}, d0, ?sent[0], nil, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 13; }
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: u8_s1_4, dst: u8_d1_4, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.dtype{}, d0, ?sent[0], nil, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 14; }
+        if (bad == 0) {
+            var sn_d0_2: TensorSnap;
+            snap_tensor(d0_2, ?sn_d0_2);
+            if (!check_recoverable_row(
+                ?tc,
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0_2, kind: 2, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: i8_s1, dst: i8_d1, kind: 2, op: D.ReduceOp.sum{}},
+                1, D.Error.dtype{}, nil, ?sent[0], nil, ?sent[0], s0, d0_ok, s1, d1_ok,
+            ) || !verify_untouched_raw(d0_2, ?sn_d0_2, ?sent[0], 8)) { bad = 15; }
+        }
+        if (bad == 0) {
+            var sn_d0_2: TensorSnap;
+            snap_tensor(d0_2, ?sn_d0_2);
+            if (!check_recoverable_row(
+                ?tc,
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0_2, kind: 2, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: u8_s1_4, dst: u8_d1_2, kind: 2, op: D.ReduceOp.sum{}},
+                1, D.Error.dtype{}, nil, ?sent[0], nil, ?sent[0], s0, d0_ok, s1, d1_ok,
+            ) || !verify_untouched_raw(d0_2, ?sn_d0_2, ?sent[0], 8)) { bad = 16; }
+        }
+
+        # (d) borrowed T.bind dst on rank 1
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: s1, dst: bound_d1, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.shape{}, d0, ?sent[0], bound_d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 17; }
+
+        # (e) partial overlap alias on rank 1
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: ov_s1, dst: ov_d1, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.alias{}, d0, ?sent[0], ov_d1, ?ov6[2], s0, d0_ok, s1, d1_ok,
+        )) { bad = 18; }
+
+        # (f) pre-vote B.sync failure and download failure on rank 1
+        if (bad == 0) {
+            tc.devs[1].pending      = 1;
+            tc.ctxs[1].syncs        = 0;
+            tc.ctxs[1].fail_sync_on = 1;
+            if (!check_recoverable_row(
+                ?tc,
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                1, D.Error.backend{}, d0, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+            )) { bad = 19; }
+            tc.ctxs[1].fail_sync_on = 0;
+            tc.devs[1].pending      = 0;
+        }
+        if (bad == 0) {
+            tc.ctxs[1].downloads        = 0;
+            tc.ctxs[1].fail_download_on = 1;
+            if (!check_recoverable_row(
+                ?tc,
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                1, D.Error.backend{}, d0, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+            )) { bad = 20; }
+            tc.ctxs[1].fail_download_on = 0;
+        }
+
+        # (g) pre-vote staging OOM via testing.fail_at_ordinal on rank 1
+        if (bad == 0) {
+            val base_att: usize = testing.attempt_count(?tc.chks[1]);
+            val base_ref: usize = testing.refused_count(?tc.chks[1]);
+            testing.fail_at_ordinal(?tc.chks[1], base_att + 1);
+            val ok_oom: u1 = check_recoverable_row(
+                ?tc,
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                1, D.Error.allocation{}, d0, ?sent[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+            );
+            val ref_after: usize = testing.refused_count(?tc.chks[1]);
+            testing.clear_failure(?tc.chks[1]);
+            if (!ok_oom || ref_after != base_ref + 1) { bad = 21; }
+        }
+
+        # (h) local rejection on rank 1 while rank 0 has a different tensor count -> STILL recoverable, NOT mismatch
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0_8, dst: d0_8, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: nil, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.configuration{}, d0_8, ?b8[0], d1, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 22; }
+        if (bad == 0 && !check_recoverable_row(
+            ?tc,
+            CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc.groups[1], src: i8_s1_8, dst: i8_d1_8, kind: 0, op: D.ReduceOp.sum{}},
+            1, D.Error.dtype{}, d0, ?sent[0], nil, ?sent[0], s0, d0_ok, s1, d1_ok,
+        )) { bad = 23; }
+
+        # (i) coordinator stage-1 result_buf OOM rollback on rank 0
+        if (bad == 0) {
+            var sn0: TensorSnap;
+            var sn1: TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            val seq0:      u64   = tc.groups[0].seq;
+            val seq1:      u64   = tc.groups[1].seq;
+            val base_att:  usize = testing.attempt_count(?tc.chks[0]);
+            val base_ref:  usize = testing.refused_count(?tc.chks[0]);
+            val base_live: usize = testing.live_count(?tc.chks[0]);
+            testing.fail_at_ordinal(?tc.chks[0], base_att + 1);
+            var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{},
+            };
+            val run_ok:     u1    = run_jobs(?js[0], 2);
+            val ref_after:  usize = testing.refused_count(?tc.chks[0]);
+            val live_after: usize = testing.live_count(?tc.chks[0]);
+            testing.clear_failure(?tc.chks[0]);
+            if (!run_ok ||
+                !io.err_eq(js[0].err, D.Error.allocation{}) ||
+                !io.err_eq(js[1].err, D.Error.peer_rejected{}) ||
+                D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0 ||
+                tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1 ||
+                !verify_untouched_raw(d0, ?sn0, ?sent[0], 16) ||
+                !verify_untouched_raw(d1, ?sn1, ?sent[0], 16) ||
+                ref_after != base_ref + 1 || live_after != base_live) {
+                bad = 24;
+            }
+            or {
+                var want: [4]f32 = [4]f32{11.0, 22.0, 33.0, 44.0};
+                js[0].dst = d0_ok;
+                js[1].dst = d1_ok;
+                if (!run_jobs(?js[0], 2) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !verify_raw(d0_ok, ?want[0], 16) || !verify_raw(d1_ok, ?want[0], 16)) {
+                    bad = 25;
+                }
+            }
+        }
+
+        # (j) coordinator stage-1 chunk_pool OOM rollback after result_buf succeeds (zero leak)
+        if (bad == 0) {
+            var sn0: TensorSnap;
+            var sn1: TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            val seq0:      u64   = tc.groups[0].seq;
+            val seq1:      u64   = tc.groups[1].seq;
+            val base_att:  usize = testing.attempt_count(?tc.chks[0]);
+            val base_ref:  usize = testing.refused_count(?tc.chks[0]);
+            val base_live: usize = testing.live_count(?tc.chks[0]);
+            testing.fail_at_ordinal(?tc.chks[0], base_att + 2);
+            var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{},
+            };
+            val run_ok:     u1    = run_jobs(?js[0], 2);
+            val att_after:  usize = testing.attempt_count(?tc.chks[0]);
+            val ref_after:  usize = testing.refused_count(?tc.chks[0]);
+            val live_after: usize = testing.live_count(?tc.chks[0]);
+            testing.clear_failure(?tc.chks[0]);
+            if (!run_ok ||
+                !io.err_eq(js[0].err, D.Error.allocation{}) ||
+                !io.err_eq(js[1].err, D.Error.peer_rejected{}) ||
+                D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0 ||
+                tc.groups[0].seq != seq0 + 1 || tc.groups[1].seq != seq1 + 1 ||
+                !verify_untouched_raw(d0, ?sn0, ?sent[0], 16) ||
+                !verify_untouched_raw(d1, ?sn1, ?sent[0], 16) ||
+                att_after < base_att + 2 || ref_after != base_ref + 1 || live_after != base_live) {
+                bad = 26;
+            }
+            or {
+                var want: [4]f32 = [4]f32{11.0, 22.0, 33.0, 44.0};
+                js[0].dst = d0_ok;
+                js[1].dst = d1_ok;
+                if (!run_jobs(?js[0], 2) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) || !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !verify_raw(d0_ok, ?want[0], 16) || !verify_raw(d1_ok, ?want[0], 16)) {
+                    bad = 27;
+                }
+            }
+        }
+
+        # group-to-state ownership mismatch checks (world == 2)
+        if (bad == 0) {
+            val seq0_own: u64 = tc.groups[0].seq;
+            tc.groups[0].world = 3;
+            if (!io.err_eq(D.all_reduce(?tc.groups[0], s0, d0, D.ReduceOp.sum{}), D.Error.configuration{}) ||
+                D.faulted(?tc.groups[0]) != 0 || tc.groups[0].seq != seq0_own) {
+                bad = 28;
+            }
+            tc.groups[0].world = 2;
+            if (bad == 0) {
+                tc.groups[0].rank = 1;
+                if (!io.err_eq(D.all_reduce(?tc.groups[0], s0, d0, D.ReduceOp.sum{}), D.Error.configuration{}) ||
+                    D.faulted(?tc.groups[0]) != 0 || tc.groups[0].seq != seq0_own) {
+                    bad = 29;
+                }
+                tc.groups[0].rank = 0;
+            }
+            if (bad == 0) {
+                tc.groups[0].device = ?cpu.HOST;
+                if (!io.err_eq(D.all_reduce(?tc.groups[0], s0, d0, D.ReduceOp.sum{}), D.Error.configuration{}) ||
+                    D.faulted(?tc.groups[0]) != 0 || tc.groups[0].seq != seq0_own) {
+                    bad = 30;
+                }
+                tc.groups[0].device = ?tc.devs[0];
+            }
+            if (bad == 0) {
+                var want: [4]f32                  = [4]f32{11.0, 22.0, 33.0, 44.0};
+                var rjs:  [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                    CollJob{g: ?tc.groups[0], src: s0, dst: d0_ok, kind: 0, op: D.ReduceOp.sum{}},
+                    CollJob{g: ?tc.groups[1], src: s1, dst: d1_ok, kind: 0, op: D.ReduceOp.sum{}},
+                    CollJob{},
+                };
+                if (!run_jobs(?rjs[0], 2) ||
+                    !io.err_eq(rjs[0].err, D.Error.ok{}) || !io.err_eq(rjs[1].err, D.Error.ok{}) ||
+                    !verify_raw(d0_ok, ?want[0], 16) || !verify_raw(d1_ok, ?want[0], 16)) {
+                    bad = 31;
+                }
+            }
+        }
+
+        T.dnit(?param_t);
+        T.dnit(?host_t);
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 32; }
+        if (bad != 0)                       { ret bad; }
+
+        # world == 3 deferred-mismatch check: rank 1 count mismatch + rank 2 nil dst -> recoverable reject, never mismatch
+        var tc3: TcpCluster;
+        if (!tcp_open(?tc3, 3, 5000)) { ret 33; }
+        var c0:       [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var c1:       [4]f32    = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var c2:       [4]f32    = [4]f32{100.0, 200.0, 300.0, 400.0};
+        var snt3:     [8]f32    = [8]f32{-4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0};
+        val src3_0:   *T.Tensor = raw_vec(?tc3.tapes[0], B.DType.single{}, ?c0[0], 4);
+        val d3_0:     *T.Tensor = raw_vec(?tc3.tapes[0], B.DType.single{}, ?snt3[0], 4);
+        val src3_1:   *T.Tensor = raw_vec(?tc3.tapes[1], B.DType.single{}, ?c1[0], 4);
+        val d3_1:     *T.Tensor = raw_vec(?tc3.tapes[1], B.DType.single{}, ?snt3[0], 4);
+        val src3_1_8: *T.Tensor = raw_vec(?tc3.tapes[1], B.DType.single{}, ?snt3[0], 8);
+        val d3_1_8:   *T.Tensor = raw_vec(?tc3.tapes[1], B.DType.single{}, ?snt3[0], 8);
+        val src3_2:   *T.Tensor = raw_vec(?tc3.tapes[2], B.DType.single{}, ?c2[0], 4);
+        val d3_2:     *T.Tensor = raw_vec(?tc3.tapes[2], B.DType.single{}, ?snt3[0], 4);
+        var sn3_0:    TensorSnap;
+        var sn3_1:    TensorSnap;
+        snap_tensor(d3_0, ?sn3_0);
+        snap_tensor(d3_1_8, ?sn3_1);
+        val seq3_0: u64                     = tc3.groups[0].seq;
+        val seq3_1: u64                     = tc3.groups[1].seq;
+        val seq3_2: u64                     = tc3.groups[2].seq;
+        var js3:    [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+            CollJob{g: ?tc3.groups[0], src: src3_0, dst: d3_0, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc3.groups[1], src: src3_1_8, dst: d3_1_8, kind: 0, op: D.ReduceOp.sum{}},
+            CollJob{g: ?tc3.groups[2], src: src3_2, dst: nil, kind: 0, op: D.ReduceOp.sum{}},
+        };
+        if (!run_jobs(?js3[0], 3) ||
+            !io.err_eq(js3[0].err, D.Error.peer_rejected{}) ||
+            !io.err_eq(js3[1].err, D.Error.peer_rejected{}) ||
+            !io.err_eq(js3[2].err, D.Error.configuration{}) ||
+            D.faulted(?tc3.groups[0]) != 0 || D.faulted(?tc3.groups[1]) != 0 || D.faulted(?tc3.groups[2]) != 0 ||
+            tc3.groups[0].seq != seq3_0 + 1 || tc3.groups[1].seq != seq3_1 + 1 || tc3.groups[2].seq != seq3_2 + 1 ||
+            !verify_untouched_raw(d3_0, ?sn3_0, ?snt3[0], 16) ||
+            !verify_untouched_raw(d3_1_8, ?sn3_1, ?snt3[0], 32)) {
+            bad = 34;
+        }
+        or {
+            var want3: [4]f32 = [4]f32{111.0, 222.0, 333.0, 444.0};
+            js3[1].src = src3_1;
+            js3[1].dst = d3_1;
+            js3[2].dst = d3_2;
+            if (!run_jobs(?js3[0], 3) ||
+                !io.err_eq(js3[0].err, D.Error.ok{}) ||
+                !io.err_eq(js3[1].err, D.Error.ok{}) ||
+                !io.err_eq(js3[2].err, D.Error.ok{}) ||
+                !verify_raw(d3_0, ?want3[0], 16) ||
+                !verify_raw(d3_1, ?want3[0], 16) ||
+                !verify_raw(d3_2, ?want3[0], 16)) {
+                bad = 35;
+            }
+        }
+        if (!tcp_close(?tc3, 1) && bad == 0) { bad = 36; }
+        if (bad != 0)                        { ret bad; }
+    }
+
+    test tcp_collective__fatal_preflight_mismatches_leave_dst_untouched {
+        var mode: usize = 0;
+        for (mode < 5) {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret (1 + mode)::i32; }
+
+            var f4:    [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var f8:    [8]f32 = [8]f32{1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
+            var d4v:   [4]f64 = [4]f64{1.0, 2.0, 3.0, 4.0};
+            var snt:   [8]f32 = [8]f32{-7.0, -7.0, -7.0, -7.0, -7.0, -7.0, -7.0, -7.0};
+            var snt_d: [4]f64 = [4]f64{-7.0, -7.0, -7.0, -7.0};
+
+            val s0:     *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            val d0:     *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+            var s1:     *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?f4[0], 4);
+            var d1:     *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            var d1_exp: ptr       = ?snt[0];
+            var d1_b:   usize     = 16;
+
+            var j0: CollJob = CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}};
+            var j1: CollJob = CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}};
+
+            if (mode == 0) {
+                d1      = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 8);
+                j1.dst  = d1;
+                j1.kind = 1;
+                d1_b    = 32;
+            }
+            or (mode == 1) {
+                j1.op = D.ReduceOp.max{};
+            }
+            or (mode == 2) {
+                j0.kind = 3;
+                j0.root = 0;
+                j1.kind = 3;
+                j1.root = 1;
+            }
+            or (mode == 3) {
+                s1     = raw_vec(?tc.tapes[1], B.DType.double{}, ?d4v[0], 4);
+                d1     = raw_vec(?tc.tapes[1], B.DType.double{}, ?snt_d[0], 4);
+                j1.src = s1;
+                j1.dst = d1;
+                d1_exp = ?snt_d[0];
+                d1_b   = 32;
+            }
+            or {
+                s1     = raw_vec(?tc.tapes[1], B.DType.single{}, ?f8[0], 8);
+                d1     = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 8);
+                j1.src = s1;
+                j1.dst = d1;
+                d1_b   = 32;
+            }
+
+            var sn0: TensorSnap;
+            var sn1: TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            var js:      [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{j0, j1, CollJob{}};
+            val ok_run:  u1                      = run_jobs(?js[0], 2);
+            val seq0_a:  u64                     = tc.groups[0].seq;
+            val seq1_a:  u64                     = tc.groups[1].seq;
+            val f0_next: D.Error                 = D.all_reduce(?tc.groups[0], s0, d0, D.ReduceOp.sum{});
+            val f1_next: D.Error                 = D.all_reduce(?tc.groups[1], s1, d1, D.ReduceOp.sum{});
+
+            var bad: i32 = 0;
+            if (!ok_run)                                                                                { bad = 10 + mode::i32; }
+            or (!io.err_eq(js[0].err, D.Error.mismatch{}) || !io.err_eq(js[1].err, D.Error.mismatch{})) { bad = 20 + mode::i32; }
+            or (D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1)                         { bad = 30 + mode::i32; }
+            or (!verify_untouched_raw(d0, ?sn0, ?snt[0], 16))                                           { bad = 40 + mode::i32; }
+            or (!verify_untouched_raw(d1, ?sn1, d1_exp, d1_b))                                          { bad = 50 + mode::i32; }
+            or (!io.err_eq(f0_next, D.Error.faulted{}) || !io.err_eq(f1_next, D.Error.faulted{}))       { bad = 60 + mode::i32; }
+            or (tc.groups[0].seq != seq0_a || tc.groups[1].seq != seq1_a)                               { bad = 70 + mode::i32; }
+
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 80 + mode::i32; }
+            if (bad != 0)                       { ret bad; }
+            mode = mode + 1;
+        }
+    }
+
+    test tcp_collective__rogue_coord_to_worker_wire_faults {
+        val ra: i32 = run_rogue_worker_case(ROGUE_BAD_MAGIC, 5000, D.Error.mismatch{}, 0);
+        if (ra != 0) { ret ra; }
+        val rb: i32 = run_rogue_worker_case(ROGUE_BAD_SEQ, 5000, D.Error.mismatch{}, 0);
+        if (rb != 0) { ret 20 + rb; }
+        val rc: i32 = run_rogue_worker_case(ROGUE_DEC_FAULT_CONFIG, 5000, D.Error.mismatch{}, 0);
+        if (rc != 0) { ret 40 + rc; }
+        val rd: i32 = run_rogue_worker_case(ROGUE_DEC_FAULT_FAULTED, 5000, D.Error.mismatch{}, 0);
+        if (rd != 0) { ret 80 + rd; }
+        val re: i32 = run_rogue_worker_case(ROGUE_OVERSIZED_LEN, 5000, D.Error.mismatch{}, 0);
+        if (re != 0) { ret 100 + re; }
+        val rf: i32 = run_rogue_worker_case(ROGUE_SHORT_LEN, 5000, D.Error.mismatch{}, 0);
+        if (rf != 0) { ret 120 + rf; }
+        val rg: i32 = run_rogue_worker_case(ROGUE_TRUNCATED_DATA, 5000, D.Error.peer_lost{}, 0);
+        if (rg != 0) { ret 140 + rg; }
+        val rh: i32 = run_rogue_worker_case(ROGUE_STALL_DATA, 200, D.Error.timeout{}, 0);
+        if (rh != 0) { ret 160 + rh; }
+    }
+
+    test tcp_collective__post_write_dropped_ack_down_and_fault_mark_unloaded {
+        val ra: i32 = run_rogue_worker_case(ROGUE_DROP_ACK_DOWN, 5000, D.Error.peer_lost{}, 1);
+        if (ra != 0) { ret ra; }
+        val rb: i32 = run_rogue_worker_case(ROGUE_STALL_ACK_DOWN, 200, D.Error.timeout{}, 1);
+        if (rb != 0) { ret 20 + rb; }
+        val rc: i32 = run_rogue_worker_case(ROGUE_FAULT_ACK_DOWN, 5000, D.Error.backend{}, 1);
+        if (rc != 0) { ret 40 + rc; }
+        val rd: i32 = run_rogue_worker_case(ROGUE_BAD_ACK_SEQ, 5000, D.Error.mismatch{}, 1);
+        if (rd != 0) { ret 80 + rd; }
+        val re: i32 = run_rogue_worker_case(ROGUE_BAD_ACK_STATUS, 5000, D.Error.mismatch{}, 1);
+        if (re != 0) { ret 100 + re; }
+        val rf: i32 = run_rogue_worker_case(ROGUE_ACK_FAULT_CONFIG, 5000, D.Error.mismatch{}, 1);
+        if (rf != 0) { ret 120 + rf; }
+        val rg: i32 = run_rogue_worker_case(ROGUE_ACK_FAULT_FAULTED, 5000, D.Error.mismatch{}, 1);
+        if (rg != 0) { ret 140 + rg; }
+    }
+
+    test tcp_collective__rogue_worker_to_coord_wire_faults {
+        var r: i32 = run_rogue_worker_to_coord_case(2, RW_HELLO_BAD_MAGIC, D.Error.mismatch{}, 0);
+        if (r != 0) { ret r; }
+        r = run_rogue_worker_to_coord_case(2, RW_HELLO_BAD_SEQ, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 16 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_HELLO_BAD_FLAGS, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 32 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_HELLO_BAD_LOCAL_ERR, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 48 + r; }
+
+        r = run_rogue_worker_to_coord_case(2, RW_DATA_BAD_SEQ, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 80 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_DATA_OVERSIZED_LEN, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 96 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_DATA_SHORT_LEN, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 112 + r; }
+
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_BAD_SEQ, D.Error.mismatch{}, 1);
+        if (r != 0) { ret 128 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_BAD_WOK, D.Error.mismatch{}, 1);
+        if (r != 0) { ret 144 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_ERR_CONFIG, D.Error.mismatch{}, 1);
+        if (r != 0) { ret 160 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_ERR_FAULTED, D.Error.mismatch{}, 1);
+        if (r != 0) { ret 176 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_ERR_PEER_LOST, D.Error.mismatch{}, 1);
+        if (r != 0) { ret 192 + r; }
+        r = run_rogue_worker_to_coord_case(2, RW_ACK_ERR_TIMEOUT, D.Error.timeout{}, 1);
+        if (r != 0) { ret 208 + r; }
+
+        # 3-rank coordinator fault fanout (real rank 0 + rogue rank 1 + healthy rank 2)
+        r = run_rogue_worker_to_coord_case(3, RW_HELLO_BAD_MAGIC, D.Error.mismatch{}, 0);
+        if (r != 0) { ret 224 + r; }
+        r = run_rogue_worker_to_coord_case(3, RW_ACK_ERR_TIMEOUT, D.Error.timeout{}, 1);
+        if (r != 0) { ret 240 + r; }
+    }
+
+    test tcp_collective__upload_and_sync_failure_runs_cleanup_sync_and_marks_unloaded {
+        var v0:  [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var v1:  [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+        var snt: [4]f32 = [4]f32{-3.0, -3.0, -3.0, -3.0};
+
+        # (a) fail_upload_on = 1 with device.pending = 1 on rank 1 -> cleanup B.sync runs, both mark unloaded
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+            val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v0[0], 4);
+            val d0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+            val sev0: *T.Tensor = T.sever(?tc.tapes[0], d0);
+            val s1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?v1[0], 4);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn0:  TensorSnap;
+            var sn1:  TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            tc.devs[1].pending                     = 1;
+            tc.ctxs[1].syncs                       = 0;
+            tc.ctxs[1].uploads                     = 0;
+            tc.ctxs[1].fail_upload_on              = 1;
+            tc.ctxs[1].mark_pending_on_fail_upload = 1;
+            var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{},
+            };
+            var bad: i32 = 0;
+            if (!run_jobs(?js[0], 2))                                           { bad = 2; }
+            or (!io.err_eq(js[1].err, D.Error.backend{}))                       { bad = 3; }
+            or (!io.err_eq(js[0].err, D.Error.backend{}))                       { bad = 4; }
+            or (tc.ctxs[1].syncs != 2)                                          { bad = 5; }
+            or (D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1) { bad = 6; }
+            or (!verify_unloaded_sev(?tc.tapes[0], d0, sev0, ?sn0))             { bad = 7; }
+            or (!verify_unloaded_sev(?tc.tapes[1], d1, sev1, ?sn1))             { bad = 8; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                 { bad = 9; }
+            if (bad != 0)                                                       { ret bad; }
+        }
+
+        # (b) fail_sync_on = 2 (post-upload B.sync) on rank 0 -> both fault, skip version bump, mark unloaded
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 10; }
+            val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v0[0], 4);
+            val d0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+            val sev0: *T.Tensor = T.sever(?tc.tapes[0], d0);
+            val s1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?v1[0], 4);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn0:  TensorSnap;
+            var sn1:  TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            tc.devs[0].pending      = 1;
+            tc.ctxs[0].syncs        = 0;
+            tc.ctxs[0].uploads      = 0;
+            tc.ctxs[0].fail_sync_on = 2;
+            var js: [TEST_MAX_RANKS]CollJob = [TEST_MAX_RANKS]CollJob{
+                CollJob{g: ?tc.groups[0], src: s0, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                CollJob{},
+            };
+            var bad: i32 = 0;
+            if (!run_jobs(?js[0], 2))                                           { bad = 11; }
+            or (!io.err_eq(js[0].err, D.Error.backend{}))                       { bad = 12; }
+            or (!io.err_eq(js[1].err, D.Error.backend{}))                       { bad = 13; }
+            or (tc.ctxs[0].uploads != 1 || tc.ctxs[0].syncs != 2)               { bad = 14; }
+            or (D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1) { bad = 15; }
+            or (!verify_unloaded_sev(?tc.tapes[0], d0, sev0, ?sn0))             { bad = 16; }
+            or (!verify_unloaded_sev(?tc.tapes[1], d1, sev1, ?sn1))             { bad = 17; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                 { bad = 18; }
+            if (bad != 0)                                                       { ret bad; }
+        }
+    }
+
+    test tcp_collective__peer_leave_during_wait_wakes_peer_with_peer_lost {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+
+        var v0:  [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        var snt: [4]f32    = [4]f32{-8.0, -8.0, -8.0, -8.0};
+        val s0:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v0[0], 4);
+        val d0:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+        var sn0: TensorSnap;
+        snap_tensor(d0, ?sn0);
+
+        var entered: io.TestGate;
+        io.gate_init(?entered);
+        tc.ctxs[0].download_done_gate = ?entered;
+        var j0: CollJob = CollJob{
+            g:    ?tc.groups[0],
+            src:  s0,
+            dst:  d0,
+            kind: 0,
+            op:   D.ReduceOp.sum{},
+        };
+        var t0: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_coll_job_thread, (?j0)::*u8, ?t0);
+        if (sel sp.err) {
+            tc.ctxs[0].download_done_gate = nil;
+            tcp_close(?tc, 0);
+            ret 2;
+        }
+        val gated: u1 = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+        D.dnit(?tc.groups[1]);
+        val jn: thread.Operation = thread.join(?t0);
+        tc.ctxs[0].download_done_gate = nil;
+
+        var bad: i32 = 0;
+        if (gated == 0)                                   { bad = 3; }
+        or (sel jn.err)                                   { bad = 4; }
+        or (!io.err_eq(j0.err, D.Error.peer_lost{}))      { bad = 5; }
+        or (D.faulted(?tc.groups[0]) != 1)                { bad = 6; }
+        or (!verify_untouched_raw(d0, ?sn0, ?snt[0], 16)) { bad = 7; }
+
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 8; }
+        if (bad != 0)                       { ret bad; }
+    }
+}
+$or {
+    $error("smll.dist.tcp.collective needs sockets, clock, io_queue, pages, and threads capabilities");
+}

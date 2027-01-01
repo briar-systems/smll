@@ -17,5 +17,11 @@ The directory's root module is [`smll.dist`](../dist.md).
 
 | Module | |
 | :--- | :--- |
+| [`common`](common.md) | shared internal transport helpers used by smll.dist.rendezvous and smll.dist.tcp |
 | [`rendezvous`](rendezvous.md) | in-process host-staged rendezvous transport implementing smll.dist collective and directed point-to-point groups |
+| [`tcp`](tcp.md) | loopback and TCP socket bootstrap and collective transport for smll.dist groups |
+
+| Directory | |
+| :--- | :--- |
+| [`tcp/`](tcp/README.md) | loopback and TCP socket bootstrap and collective transport for smll.dist groups |
 
