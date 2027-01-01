@@ -46,17 +46,23 @@ pub val DEADLINE_EXPIRED: u8 = 1;
 # deadline classification indicating the monotonic clock could not be read or returned invalid bounds
 pub val DEADLINE_CLOCK_ERR: u8 = 2;
 
-val NSEC_PER_SEC:   i64   = 1000000000;
-val MAX_USIZE:      usize = ~(0::usize);
-val I32_MIN_128:    i128  = (-2147483648i64)::i128;
-val I32_MAX_128:    i128  = 2147483647i128;
-val BFLOAT_SHIFT:   u32   = 16;
-val BFLOAT_HALF:    u32   = 0x7fff;
-val BFLOAT_QUIET:   u32   = 0x40;
-val FLOAT_EXPONENT: u32   = 0x7f800000;
-val FLOAT_MANTISSA: u32   = 0x007fffff;
-val F64_QUIET_NAN:  u64   = 0x7ff8000000000000u64;
-val F32_QUIET_NAN:  u32   = 0x7fc00000u32;
+val NSEC_PER_SEC:      i64   = 1000000000;
+val MAX_USIZE:         usize = ~(0::usize);
+val I32_MIN_64:        i64   = -2147483648i64;
+val I32_MAX_64:        i64   = 2147483647i64;
+val I32_MIN_128:       i128  = (-2147483648i64)::i128;
+val I32_MAX_128:       i128  = 2147483647i128;
+val I32_I64_MAX_WORLD: u64   = 0x100000000u64;
+val BFLOAT_SHIFT:      u32   = 16;
+val BFLOAT_HALF:       u32   = 0x7fff;
+val BFLOAT_QUIET:      u32   = 0x40;
+val FLOAT_EXPONENT:    u32   = 0x7f800000;
+val FLOAT_MANTISSA:    u32   = 0x007fffff;
+val F64_QUIET_NAN:     u64   = 0x7ff8000000000000u64;
+val F32_QUIET_NAN:     u32   = 0x7fc00000u32;
+
+# cache-blocked reduction tile size in elements (2 KiB for f64/i64 scratch, 1 KiB for f32 scratch)
+val REDUCE_BLOCK: usize = 256;
 
 # validated tensor metadata and inclusive element span for a collective or point-to-point call
 # ---
@@ -360,8 +366,24 @@ fun slot_ptr(first_ptr: *u8, ptr_stride: usize, k: usize) *u64 {
     ret @slot;
 }
 
-# reduce staged double buffers in fixed rank order with IEEE min/max and canonical quiet NaNs
-fun reduce_f64(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+# return 1 when rank 0's byte span does not overlap any peer rank buffer (safe to use apart fast paths)
+fun p0_disjoint(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, elem_size: usize) u1 {
+    if (world <= 1) { ret 1; }
+    var bytes: usize;
+    if (!memory.range_scaled(count, elem_size, ?bytes)) { ret 0; }
+    val p0: *u8   = slot_ptr(first_ptr, ptr_stride, 0)::*u8;
+    var k:  usize = 1;
+    for (k < world) {
+        val pk: *u8 = slot_ptr(first_ptr, ptr_stride, k)::*u8;
+        if (memory.ranges_overlap(p0, bytes, pk, bytes)) { ret 0; }
+        k = k + 1;
+    }
+    ret 1;
+}
+
+# scalar fallback for overlapping double rank buffers preserving exact element-by-element rank order
+#[inline("never")]
+fun reduce_f64_scalar(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
     val p0: *f64  = slot_ptr(first_ptr, ptr_stride, 0)::*f64;
     var j:  usize = 0;
     for (j < count) {
@@ -369,8 +391,7 @@ fun reduce_f64(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
         if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
             var k: usize = 1;
             for (k < world) {
-                val pk: *f64 = slot_ptr(first_ptr, ptr_stride, k)::*f64;
-                acc = acc + pk[j];
+                acc = acc + (slot_ptr(first_ptr, ptr_stride, k)::*f64)[j];
                 k   = k + 1;
             }
             if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
@@ -392,8 +413,151 @@ fun reduce_f64(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
     }
 }
 
-# reduce staged single buffers in fixed rank order using f64 sum/mean and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_f32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+#[inline("never")]
+#[param("p0", "apart")]
+#[param("p1", "apart")]
+fun reduce_f64_pair($rop: u8, p0: *f64, p1: *f64, count: usize) {
+    val qnan: f64   = F64_QUIET_NAN:~f64;
+    var i:    usize = 0;
+    for (i < count) {
+        $if (rop == REDUCE_SUM) {
+            p0[i] = p0[i] + p1[i];
+        }
+        $or (rop == REDUCE_MEAN) {
+            p0[i] = (p0[i] + p1[i]) / 2.0;
+        }
+        $or (rop == REDUCE_MIN) {
+            var v: f64 = F.minimum_f64(p0[i], p1[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+        }
+        $or {
+            var v: f64 = F.maximum_f64(p0[i], p1[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+        }
+        i = i + 1;
+    }
+}
+
+# separate function keeps the [REDUCE_BLOCK]f64 scratch frame off the world <= 2 paths
+#[inline("never")]
+fun reduce_f64_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:    *f64 = slot_ptr(first_ptr, ptr_stride, 0)::*f64;
+    val qnan:  f64  = F64_QUIET_NAN:~f64;
+    var denom: f64  = 0.0;
+    $if (rop == REDUCE_MEAN) { denom = world::f64; }
+    var acc: [REDUCE_BLOCK]f64;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *f64  = ?p0[off];
+        val p1:  *f64  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*f64)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = dst[i] + p1[i]; }
+            $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f64(dst[i], p1[i]); }
+            $or                                           { acc[i] = F.maximum_f64(dst[i], p1[i]); }
+            i = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *f64 = ?(slot_ptr(first_ptr, ptr_stride, k)::*f64)[off];
+            i = 0;
+            for (i < len) {
+                $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = acc[i] + pk[i]; }
+                $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f64(acc[i], pk[i]); }
+                $or                                           { acc[i] = F.maximum_f64(acc[i], pk[i]); }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *f64 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*f64)[off];
+        i = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM) {
+                dst[i] = acc[i] + plast[i];
+            }
+            $or (rop == REDUCE_MEAN) {
+                dst[i] = (acc[i] + plast[i]) / denom;
+            }
+            $or (rop == REDUCE_MIN) {
+                var v: f64 = F.minimum_f64(acc[i], plast[i]);
+                if (v != v) { v = qnan; }
+                dst[i] = v;
+            }
+            $or {
+                var v: f64 = F.maximum_f64(acc[i], plast[i]);
+                if (v != v) { v = qnan; }
+                dst[i] = v;
+            }
+            i = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# reduce staged double buffers in fixed rank order with IEEE min/max and canonical quiet NaNs
+#[inline("never")]
+fun reduce_f64(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    if (world == 1) {
+        if (rop == REDUCE_SUM) { ret; }
+        val p0:   *f64 = slot_ptr(first_ptr, ptr_stride, 0)::*f64;
+        val qnan: f64  = F64_QUIET_NAN:~f64;
+        if (rop == REDUCE_MEAN) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = p0[i] / 1.0;
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MIN) {
+            var i: usize = 0;
+            for (i < count) {
+                var v: f64 = F.minimum_f64(p0[i], p0[i]);
+                if (v != v) { v = qnan; }
+                p0[i] = v;
+                i     = i + 1;
+            }
+            ret;
+        }
+        var i: usize = 0;
+        for (i < count) {
+            var v: f64 = F.maximum_f64(p0[i], p0[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+            i     = i + 1;
+        }
+        ret;
+    }
+
+    if (!p0_disjoint(first_ptr, ptr_stride, world, count, $size_of(f64))) {
+        reduce_f64_scalar(first_ptr, ptr_stride, world, count, rop);
+        ret;
+    }
+
+    if (world == 2) {
+        val p0: *f64 = slot_ptr(first_ptr, ptr_stride, 0)::*f64;
+        val p1: *f64 = slot_ptr(first_ptr, ptr_stride, 1)::*f64;
+        if (rop == REDUCE_SUM)  { reduce_f64_pair(REDUCE_SUM, p0, p1, count); }
+        or (rop == REDUCE_MEAN) { reduce_f64_pair(REDUCE_MEAN, p0, p1, count); }
+        or (rop == REDUCE_MIN)  { reduce_f64_pair(REDUCE_MIN, p0, p1, count); }
+        or                      { reduce_f64_pair(REDUCE_MAX, p0, p1, count); }
+        ret;
+    }
+
+    if (rop == REDUCE_SUM)  { reduce_f64_blocked(REDUCE_SUM, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MEAN) { reduce_f64_blocked(REDUCE_MEAN, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MIN)  { reduce_f64_blocked(REDUCE_MIN, first_ptr, ptr_stride, world, count); }
+    or                      { reduce_f64_blocked(REDUCE_MAX, first_ptr, ptr_stride, world, count); }
+}
+
+# scalar fallback for overlapping single rank buffers preserving exact element-by-element rank order
+#[inline("never")]
+fun reduce_f32_scalar(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
     val p0: *f32  = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
     var j:  usize = 0;
     for (j < count) {
@@ -401,8 +565,7 @@ fun reduce_f32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
             var acc: f64   = p0[j]::f64;
             var k:   usize = 1;
             for (k < world) {
-                val pk: *f32 = slot_ptr(first_ptr, ptr_stride, k)::*f32;
-                acc = acc + pk[j]::f64;
+                acc = acc + (slot_ptr(first_ptr, ptr_stride, k)::*f32)[j]::f64;
                 k   = k + 1;
             }
             if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
@@ -426,8 +589,182 @@ fun reduce_f32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
     }
 }
 
-# reduce staged half buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_f16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+#[inline("never")]
+#[param("p0", "apart")]
+#[param("p1", "apart")]
+fun reduce_f32_pair($rop: u8, p0: *f32, p1: *f32, count: usize) {
+    val qnan: f32   = F32_QUIET_NAN:~f32;
+    var i:    usize = 0;
+    for (i < count) {
+        $if (rop == REDUCE_SUM) {
+            p0[i] = (p0[i]::f64 + p1[i]::f64)::f32;
+        }
+        $or (rop == REDUCE_MEAN) {
+            p0[i] = ((p0[i]::f64 + p1[i]::f64) / 2.0)::f32;
+        }
+        $or (rop == REDUCE_MIN) {
+            var v: f32 = F.minimum_f32(p0[i], p1[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+        }
+        $or {
+            var v: f32 = F.maximum_f32(p0[i], p1[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+        }
+        i = i + 1;
+    }
+}
+
+#[inline("never")]
+fun reduce_f32_sum_mean_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:    *f32 = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
+    var denom: f64  = 0.0;
+    $if (rop == REDUCE_MEAN) { denom = world::f64; }
+    var acc: [REDUCE_BLOCK]f64;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *f32  = ?p0[off];
+        val p1:  *f32  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*f32)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            acc[i] = dst[i]::f64 + p1[i]::f64;
+            i      = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *f32 = ?(slot_ptr(first_ptr, ptr_stride, k)::*f32)[off];
+            i = 0;
+            for (i < len) {
+                acc[i] = acc[i] + pk[i]::f64;
+                i      = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *f32 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*f32)[off];
+        i = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM) { dst[i] = (acc[i] + plast[i]::f64)::f32; }
+            $or                     { dst[i] = ((acc[i] + plast[i]::f64) / denom)::f32; }
+            i = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# separate function keeps [REDUCE_BLOCK]f32 off the sum/mean f64 scratch frame
+#[inline("never")]
+fun reduce_f32_minmax_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:   *f32  = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
+    val qnan: f32   = F32_QUIET_NAN:~f32;
+    var acc:  [REDUCE_BLOCK]f32;
+    var off:  usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *f32  = ?p0[off];
+        val p1:  *f32  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*f32)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            $if (rop == REDUCE_MIN) { acc[i] = F.minimum_f32(dst[i], p1[i]); }
+            $or                     { acc[i] = F.maximum_f32(dst[i], p1[i]); }
+            i = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *f32 = ?(slot_ptr(first_ptr, ptr_stride, k)::*f32)[off];
+            i = 0;
+            for (i < len) {
+                $if (rop == REDUCE_MIN) { acc[i] = F.minimum_f32(acc[i], pk[i]); }
+                $or                     { acc[i] = F.maximum_f32(acc[i], pk[i]); }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *f32 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*f32)[off];
+        i = 0;
+        for (i < len) {
+            var v: f32;
+            $if (rop == REDUCE_MIN) { v = F.minimum_f32(acc[i], plast[i]); }
+            $or                     { v = F.maximum_f32(acc[i], plast[i]); }
+            if (v != v)             { v = qnan; }
+            dst[i] = v;
+            i      = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# reduce staged single buffers in fixed rank order using f64 sum/mean and IEEE f32 min/max with canonical quiet NaNs
+#[inline("never")]
+fun reduce_f32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    if (world == 1) {
+        val p0:   *f32 = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
+        val qnan: f32  = F32_QUIET_NAN:~f32;
+        if (rop == REDUCE_SUM) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = (p0[i]::f64)::f32;
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MEAN) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = (p0[i]::f64 / 1.0)::f32;
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MIN) {
+            var i: usize = 0;
+            for (i < count) {
+                var v: f32 = F.minimum_f32(p0[i], p0[i]);
+                if (v != v) { v = qnan; }
+                p0[i] = v;
+                i     = i + 1;
+            }
+            ret;
+        }
+        var i: usize = 0;
+        for (i < count) {
+            var v: f32 = F.maximum_f32(p0[i], p0[i]);
+            if (v != v) { v = qnan; }
+            p0[i] = v;
+            i     = i + 1;
+        }
+        ret;
+    }
+
+    if (!p0_disjoint(first_ptr, ptr_stride, world, count, $size_of(f32))) {
+        reduce_f32_scalar(first_ptr, ptr_stride, world, count, rop);
+        ret;
+    }
+
+    if (world == 2) {
+        val p0: *f32 = slot_ptr(first_ptr, ptr_stride, 0)::*f32;
+        val p1: *f32 = slot_ptr(first_ptr, ptr_stride, 1)::*f32;
+        if (rop == REDUCE_SUM)  { reduce_f32_pair(REDUCE_SUM, p0, p1, count); }
+        or (rop == REDUCE_MEAN) { reduce_f32_pair(REDUCE_MEAN, p0, p1, count); }
+        or (rop == REDUCE_MIN)  { reduce_f32_pair(REDUCE_MIN, p0, p1, count); }
+        or                      { reduce_f32_pair(REDUCE_MAX, p0, p1, count); }
+        ret;
+    }
+
+    if (rop == REDUCE_SUM)  { reduce_f32_sum_mean_blocked(REDUCE_SUM, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MEAN) { reduce_f32_sum_mean_blocked(REDUCE_MEAN, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MIN)  { reduce_f32_minmax_blocked(REDUCE_MIN, first_ptr, ptr_stride, world, count); }
+    or                      { reduce_f32_minmax_blocked(REDUCE_MAX, first_ptr, ptr_stride, world, count); }
+}
+
+# scalar fallback for overlapping half rank buffers preserving exact element-by-element rank order
+#[inline("never")]
+fun reduce_f16_scalar(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
     val p0: *f16  = slot_ptr(first_ptr, ptr_stride, 0)::*f16;
     var j:  usize = 0;
     for (j < count) {
@@ -435,8 +772,7 @@ fun reduce_f16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
         if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
             var k: usize = 1;
             for (k < world) {
-                val pk: *f16 = slot_ptr(first_ptr, ptr_stride, k)::*f16;
-                acc = acc + pk[j]::f32;
+                acc = acc + (slot_ptr(first_ptr, ptr_stride, k)::*f16)[j]::f32;
                 k   = k + 1;
             }
             if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
@@ -458,8 +794,157 @@ fun reduce_f16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
     }
 }
 
-# reduce staged bfloat buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
-fun reduce_bf16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+#[inline("never")]
+#[param("p0", "apart")]
+#[param("p1", "apart")]
+fun reduce_f16_pair($rop: u8, p0: *f16, p1: *f16, count: usize) {
+    val qnan: f32   = F32_QUIET_NAN:~f32;
+    var i:    usize = 0;
+    for (i < count) {
+        $if (rop == REDUCE_SUM) {
+            p0[i] = (p0[i]::f32 + p1[i]::f32)::f16;
+        }
+        $or (rop == REDUCE_MEAN) {
+            p0[i] = ((p0[i]::f32 + p1[i]::f32) / 2.0f32)::f16;
+        }
+        $or (rop == REDUCE_MIN) {
+            var v: f32 = F.minimum_f32(p0[i]::f32, p1[i]::f32);
+            if (v != v) { v = qnan; }
+            p0[i] = v::f16;
+        }
+        $or {
+            var v: f32 = F.maximum_f32(p0[i]::f32, p1[i]::f32);
+            if (v != v) { v = qnan; }
+            p0[i] = v::f16;
+        }
+        i = i + 1;
+    }
+}
+
+#[inline("never")]
+fun reduce_f16_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:    *f16 = slot_ptr(first_ptr, ptr_stride, 0)::*f16;
+    val qnan:  f32  = F32_QUIET_NAN:~f32;
+    var denom: f32  = 0.0f32;
+    $if (rop == REDUCE_MEAN) { denom = world::f32; }
+    var acc: [REDUCE_BLOCK]f32;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *f16  = ?p0[off];
+        val p1:  *f16  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*f16)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = dst[i]::f32 + p1[i]::f32; }
+            $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f32(dst[i]::f32, p1[i]::f32); }
+            $or                                           { acc[i] = F.maximum_f32(dst[i]::f32, p1[i]::f32); }
+            i = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *f16 = ?(slot_ptr(first_ptr, ptr_stride, k)::*f16)[off];
+            i = 0;
+            for (i < len) {
+                $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = acc[i] + pk[i]::f32; }
+                $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f32(acc[i], pk[i]::f32); }
+                $or                                           { acc[i] = F.maximum_f32(acc[i], pk[i]::f32); }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *f16 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*f16)[off];
+        i = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM) {
+                dst[i] = (acc[i] + plast[i]::f32)::f16;
+            }
+            $or (rop == REDUCE_MEAN) {
+                dst[i] = ((acc[i] + plast[i]::f32) / denom)::f16;
+            }
+            $or (rop == REDUCE_MIN) {
+                var v: f32 = F.minimum_f32(acc[i], plast[i]::f32);
+                if (v != v) { v = qnan; }
+                dst[i] = v::f16;
+            }
+            $or {
+                var v: f32 = F.maximum_f32(acc[i], plast[i]::f32);
+                if (v != v) { v = qnan; }
+                dst[i] = v::f16;
+            }
+            i = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# reduce staged half buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+#[inline("never")]
+fun reduce_f16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    if (world == 1) {
+        val p0:   *f16 = slot_ptr(first_ptr, ptr_stride, 0)::*f16;
+        val qnan: f32  = F32_QUIET_NAN:~f32;
+        if (rop == REDUCE_SUM) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = (p0[i]::f32)::f16;
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MEAN) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = (p0[i]::f32 / 1.0f32)::f16;
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MIN) {
+            var i: usize = 0;
+            for (i < count) {
+                var v: f32 = F.minimum_f32(p0[i]::f32, p0[i]::f32);
+                if (v != v) { v = qnan; }
+                p0[i] = v::f16;
+                i     = i + 1;
+            }
+            ret;
+        }
+        var i: usize = 0;
+        for (i < count) {
+            var v: f32 = F.maximum_f32(p0[i]::f32, p0[i]::f32);
+            if (v != v) { v = qnan; }
+            p0[i] = v::f16;
+            i     = i + 1;
+        }
+        ret;
+    }
+
+    if (!p0_disjoint(first_ptr, ptr_stride, world, count, $size_of(f16))) {
+        reduce_f16_scalar(first_ptr, ptr_stride, world, count, rop);
+        ret;
+    }
+
+    if (world == 2) {
+        val p0: *f16 = slot_ptr(first_ptr, ptr_stride, 0)::*f16;
+        val p1: *f16 = slot_ptr(first_ptr, ptr_stride, 1)::*f16;
+        if (rop == REDUCE_SUM)  { reduce_f16_pair(REDUCE_SUM, p0, p1, count); }
+        or (rop == REDUCE_MEAN) { reduce_f16_pair(REDUCE_MEAN, p0, p1, count); }
+        or (rop == REDUCE_MIN)  { reduce_f16_pair(REDUCE_MIN, p0, p1, count); }
+        or                      { reduce_f16_pair(REDUCE_MAX, p0, p1, count); }
+        ret;
+    }
+
+    if (rop == REDUCE_SUM)  { reduce_f16_blocked(REDUCE_SUM, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MEAN) { reduce_f16_blocked(REDUCE_MEAN, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MIN)  { reduce_f16_blocked(REDUCE_MIN, first_ptr, ptr_stride, world, count); }
+    or                      { reduce_f16_blocked(REDUCE_MAX, first_ptr, ptr_stride, world, count); }
+}
+
+# scalar fallback for overlapping bfloat rank buffers preserving exact element-by-element rank order
+#[inline("never")]
+fun reduce_bf16_scalar(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
     val p0: *u16  = slot_ptr(first_ptr, ptr_stride, 0)::*u16;
     var j:  usize = 0;
     for (j < count) {
@@ -467,8 +952,7 @@ fun reduce_bf16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, r
         if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
             var k: usize = 1;
             for (k < world) {
-                val pk: *u16 = slot_ptr(first_ptr, ptr_stride, k)::*u16;
-                acc = acc + bfloat_to_f32(pk[j]);
+                acc = acc + bfloat_to_f32((slot_ptr(first_ptr, ptr_stride, k)::*u16)[j]);
                 k   = k + 1;
             }
             if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
@@ -490,8 +974,157 @@ fun reduce_bf16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, r
     }
 }
 
-# reduce staged int32 buffers in fixed rank order using i128 sum/mean (clamped once on sum) and signed min/max
-fun reduce_i32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+#[inline("never")]
+#[param("p0", "apart")]
+#[param("p1", "apart")]
+fun reduce_bf16_pair($rop: u8, p0: *u16, p1: *u16, count: usize) {
+    val qnan: f32   = F32_QUIET_NAN:~f32;
+    var i:    usize = 0;
+    for (i < count) {
+        $if (rop == REDUCE_SUM) {
+            p0[i] = f32_to_bfloat(bfloat_to_f32(p0[i]) + bfloat_to_f32(p1[i]));
+        }
+        $or (rop == REDUCE_MEAN) {
+            p0[i] = f32_to_bfloat((bfloat_to_f32(p0[i]) + bfloat_to_f32(p1[i])) / 2.0f32);
+        }
+        $or (rop == REDUCE_MIN) {
+            var v: f32 = F.minimum_f32(bfloat_to_f32(p0[i]), bfloat_to_f32(p1[i]));
+            if (v != v) { v = qnan; }
+            p0[i] = f32_to_bfloat(v);
+        }
+        $or {
+            var v: f32 = F.maximum_f32(bfloat_to_f32(p0[i]), bfloat_to_f32(p1[i]));
+            if (v != v) { v = qnan; }
+            p0[i] = f32_to_bfloat(v);
+        }
+        i = i + 1;
+    }
+}
+
+#[inline("never")]
+fun reduce_bf16_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:    *u16 = slot_ptr(first_ptr, ptr_stride, 0)::*u16;
+    val qnan:  f32  = F32_QUIET_NAN:~f32;
+    var denom: f32  = 0.0f32;
+    $if (rop == REDUCE_MEAN) { denom = world::f32; }
+    var acc: [REDUCE_BLOCK]f32;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *u16  = ?p0[off];
+        val p1:  *u16  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*u16)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = bfloat_to_f32(dst[i]) + bfloat_to_f32(p1[i]); }
+            $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f32(bfloat_to_f32(dst[i]), bfloat_to_f32(p1[i])); }
+            $or                                           { acc[i] = F.maximum_f32(bfloat_to_f32(dst[i]), bfloat_to_f32(p1[i])); }
+            i = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *u16 = ?(slot_ptr(first_ptr, ptr_stride, k)::*u16)[off];
+            i = 0;
+            for (i < len) {
+                $if (rop == REDUCE_SUM || rop == REDUCE_MEAN) { acc[i] = acc[i] + bfloat_to_f32(pk[i]); }
+                $or (rop == REDUCE_MIN)                       { acc[i] = F.minimum_f32(acc[i], bfloat_to_f32(pk[i])); }
+                $or                                           { acc[i] = F.maximum_f32(acc[i], bfloat_to_f32(pk[i])); }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *u16 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*u16)[off];
+        i = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM) {
+                dst[i] = f32_to_bfloat(acc[i] + bfloat_to_f32(plast[i]));
+            }
+            $or (rop == REDUCE_MEAN) {
+                dst[i] = f32_to_bfloat((acc[i] + bfloat_to_f32(plast[i])) / denom);
+            }
+            $or (rop == REDUCE_MIN) {
+                var v: f32 = F.minimum_f32(acc[i], bfloat_to_f32(plast[i]));
+                if (v != v) { v = qnan; }
+                dst[i] = f32_to_bfloat(v);
+            }
+            $or {
+                var v: f32 = F.maximum_f32(acc[i], bfloat_to_f32(plast[i]));
+                if (v != v) { v = qnan; }
+                dst[i] = f32_to_bfloat(v);
+            }
+            i = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# reduce staged bfloat buffers in fixed rank order using f32 accumulation and IEEE f32 min/max with canonical quiet NaNs
+#[inline("never")]
+fun reduce_bf16(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    if (world == 1) {
+        val p0:   *u16 = slot_ptr(first_ptr, ptr_stride, 0)::*u16;
+        val qnan: f32  = F32_QUIET_NAN:~f32;
+        if (rop == REDUCE_SUM) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = f32_to_bfloat(bfloat_to_f32(p0[i]));
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MEAN) {
+            var i: usize = 0;
+            for (i < count) {
+                p0[i] = f32_to_bfloat(bfloat_to_f32(p0[i]) / 1.0f32);
+                i     = i + 1;
+            }
+            ret;
+        }
+        if (rop == REDUCE_MIN) {
+            var i: usize = 0;
+            for (i < count) {
+                var v: f32 = F.minimum_f32(bfloat_to_f32(p0[i]), bfloat_to_f32(p0[i]));
+                if (v != v) { v = qnan; }
+                p0[i] = f32_to_bfloat(v);
+                i     = i + 1;
+            }
+            ret;
+        }
+        var i: usize = 0;
+        for (i < count) {
+            var v: f32 = F.maximum_f32(bfloat_to_f32(p0[i]), bfloat_to_f32(p0[i]));
+            if (v != v) { v = qnan; }
+            p0[i] = f32_to_bfloat(v);
+            i     = i + 1;
+        }
+        ret;
+    }
+
+    if (!p0_disjoint(first_ptr, ptr_stride, world, count, $size_of(u16))) {
+        reduce_bf16_scalar(first_ptr, ptr_stride, world, count, rop);
+        ret;
+    }
+
+    if (world == 2) {
+        val p0: *u16 = slot_ptr(first_ptr, ptr_stride, 0)::*u16;
+        val p1: *u16 = slot_ptr(first_ptr, ptr_stride, 1)::*u16;
+        if (rop == REDUCE_SUM)  { reduce_bf16_pair(REDUCE_SUM, p0, p1, count); }
+        or (rop == REDUCE_MEAN) { reduce_bf16_pair(REDUCE_MEAN, p0, p1, count); }
+        or (rop == REDUCE_MIN)  { reduce_bf16_pair(REDUCE_MIN, p0, p1, count); }
+        or                      { reduce_bf16_pair(REDUCE_MAX, p0, p1, count); }
+        ret;
+    }
+
+    if (rop == REDUCE_SUM)  { reduce_bf16_blocked(REDUCE_SUM, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MEAN) { reduce_bf16_blocked(REDUCE_MEAN, first_ptr, ptr_stride, world, count); }
+    or (rop == REDUCE_MIN)  { reduce_bf16_blocked(REDUCE_MIN, first_ptr, ptr_stride, world, count); }
+    or                      { reduce_bf16_blocked(REDUCE_MAX, first_ptr, ptr_stride, world, count); }
+}
+
+# exact i128 fallback for overlapping int32 rank buffers or world > 2^32
+#[inline("never")]
+fun reduce_i32_scalar(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
     val p0: *i32  = slot_ptr(first_ptr, ptr_stride, 0)::*i32;
     var j:  usize = 0;
     for (j < count) {
@@ -499,8 +1132,7 @@ fun reduce_i32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
             var acc: i128  = p0[j]::i128;
             var k:   usize = 1;
             for (k < world) {
-                val pk: *i32 = slot_ptr(first_ptr, ptr_stride, k)::*i32;
-                acc = acc + pk[j]::i128;
+                acc = acc + (slot_ptr(first_ptr, ptr_stride, k)::*i32)[j]::i128;
                 k   = k + 1;
             }
             if (rop == REDUCE_MEAN) {
@@ -528,6 +1160,170 @@ fun reduce_i32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, ro
             p0[j] = acc;
         }
         j = j + 1;
+    }
+}
+
+#[inline("never")]
+#[param("p0", "apart")]
+#[param("p1", "apart")]
+fun reduce_i32_pair($rop: u8, p0: *i32, p1: *i32, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        $if (rop == REDUCE_SUM) {
+            var v: i64 = p0[i]::i64 + p1[i]::i64;
+            if (v > I32_MAX_64) { v = I32_MAX_64; }
+            or (v < I32_MIN_64) { v = I32_MIN_64; }
+            p0[i] = v::i32;
+        }
+        $or (rop == REDUCE_MEAN) {
+            p0[i] = ((p0[i]::i64 + p1[i]::i64) / 2i64)::i32;
+        }
+        $or (rop == REDUCE_MIN) {
+            if (p1[i] < p0[i]) { p0[i] = p1[i]; }
+        }
+        $or {
+            if (p1[i] > p0[i]) { p0[i] = p1[i]; }
+        }
+        i = i + 1;
+    }
+}
+
+# world <= 2^32 guarantees world * i32::MIN >= i64::MIN and world * i32::MAX < i64::MAX without overflow
+#[inline("never")]
+fun reduce_i32_sum_mean_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:    *i32 = slot_ptr(first_ptr, ptr_stride, 0)::*i32;
+    var denom: i64  = 0;
+    $if (rop == REDUCE_MEAN) { denom = world::i64; }
+    var acc: [REDUCE_BLOCK]i64;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *i32  = ?p0[off];
+        val p1:  *i32  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*i32)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            acc[i] = dst[i]::i64 + p1[i]::i64;
+            i      = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *i32 = ?(slot_ptr(first_ptr, ptr_stride, k)::*i32)[off];
+            i = 0;
+            for (i < len) {
+                acc[i] = acc[i] + pk[i]::i64;
+                i      = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *i32 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*i32)[off];
+        i = 0;
+        for (i < len) {
+            $if (rop == REDUCE_SUM) {
+                var v: i64 = acc[i] + plast[i]::i64;
+                if (v > I32_MAX_64) { v = I32_MAX_64; }
+                or (v < I32_MIN_64) { v = I32_MIN_64; }
+                dst[i] = v::i32;
+            }
+            $or {
+                dst[i] = ((acc[i] + plast[i]::i64) / denom)::i32;
+            }
+            i = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+#[inline("never")]
+fun reduce_i32_minmax_blocked($rop: u8, first_ptr: *u8, ptr_stride: usize, world: usize, count: usize) {
+    val p0:  *i32  = slot_ptr(first_ptr, ptr_stride, 0)::*i32;
+    var acc: [REDUCE_BLOCK]i32;
+    var off: usize = 0;
+
+    for (off < count) {
+        var len: usize = count - off;
+        if (len > REDUCE_BLOCK) { len = REDUCE_BLOCK; }
+        val dst: *i32  = ?p0[off];
+        val p1:  *i32  = ?(slot_ptr(first_ptr, ptr_stride, 1)::*i32)[off];
+        var i:   usize = 0;
+        for (i < len) {
+            var v: i32 = dst[i];
+            $if (rop == REDUCE_MIN) {
+                if (p1[i] < v) { v = p1[i]; }
+            }
+            $or {
+                if (p1[i] > v) { v = p1[i]; }
+            }
+            acc[i] = v;
+            i      = i + 1;
+        }
+        var k: usize = 2;
+        for (k + 1 < world) {
+            val pk: *i32 = ?(slot_ptr(first_ptr, ptr_stride, k)::*i32)[off];
+            i = 0;
+            for (i < len) {
+                $if (rop == REDUCE_MIN) {
+                    if (pk[i] < acc[i]) { acc[i] = pk[i]; }
+                }
+                $or {
+                    if (pk[i] > acc[i]) { acc[i] = pk[i]; }
+                }
+                i = i + 1;
+            }
+            k = k + 1;
+        }
+        val plast: *i32 = ?(slot_ptr(first_ptr, ptr_stride, world - 1)::*i32)[off];
+        i = 0;
+        for (i < len) {
+            var v: i32 = acc[i];
+            $if (rop == REDUCE_MIN) {
+                if (plast[i] < v) { v = plast[i]; }
+            }
+            $or {
+                if (plast[i] > v) { v = plast[i]; }
+            }
+            dst[i] = v;
+            i      = i + 1;
+        }
+        off = off + len;
+    }
+}
+
+# reduce staged int32 buffers in fixed rank order using exact i64/i128 sum/mean (clamped once on sum) and signed min/max
+#[inline("never")]
+fun reduce_i32(first_ptr: *u8, ptr_stride: usize, world: usize, count: usize, rop: u8) {
+    if (world == 1) { ret; }
+
+    if (!p0_disjoint(first_ptr, ptr_stride, world, count, $size_of(i32))) {
+        reduce_i32_scalar(first_ptr, ptr_stride, world, count, rop);
+        ret;
+    }
+
+    if (world == 2) {
+        val p0: *i32 = slot_ptr(first_ptr, ptr_stride, 0)::*i32;
+        val p1: *i32 = slot_ptr(first_ptr, ptr_stride, 1)::*i32;
+        if (rop == REDUCE_SUM)  { reduce_i32_pair(REDUCE_SUM, p0, p1, count); }
+        or (rop == REDUCE_MEAN) { reduce_i32_pair(REDUCE_MEAN, p0, p1, count); }
+        or (rop == REDUCE_MIN)  { reduce_i32_pair(REDUCE_MIN, p0, p1, count); }
+        or                      { reduce_i32_pair(REDUCE_MAX, p0, p1, count); }
+        ret;
+    }
+
+    if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+        if (world::u64 <= I32_I64_MAX_WORLD) {
+            if (rop == REDUCE_SUM) { reduce_i32_sum_mean_blocked(REDUCE_SUM, first_ptr, ptr_stride, world, count); }
+            or                     { reduce_i32_sum_mean_blocked(REDUCE_MEAN, first_ptr, ptr_stride, world, count); }
+        }
+        or {
+            reduce_i32_scalar(first_ptr, ptr_stride, world, count, rop);
+        }
+    }
+    or (rop == REDUCE_MIN) {
+        reduce_i32_minmax_blocked(REDUCE_MIN, first_ptr, ptr_stride, world, count);
+    }
+    or {
+        reduce_i32_minmax_blocked(REDUCE_MAX, first_ptr, ptr_stride, world, count);
     }
 }
 
@@ -933,6 +1729,463 @@ test common_reduce__strided_matches_contiguous_and_nan_rules {
     };
     if (reduce_staged((?bslots[0].staged)::*u8, $size_of(StridedSlot), 3, 1, B.DType.double{}, D.ReduceOp.sum{})) { ret 86; }
     if (g0[0] != 0x3ff0000000000000u64)                                                                           { ret 87; }
+}
+
+#[testing]
+fun ref_reduce_scalar(ptrs: **u64, world: usize, count: usize, dtype: B.DType, rop: u8) {
+    if (sel dtype.double) {
+        val p0:   *f64  = ptrs[0]::*f64;
+        val qnan: f64   = F64_QUIET_NAN:~f64;
+        var j:    usize = 0;
+        for (j < count) {
+            var acc: f64 = p0[j];
+            if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + (ptrs[k]::*f64)[j];
+                    k   = k + 1;
+                }
+                if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
+            }
+            or {
+                if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, acc); }
+                or                     { acc = F.maximum_f64(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f64 = (ptrs[k]::*f64)[j];
+                    if (rop == REDUCE_MIN) { acc = F.minimum_f64(acc, v); }
+                    or                     { acc = F.maximum_f64(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = qnan; }
+            }
+            p0[j] = acc;
+            j     = j + 1;
+        }
+        ret;
+    }
+    if (sel dtype.single) {
+        val p0:   *f32  = ptrs[0]::*f32;
+        val qnan: f32   = F32_QUIET_NAN:~f32;
+        var j:    usize = 0;
+        for (j < count) {
+            if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+                var acc: f64   = p0[j]::f64;
+                var k:   usize = 1;
+                for (k < world) {
+                    acc = acc + (ptrs[k]::*f32)[j]::f64;
+                    k   = k + 1;
+                }
+                if (rop == REDUCE_MEAN) { acc = acc / world::f64; }
+                p0[j] = acc::f32;
+            }
+            or {
+                var acc: f32 = p0[j];
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+                or                     { acc = F.maximum_f32(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f32 = (ptrs[k]::*f32)[j];
+                    if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, v); }
+                    or                     { acc = F.maximum_f32(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = qnan; }
+                p0[j] = acc;
+            }
+            j = j + 1;
+        }
+        ret;
+    }
+    if (sel dtype.half) {
+        val p0:   *f16  = ptrs[0]::*f16;
+        val qnan: f32   = F32_QUIET_NAN:~f32;
+        var j:    usize = 0;
+        for (j < count) {
+            var acc: f32 = p0[j]::f32;
+            if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + (ptrs[k]::*f16)[j]::f32;
+                    k   = k + 1;
+                }
+                if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+            }
+            or {
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+                or                     { acc = F.maximum_f32(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f32 = (ptrs[k]::*f16)[j]::f32;
+                    if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, v); }
+                    or                     { acc = F.maximum_f32(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = qnan; }
+            }
+            p0[j] = acc::f16;
+            j     = j + 1;
+        }
+        ret;
+    }
+    if (sel dtype.bfloat) {
+        val p0:   *u16  = ptrs[0]::*u16;
+        val qnan: f32   = F32_QUIET_NAN:~f32;
+        var j:    usize = 0;
+        for (j < count) {
+            var acc: f32 = bfloat_to_f32(p0[j]);
+            if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+                var k: usize = 1;
+                for (k < world) {
+                    acc = acc + bfloat_to_f32((ptrs[k]::*u16)[j]);
+                    k   = k + 1;
+                }
+                if (rop == REDUCE_MEAN) { acc = acc / world::f32; }
+            }
+            or {
+                if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, acc); }
+                or                     { acc = F.maximum_f32(acc, acc); }
+                var k: usize = 1;
+                for (k < world) {
+                    val v: f32 = bfloat_to_f32((ptrs[k]::*u16)[j]);
+                    if (rop == REDUCE_MIN) { acc = F.minimum_f32(acc, v); }
+                    or                     { acc = F.maximum_f32(acc, v); }
+                    k = k + 1;
+                }
+                if (acc != acc) { acc = qnan; }
+            }
+            p0[j] = f32_to_bfloat(acc);
+            j     = j + 1;
+        }
+        ret;
+    }
+    val p0: *i32  = ptrs[0]::*i32;
+    var j:  usize = 0;
+    for (j < count) {
+        if (rop == REDUCE_SUM || rop == REDUCE_MEAN) {
+            var acc: i128  = p0[j]::i128;
+            var k:   usize = 1;
+            for (k < world) {
+                acc = acc + (ptrs[k]::*i32)[j]::i128;
+                k   = k + 1;
+            }
+            if (rop == REDUCE_MEAN) {
+                acc = acc / world::i128;
+            }
+            or {
+                if (acc > I32_MAX_128) { acc = I32_MAX_128; }
+                or (acc < I32_MIN_128) { acc = I32_MIN_128; }
+            }
+            p0[j] = acc::i32;
+        }
+        or {
+            var acc: i32   = p0[j];
+            var k:   usize = 1;
+            for (k < world) {
+                val v: i32 = (ptrs[k]::*i32)[j];
+                if (rop == REDUCE_MIN) {
+                    if (v < acc) { acc = v; }
+                }
+                or {
+                    if (v > acc) { acc = v; }
+                }
+                k = k + 1;
+            }
+            p0[j] = acc;
+        }
+        j = j + 1;
+    }
+}
+
+#[testing]
+fun fill_edge_buf(buf: ptr, count: usize, dtype: B.DType, rank: usize) {
+    if (sel dtype.double) {
+        val pat: [16]u64 = [16]u64{
+            0x8000000000000000u64, 0x0000000000000000u64, 0x3ff0000000000000u64, 0xbff0000000000000u64,
+            0x7ff0000000000001u64, 0x7ff8000000000123u64, 0x7ff0000000000000u64, 0xfff0000000000000u64,
+            0x7fefffffffffffffu64, 0xffefffffffffffffu64, 0x0000000000000001u64, 0x000fffffffffffffu64,
+            0x3ca0000000000000u64, 0x3fe0000000000000u64, 0xbfc0000000000000u64, 0x4024000000000000u64,
+        };
+        val p: *u64  = buf::*u64;
+        var i: usize = 0;
+        for (i < count) {
+            var idx: usize = (i + rank * 7) & 15;
+            # place non-associative triplets across block boundaries
+            if (i == 0 || i == REDUCE_BLOCK - 1 || i == REDUCE_BLOCK || i == REDUCE_BLOCK + 1) {
+                if (rank == 0) { idx = 2; }
+                or (rank <= 2) { idx = 12; }
+                or             { idx = 13; }
+            }
+            p[i] = pat[idx];
+            i    = i + 1;
+        }
+        ret;
+    }
+    if (sel dtype.single) {
+        val pat: [16]u32 = [16]u32{
+            0x80000000u32, 0x00000000u32, 0x3f800000u32, 0xbf800000u32,
+            0x7f800001u32, 0x7fc00055u32, 0x7f800000u32, 0xff800000u32,
+            0x7f7fffffu32, 0xff7fffffu32, 0x00000001u32, 0x007fffffu32,
+            0x5a000000u32, 0xda000000u32, 0x33800000u32, 0x40400000u32,
+        };
+        val p: *u32  = buf::*u32;
+        var i: usize = 0;
+        for (i < count) {
+            var idx: usize = (i + rank * 7) & 15;
+            if (i == 0 || i == REDUCE_BLOCK - 1 || i == REDUCE_BLOCK || i == REDUCE_BLOCK + 1) {
+                if (rank == 0) { idx = 12; }
+                or (rank == 1) { idx = 2; }
+                or (rank == 2) { idx = 13; }
+                or             { idx = 14; }
+            }
+            p[i] = pat[idx];
+            i    = i + 1;
+        }
+        ret;
+    }
+    if (sel dtype.half) {
+        val pat: [16]u16 = [16]u16{
+            0x8000u16, 0x0000u16, 0x3c00u16, 0xbc00u16,
+            0x7c01u16, 0x7e05u16, 0x7c00u16, 0xfc00u16,
+            0x7bffu16, 0xfbffu16, 0x0001u16, 0x03ffu16,
+            0x1000u16, 0x7a00u16, 0xfa00u16, 0x3800u16,
+        };
+        val p: *u16  = buf::*u16;
+        var i: usize = 0;
+        for (i < count) {
+            var idx: usize = (i + rank * 7) & 15;
+            if (i == 0 || i == REDUCE_BLOCK - 1 || i == REDUCE_BLOCK || i == REDUCE_BLOCK + 1) {
+                if (rank == 0) { idx = 2; }
+                or (rank <= 2) { idx = 12; }
+                or             { idx = 15; }
+            }
+            p[i] = pat[idx];
+            i    = i + 1;
+        }
+        ret;
+    }
+    if (sel dtype.bfloat) {
+        val pat: [16]u16 = [16]u16{
+            0x8000u16, 0x0000u16, 0x3f80u16, 0xbf80u16,
+            0x7f81u16, 0x7fc3u16, 0x7f80u16, 0xff80u16,
+            0x7f7fu16, 0xff7fu16, 0x0001u16, 0x007fu16,
+            0x3b80u16, 0x3f00u16, 0xbe80u16, 0x4040u16,
+        };
+        val p: *u16  = buf::*u16;
+        var i: usize = 0;
+        for (i < count) {
+            var idx: usize = (i + rank * 7) & 15;
+            if (i == 0 || i == REDUCE_BLOCK - 1 || i == REDUCE_BLOCK || i == REDUCE_BLOCK + 1) {
+                if (rank == 0) { idx = 2; }
+                or (rank <= 2) { idx = 12; }
+                or             { idx = 13; }
+            }
+            p[i] = pat[idx];
+            i    = i + 1;
+        }
+        ret;
+    }
+    val i32_max: i32     = 2147483647i32;
+    val i32_min: i32     = (-2147483648i64)::i32;
+    val pat:     [16]i32 = [16]i32{
+        i32_max, i32_min, i32_max - 1, i32_min + 1,
+        0, 1, -1, -3,
+        -4, -2, 10, -20,
+        1073741824, -1073741824, 7, -9,
+    };
+    val p: *i32  = buf::*i32;
+    var i: usize = 0;
+    for (i < count) {
+        p[i] = pat[(i + rank * 7) & 15];
+        i    = i + 1;
+    }
+}
+
+#[testing]
+fun is_quiet_nan_bits(dt: B.DType, a: *u8, idx: usize) u1 {
+    if (sel dt.double) {
+        val bits: u64 = (a::*u64)[idx];
+        ret (bits & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 &&
+            (bits & 0x0008000000000000u64) != 0;
+    }
+    if (sel dt.single) {
+        val bits: u32 = (a::*u32)[idx];
+        ret (bits & 0x7f800000u32) == 0x7f800000u32 &&
+            (bits & 0x00400000u32) != 0;
+    }
+    if (sel dt.half) {
+        val bits: u16 = (a::*u16)[idx];
+        ret (bits & 0x7c00u16) == 0x7c00u16 &&
+            (bits & 0x0200u16) != 0;
+    }
+    if (sel dt.bfloat) {
+        val bits: u16 = (a::*u16)[idx];
+        ret (bits & 0x7f80u16) == 0x7f80u16 &&
+            (bits & 0x0040u16) != 0;
+    }
+    ret 0;
+}
+
+#[testing]
+fun elems_match_contract(dt: B.DType, rop: u8, got: *u8, want: *u8, count: usize) u1 {
+    val es: usize = B.size(dt);
+    if (bytes_eq(got, want, count * es)) { ret 1; }
+    # min/max must match exact canonical NaN bits; sum/mean may pick either input's quieted NaN payload
+    if (rop == REDUCE_MIN || rop == REDUCE_MAX || sel dt.int32) { ret 0; }
+    var i: usize = 0;
+    for (i < count) {
+        if (!bytes_eq(?got[i * es], ?want[i * es], es)) {
+            if (!is_quiet_nan_bits(dt, got, i) || !is_quiet_nan_bits(dt, want, i)) { ret 0; }
+        }
+        i = i + 1;
+    }
+    ret 1;
+}
+
+test common_reduce__multiblock_matrix_matches_scalar_ref {
+    val max_count: usize         = 2 * REDUCE_BLOCK + 13;
+    val dts:       [5]B.DType    = [5]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.int32{}};
+    val ops:       [4]D.ReduceOp = [4]D.ReduceOp{D.ReduceOp.sum{}, D.ReduceOp.mean{}, D.ReduceOp.min{}, D.ReduceOp.max{}};
+    val worlds:    [5]usize      = [5]usize{1, 2, 3, 4, 8};
+    val counts:    [8]usize      = [8]usize{1, 2, 3, 7, REDUCE_BLOCK - 1, REDUCE_BLOCK, REDUCE_BLOCK + 1, max_count};
+
+    var got_bufs: [8][526]u64;
+    var ref_bufs: [8][526]u64;
+    var got_ptrs: [8]*u64;
+    var ref_ptrs: [8]*u64;
+    val stride:   usize = 526 * 8;
+
+    var di: usize = 0;
+    for (di < 5) {
+        val dt: B.DType = dts[di];
+        val es: usize   = B.size(dt);
+        var oi: usize   = 0;
+        for (oi < 4) {
+            val op:  D.ReduceOp = ops[oi];
+            val rop: u8         = reduce_op_code(op);
+            var wi:  usize      = 0;
+            for (wi < 5) {
+                val w:  usize = worlds[wi];
+                var ci: usize = 0;
+                for (ci < 8) {
+                    val c:  usize = counts[ci];
+                    val nb: usize = c * es;
+                    var r:  usize = 0;
+                    for (r < w) {
+                        fill_u8((?got_bufs[r][0])::*u8, stride, (0x5au8 + r::u8));
+                        fill_u8((?ref_bufs[r][0])::*u8, stride, (0x5au8 + r::u8));
+                        fill_edge_buf(?got_bufs[r][0], c, dt, r);
+                        copy_bytes((?ref_bufs[r][0])::*u8, (?got_bufs[r][0])::*u8, nb);
+                        got_ptrs[r] = ?got_bufs[r][0];
+                        ref_ptrs[r] = ?ref_bufs[r][0];
+                        r           = r + 1;
+                    }
+                    if (!reduce_staged((?got_ptrs[0])::*u8, $size_of(*u64), w, c, dt, op)) {
+                        ret 1;
+                    }
+                    ref_reduce_scalar(?ref_ptrs[0], w, c, dt, rop);
+                    if (!elems_match_contract(dt, rop, (?got_bufs[0][0])::*u8, (?ref_bufs[0][0])::*u8, c)) {
+                        ret (10 + di * 4 + oi)::i32;
+                    }
+                    # verify sentinel byte immediately past count is untouched
+                    val g_bytes: *u8 = (?got_bufs[0][0])::*u8;
+                    val r_bytes: *u8 = (?ref_bufs[0][0])::*u8;
+                    if (!bytes_eq(?g_bytes[nb], ?r_bytes[nb], stride - nb)) {
+                        ret (40 + di * 4 + oi)::i32;
+                    }
+                    ci = ci + 1;
+                }
+                wi = wi + 1;
+            }
+            oi = oi + 1;
+        }
+        di = di + 1;
+    }
+}
+
+test common_reduce__aliased_slots_match_scalar_ref {
+    val dts:    [5]B.DType    = [5]B.DType{B.DType.double{}, B.DType.single{}, B.DType.half{}, B.DType.bfloat{}, B.DType.int32{}};
+    val ops:    [4]D.ReduceOp = [4]D.ReduceOp{D.ReduceOp.sum{}, D.ReduceOp.mean{}, D.ReduceOp.min{}, D.ReduceOp.max{}};
+    val counts: [4]usize      = [4]usize{1, 7, REDUCE_BLOCK, REDUCE_BLOCK + 5};
+
+    var got_bufs: [4][262]u64;
+    var ref_bufs: [4][262]u64;
+    var got_ptrs: [4]*u64;
+    var ref_ptrs: [4]*u64;
+
+    var di: usize = 0;
+    for (di < 5) {
+        val dt: B.DType = dts[di];
+        val es: usize   = B.size(dt);
+        var oi: usize   = 0;
+        for (oi < 4) {
+            val op:  D.ReduceOp = ops[oi];
+            val rop: u8         = reduce_op_code(op);
+            var ci:  usize      = 0;
+            for (ci < 4) {
+                val c:  usize = counts[ci];
+                val nb: usize = c * es;
+
+                # exact self-alias: ptrs[1] == ptrs[0] (world = 3)
+                var r: usize = 0;
+                for (r < 3) {
+                    fill_edge_buf(?got_bufs[r][0], c, dt, r);
+                    copy_bytes((?ref_bufs[r][0])::*u8, (?got_bufs[r][0])::*u8, nb);
+                    r = r + 1;
+                }
+                got_ptrs[0] = ?got_bufs[0][0];
+                got_ptrs[1] = ?got_bufs[0][0];
+                got_ptrs[2] = ?got_bufs[2][0];
+                ref_ptrs[0] = ?ref_bufs[0][0];
+                ref_ptrs[1] = ?ref_bufs[0][0];
+                ref_ptrs[2] = ?ref_bufs[2][0];
+                if (!reduce_staged((?got_ptrs[0])::*u8, $size_of(*u64), 3, c, dt, op)) { ret 1; }
+                ref_reduce_scalar(?ref_ptrs[0], 3, c, dt, rop);
+                if (!bytes_eq((?got_bufs[0][0])::*u8, (?ref_bufs[0][0])::*u8, nb)) {
+                    ret (10 + di * 4 + oi)::i32;
+                }
+
+                # partial forward overlap: ptrs[1] == ?buf[1]
+                r = 0;
+                for (r < 2) {
+                    fill_edge_buf(?got_bufs[r][0], c + 1, dt, r);
+                    copy_bytes((?ref_bufs[r][0])::*u8, (?got_bufs[r][0])::*u8, (c + 1) * es);
+                    r = r + 1;
+                }
+                val g0_bytes: *u8 = (?got_bufs[0][0])::*u8;
+                val r0_bytes: *u8 = (?ref_bufs[0][0])::*u8;
+                got_ptrs[0] = ?got_bufs[0][0];
+                got_ptrs[1] = (?g0_bytes[es])::*u64;
+                ref_ptrs[0] = ?ref_bufs[0][0];
+                ref_ptrs[1] = (?r0_bytes[es])::*u64;
+                if (!reduce_staged((?got_ptrs[0])::*u8, $size_of(*u64), 2, c, dt, op)) { ret 2; }
+                ref_reduce_scalar(?ref_ptrs[0], 2, c, dt, rop);
+                if (!bytes_eq(g0_bytes, r0_bytes, nb)) {
+                    ret (40 + di * 4 + oi)::i32;
+                }
+
+                # partial backward overlap: ptrs[0] == ?buf[1], ptrs[1] == ?buf[0]
+                r = 0;
+                for (r < 2) {
+                    fill_edge_buf(?got_bufs[r][0], c + 1, dt, r);
+                    copy_bytes((?ref_bufs[r][0])::*u8, (?got_bufs[r][0])::*u8, (c + 1) * es);
+                    r = r + 1;
+                }
+                got_ptrs[0] = (?g0_bytes[es])::*u64;
+                got_ptrs[1] = ?got_bufs[0][0];
+                ref_ptrs[0] = (?r0_bytes[es])::*u64;
+                ref_ptrs[1] = ?ref_bufs[0][0];
+                if (!reduce_staged((?got_ptrs[0])::*u8, $size_of(*u64), 2, c, dt, op)) { ret 3; }
+                ref_reduce_scalar(?ref_ptrs[0], 2, c, dt, rop);
+                if (!bytes_eq(?g0_bytes[es], ?r0_bytes[es], nb)) {
+                    ret (70 + di * 4 + oi)::i32;
+                }
+                ci = ci + 1;
+            }
+            oi = oi + 1;
+        }
+        di = di + 1;
+    }
 }
 
 test common_deadline__make_and_check_bounds {
