@@ -1,0 +1,3309 @@
+# directed per-pair TCP point-to-point send and recv transport for smll.dist.tcp
+#
+# executes synchronous byte-preserving transfers over dedicated (src -> dst) streams with per-pair
+# send_seq/recv_seq counters disjoint from Group.seq, chunked device staging bounded by P2P_CHUNK_BYTES,
+# strict Stage 1-4 writes_started commit boundaries, and bounded half-close fault draining;
+# transport is unauthenticated plaintext and must only bind loopback or a trusted private network
+# (peer link validation assumes single-homed peers with consistent source IPs; full authenticity beyond
+# trusted private networks requires mTLS/PSK)
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS) {
+    use B: smll.backend;
+    use D: smll.dist;
+    use C: smll.dist.common;
+    use smll.dist.tcp.io;
+    use smll.dist.tcp.wire;
+    use T: smll.tensor;
+    use A: std.allocator;
+    use std.chrono.time;
+    use io_error:   std.io.error;
+    use io_handle:  std.io.handle;
+    use io_runtime: std.io.runtime;
+    use net_async:  std.net.async;
+    use net_tcp:    std.net.tcp;
+    use std.sync.cancel;
+    use std.types.option.opt;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    # validated local descriptor, error state, and host staging buffer produced by stage 1
+    # ---
+    # desc:        validated local tensor descriptor
+    # local_error: recoverable preflight, sync, allocation, or download error when meta_valid is zero
+    # meta_valid:  one when local preflight, sync, allocation, and download all succeeded
+    # buf:         host staging buffer sized to bytes_to_words(desc.bytes)
+    # buf_words:   u64 word count allocated for buf
+    rec P2PStage1 {
+        desc:        C.TensorDesc;
+        local_error: D.Error;
+        meta_valid:  u1;
+        buf:         *u64;
+        buf_words:   usize;
+    }
+
+    # free the stage 1 host staging buffer once async network operations have quiesced
+    # ---
+    # st:          transport state owning allocator and quarantine flag
+    # s1:          stage 1 record whose staging buffer is freed and cleared
+    # op_quiesced: one when all async operations touching the buffer have drained
+    fun p2p_stage1_free(st: *io.TcpState, s1: *P2PStage1, op_quiesced: u1) {
+        if (op_quiesced == 0 || st.net_quarantined != 0) { ret; }
+        if (s1.buf != nil) {
+            A.deallocate[u64](?st.alloc, s1.buf, s1.buf_words);
+            s1.buf       = nil;
+            s1.buf_words = 0;
+        }
+    }
+
+    # run local preflight, device sync, first-allocation staging alloc, and chunked sender download
+    # ---
+    # st:       transport state owning allocator
+    # g:        group handle supplying the bound device
+    # tensor:   source tensor (sender) or destination tensor (receiver)
+    # is_recv:  one for recv, zero for send
+    # deadline: caller deadline checked around each sender download chunk
+    # out:      destination P2PStage1 record populated before returning
+    # ret:      ok on completion (check out.meta_valid), or fatal timeout/backend on sender download deadline error
+    fun p2p_stage1_prepare(
+        st: *io.TcpState,
+        g: *D.Group,
+        tensor: *T.Tensor,
+        is_recv: u1,
+        deadline: time.Instant,
+        out: *P2PStage1,
+    ) D.Error {
+        @out = P2PStage1{};
+        if (is_recv != 0) {
+            out.local_error = C.preflight_p2p_dst(tensor, g.device, ?out.desc);
+        }
+        or {
+            out.local_error = C.preflight_p2p_src(tensor, g.device, ?out.desc);
+        }
+        var stage_ok: u1 = sel out.local_error.ok;
+
+        if (stage_ok != 0 && !B.sync(g.device)) {
+            out.local_error = D.Error.backend{};
+            stage_ok        = 0;
+        }
+        if (stage_ok != 0) {
+            val want_words: usize              = C.bytes_to_words(out.desc.bytes);
+            val ares:       res[*u64, A.Error] = A.allocate[u64](?st.alloc, want_words);
+            if (sel ares.err) {
+                out.local_error = D.Error.allocation{};
+                stage_ok        = 0;
+            }
+            or {
+                out.buf       = ares.ok;
+                out.buf_words = want_words;
+            }
+        }
+        if (is_recv == 0 && stage_ok != 0 && out.desc.bytes != 0) {
+            val dst_bytes: *u8   = out.buf::*u8;
+            var off:       usize = 0;
+            for (off < out.desc.bytes) {
+                val dl_pre: u8 = C.check_deadline(deadline);
+                if (dl_pre == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+                if (dl_pre == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+                var chunk: usize = out.desc.bytes - off;
+                if (chunk > C.P2P_CHUNK_BYTES) { chunk = C.P2P_CHUNK_BYTES; }
+                val chunk_ok: u1 = B.transfer(tensor.store.buffer, off, (?dst_bytes[off])::ptr, chunk, 0);
+                val dl_post:  u8 = C.check_deadline(deadline);
+                if (dl_post == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+                if (dl_post == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+                if (!chunk_ok) {
+                    out.local_error = D.Error.backend{};
+                    stage_ok        = 0;
+                    brk;
+                }
+                off = off + chunk;
+            }
+        }
+        out.meta_valid = stage_ok;
+        ret D.Error.ok{};
+    }
+
+    # optionally flush a pinned fault frame in link.tx_hdr, half-close write, and drain inbound bytes bounded
+    # ---
+    # st:        transport state owning driver
+    # link:      directed P2P stream in clean frame-boundary state
+    # has_frame: one to write link.tx_hdr[0..frame_len] before half-close, zero to half-close immediately
+    # frame_len: byte length of the prepared frame when has_frame is one
+    # deadline:  caller transfer deadline bounding the reply and drain scope
+    fun p2p_fault_notify_and_drain(
+        st: *io.TcpState,
+        link: *io.P2PStream,
+        has_frame: u1,
+        frame_len: usize,
+        deadline: time.Instant,
+    ) {
+        if (st == nil || link == nil) { ret; }
+        io.stream_fault_notify_and_drain(
+            st,
+            ?link.stream,
+            link.has_stream,
+            ?link.write_clean,
+            ?link.tx_hdr[0],
+            has_frame,
+            frame_len,
+            ?link.rx_hdr[0],
+            ?link.drain_bytes,
+            st.peer_count,
+            deadline,
+        );
+    }
+
+    # handle a single completion in p2p_write_all or p2p_read_exact, closing stray accepted streams
+    # ---
+    # st:        transport state owning driver
+    # c:         completion event to inspect
+    # want_tag:  CTX_WRITE or CTX_READ expected for the active transfer
+    # chunk:     submitted byte count for the active chunk
+    # done:      set to one when want_tag completes
+    # got_bytes: destination receiving c.bytes on valid completion
+    # is_eof:    set to one when c.end_of_stream is true on valid completion
+    # fault_err: destination latching the first transfer error
+    # has_fault: flag set to one once a fault is recorded
+    fun p2p_step_single_io(
+        st: *io.TcpState,
+        c: *io_runtime.Completion,
+        want_tag: usize,
+        chunk: usize,
+        done: *u1,
+        got_bytes: *usize,
+        is_eof: *u1,
+        fault_err: *D.Error,
+        has_fault: *u1,
+    ) {
+        val tag: usize = wire.ctx_tag(c.context);
+        if (tag == wire.CTX_ACCEPT) {
+            val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+            if (sel acc_opt.some) {
+                var acc: net_tcp.Stream = acc_opt.some;
+                io.close_transient_stream(st, ?acc);
+            }
+            ret;
+        }
+        if (tag != want_tag) { ret; }
+        @done = 1;
+        if (c.has_error) {
+            wire.record_coll_fault(fault_err, has_fault, wire.map_io_err(c.error));
+            ret;
+        }
+        if (c.bytes == 0) {
+            wire.record_coll_fault(fault_err, has_fault, D.Error.peer_lost{});
+            ret;
+        }
+        if (c.bytes > chunk) {
+            wire.record_coll_fault(fault_err, has_fault, D.Error.backend{});
+            ret;
+        }
+        @got_bytes = c.bytes;
+        @is_eof    = c.end_of_stream;
+    }
+
+    # write all len bytes from buf to link.stream in chunks up to wire.MAX_IO_CHUNK_BYTES under scope
+    # ---
+    # st:           transport state owning driver
+    # link:         directed P2P stream to write
+    # scope:        active cancel scope governing writes
+    # buf:          source byte buffer
+    # len:          exact byte count to write
+    # mark_clean:   one to set link.write_clean once all len bytes complete, zero mid-frame
+    # out_drain_ok: destination receiving one when ops drained cleanly, zero otherwise
+    # ret:          ok on completion, or mapped fatal transport error
+    fun p2p_write_all(
+        st: *io.TcpState,
+        link: *io.P2PStream,
+        scope: *cancel.Scope,
+        buf: *u8,
+        len: usize,
+        mark_clean: u1,
+        out_drain_ok: *u1,
+    ) D.Error {
+        if (len == 0) {
+            if (mark_clean != 0) { link.write_clean = 1; }
+            @out_drain_ok = 1;
+            ret D.Error.ok{};
+        }
+        link.write_clean = 0;
+        var sent:      usize   = 0;
+        var fault_err: D.Error = D.Error.ok{};
+        var has_fault: u1      = 0;
+        var drain_ok:  u1      = 1;
+        var comps:     [wire.DRAIN_BATCH]io_runtime.Completion;
+
+        for (has_fault == 0 && sent < len) {
+            var chunk: usize = len - sent;
+            if (chunk > wire.MAX_IO_CHUNK_BYTES) { chunk = wire.MAX_IO_CHUNK_BYTES; }
+            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                ?st.driver,
+                scope,
+                ?link.stream,
+                ?buf[sent],
+                chunk,
+                wire.make_ctx(wire.CTX_WRITE, st.peer_count),
+            );
+            if (sel wsub.err) {
+                wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(wsub.err));
+                brk;
+            }
+            var done:   u1    = 0;
+            var got:    usize = 0;
+            var is_eof: u1    = 0;
+            for (done == 0) {
+                var n: usize = 0;
+                if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                    wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                    drain_ok = 0;
+                    brk;
+                }
+                var k: usize = 0;
+                for (k < n) {
+                    p2p_step_single_io(st, ?comps[k], wire.CTX_WRITE, chunk, ?done, ?got, ?is_eof, ?fault_err, ?has_fault);
+                    k = k + 1;
+                }
+            }
+            if (has_fault == 0) {
+                sent = sent + got;
+            }
+        }
+
+        if (has_fault != 0) {
+            cancel.cancel(scope);
+            if (io.drain_batch_abort(st) == 0) { drain_ok = 0; }
+            @out_drain_ok = drain_ok;
+            ret fault_err;
+        }
+        if (mark_clean != 0) { link.write_clean = 1; }
+        @out_drain_ok = 1;
+        ret D.Error.ok{};
+    }
+
+    # read exactly len bytes from link.stream into buf in chunks up to wire.MAX_IO_CHUNK_BYTES under scope
+    # ---
+    # st:           transport state owning driver
+    # link:         directed P2P stream to read
+    # scope:        active cancel scope governing reads
+    # buf:          destination byte buffer
+    # len:          exact byte count to read
+    # out_drain_ok: destination receiving one when ops drained cleanly, zero otherwise
+    # ret:          ok on completion, or mapped fatal transport error
+    fun p2p_read_exact(
+        st: *io.TcpState,
+        link: *io.P2PStream,
+        scope: *cancel.Scope,
+        buf: *u8,
+        len: usize,
+        out_drain_ok: *u1,
+    ) D.Error {
+        if (len == 0) {
+            @out_drain_ok = 1;
+            ret D.Error.ok{};
+        }
+        var got_total: usize   = 0;
+        var fault_err: D.Error = D.Error.ok{};
+        var has_fault: u1      = 0;
+        var drain_ok:  u1      = 1;
+        var comps:     [wire.DRAIN_BATCH]io_runtime.Completion;
+
+        for (has_fault == 0 && got_total < len) {
+            var chunk: usize = len - got_total;
+            if (chunk > wire.MAX_IO_CHUNK_BYTES) { chunk = wire.MAX_IO_CHUNK_BYTES; }
+            val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+                ?st.driver,
+                scope,
+                ?link.stream,
+                ?buf[got_total],
+                chunk,
+                wire.make_ctx(wire.CTX_READ, st.peer_count),
+            );
+            if (sel rsub.err) {
+                wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(rsub.err));
+                brk;
+            }
+            var done:   u1    = 0;
+            var got:    usize = 0;
+            var is_eof: u1    = 0;
+            for (done == 0) {
+                var n: usize = 0;
+                if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                    wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                    drain_ok = 0;
+                    brk;
+                }
+                var k: usize = 0;
+                for (k < n) {
+                    p2p_step_single_io(st, ?comps[k], wire.CTX_READ, chunk, ?done, ?got, ?is_eof, ?fault_err, ?has_fault);
+                    k = k + 1;
+                }
+            }
+            if (has_fault == 0) {
+                got_total = got_total + got;
+                if (got_total < len && is_eof != 0) {
+                    wire.record_coll_fault(?fault_err, ?has_fault, D.Error.peer_lost{});
+                }
+            }
+        }
+
+        if (has_fault != 0) {
+            cancel.cancel(scope);
+            if (io.drain_batch_abort(st) == 0) { drain_ok = 0; }
+            @out_drain_ok = drain_ok;
+            ret fault_err;
+        }
+        @out_drain_ok = 1;
+        ret D.Error.ok{};
+    }
+
+    # exchange 32-byte MSG_P2P_HELLO frames full-duplex over link.stream using heap-pinned headers
+    # ---
+    # st:           transport state owning driver
+    # link:         directed P2P stream whose tx_hdr and rx_hdr carry the hello frames
+    # scope:        active cancel scope governing concurrent read and write
+    # own_role:     P2P_ROLE_SEND or P2P_ROLE_RECV for this endpoint
+    # stage_ok:     one when local stage 1 succeeded, zero for recoverable local rejection
+    # local_err:    local error encoded when stage_ok is zero
+    # dtype_code:   wire dtype code when stage_ok is one
+    # count:        element count when stage_ok is one
+    # pair_seq:     directed pair sequence number
+    # out_drain_ok: destination receiving one when ops drained cleanly, zero otherwise
+    # ret:          ok when both 32-byte hellos finished cleanly, or mapped fatal transport error
+    fun p2p_exchange_hello(
+        st: *io.TcpState,
+        link: *io.P2PStream,
+        scope: *cancel.Scope,
+        own_role: u8,
+        stage_ok: u1,
+        local_err: D.Error,
+        dtype_code: u8,
+        count: u64,
+        pair_seq: u64,
+        out_drain_ok: *u1,
+    ) D.Error {
+        if (stage_ok != 0) {
+            wire.encode_p2p_hello(?link.tx_hdr[0], pair_seq, own_role, 1, wire.ERR_CODE_OK, dtype_code, count);
+        }
+        or {
+            wire.encode_p2p_hello(?link.tx_hdr[0], pair_seq, own_role, 0, wire.err_to_wire(local_err), 0, 0u64);
+        }
+
+        val ctx_idx:   usize   = st.peer_count;
+        var tx_sent:   usize   = 0;
+        var rx_got:    usize   = 0;
+        var tx_live:   u1      = 0;
+        var rx_live:   u1      = 0;
+        var fault_err: D.Error = D.Error.ok{};
+        var has_fault: u1      = 0;
+        var drain_ok:  u1      = 1;
+
+        link.write_clean = 0;
+        val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+            ?st.driver,
+            scope,
+            ?link.stream,
+            ?link.tx_hdr[0],
+            wire.P2P_HELLO_LEN,
+            wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+        );
+        if (sel wsub.err) {
+            wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(wsub.err));
+        }
+        or {
+            tx_live = 1;
+        }
+
+        if (has_fault == 0) {
+            val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+                ?st.driver,
+                scope,
+                ?link.stream,
+                ?link.rx_hdr[0],
+                wire.P2P_HELLO_LEN,
+                wire.make_ctx(wire.CTX_READ, ctx_idx),
+            );
+            if (sel rsub.err) {
+                wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(rsub.err));
+            }
+            or {
+                rx_live = 1;
+            }
+        }
+
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (has_fault == 0 && (tx_sent < wire.P2P_HELLO_LEN || rx_got < wire.P2P_HELLO_LEN)) {
+            var n: usize = 0;
+            if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                drain_ok = 0;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        io.close_transient_stream(st, ?acc);
+                    }
+                }
+                or (tag == wire.CTX_WRITE) {
+                    tx_live = 0;
+                    if (c.has_error) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, wire.map_io_err(c.error));
+                    }
+                    or (c.bytes == 0) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, D.Error.peer_lost{});
+                    }
+                    or (c.bytes > wire.P2P_HELLO_LEN - tx_sent) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                    }
+                    or {
+                        tx_sent = tx_sent + c.bytes;
+                        if (tx_sent < wire.P2P_HELLO_LEN) {
+                            if (has_fault == 0) {
+                                val next_w: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                                    ?st.driver,
+                                    scope,
+                                    ?link.stream,
+                                    ?link.tx_hdr[tx_sent],
+                                    wire.P2P_HELLO_LEN - tx_sent,
+                                    wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+                                );
+                                if (sel next_w.err) {
+                                    wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(next_w.err));
+                                }
+                                or {
+                                    tx_live = 1;
+                                }
+                            }
+                        }
+                        or {
+                            link.write_clean = 1;
+                        }
+                    }
+                }
+                or (tag == wire.CTX_READ) {
+                    rx_live = 0;
+                    if (c.has_error) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, wire.map_io_err(c.error));
+                    }
+                    or (c.bytes == 0) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, D.Error.peer_lost{});
+                    }
+                    or (c.bytes > wire.P2P_HELLO_LEN - rx_got) {
+                        wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+                    }
+                    or {
+                        rx_got = rx_got + c.bytes;
+                        if (rx_got < wire.P2P_HELLO_LEN) {
+                            if (c.end_of_stream) {
+                                wire.record_coll_fault(?fault_err, ?has_fault, D.Error.peer_lost{});
+                            }
+                            or (has_fault == 0) {
+                                val next_r: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+                                    ?st.driver,
+                                    scope,
+                                    ?link.stream,
+                                    ?link.rx_hdr[rx_got],
+                                    wire.P2P_HELLO_LEN - rx_got,
+                                    wire.make_ctx(wire.CTX_READ, ctx_idx),
+                                );
+                                if (sel next_r.err) {
+                                    wire.record_coll_fault(?fault_err, ?has_fault, wire.map_submit_io_err(next_r.err));
+                                }
+                                or {
+                                    rx_live = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+        }
+
+        if (has_fault != 0 || tx_live != 0 || rx_live != 0) {
+            if (has_fault == 0) {
+                wire.record_coll_fault(?fault_err, ?has_fault, D.Error.backend{});
+            }
+            cancel.cancel(scope);
+            if (io.drain_batch_abort(st) == 0) { drain_ok = 0; }
+            @out_drain_ok = drain_ok;
+            ret fault_err;
+        }
+        @out_drain_ok = 1;
+        ret D.Error.ok{};
+    }
+
+    # upload staged payload bytes into dst in chunks up to P2P_CHUNK_BYTES and synchronize the bound device
+    # ---
+    # g:               group handle supplying the bound device
+    # dst:             destination tensor receiving the uploaded payload
+    # recv_buf:        host staging buffer containing total_bytes received payload bytes
+    # total_bytes:     total payload length in bytes
+    # deadline:        caller deadline checked before upload, around each chunk, and around B.sync
+    # writes_started:  set to one immediately before initiating the first upload chunk
+    # drain_attempted: set to one immediately before invoking B.sync
+    # ret:             ok on success, timeout on expired deadline, or backend on transfer/sync/clock error
+    fun p2p_upload_and_sync(
+        g: *D.Group,
+        dst: *T.Tensor,
+        recv_buf: *u8,
+        total_bytes: usize,
+        deadline: time.Instant,
+        writes_started: *u1,
+        drain_attempted: *u1,
+    ) D.Error {
+        @writes_started  = 0;
+        @drain_attempted = 0;
+
+        val dl_pre: u8 = C.check_deadline(deadline);
+        if (dl_pre == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_pre == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        var off: usize = 0;
+        for (off < total_bytes) {
+            val dl_c: u8 = C.check_deadline(deadline);
+            if (dl_c == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+            if (dl_c == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+            var chunk: usize = total_bytes - off;
+            if (chunk > C.P2P_CHUNK_BYTES) { chunk = C.P2P_CHUNK_BYTES; }
+            @writes_started = 1;
+            val chunk_ok: u1 = B.transfer(dst.store.buffer, off, (?recv_buf[off])::ptr, chunk, 1);
+
+            val dl_after: u8 = C.check_deadline(deadline);
+            if (dl_after == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+            if (dl_after == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+            if (!chunk_ok)                        { ret D.Error.backend{}; }
+            off = off + chunk;
+        }
+
+        val dl_sync_pre: u8 = C.check_deadline(deadline);
+        if (dl_sync_pre == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_sync_pre == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+
+        @drain_attempted = 1;
+        val sync_ok: u1 = B.sync(g.device);
+        val dl_s:    u8 = C.check_deadline(deadline);
+        if (dl_s == C.DEADLINE_EXPIRED)   { ret D.Error.timeout{}; }
+        if (dl_s == C.DEADLINE_CLOCK_ERR) { ret D.Error.backend{}; }
+        if (!sync_ok)                     { ret D.Error.backend{}; }
+        ret D.Error.ok{};
+    }
+
+    # finish an optional cancel scope, shut down transport network resources, and latch g.faulted
+    # ---
+    # st:           transport state to shut down
+    # g:            group handle to latch as faulted
+    # op_scope:     optional active cancel scope to finish
+    # drain_ok:     one when operations registered on op_scope already drained cleanly
+    # out_quiesced: destination updated with io.shutdown_net(st)
+    # err_val:      fatal error to propagate and return
+    # ret:          err_val unchanged
+    fun fault_p2p(
+        st: *io.TcpState,
+        g: *D.Group,
+        op_scope: *cancel.Scope,
+        drain_ok: u1,
+        out_quiesced: *u1,
+        err_val: D.Error,
+    ) D.Error {
+        if (op_scope != nil) {
+            io.finish_scope(op_scope, drain_ok);
+        }
+        @out_quiesced = io.shutdown_net(st);
+        g.faulted     = 1;
+        ret err_val;
+    }
+
+    # execute one directed point-to-point send or recv transfer over st's dedicated peer stream
+    # ---
+    # ctx:      opaque TcpState pointer stored on D.Group
+    # g:        group handle invoking the transfer
+    # tensor:   source tensor (send) or destination tensor (recv)
+    # peer:     remote rank index distinct from st.rank
+    # is_recv:  one for recv, zero for send
+    # deadline: caller transfer deadline
+    # ret:      ok on completion, recoverable local/peer_rejected error, or fatal dist error
+    fun tcp_p2p(
+        ctx: ptr,
+        g: *D.Group,
+        tensor: *T.Tensor,
+        peer: usize,
+        is_recv: u1,
+        deadline: time.Instant,
+    ) D.Error {
+        val st: *io.TcpState = ctx::*io.TcpState;
+        if (st == nil || g == nil || g.world != st.world || g.rank != st.rank || g.device != st.device ||
+            peer >= st.world || peer == st.rank) {
+            ret D.Error.configuration{};
+        }
+        if (st.has_net == 0 || st.net_quarantined != 0 || st.p2p_send == nil || st.p2p_recv == nil) {
+            g.faulted = 1;
+            ret D.Error.peer_lost{};
+        }
+        var link: *io.P2PStream = ?st.p2p_send[peer];
+        if (is_recv != 0) { link = ?st.p2p_recv[peer]; }
+        if (link.has_stream == 0 || !io_handle.socket_is_valid(link.stream.handle)) {
+            g.faulted = 1;
+            ret D.Error.peer_lost{};
+        }
+        val pair_seq: u64 = link.seq;
+
+        var s1:          P2PStage1;
+        var op_quiesced: u1 = 1;
+        fin { p2p_stage1_free(st, ?s1, op_quiesced); }
+        val s1_fatal: D.Error = p2p_stage1_prepare(st, g, tensor, is_recv, deadline, ?s1);
+        if (!sel s1_fatal.ok) {
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, s1_fatal);
+        }
+        val s1_dl: u8 = C.check_deadline(deadline);
+        if (s1_dl == C.DEADLINE_EXPIRED) {
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, D.Error.timeout{});
+        }
+        if (s1_dl == C.DEADLINE_CLOCK_ERR) {
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, D.Error.backend{});
+        }
+
+        var op_scope: cancel.Scope;
+        val made:     cancel.Operation = cancel.make_root(?op_scope, opt[time.Instant].some{deadline});
+        if (sel made.err) {
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, D.Error.backend{});
+        }
+
+        var own_role:   u8  = wire.P2P_ROLE_SEND;
+        var peer_role:  u8  = wire.P2P_ROLE_RECV;
+        var dtype_code: u8  = 0;
+        var count:      u64 = 0;
+        if (is_recv != 0) {
+            own_role  = wire.P2P_ROLE_RECV;
+            peer_role = wire.P2P_ROLE_SEND;
+        }
+        if (s1.meta_valid != 0) {
+            dtype_code = wire.dtype_to_wire(s1.desc.dtype);
+            count      = tensor.count::u64;
+        }
+
+        var drain_ok: u1      = 1;
+        val hello_io: D.Error = p2p_exchange_hello(
+            st, link, ?op_scope, own_role, s1.meta_valid, s1.local_error, dtype_code, count, pair_seq, ?drain_ok,
+        );
+        if (!sel hello_io.ok) {
+            ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, hello_io);
+        }
+
+        var peer_h: wire.P2PHello;
+        if (wire.decode_p2p_hello(?link.rx_hdr[0], pair_seq, peer_role, ?peer_h) == 0) {
+            ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, D.Error.mismatch{});
+        }
+        val dl_h: u8 = C.check_deadline(deadline);
+        if (dl_h == C.DEADLINE_EXPIRED) {
+            ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, D.Error.timeout{});
+        }
+        if (dl_h == C.DEADLINE_CLOCK_ERR) {
+            ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, D.Error.backend{});
+        }
+        if (s1.meta_valid == 0 || peer_h.meta_valid == 0) {
+            io.finish_scope(?op_scope, 1);
+            link.seq = pair_seq + 1;
+            if (s1.meta_valid == 0) { ret s1.local_error; }
+            ret D.Error.peer_rejected{};
+        }
+        if (peer_h.dtype != dtype_code || peer_h.count != count) {
+            io.finish_scope(?op_scope, 1);
+            p2p_fault_notify_and_drain(st, link, 0, 0, deadline);
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, D.Error.mismatch{});
+        }
+
+        if (is_recv == 0) {
+            wire.encode_p2p_data_hdr(?link.tx_hdr[0], pair_seq, s1.desc.bytes::u64);
+            val hdr_io: D.Error = p2p_write_all(
+                st, link, ?op_scope, ?link.tx_hdr[0], wire.P2P_DATA_HDR_LEN, 0, ?drain_ok,
+            );
+            if (!sel hdr_io.ok) {
+                ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, hdr_io);
+            }
+            val pay_io: D.Error = p2p_write_all(
+                st, link, ?op_scope, s1.buf::*u8, s1.desc.bytes, 1, ?drain_ok,
+            );
+            if (!sel pay_io.ok) {
+                ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, pay_io);
+            }
+            val ack_io: D.Error = p2p_read_exact(
+                st, link, ?op_scope, ?link.rx_hdr[0], wire.P2P_ACK_LEN, ?drain_ok,
+            );
+            if (!sel ack_io.ok) {
+                ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, ack_io);
+            }
+            var write_ok: u1 = 0;
+            var ack_code: u8 = 0;
+            if (wire.decode_p2p_ack(?link.rx_hdr[0], pair_seq, ?write_ok, ?ack_code) == 0) {
+                ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, D.Error.mismatch{});
+            }
+            if (write_ok == 0) {
+                var ack_err: D.Error = D.Error.backend{};
+                if (wire.wire_to_err(ack_code, ?ack_err) == 0) {
+                    ack_err = D.Error.mismatch{};
+                }
+                ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, ack_err);
+            }
+            io.finish_scope(?op_scope, 1);
+            link.seq = pair_seq + 1;
+            ret D.Error.ok{};
+        }
+
+        val dhdr_io: D.Error = p2p_read_exact(
+            st, link, ?op_scope, ?link.rx_hdr[0], wire.P2P_DATA_HDR_LEN, ?drain_ok,
+        );
+        if (!sel dhdr_io.ok) {
+            ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, dhdr_io);
+        }
+        if (wire.decode_p2p_data_hdr(?link.rx_hdr[0], pair_seq, s1.desc.bytes::u64) == 0) {
+            ret fault_p2p(st, g, ?op_scope, 1, ?op_quiesced, D.Error.mismatch{});
+        }
+        val dpay_io: D.Error = p2p_read_exact(
+            st, link, ?op_scope, s1.buf::*u8, s1.desc.bytes, ?drain_ok,
+        );
+        if (!sel dpay_io.ok) {
+            ret fault_p2p(st, g, ?op_scope, drain_ok, ?op_quiesced, dpay_io);
+        }
+
+        var writes_started:  u1      = 0;
+        var drain_attempted: u1      = 0;
+        val w_err:           D.Error = p2p_upload_and_sync(
+            g, tensor, s1.buf::*u8, s1.desc.bytes, deadline, ?writes_started, ?drain_attempted,
+        );
+        if (!sel w_err.ok) {
+            io.finish_scope(?op_scope, 1);
+            if (writes_started != 0) {
+                if (drain_attempted == 0 && g.device.pending != 0) {
+                    B.sync(g.device);
+                }
+                C.mark_unusable(tensor);
+            }
+            if (link.write_clean != 0) {
+                wire.encode_p2p_ack(?link.tx_hdr[0], pair_seq, 0, wire.err_to_wire(w_err));
+                p2p_fault_notify_and_drain(st, link, 1, wire.P2P_ACK_LEN, deadline);
+            }
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, w_err);
+        }
+
+        wire.encode_p2p_ack(?link.tx_hdr[0], pair_seq, 1, wire.ERR_CODE_OK);
+        val ack_w_io: D.Error = p2p_write_all(
+            st, link, ?op_scope, ?link.tx_hdr[0], wire.P2P_ACK_LEN, 1, ?drain_ok,
+        );
+        if (!sel ack_w_io.ok) {
+            io.finish_scope(?op_scope, drain_ok);
+            C.mark_unusable(tensor);
+            ret fault_p2p(st, g, nil, 1, ?op_quiesced, ack_w_io);
+        }
+        io.finish_scope(?op_scope, 1);
+        C.bump_storage_version(tensor.store);
+        link.seq = pair_seq + 1;
+        ret D.Error.ok{};
+    }
+
+    # group callback executing directed point-to-point send over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # src:      source tensor
+    # dst_rank: destination peer rank
+    # deadline: transfer deadline
+    # ret:      ok on success or dist error
+    fun tcp_send(ctx: ptr, g: *D.Group, src: *T.Tensor, dst_rank: usize, deadline: time.Instant) D.Error {
+        ret tcp_p2p(ctx, g, src, dst_rank, 0, deadline);
+    }
+
+    # group callback executing directed point-to-point recv over TCP
+    # ---
+    # ctx:      opaque TcpState pointer
+    # g:        group handle
+    # dst:      destination tensor
+    # src_rank: source peer rank
+    # deadline: transfer deadline
+    # ret:      ok on success or dist error
+    fun tcp_recv(ctx: ptr, g: *D.Group, dst: *T.Tensor, src_rank: usize, deadline: time.Instant) D.Error {
+        ret tcp_p2p(ctx, g, dst, src_rank, 1, deadline);
+    }
+
+    # bind directed point-to-point send and recv callbacks on a joined TCP group handle
+    # ---
+    # g: group handle initialized by bootstrap (ignored when nil)
+    pub fun bind(g: *D.Group) {
+        if (g == nil) { ret; }
+        g.send = tcp_send;
+        g.recv = tcp_recv;
+    }
+
+    #[testing]
+    use smll.backend.cpu;
+    #[testing]
+    use boot: smll.dist.tcp.bootstrap;
+    #[testing]
+    use coll: smll.dist.tcp.collective;
+    #[testing]
+    use std.allocator.testing;
+    #[testing]
+    use std.memory;
+    #[testing]
+    use std.net.ip;
+    #[testing]
+    use sock_api: std.net.socket;
+    #[testing]
+    use std.sync.thread;
+    #[testing]
+    use std.types.bool.true;
+    #[testing]
+    use std.types.error.err;
+
+    #[testing]
+    val TEST_MAX_RANKS:      usize = 3;
+    #[testing]
+    val TEST_WAIT_MS:        i64   = 10000;
+    #[testing]
+    val ROGUE_IO_TIMEOUT_MS: u64   = 5000;
+
+    #[testing]
+    val RS_HELLO_BAD_MAGIC:     u8 = 0;
+    #[testing]
+    val RS_HELLO_BAD_SEQ:       u8 = 1;
+    #[testing]
+    val RS_HELLO_BAD_ROLE:      u8 = 2;
+    #[testing]
+    val RS_HELLO_BAD_LOCAL_ERR: u8 = 3;
+    #[testing]
+    val RS_HELLO_BAD_RESERVED:  u8 = 4;
+    #[testing]
+    val RS_DATA_BAD_SEQ:        u8 = 10;
+    #[testing]
+    val RS_DATA_OVERSIZED_LEN:  u8 = 11;
+    #[testing]
+    val RS_DATA_SHORT_LEN:      u8 = 12;
+    #[testing]
+    val RS_DATA_TRUNCATED:      u8 = 13;
+    #[testing]
+    val RS_DATA_STALL:          u8 = 14;
+
+    #[testing]
+    val RR_HELLO_BAD_ROLE:    u8 = 0;
+    #[testing]
+    val RR_HELLO_BAD_SEQ:     u8 = 1;
+    #[testing]
+    val RR_ACK_DROP:          u8 = 10;
+    #[testing]
+    val RR_ACK_STALL:         u8 = 11;
+    #[testing]
+    val RR_ACK_FAULT_BACKEND: u8 = 12;
+    #[testing]
+    val RR_ACK_FAULT_TIMEOUT: u8 = 13;
+    #[testing]
+    val RR_ACK_BAD_SEQ:       u8 = 20;
+    #[testing]
+    val RR_ACK_BAD_WRITE_OK:  u8 = 21;
+    #[testing]
+    val RR_ACK_OK_WITH_ERR:   u8 = 22;
+    #[testing]
+    val RR_ACK_ERR_CONFIG:    u8 = 23;
+    #[testing]
+    val RR_ACK_ERR_FAULTED:   u8 = 24;
+    #[testing]
+    val RR_ACK_ERR_PEER_LOST: u8 = 25;
+    #[testing]
+    val RR_ACK_BAD_RESERVED:  u8 = 26;
+
+    # snapshot of mutable tensor storage metadata before a P2P or collective call
+    # ---
+    # version:  storage version counter prior to the call
+    # writes:   underlying buffer write counter prior to the call
+    # unloaded: unloaded flag prior to the call
+    #[testing]
+    rec TensorSnap {
+        version:  u64;
+        writes:   u64;
+        unloaded: u1;
+    }
+
+    # capture storage metadata for x into out
+    # ---
+    # x:   tensor whose storage metadata is recorded
+    # out: destination snapshot record
+    #[testing]
+    fun snap_tensor(x: *T.Tensor, out: *TensorSnap) {
+        @out = TensorSnap{
+            version:  x.store.version,
+            writes:   x.store.buffer.writes,
+            unloaded: x.store.unloaded,
+        };
+    }
+
+    # bind collective and P2P callbacks onto a joined TCP group handle
+    # ---
+    # g: group handle initialized by bootstrap
+    #[testing]
+    fun bind_coll_and_p2p(g: *D.Group) {
+        coll.bind(g);
+        bind(g);
+    }
+
+    # fill n bytes at buf with a deterministic sequence starting at seed
+    # ---
+    # buf:  destination byte buffer
+    # n:    byte count to write
+    # seed: starting byte value
+    #[testing]
+    fun fill_bytes(buf: *u8, n: usize, seed: u8) {
+        var i: usize = 0;
+        for (i < n) {
+            buf[i] = seed + i::u8;
+            i      = i + 1;
+        }
+    }
+
+    # fill n f32 slots with a non-repeating deterministic bit pattern distinguishing chunk order and tail bytes
+    # ---
+    # buf:  destination f32 buffer
+    # n:    element count to fill
+    # seed: per-transfer pattern salt
+    #[testing]
+    fun fill_pattern_f32(buf: *f32, n: usize, seed: u32) {
+        var i: usize = 0;
+        for (i < n) {
+            val idx:  u64 = i::u64;
+            val bits: u32 = 0x3f800000u32 | (((idx * 1103515245u64 + seed::u64 * 12345u64) >> 9)::u32 & 0x007fffffu32);
+            buf[i] = bits:~f32;
+            i      = i + 1;
+        }
+    }
+
+    # initialize a tensor tape bound to dev with default dtype dt
+    # ---
+    # t:   tape storage to initialize
+    # dev: device to bind
+    # dt:  default tape dtype
+    # ret: one on success, zero on initialization or placement failure
+    #[testing]
+    fun make_tape(t: *T.Tape, dev: *B.Device, dt: B.DType) u1 {
+        if (!T.init(t, 0)) { ret 0; }
+        t.dtype = dt;
+        if (!T.place(t, dev)) {
+            T.dnit(t);
+            ret 0;
+        }
+        ret 1;
+    }
+
+    # allocate a 1-D tensor on t populated with raw element bytes from data
+    # ---
+    # t:     tape owning the tensor
+    # dt:    element dtype
+    # data:  source raw element pointer
+    # count: number of elements
+    # ret:   initialized tensor pointer or nil on failure
+    #[testing]
+    fun raw_vec(t: *T.Tape, dt: B.DType, data: ptr, count: usize) *T.Tensor {
+        var dims: [1]usize  = [1]usize{count};
+        val x:    *T.Tensor = T.blank_as(t, ?dims[0], 1, 0, dt);
+        if (x == nil)                      { ret nil; }
+        if (!T.unpack(x, dt, data, count)) { ret nil; }
+        ret x;
+    }
+
+    # allocate a rank-0 scalar tensor on t populated with raw element bytes from data
+    # ---
+    # t:    tape owning the tensor
+    # dt:   element dtype
+    # data: source raw element pointer
+    # ret:  initialized scalar tensor pointer or nil on failure
+    #[testing]
+    fun raw_scalar(t: *T.Tape, dt: B.DType, data: ptr) *T.Tensor {
+        val x: *T.Tensor = T.blank_as(t, nil, 0, 0, dt);
+        if (x == nil)                  { ret nil; }
+        if (!T.unpack(x, dt, data, 1)) { ret nil; }
+        ret x;
+    }
+
+    # return one when x's mapped bytes match expected exactly after device sync
+    # ---
+    # x:        tensor to inspect
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if all bytes match, zero otherwise
+    #[testing]
+    fun verify_raw(x: *T.Tensor, expected: ptr, bytes: usize) u1 {
+        if (x == nil || x.store == nil || x.store.buffer == nil || x.store.buffer.mapped == nil) { ret 0; }
+        if (!B.sync(x.store.buffer.device))                                                      { ret 0; }
+        val off: usize = x.offset * B.size(x.store.buffer.dtype);
+        val got: *u8   = x.store.buffer.mapped;
+        val exp: *u8   = expected;
+        var i:   usize = 0;
+        for (i < bytes) {
+            if (got[off + i] != exp[i]) { ret 0; }
+            i = i + 1;
+        }
+        ret 1;
+    }
+
+    # verify x's version, write count, unloaded flag, and raw bytes remain unchanged from snap
+    # ---
+    # x:        tensor to check
+    # snap:     baseline metadata snapshot
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if untouched, zero otherwise
+    #[testing]
+    fun verify_untouched_raw(x: *T.Tensor, snap: *TensorSnap, expected: ptr, bytes: usize) u1 {
+        if (x.store.version != snap.version)      { ret 0; }
+        if (x.store.buffer.writes != snap.writes) { ret 0; }
+        if (x.store.unloaded != 0)                { ret 0; }
+        ret verify_raw(x, expected, bytes);
+    }
+
+    # verify x and its severed view sev remain valid and untouched from snap
+    # ---
+    # tape:     tape owning x and sev
+    # x:        root tensor to check
+    # sev:      severed view sharing x's storage
+    # snap:     baseline metadata snapshot
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if valid and untouched, zero otherwise
+    #[testing]
+    fun verify_untouched_sev(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, snap: *TensorSnap, expected: ptr, bytes: usize) u1 {
+        if (x.store.version != snap.version)      { ret 0; }
+        if (x.store.buffer.writes != snap.writes) { ret 0; }
+        if (x.store.unloaded != 0)                { ret 0; }
+        if (x.store.root.store.unloaded != 0)     { ret 0; }
+        if (sev.store.unloaded != 0)              { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (!T.valid(tape, x) || !T.valid(tape, sev)) { ret 0; }
+        ret verify_raw(x, expected, bytes);
+    }
+
+    # verify x, its root, and severed view sev were marked unloaded without bumping version or releasing
+    # ---
+    # tape: tape owning x and sev
+    # x:    root tensor to check
+    # sev:  severed view sharing x's storage
+    # snap: baseline metadata snapshot
+    # ret:  one if unloaded consistently, zero otherwise
+    #[testing]
+    fun verify_unloaded_sev(tape: *T.Tape, x: *T.Tensor, sev: *T.Tensor, snap: *TensorSnap) u1 {
+        if (x.store.version != snap.version)  { ret 0; }
+        if (x.store.unloaded != 1)            { ret 0; }
+        if (x.store.root.store.unloaded != 1) { ret 0; }
+        if (sev.store.unloaded != 1)          { ret 0; }
+        if (x.store.released != 0)            { ret 0; }
+        if (x.store.root.store.released != 0) { ret 0; }
+        if (sev.store.released != 0)          { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (T.valid(tape, x) || !sel tape.failure.unloaded) { ret 0; }
+        tape.failure = T.Error.ok{};
+        if (T.valid(tape, sev) || !sel tape.failure.unloaded) { ret 0; }
+        tape.failure = T.Error.ok{};
+        ret 1;
+    }
+
+    # return all seven backend dtypes in wire order
+    # ---
+    # ret: array of all seven B.DType tags
+    #[testing]
+    fun all_7_dts() [7]B.DType {
+        ret [7]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+            B.DType.int8{},
+            B.DType.uint8{},
+        };
+    }
+
+    # pack three raw edge-case values (including sNaN and -0.0 for floats) for dt and tag into out
+    # ---
+    # dt:  element dtype
+    # tag: per-transfer discriminator
+    # out: destination raw buffer sized for 3 elements
+    #[testing]
+    fun pack_payload3(dt: B.DType, tag: usize, out: *u8) {
+        if (sel dt.double) {
+            var vals: [3]u64 = [3]u64{0x7ff0000000000001u64 + tag::u64, 0x8000000000000000u64, (tag + 1)::f64:~u64};
+            memory.raw_copy(out, ?vals[0], 24);
+        }
+        or (sel dt.single) {
+            var vals: [3]u32 = [3]u32{0x7f800001u32 + tag::u32, 0x80000000u32, (tag + 1)::f32:~u32};
+            memory.raw_copy(out, ?vals[0], 12);
+        }
+        or (sel dt.half) {
+            var vals: [3]u16 = [3]u16{0x7c01u16 + tag::u16, 0x8000u16, (tag + 1)::f16:~u16};
+            memory.raw_copy(out, ?vals[0], 6);
+        }
+        or (sel dt.bfloat) {
+            var vals: [3]u16 = [3]u16{0x7f81u16 + tag::u16, 0x8000u16, (((tag + 1)::f32):~u32 >> 16)::u16};
+            memory.raw_copy(out, ?vals[0], 6);
+        }
+        or (sel dt.int32) {
+            val i32_min: i32    = (-2147483648i64)::i32;
+            var vals:    [3]i32 = [3]i32{i32_min + tag::i32, -1i32 - tag::i32, 2147483647i32 - tag::i32};
+            memory.raw_copy(out, ?vals[0], 12);
+        }
+        or (sel dt.int8) {
+            var vals: [3]i8 = [3]i8{(-128i64 + tag::i64)::i8, (0i64 - tag::i64)::i8, (127i64 - tag::i64)::i8};
+            memory.raw_copy(out, ?vals[0], 3);
+        }
+        or {
+            var vals: [3]u8 = [3]u8{tag::u8, (128 + tag)::u8, (255 - tag)::u8};
+            memory.raw_copy(out, ?vals[0], 3);
+        }
+    }
+
+    # worker join thread payload for TcpCluster
+    # ---
+    # cfg: bootstrap config for this worker rank
+    # g:   destination group handle
+    # chk: testing allocator backing this rank
+    # dev: spy device bound to this rank
+    # rc:  outcome returned by boot.join_with
+    #[testing]
+    rec TcpJoinJob {
+        cfg: boot.Config;
+        g:   *D.Group;
+        chk: *testing.Testing;
+        dev: *B.Device;
+        rc:  D.Error;
+    }
+
+    # thread entry joining one worker rank with collective and P2P callbacks bound
+    # ---
+    # arg: pointer to TcpJoinJob
+    #[testing]
+    fun run_tcp_join(arg: *u8) {
+        val j: *TcpJoinJob = arg::*TcpJoinJob;
+        j.rc = boot.join_with(j.g, testing.allocator_of(j.chk), j.dev, j.cfg, bind_coll_and_p2p);
+    }
+
+    # multi-rank loopback TCP cluster owning per-rank testing allocators, spy devices, groups, and tapes
+    # ---
+    # world:    number of ranks initialized in this cluster
+    # chks:     per-rank testing allocators
+    # ctxs:     per-rank spy device contexts
+    # devs:     per-rank spy devices
+    # groups:   per-rank joined group handles
+    # tapes:    per-rank tensor tapes
+    # has_chk:  per-rank allocator initialization flag
+    # has_tape: per-rank tape initialization flag
+    #[testing]
+    rec TcpCluster {
+        world:    usize;
+        chks:     [TEST_MAX_RANKS]testing.Testing;
+        ctxs:     [TEST_MAX_RANKS]io.SpyDevCtx;
+        devs:     [TEST_MAX_RANKS]B.Device;
+        groups:   [TEST_MAX_RANKS]D.Group;
+        tapes:    [TEST_MAX_RANKS]T.Tape;
+        has_chk:  [TEST_MAX_RANKS]u1;
+        has_tape: [TEST_MAX_RANKS]u1;
+    }
+
+    # return the TcpState backing group g
+    # ---
+    # g:   joined TCP group handle
+    # ret: pointer to heap-owned TcpState
+    #[testing]
+    fun tcp_state(g: *D.Group) *io.TcpState {
+        ret g.context::*io.TcpState;
+    }
+
+    # tear down a TcpCluster, optionally asserting every rank's testing allocator is clean
+    # ---
+    # c:           cluster to close
+    # check_clean: one to require testing.clean on every rank
+    # ret:         one if all devices closed cleanly and requested checks passed, zero otherwise
+    #[testing]
+    fun tcp_close(c: *TcpCluster, check_clean: u1) u1 {
+        var ok: u1    = 1;
+        var r:  usize = 0;
+        for (r < c.world) {
+            if (c.has_tape[r] != 0) {
+                T.dnit(?c.tapes[r]);
+                c.has_tape[r] = 0;
+            }
+            r = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            D.dnit(?c.groups[r]);
+            r = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            if (c.devs[r].users != 0)                           { ok = 0; }
+            if (c.devs[r].close != nil && !B.close(?c.devs[r])) { ok = 0; }
+            c.devs[r] = B.Device{};
+            r         = r + 1;
+        }
+        r = 0;
+        for (r < c.world) {
+            if (c.has_chk[r] != 0) {
+                if (check_clean != 0 && !testing.clean(?c.chks[r])) { ok = 0; }
+                testing.dnit(?c.chks[r]);
+                c.has_chk[r] = 0;
+            }
+            r = r + 1;
+        }
+        c.world = 0;
+        ret ok;
+    }
+
+    # bootstrap a multi-rank loopback TCP cluster with collective and P2P callbacks bound
+    # ---
+    # c:          destination cluster storage
+    # world:      number of ranks in 1..=TEST_MAX_RANKS
+    # timeout_ms: per-call timeout budget in milliseconds
+    # ret:        one on success, zero on setup or bootstrap failure
+    #[testing]
+    fun tcp_open(c: *TcpCluster, world: usize, timeout_ms: u64) u1 {
+        @c = TcpCluster{world: world};
+        var r: usize = 0;
+        for (r < world) {
+            if (!io.chk_init(?c.chks[r])) {
+                tcp_close(c, 0);
+                ret 0;
+            }
+            c.has_chk[r] = 1;
+            c.devs[r]    = io.spy_device(?c.ctxs[r]);
+            r            = r + 1;
+        }
+
+        var ln: boot.Listener;
+        var ep: ip.Endpoint;
+        if (!io.err_eq(boot.listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{})) {
+            tcp_close(c, 0);
+            ret 0;
+        }
+        fin { boot.close_listener(?ln); }
+
+        var jobs:    [TEST_MAX_RANKS]TcpJoinJob;
+        var threads: [TEST_MAX_RANKS]thread.Thread;
+        var started: [TEST_MAX_RANKS]u1;
+        r = 1;
+        for (r < world) {
+            jobs[r] = TcpJoinJob{
+                cfg: boot.Config{
+                    endpoint:           ep,
+                    world:              world,
+                    rank:               r,
+                    timeout_ms:         timeout_ms,
+                    startup_timeout_ms: 5000,
+                },
+                g:   ?c.groups[r],
+                chk: ?c.chks[r],
+                dev: ?c.devs[r],
+            };
+            val sp: thread.Operation = thread.spawn_with(run_tcp_join, (?jobs[r])::*u8, ?threads[r]);
+            if (sel sp.err) {
+                boot.close_listener(?ln);
+                var k: usize = 1;
+                for (k < r) {
+                    if (started[k] != 0) { thread.join(?threads[k]); }
+                    k = k + 1;
+                }
+                tcp_close(c, 0);
+                ret 0;
+            }
+            started[r] = 1;
+            r          = r + 1;
+        }
+
+        val rc0: D.Error = boot.join_listener_with(
+            ?ln,
+            ?c.groups[0],
+            testing.allocator_of(?c.chks[0]),
+            ?c.devs[0],
+            boot.Config{endpoint: ep, world: world, rank: 0, timeout_ms: timeout_ms, startup_timeout_ms: 5000},
+            bind_coll_and_p2p,
+        );
+        boot.close_listener(?ln);
+
+        var ok: u1 = io.err_eq(rc0, D.Error.ok{});
+        r = 1;
+        for (r < world) {
+            if (started[r] != 0) {
+                val jn: thread.Operation = thread.join(?threads[r]);
+                if (sel jn.err || !io.err_eq(jobs[r].rc, D.Error.ok{})) { ok = 0; }
+            }
+            r = r + 1;
+        }
+        if (!ok) {
+            tcp_close(c, 0);
+            ret 0;
+        }
+
+        r = 0;
+        for (r < world) {
+            if (!make_tape(?c.tapes[r], ?c.devs[r], B.DType.single{})) {
+                tcp_close(c, 0);
+                ret 0;
+            }
+            c.has_tape[r] = 1;
+            r             = r + 1;
+        }
+        ret 1;
+    }
+
+    # reset per-rank tapes and failure latches in c
+    # ---
+    # c: cluster whose tapes are reset
+    #[testing]
+    fun tcp_reset_tapes(c: *TcpCluster) {
+        var r: usize = 0;
+        for (r < c.world) {
+            T.reset(?c.tapes[r]);
+            c.tapes[r].failure = T.Error.ok{};
+            r                  = r + 1;
+        }
+    }
+
+    # descriptor for running one collective or P2P call on a test thread
+    # ---
+    # g:    group handle for this rank
+    # src:  source tensor (send / all_reduce)
+    # dst:  destination tensor (recv / all_reduce)
+    # peer: peer rank (dst_rank for send, src_rank for recv)
+    # kind: 0 all_reduce, 1 send, 2 recv
+    # op:   reduction operator when kind == 0
+    # err:  returned dist error
+    #[testing]
+    rec Job {
+        g:    *D.Group;
+        src:  *T.Tensor;
+        dst:  *T.Tensor;
+        peer: usize;
+        kind: u8;
+        op:   D.ReduceOp;
+        err:  D.Error;
+    }
+
+    # execute one Job synchronously on the calling thread
+    # ---
+    # j: job descriptor to execute
+    #[testing]
+    fun exec_job(j: *Job) {
+        if (j.kind == 0) {
+            j.err = D.all_reduce(j.g, j.src, j.dst, j.op);
+        }
+        or (j.kind == 1) {
+            j.err = D.send(j.g, j.src, j.peer);
+        }
+        or {
+            j.err = D.recv(j.g, j.dst, j.peer);
+        }
+    }
+
+    # thread entry executing one Job
+    # ---
+    # arg: pointer to Job
+    #[testing]
+    fun run_job_thread(arg: *u8) {
+        exec_job(arg::*Job);
+    }
+
+    # run two jobs concurrently (j1 on a worker thread, j0 on the calling thread) and join
+    # ---
+    # j0:  job executed on calling thread
+    # j1:  job executed on worker thread
+    # ret: one if spawn and join succeeded, zero otherwise
+    #[testing]
+    fun run_pair(j0: *Job, j1: *Job) u1 {
+        var t1: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_job_thread, j1::*u8, ?t1);
+        if (sel sp.err) { ret 0; }
+        exec_job(j0);
+        val jn: thread.Operation = thread.join(?t1);
+        ret !sel jn.err;
+    }
+
+    # run jobs[1..world] on worker threads and jobs[0] on the calling thread, joining all workers
+    # ---
+    # jobs:  array of world Job records
+    # world: number of ranks to run
+    # ret:   one if all threads spawned and joined cleanly, zero otherwise
+    #[testing]
+    fun run_jobs(jobs: *Job, world: usize) u1 {
+        var threads: [TEST_MAX_RANKS]thread.Thread;
+        var started: [TEST_MAX_RANKS]u1;
+        var r:       usize = 1;
+        for (r < world) {
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?jobs[r])::*u8, ?threads[r]);
+            if (sel sp.err) {
+                var k: usize = 1;
+                for (k < r) {
+                    if (started[k] != 0) { thread.join(?threads[k]); }
+                    k = k + 1;
+                }
+                ret 0;
+            }
+            started[r] = 1;
+            r          = r + 1;
+        }
+        exec_job(?jobs[0]);
+        var ok: u1 = 1;
+        r = 1;
+        for (r < world) {
+            if (started[r] != 0) {
+                val jn: thread.Operation = thread.join(?threads[r]);
+                if (sel jn.err) { ok = 0; }
+            }
+            r = r + 1;
+        }
+        ret ok;
+    }
+
+    # run one healthy send/recv pair from src_rank to dst_rank and verify raw bytes, versions, g.seq, and pair seqs
+    # ---
+    # tc:       open cluster
+    # src_rank: sending rank
+    # dst_rank: receiving rank
+    # src:      source tensor
+    # dst:      destination tensor
+    # expected: expected raw bytes
+    # bytes:    byte count to compare
+    # ret:      one if all assertions passed, zero otherwise
+    #[testing]
+    fun verify_p2p_roundtrip(
+        tc: *TcpCluster,
+        src_rank: usize,
+        dst_rank: usize,
+        src: *T.Tensor,
+        dst: *T.Tensor,
+        expected: ptr,
+        bytes: usize,
+    ) u1 {
+        if (src == nil || dst == nil) { ret 0; }
+        val st_s:      *io.TcpState = tcp_state(?tc.groups[src_rank]);
+        val st_d:      *io.TcpState = tcp_state(?tc.groups[dst_rank]);
+        val gseq_s:    u64          = tc.groups[src_rank].seq;
+        val gseq_d:    u64          = tc.groups[dst_rank].seq;
+        val pseq_s:    u64          = st_s.p2p_send[dst_rank].seq;
+        val pseq_d:    u64          = st_d.p2p_recv[src_rank].seq;
+        val src_ver:   u64          = src.store.version;
+        val sroot_ver: u64          = src.store.root.store.version;
+        val dst_ver:   u64          = dst.store.version;
+        val droot_ver: u64          = dst.store.root.store.version;
+        val s_last:    *T.Node      = tc.tapes[src_rank].last;
+        val d_last:    *T.Node      = tc.tapes[dst_rank].last;
+        val s_made:    u64          = tc.tapes[src_rank].made;
+        val d_made:    u64          = tc.tapes[dst_rank].made;
+        val s_pass:    u64          = tc.tapes[src_rank].pass;
+        val d_pass:    u64          = tc.tapes[dst_rank].pass;
+
+        var js: Job = Job{g: ?tc.groups[src_rank], src: src, peer: dst_rank, kind: 1};
+        var jr: Job = Job{g: ?tc.groups[dst_rank], dst: dst, peer: src_rank, kind: 2};
+        if (!run_pair(?js, ?jr))                                                    { ret 0; }
+        if (!io.err_eq(js.err, D.Error.ok{}))                                       { ret 0; }
+        if (!io.err_eq(jr.err, D.Error.ok{}))                                       { ret 0; }
+        if (!verify_raw(dst, expected, bytes))                                      { ret 0; }
+        if (src.store.version != src_ver)                                           { ret 0; }
+        if (src.store.root.store.version != sroot_ver)                              { ret 0; }
+        if (dst.store.version != dst_ver + 1)                                       { ret 0; }
+        if (dst.store.root != dst && dst.store.root.store.version != droot_ver + 1) { ret 0; }
+        if (tc.groups[src_rank].seq != gseq_s)                                      { ret 0; }
+        if (tc.groups[dst_rank].seq != gseq_d)                                      { ret 0; }
+        if (st_s.p2p_send[dst_rank].seq != pseq_s + 1)                              { ret 0; }
+        if (st_d.p2p_recv[src_rank].seq != pseq_d + 1)                              { ret 0; }
+        if (T.gradient(src) != nil || T.gradient(dst) != nil)                       { ret 0; }
+        if (tc.tapes[src_rank].last != s_last || tc.tapes[dst_rank].last != d_last) { ret 0; }
+        if (tc.tapes[src_rank].made != s_made || tc.tapes[dst_rank].made != d_made) { ret 0; }
+        if (tc.tapes[src_rank].pass != s_pass || tc.tapes[dst_rank].pass != d_pass) { ret 0; }
+        ret 1;
+    }
+
+    # run one recoverable P2P rejection row, verify exact errors, untouched dst, faulted == 0, pair seq +1, and recovery
+    # ---
+    # tc:         open 2-rank cluster
+    # s_arg:      sender tensor argument
+    # d_arg:      receiver tensor argument
+    # expect_s:   expected sender error
+    # expect_r:   expected receiver error
+    # chk_d:      non-nil destination tensor that must remain untouched
+    # d_sent:     sentinel raw bytes expected in chk_d
+    # d_bytes:    byte length of chk_d
+    # ok_s:       healthy sender tensor for follow-up recovery check
+    # ok_s_bytes: expected raw bytes for recovery check
+    # ok_d:       healthy receiver tensor for follow-up recovery check
+    # ret:        one if rejection and recovery both passed, zero otherwise
+    #[testing]
+    fun check_recoverable_p2p(
+        tc: *TcpCluster,
+        s_arg: *T.Tensor,
+        d_arg: *T.Tensor,
+        expect_s: D.Error,
+        expect_r: D.Error,
+        chk_d: *T.Tensor,
+        d_sent: ptr,
+        d_bytes: usize,
+        ok_s: *T.Tensor,
+        ok_s_bytes: ptr,
+        ok_d: *T.Tensor,
+    ) u1 {
+        val st0:  *io.TcpState = tcp_state(?tc.groups[0]);
+        val st1:  *io.TcpState = tcp_state(?tc.groups[1]);
+        val p0:   u64          = st0.p2p_send[1].seq;
+        val p1:   u64          = st1.p2p_recv[0].seq;
+        val g0:   u64          = tc.groups[0].seq;
+        val g1:   u64          = tc.groups[1].seq;
+        var snap: TensorSnap;
+        if (chk_d != nil) { snap_tensor(chk_d, ?snap); }
+
+        var js: Job = Job{g: ?tc.groups[0], src: s_arg, peer: 1, kind: 1};
+        var jr: Job = Job{g: ?tc.groups[1], dst: d_arg, peer: 0, kind: 2};
+        if (!run_pair(?js, ?jr))                                                  { ret 0; }
+        if (!io.err_eq(js.err, expect_s))                                         { ret 0; }
+        if (!io.err_eq(jr.err, expect_r))                                         { ret 0; }
+        if (D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0)       { ret 0; }
+        if (st0.p2p_send[1].seq != p0 + 1)                                        { ret 0; }
+        if (st1.p2p_recv[0].seq != p1 + 1)                                        { ret 0; }
+        if (tc.groups[0].seq != g0 || tc.groups[1].seq != g1)                     { ret 0; }
+        if (chk_d != nil && !verify_untouched_raw(chk_d, ?snap, d_sent, d_bytes)) { ret 0; }
+
+        ret verify_p2p_roundtrip(tc, 0, 1, ok_s, ok_d, ok_s_bytes, 16);
+    }
+
+    # run one recoverable P2P rejection row using caller-supplied OOM allocator checks on sender or receiver
+    # ---
+    # tc:         open 2-rank cluster
+    # oom_rank:   0 for sender send_buf OOM, 1 for receiver recv_scratch OOM
+    # s_arg:      sender tensor
+    # d_arg:      receiver tensor
+    # d_sent:     sentinel raw bytes expected in d_arg
+    # ok_s:       healthy sender tensor for recovery
+    # ok_s_bytes: expected raw bytes for recovery
+    # ok_d:       healthy receiver tensor for recovery
+    # ret:        one if OOM rejection, zero leak, and recovery all passed, zero otherwise
+    #[testing]
+    fun check_p2p_oom_row(
+        tc: *TcpCluster,
+        oom_rank: usize,
+        s_arg: *T.Tensor,
+        d_arg: *T.Tensor,
+        d_sent: ptr,
+        ok_s: *T.Tensor,
+        ok_s_bytes: ptr,
+        ok_d: *T.Tensor,
+    ) u1 {
+        val st0:       *io.TcpState = tcp_state(?tc.groups[0]);
+        val st1:       *io.TcpState = tcp_state(?tc.groups[1]);
+        val p0:        u64          = st0.p2p_send[1].seq;
+        val p1:        u64          = st1.p2p_recv[0].seq;
+        val g0:        u64          = tc.groups[0].seq;
+        val g1:        u64          = tc.groups[1].seq;
+        val base_att:  usize        = testing.attempt_count(?tc.chks[oom_rank]);
+        val base_ref:  usize        = testing.refused_count(?tc.chks[oom_rank]);
+        val base_live: usize        = testing.live_count(?tc.chks[oom_rank]);
+        var snap:      TensorSnap;
+        snap_tensor(d_arg, ?snap);
+
+        testing.fail_at_ordinal(?tc.chks[oom_rank], base_att + 1);
+        var js:         Job   = Job{g: ?tc.groups[0], src: s_arg, peer: 1, kind: 1};
+        var jr:         Job   = Job{g: ?tc.groups[1], dst: d_arg, peer: 0, kind: 2};
+        val run_ok:     u1    = run_pair(?js, ?jr);
+        val ref_after:  usize = testing.refused_count(?tc.chks[oom_rank]);
+        val live_after: usize = testing.live_count(?tc.chks[oom_rank]);
+        testing.clear_failure(?tc.chks[oom_rank]);
+
+        if (!run_ok) { ret 0; }
+        if (oom_rank == 0) {
+            if (!io.err_eq(js.err, D.Error.allocation{}) || !io.err_eq(jr.err, D.Error.peer_rejected{})) { ret 0; }
+        }
+        or {
+            if (!io.err_eq(js.err, D.Error.peer_rejected{}) || !io.err_eq(jr.err, D.Error.allocation{})) { ret 0; }
+        }
+        if (D.faulted(?tc.groups[0]) != 0 || D.faulted(?tc.groups[1]) != 0) { ret 0; }
+        if (st0.p2p_send[1].seq != p0 + 1 || st1.p2p_recv[0].seq != p1 + 1) { ret 0; }
+        if (tc.groups[0].seq != g0 || tc.groups[1].seq != g1)               { ret 0; }
+        if (!verify_untouched_raw(d_arg, ?snap, d_sent, 16))                { ret 0; }
+        if (ref_after != base_ref + 1 || live_after != base_live)           { ret 0; }
+        ret verify_p2p_roundtrip(tc, 0, 1, ok_s, ok_d, ok_s_bytes, 16);
+    }
+
+    # state shared with the rogue raw-TCP sender coordinator thread
+    # ---
+    # mode:          RS_* fault mode
+    # ep:            bound loopback endpoint published once listening
+    # ready_gate:    gate opened once listener bind finishes (or fails)
+    # done_gate:     gate waited on by stalled-payload scenarios
+    # listen_ok:     one when listener bind succeeded
+    # boot_ok:       one when bootstrap handshake succeeded
+    # recv_hello_ok: one when receiver's P2P_HELLO validated
+    # io_ok:         one when injected fault bytes were transmitted cleanly
+    #[testing]
+    rec RogueSenderJob {
+        mode:          u8;
+        ep:            ip.Endpoint;
+        ready_gate:    io.TestGate;
+        done_gate:     io.TestGate;
+        listen_ok:     u1;
+        boot_ok:       u1;
+        recv_hello_ok: u1;
+        io_ok:         u1;
+    }
+
+    # thread entry acting as a rogue raw-TCP sender (rank 0) against a real receiver (rank 1)
+    # ---
+    # arg: pointer to RogueSenderJob
+    #[testing]
+    fun run_rogue_sender(arg: *u8) {
+        val j:    *RogueSenderJob                       = arg::*RogueSenderJob;
+        val lres: res[net_tcp.Listener, io_error.Error] = net_tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+        if (sel lres.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        var ln: net_tcp.Listener = lres.ok;
+        fin { net_tcp.listener_close(?ln); }
+        val ep_res: res[ip.Endpoint, io_error.Error] = net_tcp.listener_local_endpoint(?ln);
+        if (sel ep_res.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        j.ep        = ep_res.ok;
+        j.listen_ok = 1;
+        io.gate_signal(?j.ready_gate);
+
+        val ares: res[net_tcp.Stream, io_error.Error] = net_tcp.accept(?ln);
+        if (sel ares.err) { ret; }
+        var s: net_tcp.Stream = ares.ok;
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+
+        var p2p: boot.RogueP2PStreams;
+        fin { boot.rogue_p2p_close(?p2p); }
+        if (!boot.rogue_boot_coord_world2(?s, ?p2p)) { ret; }
+        j.boot_ok = 1;
+
+        var h_in: [wire.P2P_HELLO_LEN]u8;
+        if (!io.read_exact(?p2p.send_s[1], ?h_in[0], wire.P2P_HELLO_LEN)) { ret; }
+        var rh: wire.P2PHello;
+        if (wire.decode_p2p_hello(?h_in[0], 0u64, wire.P2P_ROLE_RECV, ?rh) == 0 ||
+            rh.meta_valid == 0 || rh.dtype != 2 || rh.count != 4u64) {
+            ret;
+        }
+        j.recv_hello_ok = 1;
+
+        var h_out: [wire.P2P_HELLO_LEN]u8;
+        if (j.mode < 10) {
+            wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_SEND, 1, wire.ERR_CODE_OK, 2, 4u64);
+            if (j.mode == RS_HELLO_BAD_MAGIC) {
+                h_out[0] = 'X';
+            }
+            or (j.mode == RS_HELLO_BAD_SEQ) {
+                wire.encode_p2p_hello(?h_out[0], 1u64, wire.P2P_ROLE_SEND, 1, wire.ERR_CODE_OK, 2, 4u64);
+            }
+            or (j.mode == RS_HELLO_BAD_ROLE) {
+                wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_RECV, 1, wire.ERR_CODE_OK, 2, 4u64);
+            }
+            or (j.mode == RS_HELLO_BAD_LOCAL_ERR) {
+                wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_SEND, 0, wire.ERR_CODE_FAULTED, 0, 0u64);
+            }
+            or {
+                h_out[19] = 1;
+            }
+            j.io_ok = io.write_all(?p2p.send_s[1], ?h_out[0], wire.P2P_HELLO_LEN);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+
+        wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_SEND, 1, wire.ERR_CODE_OK, 2, 4u64);
+        if (!io.write_all(?p2p.send_s[1], ?h_out[0], wire.P2P_HELLO_LEN)) { ret; }
+
+        var dh: [wire.P2P_DATA_HDR_LEN]u8;
+        if (j.mode == RS_DATA_BAD_SEQ) {
+            wire.encode_p2p_data_hdr(?dh[0], 1u64, 16u64);
+            j.io_ok = io.write_all(?p2p.send_s[1], ?dh[0], wire.P2P_DATA_HDR_LEN);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+        if (j.mode == RS_DATA_OVERSIZED_LEN) {
+            wire.encode_p2p_data_hdr(?dh[0], 0u64, 0xffffffffffffffffu64);
+            j.io_ok = io.write_all(?p2p.send_s[1], ?dh[0], wire.P2P_DATA_HDR_LEN);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+        if (j.mode == RS_DATA_SHORT_LEN) {
+            wire.encode_p2p_data_hdr(?dh[0], 0u64, 8u64);
+            j.io_ok = io.write_all(?p2p.send_s[1], ?dh[0], wire.P2P_DATA_HDR_LEN);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+        var half: [8]u8 = [8]u8{1, 2, 3, 4, 5, 6, 7, 8};
+        wire.encode_p2p_data_hdr(?dh[0], 0u64, 16u64);
+        j.io_ok = io.write_all(?p2p.send_s[1], ?dh[0], wire.P2P_DATA_HDR_LEN) &&
+            io.write_all(?p2p.send_s[1], ?half[0], 8);
+        if (j.mode == RS_DATA_STALL) {
+            io.gate_wait_ms(?j.done_gate, 5000);
+        }
+    }
+
+    # run one rogue-sender -> real-receiver pre-write fault scenario and verify untouched dst + severed view
+    # ---
+    # mode:       RS_* fault mode
+    # timeout_ms: receiver timeout in milliseconds
+    # expect_err: expected dist error returned by receiver
+    # ret:        zero on pass, or 1..13 identifying the failed step
+    #[testing]
+    fun run_rogue_sender_case(mode: u8, timeout_ms: u64, expect_err: D.Error) i32 {
+        var rj: RogueSenderJob = RogueSenderJob{mode: mode};
+        io.gate_init(?rj.ready_gate);
+        io.gate_init(?rj.done_gate);
+        var rt: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_rogue_sender, (?rj)::*u8, ?rt);
+        if (sel sp.err) { ret 1; }
+        if (!io.gate_wait_ms(?rj.ready_gate, TEST_WAIT_MS) || !rj.listen_ok) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            ret 2;
+        }
+
+        var chk: testing.Testing;
+        if (!io.chk_init(?chk)) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            ret 3;
+        }
+        fin { testing.dnit(?chk); }
+
+        var dctx: io.SpyDevCtx;
+        var dev:  B.Device = io.spy_device(?dctx);
+        var g:    D.Group;
+        val jerr: D.Error  = boot.join_with(
+            ?g,
+            testing.allocator_of(?chk),
+            ?dev,
+            boot.Config{endpoint: rj.ep, world: 2, rank: 1, timeout_ms: timeout_ms, startup_timeout_ms: 5000},
+            bind_coll_and_p2p,
+        );
+        if (!io.err_eq(jerr, D.Error.ok{})) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 4;
+        }
+
+        var tape: T.Tape;
+        if (!make_tape(?tape, ?dev, B.DType.single{})) {
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 5;
+        }
+
+        var sent: [16]u8;
+        fill_bytes(?sent[0], 16, 0x5au8);
+        val dst: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?sent[0], 4);
+        val sev: *T.Tensor = T.sever(?tape, dst);
+        if (dst == nil || sev == nil) {
+            T.dnit(?tape);
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 6;
+        }
+        var snap: TensorSnap;
+        snap_tensor(dst, ?snap);
+
+        val rc: D.Error = D.recv(?g, dst, 0);
+        io.gate_signal(?rj.done_gate);
+        val jn: thread.Operation = thread.join(?rt);
+
+        var bad: i32 = 0;
+        if (sel jn.err)                                                  { bad = 7; }
+        or (!rj.boot_ok || !rj.recv_hello_ok || !rj.io_ok)               { bad = 8; }
+        or (!io.err_eq(rc, expect_err))                                  { bad = 9; }
+        or (D.faulted(?g) != 1)                                          { bad = 10; }
+        or (!verify_untouched_sev(?tape, dst, sev, ?snap, ?sent[0], 16)) { bad = 11; }
+
+        T.dnit(?tape);
+        D.dnit(?g);
+        if (!B.close(?dev) && bad == 0)       { bad = 12; }
+        if (!testing.clean(?chk) && bad == 0) { bad = 13; }
+        ret bad;
+    }
+
+    # state shared with the rogue raw-TCP receiver worker thread
+    # ---
+    # ep:            coordinator loopback endpoint
+    # mode:          RR_* fault mode
+    # done_gate:     gate waited on by stalled-ack scenarios
+    # boot_ok:       one when worker bootstrap succeeded
+    # send_hello_ok: one when sender's P2P_HELLO validated
+    # data_ok:       one when sender's P2P_DATA header and payload validated
+    # io_ok:         one when injected fault bytes were transmitted cleanly
+    #[testing]
+    rec RogueRecvJob {
+        ep:            ip.Endpoint;
+        mode:          u8;
+        done_gate:     io.TestGate;
+        boot_ok:       u1;
+        send_hello_ok: u1;
+        data_ok:       u1;
+        io_ok:         u1;
+    }
+
+    # thread entry acting as a rogue raw-TCP receiver (rank 1) against a real sender (rank 0)
+    # ---
+    # arg: pointer to RogueRecvJob
+    #[testing]
+    fun run_rogue_receiver(arg: *u8) {
+        val j: *RogueRecvJob = arg::*RogueRecvJob;
+        var s: net_tcp.Stream;
+        if (io.connect_retry(j.ep, ROGUE_IO_TIMEOUT_MS::i64, ?s) == 0) { ret; }
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+
+        var p2p: boot.RogueP2PStreams;
+        fin { boot.rogue_p2p_close(?p2p); }
+        if (!boot.rogue_boot_worker_rank1(?s, 2, ?p2p)) { ret; }
+        j.boot_ok = 1;
+
+        var h_in: [wire.P2P_HELLO_LEN]u8;
+        if (!io.read_exact(?p2p.recv_s[0], ?h_in[0], wire.P2P_HELLO_LEN)) { ret; }
+        var sh: wire.P2PHello;
+        if (wire.decode_p2p_hello(?h_in[0], 0u64, wire.P2P_ROLE_SEND, ?sh) == 0 ||
+            sh.meta_valid == 0 || sh.dtype != 2 || sh.count != 4u64) {
+            ret;
+        }
+        j.send_hello_ok = 1;
+
+        var h_out: [wire.P2P_HELLO_LEN]u8;
+        if (j.mode < 10) {
+            if (j.mode == RR_HELLO_BAD_ROLE) {
+                wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_SEND, 1, wire.ERR_CODE_OK, 2, 4u64);
+            }
+            or {
+                wire.encode_p2p_hello(?h_out[0], 1u64, wire.P2P_ROLE_RECV, 1, wire.ERR_CODE_OK, 2, 4u64);
+            }
+            j.data_ok = 1;
+            j.io_ok   = io.write_all(?p2p.recv_s[0], ?h_out[0], wire.P2P_HELLO_LEN);
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+
+        wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_RECV, 1, wire.ERR_CODE_OK, 2, 4u64);
+        if (!io.write_all(?p2p.recv_s[0], ?h_out[0], wire.P2P_HELLO_LEN)) { ret; }
+
+        var dh:  [wire.P2P_DATA_HDR_LEN]u8;
+        var pay: [16]u8;
+        if (!io.read_exact(?p2p.recv_s[0], ?dh[0], wire.P2P_DATA_HDR_LEN)) { ret; }
+        if (wire.decode_p2p_data_hdr(?dh[0], 0u64, 16u64) == 0)            { ret; }
+        if (!io.read_exact(?p2p.recv_s[0], ?pay[0], 16))                   { ret; }
+        j.data_ok = 1;
+
+        if (j.mode == RR_ACK_DROP) {
+            j.io_ok = 1;
+            ret;
+        }
+        if (j.mode == RR_ACK_STALL) {
+            j.io_ok = 1;
+            io.gate_wait_ms(?j.done_gate, 5000);
+            ret;
+        }
+
+        var abuf: [wire.P2P_ACK_LEN]u8;
+        if (j.mode == RR_ACK_FAULT_BACKEND) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 0, wire.ERR_CODE_BACKEND);
+        }
+        or (j.mode == RR_ACK_FAULT_TIMEOUT) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 0, wire.ERR_CODE_TIMEOUT);
+        }
+        or (j.mode == RR_ACK_BAD_SEQ) {
+            wire.encode_p2p_ack(?abuf[0], 1u64, 1, wire.ERR_CODE_OK);
+        }
+        or (j.mode == RR_ACK_BAD_WRITE_OK) {
+            wire.encode_coll_ctrl(?abuf[0], wire.MSG_P2P_ACK, 2u8, 0u64, wire.ERR_CODE_OK);
+        }
+        or (j.mode == RR_ACK_OK_WITH_ERR) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 1, wire.ERR_CODE_BACKEND);
+        }
+        or (j.mode == RR_ACK_ERR_CONFIG) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 0, wire.ERR_CODE_CONFIGURATION);
+        }
+        or (j.mode == RR_ACK_ERR_FAULTED) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 0, wire.ERR_CODE_FAULTED);
+        }
+        or (j.mode == RR_ACK_ERR_PEER_LOST) {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 0, wire.ERR_CODE_PEER_LOST);
+        }
+        or {
+            wire.encode_p2p_ack(?abuf[0], 0u64, 1, wire.ERR_CODE_OK);
+            abuf[17] = 1;
+        }
+        j.io_ok = io.write_all(?p2p.recv_s[0], ?abuf[0], wire.P2P_ACK_LEN);
+        io.gate_wait_ms(?j.done_gate, 5000);
+    }
+
+    # run one rogue-receiver -> real-sender ack fault scenario and verify sender never returns ok or peer_rejected
+    # ---
+    # mode:       RR_* fault mode
+    # timeout_ms: sender timeout in milliseconds
+    # expect_err: expected dist error returned by sender
+    # ret:        zero on pass, or 1..14 identifying the failed step
+    #[testing]
+    fun run_rogue_receiver_case(mode: u8, timeout_ms: u64, expect_err: D.Error) i32 {
+        var chk: testing.Testing;
+        if (!io.chk_init(?chk)) { ret 1; }
+        fin { testing.dnit(?chk); }
+
+        var ln: boot.Listener;
+        var ep: ip.Endpoint;
+        if (!io.err_eq(boot.listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{})) { ret 2; }
+        fin { boot.close_listener(?ln); }
+
+        var rj: RogueRecvJob = RogueRecvJob{mode: mode};
+        io.gate_init(?rj.done_gate);
+        rj.ep = ep;
+        var rt: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_rogue_receiver, (?rj)::*u8, ?rt);
+        if (sel sp.err) {
+            boot.close_listener(?ln);
+            ret 3;
+        }
+
+        var dctx: io.SpyDevCtx;
+        var dev:  B.Device = io.spy_device(?dctx);
+        var g:    D.Group;
+        val jerr: D.Error  = boot.join_listener_with(
+            ?ln,
+            ?g,
+            testing.allocator_of(?chk),
+            ?dev,
+            boot.Config{endpoint: ep, world: 2, rank: 0, timeout_ms: timeout_ms, startup_timeout_ms: 5000},
+            bind_coll_and_p2p,
+        );
+        boot.close_listener(?ln);
+        if (!io.err_eq(jerr, D.Error.ok{})) {
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 4;
+        }
+
+        var tape: T.Tape;
+        if (!make_tape(?tape, ?dev, B.DType.single{})) {
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 5;
+        }
+
+        var v:   [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+        val src: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?v[0], 4);
+        if (src == nil) {
+            T.dnit(?tape);
+            D.dnit(?g);
+            io.gate_signal(?rj.done_gate);
+            thread.join(?rt);
+            B.close(?dev);
+            ret 6;
+        }
+        val src_ver: u64 = src.store.version;
+
+        val rc: D.Error = D.send(?g, src, 1);
+        io.gate_signal(?rj.done_gate);
+        val jn: thread.Operation = thread.join(?rt);
+
+        var bad: i32 = 0;
+        if (sel jn.err)                                                            { bad = 7; }
+        or (!rj.boot_ok || !rj.send_hello_ok || !rj.data_ok || !rj.io_ok)          { bad = 8; }
+        or (io.err_eq(rc, D.Error.ok{}) || io.err_eq(rc, D.Error.peer_rejected{})) { bad = 9; }
+        or (!io.err_eq(rc, expect_err))                                            { bad = 10; }
+        or (D.faulted(?g) != 1)                                                    { bad = 11; }
+        or (src.store.version != src_ver)                                          { bad = 12; }
+
+        T.dnit(?tape);
+        D.dnit(?g);
+        if (!B.close(?dev) && bad == 0)       { bad = 13; }
+        if (!testing.clean(?chk) && bad == 0) { bad = 14; }
+        ret bad;
+    }
+
+    # state shared with the rogue sender thread that injects TCP RST before receiver writes P2P_ACK(1, OK)
+    # ---
+    # ep:               bound loopback endpoint published once listening
+    # ready_gate:       gate opened once listener bind finishes (or fails)
+    # upload_done_gate: gate signalled by receiver inside post-upload B.sync #2
+    # sync_resume_gate: gate released by sender after RST settles so receiver cannot deadlock
+    # listen_ok:        one when listener bind succeeded
+    # boot_ok:          one when bootstrap handshake succeeded
+    # proto_ok:         one when P2P_HELLO exchange and P2P_DATA write succeeded
+    # gated_ok:         one when upload_done_gate opened before timeout
+    # linger_ok:        one when SO_LINGER(true, 0) succeeded on send_s[1]
+    #[testing]
+    rec RogueAckRstJob {
+        ep:               ip.Endpoint;
+        ready_gate:       io.TestGate;
+        upload_done_gate: io.TestGate;
+        sync_resume_gate: io.TestGate;
+        listen_ok:        u1;
+        boot_ok:          u1;
+        proto_ok:         u1;
+        gated_ok:         u1;
+        linger_ok:        u1;
+    }
+
+    # thread entry sending full P2P_DATA then aborting send_s[1] with SO_LINGER(true, 0) while receiver is in B.sync #2
+    # ---
+    # arg: pointer to RogueAckRstJob
+    #[testing]
+    fun run_rogue_ack_rst_sender(arg: *u8) {
+        val j: *RogueAckRstJob = arg::*RogueAckRstJob;
+        fin { io.gate_signal(?j.sync_resume_gate); }
+
+        val lres: res[net_tcp.Listener, io_error.Error] = net_tcp.listen(ip.endpoint(127, 0, 0, 1, 0), 4);
+        if (sel lres.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        var ln: net_tcp.Listener = lres.ok;
+        fin { net_tcp.listener_close(?ln); }
+        val ep_res: res[ip.Endpoint, io_error.Error] = net_tcp.listener_local_endpoint(?ln);
+        if (sel ep_res.err) {
+            io.gate_signal(?j.ready_gate);
+            ret;
+        }
+        j.ep        = ep_res.ok;
+        j.listen_ok = 1;
+        io.gate_signal(?j.ready_gate);
+
+        val ares: res[net_tcp.Stream, io_error.Error] = net_tcp.accept(?ln);
+        if (sel ares.err) { ret; }
+        var s: net_tcp.Stream = ares.ok;
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+
+        var p2p: boot.RogueP2PStreams;
+        fin { boot.rogue_p2p_close(?p2p); }
+        if (!boot.rogue_boot_coord_world2(?s, ?p2p)) { ret; }
+        j.boot_ok = 1;
+
+        var h_in: [wire.P2P_HELLO_LEN]u8;
+        if (!io.read_exact(?p2p.send_s[1], ?h_in[0], wire.P2P_HELLO_LEN)) { ret; }
+        var rh: wire.P2PHello;
+        if (wire.decode_p2p_hello(?h_in[0], 0u64, wire.P2P_ROLE_RECV, ?rh) == 0 ||
+            rh.meta_valid == 0 || rh.dtype != 2 || rh.count != 4u64) {
+            ret;
+        }
+
+        var h_out: [wire.P2P_HELLO_LEN]u8;
+        wire.encode_p2p_hello(?h_out[0], 0u64, wire.P2P_ROLE_SEND, 1, wire.ERR_CODE_OK, 2, 4u64);
+        var dh:  [wire.P2P_DATA_HDR_LEN]u8;
+        var pay: [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+        wire.encode_p2p_data_hdr(?dh[0], 0u64, 16u64);
+        if (!io.write_all(?p2p.send_s[1], ?h_out[0], wire.P2P_HELLO_LEN) ||
+            !io.write_all(?p2p.send_s[1], ?dh[0], wire.P2P_DATA_HDR_LEN) ||
+            !io.write_all(?p2p.send_s[1], (?pay[0])::*u8, 16)) {
+            ret;
+        }
+        j.proto_ok = 1;
+
+        j.gated_ok = io.gate_wait_ms(?j.upload_done_gate, 5000);
+        val lerr: err[io_error.Error] = sock_api.set_linger(p2p.send_s[1].handle, sock_api.Linger{enabled: true, seconds: 0});
+        j.linger_ok = !sel lerr.err;
+        net_tcp.stream_close(?p2p.send_s[1]);
+        p2p.has_send[1]      = 0;
+        p2p.send_s[1].handle = io_handle.invalid_socket();
+        io.sleep_ms(100);
+    }
+
+    test tcp_p2p__all_dtypes_views_scalars_and_bit_exact_roundtrip {
+        val dts: [7]B.DType = all_7_dts();
+        var bad: i32        = 0;
+
+        # world == 2: all 7 dtypes (both 0 -> 1 and 1 -> 0) and rank-0 scalars
+        {
+            var tc2: TcpCluster;
+            if (!tcp_open(?tc2, 2, 5000)) { ret 1; }
+            var di: usize = 0;
+            for (bad == 0 && di < 7) {
+                tcp_reset_tapes(?tc2);
+                val dt:    B.DType = dts[di];
+                val es:    usize   = B.size(dt);
+                val bytes: usize   = 3 * es;
+                var p01:   [24]u8;
+                var p10:   [24]u8;
+                var sent:  [24]u8;
+                pack_payload3(dt, di + 1, ?p01[0]);
+                pack_payload3(dt, di + 11, ?p10[0]);
+                fill_bytes(?sent[0], bytes, 0x33u8 + di::u8);
+
+                val s0: *T.Tensor = raw_vec(?tc2.tapes[0], dt, ?p01[0], 3);
+                val d1: *T.Tensor = raw_vec(?tc2.tapes[1], dt, ?sent[0], 3);
+                if (!verify_p2p_roundtrip(?tc2, 0, 1, s0, d1, ?p01[0], bytes)) {
+                    bad = 10 + di::i32;
+                }
+                if (bad == 0) {
+                    val s1: *T.Tensor = raw_vec(?tc2.tapes[1], dt, ?p10[0], 3);
+                    val d0: *T.Tensor = raw_vec(?tc2.tapes[0], dt, ?sent[0], 3);
+                    if (!verify_p2p_roundtrip(?tc2, 1, 0, s1, d0, ?p10[0], bytes)) {
+                        bad = 20 + di::i32;
+                    }
+                }
+                if (bad == 0) {
+                    val sc_s: *T.Tensor = raw_scalar(?tc2.tapes[0], dt, ?p01[0]);
+                    val sc_d: *T.Tensor = raw_scalar(?tc2.tapes[1], dt, ?sent[0]);
+                    if (sc_s == nil || sc_d == nil || sc_s.rank != 0 || sc_s.count != 1 ||
+                        sc_d.rank != 0 || sc_d.count != 1 ||
+                        !verify_p2p_roundtrip(?tc2, 0, 1, sc_s, sc_d, ?p01[0], es)) {
+                        bad = 30 + di::i32;
+                    }
+                }
+                di = di + 1;
+            }
+
+            # T.bind view on src, T.sever view on src and dst
+            if (bad == 0) {
+                tcp_reset_tapes(?tc2);
+                var param_t: T.Tape;
+                if (!make_tape(?param_t, ?tc2.devs[0], B.DType.single{})) {
+                    bad = 40;
+                }
+                or {
+                    fin {
+                        tcp_reset_tapes(?tc2);
+                        T.dnit(?param_t);
+                    }
+                    var vals: [3]u32 = [3]u32{0x7f800001u32, 0x80000000u32, (42.5f32):~u32};
+                    var sent: [12]u8;
+                    fill_bytes(?sent[0], 12, 0x61u8);
+                    val param0: *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?vals[0], 3);
+                    val bound0: *T.Tensor = T.bind(?tc2.tapes[0], param0);
+                    val d1:     *T.Tensor = raw_vec(?tc2.tapes[1], B.DType.single{}, ?sent[0], 3);
+                    val pver:   u64       = param0.store.version;
+                    if (!verify_p2p_roundtrip(?tc2, 0, 1, bound0, d1, ?vals[0], 12) ||
+                        param0.store.version != pver) {
+                        bad = 41;
+                    }
+                    if (bad == 0) {
+                        val sroot: *T.Tensor = raw_vec(?tc2.tapes[0], B.DType.single{}, ?vals[0], 3);
+                        val ssev:  *T.Tensor = T.sever(?tc2.tapes[0], sroot);
+                        val droot: *T.Tensor = raw_vec(?tc2.tapes[1], B.DType.single{}, ?sent[0], 3);
+                        val dsev:  *T.Tensor = T.sever(?tc2.tapes[1], droot);
+                        if (!verify_p2p_roundtrip(?tc2, 0, 1, ssev, dsev, ?vals[0], 12)) {
+                            bad = 42;
+                        }
+                    }
+                }
+            }
+
+            # Peer-index and group-ownership validation (non-faulting, pair seqs untouched, recovery succeeds)
+            if (bad == 0) {
+                tcp_reset_tapes(?tc2);
+                var vals: [4]f32 = [4]f32{1.5, -2.5, 3.5, -4.5};
+                var sent: [16]u8;
+                fill_bytes(?sent[0], 16, 0x77u8);
+                val s0:  *T.Tensor    = raw_vec(?tc2.tapes[0], B.DType.single{}, ?vals[0], 4);
+                val d1:  *T.Tensor    = raw_vec(?tc2.tapes[1], B.DType.single{}, ?sent[0], 4);
+                val st0: *io.TcpState = tcp_state(?tc2.groups[0]);
+                val st1: *io.TcpState = tcp_state(?tc2.groups[1]);
+                val ps0: u64          = st0.p2p_send[1].seq;
+                val pr1: u64          = st1.p2p_recv[0].seq;
+                val g0:  u64          = tc2.groups[0].seq;
+                val g1:  u64          = tc2.groups[1].seq;
+
+                if (!io.err_eq(D.send(?tc2.groups[0], s0, 0), D.Error.configuration{}) ||
+                    !io.err_eq(tc2.groups[0].last_error, D.Error.configuration{}) ||
+                    !io.err_eq(D.send(?tc2.groups[0], s0, 2), D.Error.configuration{}) ||
+                    !io.err_eq(tc2.groups[0].last_error, D.Error.configuration{}) ||
+                    !io.err_eq(D.recv(?tc2.groups[1], d1, 1), D.Error.configuration{}) ||
+                    !io.err_eq(tc2.groups[1].last_error, D.Error.configuration{}) ||
+                    !io.err_eq(D.recv(?tc2.groups[1], d1, 2), D.Error.configuration{}) ||
+                    !io.err_eq(tc2.groups[1].last_error, D.Error.configuration{}) ||
+                    D.faulted(?tc2.groups[0]) != 0 || D.faulted(?tc2.groups[1]) != 0) {
+                    bad = 50;
+                }
+                if (bad == 0) {
+                    tc2.groups[0].world = 3;
+                    if (!io.err_eq(D.send(?tc2.groups[0], s0, 1), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[0].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[0]) != 0) { bad = 51; }
+                    tc2.groups[0].world = 2;
+                }
+                if (bad == 0) {
+                    tc2.groups[0].rank = 1;
+                    if (!io.err_eq(D.send(?tc2.groups[0], s0, 0), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[0].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[0]) != 0) { bad = 52; }
+                    tc2.groups[0].rank = 0;
+                }
+                if (bad == 0) {
+                    tc2.groups[0].device = ?cpu.HOST;
+                    if (!io.err_eq(D.send(?tc2.groups[0], s0, 1), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[0].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[0]) != 0) { bad = 53; }
+                    tc2.groups[0].device = ?tc2.devs[0];
+                }
+                if (bad == 0) {
+                    tc2.groups[1].world = 3;
+                    if (!io.err_eq(D.recv(?tc2.groups[1], d1, 0), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[1].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[1]) != 0) { bad = 54; }
+                    tc2.groups[1].world = 2;
+                }
+                if (bad == 0) {
+                    tc2.groups[1].rank = 0;
+                    if (!io.err_eq(D.recv(?tc2.groups[1], d1, 1), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[1].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[1]) != 0) { bad = 55; }
+                    tc2.groups[1].rank = 1;
+                }
+                if (bad == 0) {
+                    tc2.groups[1].device = ?cpu.HOST;
+                    if (!io.err_eq(D.recv(?tc2.groups[1], d1, 0), D.Error.configuration{}) ||
+                        !io.err_eq(tc2.groups[1].last_error, D.Error.configuration{}) ||
+                        D.faulted(?tc2.groups[1]) != 0) { bad = 56; }
+                    tc2.groups[1].device = ?tc2.devs[1];
+                }
+                if (bad == 0 && (st0.p2p_send[1].seq != ps0 || st1.p2p_recv[0].seq != pr1 ||
+                    tc2.groups[0].seq != g0 || tc2.groups[1].seq != g1)) {
+                    bad = 57;
+                }
+                if (bad == 0 && !verify_p2p_roundtrip(?tc2, 0, 1, s0, d1, ?vals[0], 16)) {
+                    bad = 58;
+                }
+            }
+            if (!tcp_close(?tc2, 1) && bad == 0) { bad = 59; }
+            if (bad != 0)                        { ret bad; }
+        }
+
+        # world == 3: ring 0 -> 1, 1 -> 2, 2 -> 0 across all 7 dtypes
+        {
+            var tc3: TcpCluster;
+            if (!tcp_open(?tc3, 3, 5000)) { ret 60; }
+            var di: usize = 0;
+            for (bad == 0 && di < 7) {
+                tcp_reset_tapes(?tc3);
+                val dt:    B.DType = dts[di];
+                val bytes: usize   = 3 * B.size(dt);
+                var p01:   [24]u8;
+                var p12:   [24]u8;
+                var p20:   [24]u8;
+                var sent:  [24]u8;
+                pack_payload3(dt, di + 21, ?p01[0]);
+                pack_payload3(dt, di + 31, ?p12[0]);
+                pack_payload3(dt, di + 41, ?p20[0]);
+                fill_bytes(?sent[0], bytes, 0x22u8 + di::u8);
+
+                if (!verify_p2p_roundtrip(
+                    ?tc3, 0, 1,
+                    raw_vec(?tc3.tapes[0], dt, ?p01[0], 3),
+                    raw_vec(?tc3.tapes[1], dt, ?sent[0], 3),
+                    ?p01[0], bytes,
+                )) { bad = 80 + di::i32; }
+                if (bad == 0 && !verify_p2p_roundtrip(
+                    ?tc3, 1, 2,
+                    raw_vec(?tc3.tapes[1], dt, ?p12[0], 3),
+                    raw_vec(?tc3.tapes[2], dt, ?sent[0], 3),
+                    ?p12[0], bytes,
+                )) { bad = 90 + di::i32; }
+                if (bad == 0 && !verify_p2p_roundtrip(
+                    ?tc3, 2, 0,
+                    raw_vec(?tc3.tapes[2], dt, ?p20[0], 3),
+                    raw_vec(?tc3.tapes[0], dt, ?sent[0], 3),
+                    ?p20[0], bytes,
+                )) { bad = 100 + di::i32; }
+                di = di + 1;
+            }
+            if (!tcp_close(?tc3, 1) && bad == 0) { bad = 110; }
+            if (bad != 0)                        { ret bad; }
+        }
+    }
+
+    test tcp_p2p__disjoint_pair_sequences_and_collective_interleaving {
+        var bad: i32 = 0;
+
+        # world == 3 interleaving of multiple directed pairs and collectives
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 5000)) { ret 1; }
+            val st0: *io.TcpState = tcp_state(?tc.groups[0]);
+            val st1: *io.TcpState = tcp_state(?tc.groups[1]);
+            val st2: *io.TcpState = tcp_state(?tc.groups[2]);
+
+            var p_a:  [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var p_b:  [4]f32 = [4]f32{10.0, 20.0, 30.0, 40.0};
+            var p_c:  [4]f32 = [4]f32{100.0, 200.0, 300.0, 400.0};
+            var p_d:  [4]f32 = [4]f32{-1.0, -2.0, -3.0, -4.0};
+            var snt:  [4]f32 = [4]f32{-9.0, -9.0, -9.0, -9.0};
+            var want: [4]f32 = [4]f32{111.0, 222.0, 333.0, 444.0};
+
+            val s0a: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?p_a[0], 4);
+            val s0d: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?p_d[0], 4);
+            val d0:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+            val s1:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?p_b[0], 4);
+            val d1:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val s2:  *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?p_c[0], 4);
+            val d2:  *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?snt[0], 4);
+
+            # 0 -> 1 round 1
+            if (!verify_p2p_roundtrip(?tc, 0, 1, s0a, d1, ?p_a[0], 16) ||
+                st0.p2p_send[1].seq != 1 || st1.p2p_recv[0].seq != 1 ||
+                st1.p2p_send[0].seq != 0 || st0.p2p_recv[1].seq != 0 ||
+                st0.p2p_send[2].seq != 0 || st2.p2p_recv[0].seq != 0 ||
+                tc.groups[0].seq != 0 || tc.groups[1].seq != 0 || tc.groups[2].seq != 0) {
+                bad = 2;
+            }
+            # collective round 1 (g.seq -> 1, P2P counters untouched)
+            if (bad == 0) {
+                var js: [TEST_MAX_RANKS]Job = [TEST_MAX_RANKS]Job{
+                    Job{g: ?tc.groups[0], src: s0a, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                    Job{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                    Job{g: ?tc.groups[2], src: s2, dst: d2, kind: 0, op: D.ReduceOp.sum{}},
+                };
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) ||
+                    !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    !verify_raw(d0, ?want[0], 16) || !verify_raw(d1, ?want[0], 16) || !verify_raw(d2, ?want[0], 16) ||
+                    tc.groups[0].seq != 1 || tc.groups[1].seq != 1 || tc.groups[2].seq != 1 ||
+                    st0.p2p_send[1].seq != 1 || st1.p2p_recv[0].seq != 1) {
+                    bad = 3;
+                }
+            }
+            # opposite direction 1 -> 0
+            if (bad == 0 && (!verify_p2p_roundtrip(?tc, 1, 0, s1, d0, ?p_b[0], 16) ||
+                st1.p2p_send[0].seq != 1 || st0.p2p_recv[1].seq != 1 ||
+                st0.p2p_send[1].seq != 1 || st1.p2p_recv[0].seq != 1 ||
+                tc.groups[0].seq != 1 || tc.groups[1].seq != 1)) {
+                bad = 4;
+            }
+            # separate peer 0 -> 2
+            if (bad == 0 && (!verify_p2p_roundtrip(?tc, 0, 2, s0a, d2, ?p_a[0], 16) ||
+                st0.p2p_send[2].seq != 1 || st2.p2p_recv[0].seq != 1 ||
+                st0.p2p_send[1].seq != 1 || st1.p2p_send[0].seq != 1 ||
+                tc.groups[0].seq != 1 || tc.groups[2].seq != 1)) {
+                bad = 5;
+            }
+            # 0 -> 1 round 2
+            if (bad == 0 && (!verify_p2p_roundtrip(?tc, 0, 1, s0d, d1, ?p_d[0], 16) ||
+                st0.p2p_send[1].seq != 2 || st1.p2p_recv[0].seq != 2 ||
+                st1.p2p_send[0].seq != 1 || st0.p2p_recv[1].seq != 1 ||
+                st0.p2p_send[2].seq != 1 || st2.p2p_recv[0].seq != 1 ||
+                tc.groups[0].seq != 1 || tc.groups[1].seq != 1 || tc.groups[2].seq != 1)) {
+                bad = 6;
+            }
+            # collective round 2 (g.seq -> 2, P2P counters unchanged)
+            if (bad == 0) {
+                var js: [TEST_MAX_RANKS]Job = [TEST_MAX_RANKS]Job{
+                    Job{g: ?tc.groups[0], src: s0a, dst: d0, kind: 0, op: D.ReduceOp.sum{}},
+                    Job{g: ?tc.groups[1], src: s1, dst: d1, kind: 0, op: D.ReduceOp.sum{}},
+                    Job{g: ?tc.groups[2], src: s2, dst: d2, kind: 0, op: D.ReduceOp.sum{}},
+                };
+                if (!run_jobs(?js[0], 3) ||
+                    !io.err_eq(js[0].err, D.Error.ok{}) ||
+                    !io.err_eq(js[1].err, D.Error.ok{}) ||
+                    !io.err_eq(js[2].err, D.Error.ok{}) ||
+                    tc.groups[0].seq != 2 || tc.groups[1].seq != 2 || tc.groups[2].seq != 2 ||
+                    st0.p2p_send[1].seq != 2 || st1.p2p_recv[0].seq != 2 ||
+                    st1.p2p_send[0].seq != 1 || st0.p2p_recv[1].seq != 1 ||
+                    st0.p2p_send[2].seq != 1 || st2.p2p_recv[0].seq != 1) {
+                    bad = 7;
+                }
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 8; }
+            if (bad != 0)                       { ret bad; }
+        }
+
+        # (a) non-matching send(0 -> 1) + send(1 -> 0) -> at least one timeout, other timeout or peer_lost, both fault
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 200)) { ret 10; }
+            var v:     [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+            val s0:    *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+            val s1:    *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?v[0], 4);
+            var j0:    Job       = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var j1:    Job       = Job{g: ?tc.groups[1], src: s1, peer: 0, kind: 1};
+            val ok_p:  u1        = run_pair(?j0, ?j1);
+            val j0_to: u1        = io.err_eq(j0.err, D.Error.timeout{});
+            val j1_to: u1        = io.err_eq(j1.err, D.Error.timeout{});
+            val j0_ok: u1        = j0_to || io.err_eq(j0.err, D.Error.peer_lost{});
+            val j1_ok: u1        = j1_to || io.err_eq(j1.err, D.Error.peer_lost{});
+            if (!ok_p || !(j0_to || j1_to) || !j0_ok || !j1_ok ||
+                D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1) {
+                bad = 11;
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 12; }
+            if (bad != 0)                       { ret bad; }
+        }
+
+        # (b) non-matching recv(0 <- 1) + recv(1 <- 0) -> at least one timeout, other timeout or peer_lost, both fault, dst untouched
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 200)) { ret 20; }
+            var snt: [4]f32    = [4]f32{-5.0, -5.0, -5.0, -5.0};
+            val d0:  *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?snt[0], 4);
+            val d1:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            var sn0: TensorSnap;
+            var sn1: TensorSnap;
+            snap_tensor(d0, ?sn0);
+            snap_tensor(d1, ?sn1);
+            var j0:    Job = Job{g: ?tc.groups[0], dst: d0, peer: 1, kind: 2};
+            var j1:    Job = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            val ok_p:  u1  = run_pair(?j0, ?j1);
+            val j0_to: u1  = io.err_eq(j0.err, D.Error.timeout{});
+            val j1_to: u1  = io.err_eq(j1.err, D.Error.timeout{});
+            val j0_ok: u1  = j0_to || io.err_eq(j0.err, D.Error.peer_lost{});
+            val j1_ok: u1  = j1_to || io.err_eq(j1.err, D.Error.peer_lost{});
+            if (!ok_p || !(j0_to || j1_to) || !j0_ok || !j1_ok ||
+                D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1 ||
+                !verify_untouched_raw(d0, ?sn0, ?snt[0], 16) ||
+                !verify_untouched_raw(d1, ?sn1, ?snt[0], 16)) {
+                bad = 21;
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 22; }
+            if (bad != 0)                       { ret bad; }
+        }
+    }
+
+    test tcp_p2p__large_multichunk_payload_no_deadlock {
+        var hchk: testing.Testing;
+        if (!io.chk_init(?hchk)) { ret 1; }
+        fin { testing.dnit(?hchk); }
+        val halloc: *A.Allocator = testing.allocator_of(?hchk);
+
+        val n_tail:  usize = (2 * C.P2P_CHUNK_BYTES + 68) / 4;
+        val n_bound: usize = (2 * C.P2P_CHUNK_BYTES) / 4;
+        val n_big:   usize = 524288 / 4;
+
+        var bad: i32 = 0;
+        {
+            val src_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel src_r.err) { ret 2; }
+            val src_h: *f32 = src_r.ok;
+            fin { A.deallocate[f32](halloc, src_h, n_big); }
+
+            val snt_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n_big);
+            if (sel snt_r.err) { ret 3; }
+            val snt_h: *f32 = snt_r.ok;
+            fin { A.deallocate[f32](halloc, snt_h, n_big); }
+            fill_bytes(snt_h::*u8, n_big * 4, 0xa5u8);
+
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 4; }
+
+            var counts: [3]usize = [3]usize{n_tail, n_bound, n_big};
+            var ci:     usize    = 0;
+            for (bad == 0 && ci < 3) {
+                val n:     usize = counts[ci];
+                val bytes: usize = n * 4;
+
+                # 0 -> 1
+                tcp_reset_tapes(?tc);
+                fill_pattern_f32(src_h, n, (ci * 2 + 1)::u32);
+                tc.ctxs[0].max_download_bytes = 0;
+                tc.ctxs[1].max_upload_bytes   = 0;
+                val s0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, src_h, n);
+                val d1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, snt_h, n);
+                if (!verify_p2p_roundtrip(?tc, 0, 1, s0, d1, src_h, bytes) ||
+                    tc.ctxs[0].max_download_bytes > C.P2P_CHUNK_BYTES ||
+                    tc.ctxs[1].max_upload_bytes > C.P2P_CHUNK_BYTES ||
+                    (ci >= 1 && (tc.ctxs[0].max_download_bytes != C.P2P_CHUNK_BYTES ||
+                    tc.ctxs[1].max_upload_bytes != C.P2P_CHUNK_BYTES))) {
+                    bad = 10 + ci::i32;
+                }
+
+                # 1 -> 0
+                if (bad == 0) {
+                    tcp_reset_tapes(?tc);
+                    fill_pattern_f32(src_h, n, (ci * 2 + 2)::u32);
+                    tc.ctxs[1].max_download_bytes = 0;
+                    tc.ctxs[0].max_upload_bytes   = 0;
+                    val s1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, src_h, n);
+                    val d0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, snt_h, n);
+                    if (!verify_p2p_roundtrip(?tc, 1, 0, s1, d0, src_h, bytes) ||
+                        tc.ctxs[1].max_download_bytes > C.P2P_CHUNK_BYTES ||
+                        tc.ctxs[0].max_upload_bytes > C.P2P_CHUNK_BYTES ||
+                        (ci >= 1 && (tc.ctxs[1].max_download_bytes != C.P2P_CHUNK_BYTES ||
+                        tc.ctxs[0].max_upload_bytes != C.P2P_CHUNK_BYTES))) {
+                        bad = 20 + ci::i32;
+                    }
+                }
+                ci = ci + 1;
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 30; }
+        }
+        if (!testing.clean(?hchk) && bad == 0) { bad = 31; }
+        if (bad != 0)                          { ret bad; }
+    }
+
+    test tcp_p2p__recoverable_preflight_rejections_and_stage1_oom {
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+
+        var host_t:  T.Tape;
+        var param_t: T.Tape;
+        if (!make_tape(?host_t, ?cpu.HOST, B.DType.single{}) ||
+            !make_tape(?param_t, ?tc.devs[1], B.DType.single{})) {
+            if (host_t.device != nil) { T.dnit(?host_t); }
+            tcp_close(?tc, 0);
+            ret 2;
+        }
+
+        var v:      [4]f32 = [4]f32{1.25, -2.5, 3.75, -4.0};
+        var sent:   [16]u8;
+        var sent_d: [64]u8;
+        fill_bytes(?sent[0], 16, 0x5cu8);
+        fill_bytes(?sent_d[0], 64, 0x6du8);
+
+        val s0:       *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+        val d1:       *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent[0], 4);
+        val d1_ok:    *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent[0], 4);
+        val d1_d8:    *T.Tensor = raw_vec(?tc.tapes[1], B.DType.double{}, ?sent_d[0], 8);
+        val wrong_s0: *T.Tensor = raw_vec(?host_t, B.DType.single{}, ?v[0], 4);
+        val wrong_d1: *T.Tensor = raw_vec(?host_t, B.DType.single{}, ?sent[0], 4);
+        val param1:   *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?sent[0], 4);
+        val bound_d1: *T.Tensor = T.bind(?tc.tapes[1], param1);
+        val gradp1:   *T.Tensor = raw_vec(?param_t, B.DType.single{}, ?sent[0], 4);
+        val gview_d1: *T.Tensor = T.gradient_view(d1, gradp1);
+
+        var bad: i32 = 0;
+        # src == nil vs receiver with different dtype/count -> configuration / peer_rejected (NOT mismatch)
+        if (!check_recoverable_p2p(
+            ?tc, nil, d1_d8, D.Error.configuration{}, D.Error.peer_rejected{},
+            d1_d8, ?sent_d[0], 64, s0, ?v[0], d1_ok,
+        )) { bad = 10; }
+        # dst == nil
+        if (bad == 0 && !check_recoverable_p2p(
+            ?tc, s0, nil, D.Error.peer_rejected{}, D.Error.configuration{},
+            nil, ?sent[0], 16, s0, ?v[0], d1_ok,
+        )) { bad = 11; }
+        # T.bind on dst
+        if (bad == 0 && (param1 == nil || bound_d1 == nil || !check_recoverable_p2p(
+            ?tc, s0, bound_d1, D.Error.peer_rejected{}, D.Error.shape{},
+            param1, ?sent[0], 16, s0, ?v[0], d1_ok,
+        ))) { bad = 12; }
+        # T.gradient_view on dst
+        if (bad == 0 && (gradp1 == nil || gview_d1 == nil || !check_recoverable_p2p(
+            ?tc, s0, gview_d1, D.Error.peer_rejected{}, D.Error.shape{},
+            gradp1, ?sent[0], 16, s0, ?v[0], d1_ok,
+        ))) { bad = 13; }
+        # wrong device on src
+        if (bad == 0 && !check_recoverable_p2p(
+            ?tc, wrong_s0, d1, D.Error.device{}, D.Error.peer_rejected{},
+            d1, ?sent[0], 16, s0, ?v[0], d1_ok,
+        )) { bad = 14; }
+        # wrong device on dst
+        if (bad == 0 && !check_recoverable_p2p(
+            ?tc, s0, wrong_d1, D.Error.peer_rejected{}, D.Error.device{},
+            wrong_d1, ?sent[0], 16, s0, ?v[0], d1_ok,
+        )) { bad = 15; }
+        # Stage-1 B.sync failure on sender
+        if (bad == 0) {
+            tc.devs[0].pending      = 1;
+            tc.ctxs[0].syncs        = 0;
+            tc.ctxs[0].fail_sync_on = 1;
+            if (!check_recoverable_p2p(
+                ?tc, s0, d1, D.Error.backend{}, D.Error.peer_rejected{},
+                d1, ?sent[0], 16, s0, ?v[0], d1_ok,
+            )) { bad = 16; }
+            tc.ctxs[0].fail_sync_on = 0;
+            tc.devs[0].pending      = 0;
+        }
+        # Stage-1 B.sync failure on receiver
+        if (bad == 0) {
+            tc.devs[1].pending      = 1;
+            tc.ctxs[1].syncs        = 0;
+            tc.ctxs[1].fail_sync_on = 1;
+            if (!check_recoverable_p2p(
+                ?tc, s0, d1, D.Error.peer_rejected{}, D.Error.backend{},
+                d1, ?sent[0], 16, s0, ?v[0], d1_ok,
+            )) { bad = 17; }
+            tc.ctxs[1].fail_sync_on = 0;
+            tc.devs[1].pending      = 0;
+        }
+        # Stage-1 download failure on sender
+        if (bad == 0) {
+            tc.ctxs[0].downloads        = 0;
+            tc.ctxs[0].fail_download_on = 1;
+            if (!check_recoverable_p2p(
+                ?tc, s0, d1, D.Error.backend{}, D.Error.peer_rejected{},
+                d1, ?sent[0], 16, s0, ?v[0], d1_ok,
+            )) { bad = 18; }
+            tc.ctxs[0].fail_download_on = 0;
+        }
+        # Stage-1 recv_scratch OOM on receiver
+        if (bad == 0 && !check_p2p_oom_row(?tc, 1, s0, d1, ?sent[0], s0, ?v[0], d1_ok)) {
+            bad = 19;
+        }
+        # Stage-1 send_buf OOM on sender
+        if (bad == 0 && !check_p2p_oom_row(?tc, 0, s0, d1, ?sent[0], s0, ?v[0], d1_ok)) {
+            bad = 20;
+        }
+
+        tcp_reset_tapes(?tc);
+        T.dnit(?param_t);
+        T.dnit(?host_t);
+        if (!tcp_close(?tc, 1) && bad == 0) { bad = 21; }
+        if (bad != 0)                       { ret bad; }
+    }
+
+    test tcp_p2p__fatal_mismatches_and_two_way_cross_faulting {
+        var bad: i32 = 0;
+
+        # (a) dtype mismatch and count mismatch on world == 2
+        var mode: usize = 0;
+        for (bad == 0 && mode < 2) {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret (1 + mode)::i32; }
+            var f4:     [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var sent_d: [32]u8;
+            fill_bytes(?sent_d[0], 32, 0x41u8);
+
+            val s0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            var d1: *T.Tensor = nil;
+            var nb: usize     = 0;
+            if (mode == 0) {
+                d1 = raw_vec(?tc.tapes[1], B.DType.double{}, ?sent_d[0], 4);
+                nb = 32;
+            }
+            or {
+                d1 = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent_d[0], 5);
+                nb = 20;
+            }
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn1:  TensorSnap;
+            snap_tensor(d1, ?sn1);
+
+            var js: Job = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var jr: Job = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            if (!run_pair(?js, ?jr) ||
+                !io.err_eq(js.err, D.Error.mismatch{}) ||
+                !io.err_eq(jr.err, D.Error.mismatch{}) ||
+                D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1 ||
+                !verify_untouched_sev(?tc.tapes[1], d1, sev1, ?sn1, ?sent_d[0], nb)) {
+                bad = 10 + mode::i32;
+            }
+            if (bad == 0) {
+                val c0: D.Error = D.all_reduce(?tc.groups[0], s0, s0, D.ReduceOp.sum{});
+                val p0: D.Error = D.send(?tc.groups[0], s0, 1);
+                val r0: D.Error = D.recv(?tc.groups[0], s0, 1);
+                val c1: D.Error = D.all_reduce(?tc.groups[1], d1, d1, D.ReduceOp.sum{});
+                val p1: D.Error = D.send(?tc.groups[1], d1, 0);
+                val r1: D.Error = D.recv(?tc.groups[1], d1, 0);
+                if (!io.err_eq(c0, D.Error.faulted{}) || !io.err_eq(p0, D.Error.faulted{}) || !io.err_eq(r0, D.Error.faulted{}) ||
+                    !io.err_eq(c1, D.Error.faulted{}) || !io.err_eq(p1, D.Error.faulted{}) || !io.err_eq(r1, D.Error.faulted{}) ||
+                    !io.err_eq(tc.groups[0].last_error, D.Error.mismatch{}) ||
+                    !io.err_eq(tc.groups[1].last_error, D.Error.mismatch{})) {
+                    bad = 20 + mode::i32;
+                }
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 30 + mode::i32; }
+            mode = mode + 1;
+        }
+        if (bad != 0) { ret bad; }
+
+        # (b1a) P2P mismatch between rank 0 and rank 1 closes sockets -> rank 2 all_reduce gets peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 5000)) { ret 40; }
+            var f4:     [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var sent_d: [32]u8;
+            fill_bytes(?sent_d[0], 32, 0x42u8);
+            val s0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            val d1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.double{}, ?sent_d[0], 4);
+            val s2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?f4[0], 4);
+            val d2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?sent_d[0], 4);
+            var js: Job       = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var jr: Job       = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            if (!run_pair(?js, ?jr) ||
+                !io.err_eq(js.err, D.Error.mismatch{}) || !io.err_eq(jr.err, D.Error.mismatch{})) {
+                bad = 41;
+            }
+            or {
+                val r2: D.Error = D.all_reduce(?tc.groups[2], s2, d2, D.ReduceOp.sum{});
+                if (!io.err_eq(r2, D.Error.peer_lost{}) || D.faulted(?tc.groups[2]) != 1) {
+                    bad = 42;
+                }
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 43; }
+            if (bad != 0)                       { ret bad; }
+        }
+
+        # (b1b) P2P mismatch between rank 0 and rank 1 closes sockets -> rank 2 send(2 -> 0) gets peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 5000)) { ret 50; }
+            var f4:     [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var sent_d: [32]u8;
+            fill_bytes(?sent_d[0], 32, 0x43u8);
+            val s0: *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            val d1: *T.Tensor = raw_vec(?tc.tapes[1], B.DType.double{}, ?sent_d[0], 4);
+            val s2: *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?f4[0], 4);
+            var js: Job       = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var jr: Job       = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            if (!run_pair(?js, ?jr) ||
+                !io.err_eq(js.err, D.Error.mismatch{}) || !io.err_eq(jr.err, D.Error.mismatch{})) {
+                bad = 51;
+            }
+            or {
+                val r2: D.Error = D.send(?tc.groups[2], s2, 0);
+                if (!io.err_eq(r2, D.Error.peer_lost{}) || D.faulted(?tc.groups[2]) != 1) {
+                    bad = 52;
+                }
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 53; }
+            if (bad != 0)                       { ret bad; }
+        }
+
+        # (b2a) collective mismatch faults all ranks -> subsequent send/recv return faulted without overwriting last_error
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 5000)) { ret 60; }
+            var f4:  [4]f32              = [4]f32{1.0, 2.0, 3.0, 4.0};
+            val s0:  *T.Tensor           = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            val s1:  *T.Tensor           = raw_vec(?tc.tapes[1], B.DType.single{}, ?f4[0], 4);
+            val s2:  *T.Tensor           = raw_vec(?tc.tapes[2], B.DType.single{}, ?f4[0], 4);
+            var cjs: [TEST_MAX_RANKS]Job = [TEST_MAX_RANKS]Job{
+                Job{g: ?tc.groups[0], src: s0, dst: s0, kind: 0, op: D.ReduceOp.sum{}},
+                Job{g: ?tc.groups[1], src: s1, dst: s1, kind: 0, op: D.ReduceOp.max{}},
+                Job{g: ?tc.groups[2], src: s2, dst: s2, kind: 0, op: D.ReduceOp.sum{}},
+            };
+            if (!run_jobs(?cjs[0], 3) ||
+                !io.err_eq(cjs[0].err, D.Error.mismatch{}) ||
+                !io.err_eq(cjs[1].err, D.Error.mismatch{}) ||
+                !io.err_eq(cjs[2].err, D.Error.mismatch{}) ||
+                !io.err_eq(D.send(?tc.groups[0], s0, 1), D.Error.faulted{}) ||
+                !io.err_eq(D.recv(?tc.groups[1], s1, 0), D.Error.faulted{}) ||
+                !io.err_eq(tc.groups[0].last_error, D.Error.mismatch{}) ||
+                !io.err_eq(tc.groups[1].last_error, D.Error.mismatch{})) {
+                bad = 61;
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 62; }
+            if (bad != 0)                       { ret bad; }
+        }
+
+        # (b2b) rank 2 blocked in recv(2 <- 0) wakes with peer_lost when collective fault closes rank 0
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 3, 15000)) { ret 70; }
+            var f4:  [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x44u8);
+            val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?f4[0], 4);
+            val s1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?f4[0], 4);
+            val d2:   *T.Tensor = raw_vec(?tc.tapes[2], B.DType.single{}, ?snt[0], 4);
+            val sev2: *T.Tensor = T.sever(?tc.tapes[2], d2);
+            var sn2:  TensorSnap;
+            snap_tensor(d2, ?sn2);
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.devs[2].pending           = 1;
+            tc.ctxs[2].sync_entered_gate = ?entered;
+            var j2: Job              = Job{g: ?tc.groups[2], dst: d2, peer: 0, kind: 2};
+            var t2: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j2)::*u8, ?t2);
+            if (sel sp.err) {
+                tc.ctxs[2].sync_entered_gate = nil;
+                tc.devs[2].pending           = 0;
+                tcp_close(?tc, 0);
+                ret 71;
+            }
+            val gated: u1 = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            tc.groups[0].timeout_ms = 250;
+            tc.groups[1].timeout_ms = 250;
+            var j0:   Job              = Job{g: ?tc.groups[0], src: s0, dst: s0, kind: 0, op: D.ReduceOp.sum{}};
+            var j1:   Job              = Job{g: ?tc.groups[1], src: s1, dst: s1, kind: 0, op: D.ReduceOp.sum{}};
+            val p_ok: u1               = run_pair(?j0, ?j1);
+            val jn:   thread.Operation = thread.join(?t2);
+            tc.ctxs[2].sync_entered_gate = nil;
+            tc.devs[2].pending           = 0;
+
+            if (!gated || !p_ok || sel jn.err ||
+                D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1 ||
+                !io.err_eq(j2.err, D.Error.peer_lost{}) ||
+                D.faulted(?tc.groups[2]) != 1 ||
+                !io.err_eq(D.send(?tc.groups[0], s0, 1), D.Error.faulted{}) ||
+                !io.err_eq(D.recv(?tc.groups[1], s1, 0), D.Error.faulted{}) ||
+                !verify_untouched_sev(?tc.tapes[2], d2, sev2, ?sn2, ?snt[0], 16)) {
+                bad = 72;
+            }
+            if (!tcp_close(?tc, 1) && bad == 0) { bad = 73; }
+            if (bad != 0)                       { ret bad; }
+        }
+    }
+
+    test tcp_p2p__rogue_sender_pre_write_faults_leave_dst_untouched {
+        var r: i32 = run_rogue_sender_case(RS_HELLO_BAD_MAGIC, 5000, D.Error.mismatch{});
+        if (r != 0) { ret r; }
+        r = run_rogue_sender_case(RS_HELLO_BAD_SEQ, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 16 + r; }
+        r = run_rogue_sender_case(RS_HELLO_BAD_ROLE, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 32 + r; }
+        r = run_rogue_sender_case(RS_HELLO_BAD_LOCAL_ERR, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 48 + r; }
+        r = run_rogue_sender_case(RS_HELLO_BAD_RESERVED, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 80 + r; }
+        r = run_rogue_sender_case(RS_DATA_BAD_SEQ, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 96 + r; }
+        r = run_rogue_sender_case(RS_DATA_OVERSIZED_LEN, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 112 + r; }
+        r = run_rogue_sender_case(RS_DATA_SHORT_LEN, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 128 + r; }
+        r = run_rogue_sender_case(RS_DATA_TRUNCATED, 5000, D.Error.peer_lost{});
+        if (r != 0) { ret 144 + r; }
+        r = run_rogue_sender_case(RS_DATA_STALL, 200, D.Error.timeout{});
+        if (r != 0) { ret 160 + r; }
+
+        # deterministic unit test calling Stage 4 directly with an already-expired monotonic deadline
+        var tc: TcpCluster;
+        if (!tcp_open(?tc, 2, 5000)) { ret 180; }
+        var sent:     [16]u8;
+        var recv_buf: [16]u8;
+        fill_bytes(?sent[0], 16, 0x5au8);
+        fill_bytes(?recv_buf[0], 16, 0x22u8);
+        val dst:  *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?sent[0], 4);
+        val sev:  *T.Tensor = T.sever(?tc.tapes[1], dst);
+        var snap: TensorSnap;
+        snap_tensor(dst, ?snap);
+        val expired:         time.Instant = io.deadline_after_ms(-10);
+        var writes_started:  u1           = 0;
+        var drain_attempted: u1           = 0;
+        val e:               D.Error      = p2p_upload_and_sync(
+            ?tc.groups[1],
+            dst,
+            ?recv_buf[0],
+            16,
+            expired,
+            ?writes_started,
+            ?drain_attempted,
+        );
+        var bad: i32 = 0;
+        if (!io.err_eq(e, D.Error.timeout{}))                                   { bad = 181; }
+        or (writes_started != 0 || drain_attempted != 0)                        { bad = 182; }
+        or (!verify_untouched_sev(?tc.tapes[1], dst, sev, ?snap, ?sent[0], 16)) { bad = 183; }
+        if (!tcp_close(?tc, 1) && bad == 0)                                     { bad = 184; }
+        if (bad != 0)                                                           { ret bad; }
+    }
+
+    test tcp_p2p__rogue_receiver_ack_faults_never_return_ok {
+        var r: i32 = run_rogue_receiver_case(RR_HELLO_BAD_ROLE, 5000, D.Error.mismatch{});
+        if (r != 0) { ret r; }
+        r = run_rogue_receiver_case(RR_HELLO_BAD_SEQ, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 16 + r; }
+        r = run_rogue_receiver_case(RR_ACK_DROP, 5000, D.Error.peer_lost{});
+        if (r != 0) { ret 32 + r; }
+        r = run_rogue_receiver_case(RR_ACK_STALL, 200, D.Error.timeout{});
+        if (r != 0) { ret 48 + r; }
+        r = run_rogue_receiver_case(RR_ACK_FAULT_BACKEND, 5000, D.Error.backend{});
+        if (r != 0) { ret 80 + r; }
+        r = run_rogue_receiver_case(RR_ACK_FAULT_TIMEOUT, 5000, D.Error.timeout{});
+        if (r != 0) { ret 96 + r; }
+        r = run_rogue_receiver_case(RR_ACK_BAD_SEQ, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 112 + r; }
+        r = run_rogue_receiver_case(RR_ACK_BAD_WRITE_OK, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 128 + r; }
+        r = run_rogue_receiver_case(RR_ACK_OK_WITH_ERR, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 144 + r; }
+        r = run_rogue_receiver_case(RR_ACK_ERR_CONFIG, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 160 + r; }
+        r = run_rogue_receiver_case(RR_ACK_ERR_FAULTED, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 176 + r; }
+        r = run_rogue_receiver_case(RR_ACK_ERR_PEER_LOST, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 192 + r; }
+        r = run_rogue_receiver_case(RR_ACK_BAD_RESERVED, 5000, D.Error.mismatch{});
+        if (r != 0) { ret 208 + r; }
+    }
+
+    test tcp_p2p__receiver_upload_and_sync_failure_runs_cleanup_sync_and_notifies_sender {
+        var bad: i32 = 0;
+
+        # (a) partial mid-upload failure on 2 * P2P_CHUNK_BYTES + 68 bytes -> cleanup B.sync runs, sender gets backend
+        {
+            var hchk: testing.Testing;
+            if (!io.chk_init(?hchk)) { ret 1; }
+            fin { testing.dnit(?hchk); }
+            val halloc: *A.Allocator = testing.allocator_of(?hchk);
+            val n:      usize        = (2 * C.P2P_CHUNK_BYTES + 68) / 4;
+            {
+                val src_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n);
+                if (sel src_r.err) { ret 2; }
+                val src_h: *f32 = src_r.ok;
+                fin { A.deallocate[f32](halloc, src_h, n); }
+                val snt_r: res[*f32, A.Error] = A.zallocate[f32](halloc, n);
+                if (sel snt_r.err) { ret 3; }
+                val snt_h: *f32 = snt_r.ok;
+                fin { A.deallocate[f32](halloc, snt_h, n); }
+                fill_pattern_f32(src_h, n, 7u32);
+                fill_bytes(snt_h::*u8, n * 4, 0x3eu8);
+
+                var tc: TcpCluster;
+                if (!tcp_open(?tc, 2, 5000)) { ret 4; }
+                val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, src_h, n);
+                val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, snt_h, n);
+                val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+                var sn1:  TensorSnap;
+                snap_tensor(d1, ?sn1);
+                val s0_ver: u64 = s0.store.version;
+
+                tc.devs[1].pending                     = 1;
+                tc.ctxs[1].syncs                       = 0;
+                tc.ctxs[1].uploads                     = 0;
+                tc.ctxs[1].fail_upload_on              = 2;
+                tc.ctxs[1].mark_pending_on_fail_upload = 1;
+                var js: Job = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+                var jr: Job = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+                if (!run_pair(?js, ?jr))                                            { bad = 10; }
+                or (!io.err_eq(jr.err, D.Error.backend{}))                          { bad = 11; }
+                or (!io.err_eq(js.err, D.Error.backend{}))                          { bad = 12; }
+                or (tc.ctxs[1].uploads != 2 || tc.ctxs[1].syncs != 2)               { bad = 13; }
+                or (D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1) { bad = 14; }
+                or (s0.store.version != s0_ver)                                     { bad = 15; }
+                or (!verify_unloaded_sev(?tc.tapes[1], d1, sev1, ?sn1))             { bad = 16; }
+                if (!tcp_close(?tc, 1) && bad == 0)                                 { bad = 17; }
+            }
+            if (!testing.clean(?hchk) && bad == 0) { bad = 18; }
+            if (bad != 0)                          { ret bad; }
+        }
+
+        # (b) post-upload B.sync failure (fail_sync_on = 2) -> no extra cleanup sync, sender gets exact backend
+        {
+            var v:   [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x3fu8);
+
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 20; }
+            val s0:   *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn1:  TensorSnap;
+            snap_tensor(d1, ?sn1);
+            val s0_ver: u64 = s0.store.version;
+
+            tc.devs[1].pending      = 1;
+            tc.ctxs[1].syncs        = 0;
+            tc.ctxs[1].uploads      = 0;
+            tc.ctxs[1].fail_sync_on = 2;
+            var js: Job = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var jr: Job = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            if (!run_pair(?js, ?jr))                                            { bad = 21; }
+            or (!io.err_eq(jr.err, D.Error.backend{}))                          { bad = 22; }
+            or (!io.err_eq(js.err, D.Error.backend{}))                          { bad = 23; }
+            or (tc.ctxs[1].uploads != 1 || tc.ctxs[1].syncs != 2)               { bad = 24; }
+            or (D.faulted(?tc.groups[0]) != 1 || D.faulted(?tc.groups[1]) != 1) { bad = 25; }
+            or (s0.store.version != s0_ver)                                     { bad = 26; }
+            or (!verify_unloaded_sev(?tc.tapes[1], d1, sev1, ?sn1))             { bad = 27; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                 { bad = 28; }
+            if (bad != 0)                                                       { ret bad; }
+        }
+
+        # (c) deterministic P2P_ACK(1, OK) write failure via SO_LINGER(true, 0) RST during B.sync #2
+        {
+            var rj: RogueAckRstJob;
+            io.gate_init(?rj.ready_gate);
+            io.gate_init(?rj.upload_done_gate);
+            io.gate_init(?rj.sync_resume_gate);
+            var rt: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_rogue_ack_rst_sender, (?rj)::*u8, ?rt);
+            if (sel sp.err) { ret 30; }
+            if (!io.gate_wait_ms(?rj.ready_gate, TEST_WAIT_MS) || !rj.listen_ok) {
+                io.gate_signal(?rj.sync_resume_gate);
+                thread.join(?rt);
+                ret 31;
+            }
+
+            var chk: testing.Testing;
+            if (!io.chk_init(?chk)) {
+                io.gate_signal(?rj.sync_resume_gate);
+                thread.join(?rt);
+                ret 32;
+            }
+            fin { testing.dnit(?chk); }
+
+            var dctx: io.SpyDevCtx;
+            var dev:  B.Device = io.spy_device(?dctx);
+            var g:    D.Group;
+            val jerr: D.Error  = boot.join_with(
+                ?g,
+                testing.allocator_of(?chk),
+                ?dev,
+                boot.Config{endpoint: rj.ep, world: 2, rank: 1, timeout_ms: 5000, startup_timeout_ms: 5000},
+                bind_coll_and_p2p,
+            );
+            if (!io.err_eq(jerr, D.Error.ok{})) {
+                io.gate_signal(?rj.sync_resume_gate);
+                thread.join(?rt);
+                B.close(?dev);
+                ret 33;
+            }
+
+            var tape: T.Tape;
+            if (!make_tape(?tape, ?dev, B.DType.single{})) {
+                D.dnit(?g);
+                io.gate_signal(?rj.sync_resume_gate);
+                thread.join(?rt);
+                B.close(?dev);
+                ret 34;
+            }
+
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x4eu8);
+            val dst: *T.Tensor = raw_vec(?tape, B.DType.single{}, ?snt[0], 4);
+            val sev: *T.Tensor = T.sever(?tape, dst);
+            var sn:  TensorSnap;
+            snap_tensor(dst, ?sn);
+
+            dev.pending           = 1;
+            dctx.syncs            = 0;
+            dctx.uploads          = 0;
+            dctx.upload_done_gate = ?rj.upload_done_gate;
+            dctx.sync_resume_gate = ?rj.sync_resume_gate;
+            val rc: D.Error = D.recv(?g, dst, 0);
+            io.gate_signal(?rj.sync_resume_gate);
+            val jn: thread.Operation = thread.join(?rt);
+            dctx.upload_done_gate = nil;
+            dctx.sync_resume_gate = nil;
+
+            if (sel jn.err || !rj.boot_ok || !rj.proto_ok || !rj.gated_ok || !rj.linger_ok) { bad = 35; }
+            or (!io.err_eq(rc, D.Error.peer_lost{}))                                        { bad = 36; }
+            or (dctx.uploads != 1 || dctx.syncs != 2)                                       { bad = 37; }
+            or (D.faulted(?g) != 1)                                                         { bad = 38; }
+            or (!verify_unloaded_sev(?tape, dst, sev, ?sn))                                 { bad = 39; }
+
+            T.dnit(?tape);
+            D.dnit(?g);
+            if (!B.close(?dev) && bad == 0)       { bad = 40; }
+            if (!testing.clean(?chk) && bad == 0) { bad = 41; }
+            if (bad != 0)                         { ret bad; }
+        }
+    }
+
+    test tcp_p2p__peer_dnit_wakes_blocked_send_and_recv_with_peer_lost {
+        var bad: i32 = 0;
+
+        # (a) rank 0 blocked in send(0 -> 1), rank 1 calls D.dnit -> rank 0 wakes with peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+            var v:      [4]f32    = [4]f32{1.0, 2.0, 3.0, 4.0};
+            val s0:     *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+            val s0_ver: u64       = s0.store.version;
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.ctxs[0].download_done_gate = ?entered;
+            var j0: Job              = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var t0: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j0)::*u8, ?t0);
+            if (sel sp.err) {
+                tc.ctxs[0].download_done_gate = nil;
+                tcp_close(?tc, 0);
+                ret 2;
+            }
+            val gated: u1 = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            D.dnit(?tc.groups[1]);
+            val jn: thread.Operation = thread.join(?t0);
+            tc.ctxs[0].download_done_gate = nil;
+
+            if (!gated)                                  { bad = 3; }
+            or (sel jn.err)                              { bad = 4; }
+            or (!io.err_eq(j0.err, D.Error.peer_lost{})) { bad = 5; }
+            or (D.faulted(?tc.groups[0]) != 1)           { bad = 6; }
+            or (s0.store.version != s0_ver)              { bad = 7; }
+            if (!tcp_close(?tc, 1) && bad == 0)          { bad = 8; }
+            if (bad != 0)                                { ret bad; }
+        }
+
+        # (b) rank 1 blocked in recv(1 <- 0), rank 0 calls D.dnit -> rank 1 wakes with peer_lost, dst untouched
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 10; }
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x62u8);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn1:  TensorSnap;
+            snap_tensor(d1, ?sn1);
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.devs[1].pending           = 1;
+            tc.ctxs[1].sync_entered_gate = ?entered;
+            var j1: Job              = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            var t1: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j1)::*u8, ?t1);
+            if (sel sp.err) {
+                tc.ctxs[1].sync_entered_gate = nil;
+                tc.devs[1].pending           = 0;
+                tcp_close(?tc, 0);
+                ret 11;
+            }
+            val gated: u1 = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            D.dnit(?tc.groups[0]);
+            val jn: thread.Operation = thread.join(?t1);
+            tc.ctxs[1].sync_entered_gate = nil;
+            tc.devs[1].pending           = 0;
+
+            if (!gated)                                                           { bad = 12; }
+            or (sel jn.err)                                                       { bad = 13; }
+            or (!io.err_eq(j1.err, D.Error.peer_lost{}))                          { bad = 14; }
+            or (D.faulted(?tc.groups[1]) != 1)                                    { bad = 15; }
+            or (!verify_untouched_sev(?tc.tapes[1], d1, sev1, ?sn1, ?snt[0], 16)) { bad = 16; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                   { bad = 17; }
+            if (bad != 0)                                                         { ret bad; }
+        }
+    }
+
+    test tcp_p2p__expired_deadline_skips_hello {
+        var bad: i32 = 0;
+
+        # (a) expired-deadline send(nil) skips P2P_HELLO and wakes live recv with peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 1; }
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x71u8);
+            val d1:   *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1: *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn1:  TensorSnap;
+            snap_tensor(d1, ?sn1);
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.devs[1].pending           = 1;
+            tc.ctxs[1].sync_entered_gate = ?entered;
+            var j1: Job              = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            var t1: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j1)::*u8, ?t1);
+            if (sel sp.err) {
+                tc.ctxs[1].sync_entered_gate = nil;
+                tc.devs[1].pending           = 0;
+                tcp_close(?tc, 0);
+                ret 2;
+            }
+            val gated: u1               = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            val g0:    *D.Group         = ?tc.groups[0];
+            val e0:    D.Error          = g0.send(g0.context, g0, nil, 1, io.deadline_after_ms(-10));
+            val jn:    thread.Operation = thread.join(?t1);
+            tc.ctxs[1].sync_entered_gate = nil;
+            tc.devs[1].pending           = 0;
+            val st0: *io.TcpState = tcp_state(g0);
+            val st1: *io.TcpState = tcp_state(?tc.groups[1]);
+
+            if (!gated)                                                           { bad = 3; }
+            or (sel jn.err)                                                       { bad = 4; }
+            or (!io.err_eq(e0, D.Error.timeout{}))                                { bad = 5; }
+            or (D.faulted(g0) != 1)                                               { bad = 6; }
+            or (!io.err_eq(j1.err, D.Error.peer_lost{}))                          { bad = 7; }
+            or (D.faulted(?tc.groups[1]) != 1)                                    { bad = 8; }
+            or (st0.p2p_send == nil || st0.p2p_send[1].seq != 0)                  { bad = 9; }
+            or (st1.p2p_recv == nil || st1.p2p_recv[0].seq != 0)                  { bad = 10; }
+            or (!verify_untouched_sev(?tc.tapes[1], d1, sev1, ?sn1, ?snt[0], 16)) { bad = 11; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                   { bad = 12; }
+            if (bad != 0)                                                         { ret bad; }
+        }
+
+        # (b) expired-deadline send(valid f32[4]) skips P2P_HELLO and wakes live recv with peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 20; }
+            var v:   [4]f32 = [4]f32{1.0, 2.0, 3.0, 4.0};
+            var snt: [16]u8;
+            fill_bytes(?snt[0], 16, 0x72u8);
+            val s0:     *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+            val s0_ver: u64       = s0.store.version;
+            val d1:     *T.Tensor = raw_vec(?tc.tapes[1], B.DType.single{}, ?snt[0], 4);
+            val sev1:   *T.Tensor = T.sever(?tc.tapes[1], d1);
+            var sn1:    TensorSnap;
+            snap_tensor(d1, ?sn1);
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.devs[1].pending           = 1;
+            tc.ctxs[1].sync_entered_gate = ?entered;
+            var j1: Job              = Job{g: ?tc.groups[1], dst: d1, peer: 0, kind: 2};
+            var t1: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j1)::*u8, ?t1);
+            if (sel sp.err) {
+                tc.ctxs[1].sync_entered_gate = nil;
+                tc.devs[1].pending           = 0;
+                tcp_close(?tc, 0);
+                ret 21;
+            }
+            val gated: u1               = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            val g0:    *D.Group         = ?tc.groups[0];
+            val e0:    D.Error          = g0.send(g0.context, g0, s0, 1, io.deadline_after_ms(-10));
+            val jn:    thread.Operation = thread.join(?t1);
+            tc.ctxs[1].sync_entered_gate = nil;
+            tc.devs[1].pending           = 0;
+            val st0: *io.TcpState = tcp_state(g0);
+            val st1: *io.TcpState = tcp_state(?tc.groups[1]);
+
+            if (!gated)                                                           { bad = 22; }
+            or (sel jn.err)                                                       { bad = 23; }
+            or (!io.err_eq(e0, D.Error.timeout{}))                                { bad = 24; }
+            or (D.faulted(g0) != 1)                                               { bad = 25; }
+            or (!io.err_eq(j1.err, D.Error.peer_lost{}))                          { bad = 26; }
+            or (D.faulted(?tc.groups[1]) != 1)                                    { bad = 27; }
+            or (st0.p2p_send == nil || st0.p2p_send[1].seq != 0)                  { bad = 28; }
+            or (st1.p2p_recv == nil || st1.p2p_recv[0].seq != 0)                  { bad = 29; }
+            or (s0.store.version != s0_ver)                                       { bad = 30; }
+            or (!verify_untouched_sev(?tc.tapes[1], d1, sev1, ?sn1, ?snt[0], 16)) { bad = 31; }
+            if (!tcp_close(?tc, 1) && bad == 0)                                   { bad = 32; }
+            if (bad != 0)                                                         { ret bad; }
+        }
+
+        # (c) expired-deadline recv(nil) skips P2P_HELLO and wakes live send with peer_lost
+        {
+            var tc: TcpCluster;
+            if (!tcp_open(?tc, 2, 5000)) { ret 40; }
+            var v:      [4]f32    = [4]f32{5.0, 6.0, 7.0, 8.0};
+            val s0:     *T.Tensor = raw_vec(?tc.tapes[0], B.DType.single{}, ?v[0], 4);
+            val s0_ver: u64       = s0.store.version;
+
+            var entered: io.TestGate;
+            io.gate_init(?entered);
+            tc.ctxs[0].download_done_gate = ?entered;
+            var j0: Job              = Job{g: ?tc.groups[0], src: s0, peer: 1, kind: 1};
+            var t0: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_job_thread, (?j0)::*u8, ?t0);
+            if (sel sp.err) {
+                tc.ctxs[0].download_done_gate = nil;
+                tcp_close(?tc, 0);
+                ret 41;
+            }
+            val gated: u1               = io.gate_wait_ms(?entered, TEST_WAIT_MS);
+            val g1:    *D.Group         = ?tc.groups[1];
+            val e1:    D.Error          = g1.recv(g1.context, g1, nil, 0, io.deadline_after_ms(-10));
+            val jn:    thread.Operation = thread.join(?t0);
+            tc.ctxs[0].download_done_gate = nil;
+            val st0: *io.TcpState = tcp_state(?tc.groups[0]);
+            val st1: *io.TcpState = tcp_state(g1);
+
+            if (!gated)                                          { bad = 42; }
+            or (sel jn.err)                                      { bad = 43; }
+            or (!io.err_eq(e1, D.Error.timeout{}))               { bad = 44; }
+            or (D.faulted(g1) != 1)                              { bad = 45; }
+            or (!io.err_eq(j0.err, D.Error.peer_lost{}))         { bad = 46; }
+            or (D.faulted(?tc.groups[0]) != 1)                   { bad = 47; }
+            or (st0.p2p_send == nil || st0.p2p_send[1].seq != 0) { bad = 48; }
+            or (st1.p2p_recv == nil || st1.p2p_recv[0].seq != 0) { bad = 49; }
+            or (s0.store.version != s0_ver)                      { bad = 50; }
+            if (!tcp_close(?tc, 1) && bad == 0)                  { bad = 51; }
+            if (bad != 0)                                        { ret bad; }
+        }
+    }
+}
+$or {
+    $error("smll.dist.tcp.p2p needs sockets, clock, io_queue, pages, and threads capabilities");
+}

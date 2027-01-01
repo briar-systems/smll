@@ -122,7 +122,7 @@ pub fun join_listener_with(
 bootstrap rank 0 of a TCP group using a pre-bound listener and caller-supplied callback binding
 
 ln is untouched on validation, deadline, or device-attach failure, and is consumed
-(cleared and closed on later failure) once validation passes
+(cleared and closed on later failure) once all three pass
 
 | Parameter | |
 | :--- | :--- |
@@ -131,7 +131,7 @@ ln is untouched on validation, deadline, or device-attach failure, and is consum
 | `alloc` | allocator owning transport state for the lifetime of g |
 | `device` | device bound to rank 0 for the lifetime of g |
 | `cfg` | bootstrap configuration (world >= 2, rank == 0; endpoint is ignored) |
-| `bind` | optional callback registering group operations (send and recv stay nil) |
+| `bind` | optional callback registering group operations (send and recv are initialized nil until bind attaches them) |
 | **returns** | ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure |
 
 ### join_with
@@ -156,6 +156,6 @@ bootstrap one rank of a TCP group (or a socketless world == 1 group) with caller
 | `alloc` | allocator owning transport state for the lifetime of g |
 | `device` | device bound to this rank for the lifetime of g |
 | `cfg` | bootstrap configuration (non-zero endpoint port required when world >= 2) |
-| `bind` | optional callback registering group operations (send and recv stay nil) |
+| `bind` | optional callback registering group operations (send and recv are initialized nil until bind attaches them) |
 | **returns** | ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure |
 

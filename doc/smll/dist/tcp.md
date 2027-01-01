@@ -2,11 +2,11 @@
 
 # smll.dist.tcp
 
-loopback and TCP socket bootstrap and collective transport for smll.dist groups
+loopback and TCP socket bootstrap, collective, and directed point-to-point transport for smll.dist groups
 
 binds rank 0's pre-bound nonblocking listener via listen / close_listener, coordinates world ranks through
-join_listener (rank 0) and join (workers or world == 1), and implements all_reduce, all_gather, reduce_scatter,
-and broadcast with fixed-rank-order host-staged reduction while leaving send and recv nil;
+join_listener (rank 0) and join (workers or world == 1), implements all_reduce, all_gather, reduce_scatter,
+and broadcast with fixed-rank-order host-staged reduction, and binds directed per-pair send and recv;
 bootstrap is unauthenticated and must only bind loopback or a trusted private network
 (an unauthenticated connection sending malformed bytes aborts bootstrap)
 
@@ -34,7 +34,7 @@ pub fun join_listener(ln: *smll.dist.tcp.bootstrap.Listener, g: *smll.dist.Group
 bootstrap rank 0 of a TCP collective group using a pre-bound listener
 
 ln is untouched on validation, deadline, or device-attach failure, and is consumed
-(cleared and closed on later failure) once validation passes
+(cleared and closed on later failure) once all three pass
 
 | Parameter | |
 | :--- | :--- |

@@ -1,16 +1,24 @@
 # shared internal transport helpers used by smll.dist.rendezvous and smll.dist.tcp
 #
 # provides group emptiness checks, deadline creation and monotonic classification, sizing and bfloat conversion helpers,
-# reduction operator and arithmetic dtype helpers, tensor descriptor validation, local collective preflight, storage
-# invalidation and versioning, and fixed-rank-order host-staged buffer reduction over double, single, half, bfloat, and
-# int32 across contiguous pointer arrays and strided record fields
+# reduction operator and arithmetic dtype helpers, tensor descriptor validation, local collective and point-to-point
+# preflight, shared P2P chunk size, storage invalidation and versioning, and fixed-rank-order host-staged buffer
+# reduction over double, single, half, bfloat, and int32 across contiguous pointer arrays and strided record fields
 
 use B: smll.backend;
+#[testing]
+use smll.backend.cpu;
 use D: smll.dist;
 use T: smll.tensor;
+#[testing]
+use A: std.allocator;
+#[testing]
+use std.allocator.testing;
 use std.chrono.time;
 use F: std.math.float;
 use std.memory;
+#[testing]
+use std.types.error.err;
 use std.types.size.usize;
 
 # collective opcode identifying all_reduce
@@ -45,6 +53,9 @@ pub val DEADLINE_EXPIRED: u8 = 1;
 
 # deadline classification indicating the monotonic clock could not be read or returned invalid bounds
 pub val DEADLINE_CLOCK_ERR: u8 = 2;
+
+# maximum byte count transferred per chunk in directed point-to-point staging
+pub val P2P_CHUNK_BYTES: usize = 65536;
 
 val NSEC_PER_SEC:      i64   = 1000000000;
 val MAX_USIZE:         usize = ~(0::usize);
@@ -330,6 +341,43 @@ pub fun preflight_local(
         if (dst.count > MAX_USIZE / world || dst.count * world != src.count) { ret D.Error.shape{}; }
         @per_rank_count = dst.count;
     }
+    ret D.Error.ok{};
+}
+
+# validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted)
+# ---
+# src:      source tensor to validate
+# device:   expected backing device for this rank
+# out_desc: output source descriptor written only on ok
+# ret:      ok on success, or configuration, device, or shape on local rejection
+pub fun preflight_p2p_src(src: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    if (src == nil || out_desc == nil) { ret D.Error.configuration{}; }
+    var desc:     TensorDesc;
+    val desc_err: D.Error = check_tensor_desc(src, device, ?desc);
+    if (!sel desc_err.ok) { ret desc_err; }
+    if (!T.dense(src) || desc.bytes > src.store.buffer.bytes || desc.bytes > MAX_USIZE - 7) {
+        ret D.Error.shape{};
+    }
+    @out_desc = desc;
+    ret D.Error.ok{};
+}
+
+# validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src)
+# ---
+# dst:      destination tensor to validate
+# device:   expected backing device for this rank
+# out_desc: output destination descriptor written only on ok
+# ret:      ok on success, or configuration, device, or shape on local rejection
+pub fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDesc) D.Error {
+    if (dst == nil || out_desc == nil) { ret D.Error.configuration{}; }
+    var desc:    TensorDesc;
+    val src_err: D.Error = preflight_p2p_src(dst, device, ?desc);
+    if (!sel src_err.ok) { ret src_err; }
+    val dst_root: *T.Storage = dst.store.root.store;
+    if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+        ret D.Error.shape{};
+    }
+    @out_desc = desc;
     ret D.Error.ok{};
 }
 
@@ -2252,4 +2300,234 @@ test common_deadline__make_and_check_bounds {
     val a999: time.InstantClock = time.instant();
     if (sel a999.err)                                     { ret 22; }
     if (!deadline_in_range(dl999, b999.ok, a999.ok, 999)) { ret 23; }
+}
+
+#[testing]
+fun p2p_test_close(ctx: ptr) {}
+
+#[testing]
+fun p2p_test_device() B.Device {
+    ret B.Device{
+        supports: cpu.HOST.supports,
+        allocate: cpu.HOST.allocate,
+        release:  cpu.HOST.release,
+        transfer: cpu.HOST.transfer,
+        dispatch: cpu.HOST.dispatch,
+        close:    p2p_test_close,
+    };
+}
+
+#[testing]
+fun p2p_desc_eq(a: *TensorDesc, b: *TensorDesc) u1 {
+    ret B.same(a.dtype, b.dtype) && a.first == b.first && a.last == b.last && a.bytes == b.bytes;
+}
+
+test common_p2p__preflight_src_and_dst_rules {
+    if (P2P_CHUNK_BYTES != 65536) { ret 1; }
+
+    var chk:   testing.Testing;
+    val began: err[A.Error] = testing.init(?chk);
+    if (sel began.err) { ret 2; }
+    val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+    var dev:       B.Device = p2p_test_device();
+    var other_dev: B.Device = p2p_test_device();
+    {
+        var t:       T.Tape;
+        var param_t: T.Tape;
+        var other_t: T.Tape;
+        if (!T.init_with(?t, alloc, 0)) { ret 3; }
+        fin { T.dnit(?t); }
+        if (!T.place(?t, ?dev))               { ret 4; }
+        if (!T.init_with(?param_t, alloc, 0)) { ret 5; }
+        fin { T.dnit(?param_t); }
+        if (!T.place(?param_t, ?dev))         { ret 6; }
+        if (!T.init_with(?other_t, alloc, 0)) { ret 7; }
+        fin { T.dnit(?other_t); }
+        if (!T.place(?other_t, ?other_dev)) { ret 8; }
+
+        var dims4: [1]usize   = [1]usize{4};
+        var dts:   [7]B.DType = [7]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+            B.DType.int8{},
+            B.DType.uint8{},
+        };
+        var desc_s: TensorDesc;
+        var desc_d: TensorDesc;
+        val poison: TensorDesc = TensorDesc{dtype: B.DType.int8{}, first: 777, last: 888, bytes: 999};
+
+        # 1. all 7 dtypes pass both src and dst preflight with exact desc.bytes
+        var di: usize = 0;
+        for (di < 7) {
+            val dt:   B.DType   = dts[di];
+            val want: usize     = 4 * B.size(dt);
+            val x:    *T.Tensor = T.blank_as(?t, ?dims4[0], 1, 0, dt);
+            if (x == nil) { ret 9; }
+
+            desc_s = TensorDesc{};
+            val es: D.Error = preflight_p2p_src(x, ?dev, ?desc_s);
+            if (!sel es.ok)                                                                                 { ret 10; }
+            if (!B.same(desc_s.dtype, dt) || desc_s.first != 0 || desc_s.last != 3 || desc_s.bytes != want) { ret 11; }
+
+            desc_d = TensorDesc{};
+            val ed: D.Error = preflight_p2p_dst(x, ?dev, ?desc_d);
+            if (!sel ed.ok)                                                                                 { ret 12; }
+            if (!B.same(desc_d.dtype, dt) || desc_d.first != 0 || desc_d.last != 3 || desc_d.bytes != want) { ret 13; }
+            di = di + 1;
+        }
+
+        # 2. rank-0 scalar passes both src and dst preflight
+        t.dtype = B.DType.single{};
+        val sc: *T.Tensor = T.scalar(?t, 1.5);
+        if (sc == nil) { ret 14; }
+        desc_s = TensorDesc{};
+        val sc_es: D.Error = preflight_p2p_src(sc, ?dev, ?desc_s);
+        if (!sel sc_es.ok) { ret 15; }
+        if (!B.same(desc_s.dtype, B.DType.single{}) || desc_s.first != 0 || desc_s.last != 0 || desc_s.bytes != 4) {
+            ret 16;
+        }
+        desc_d = TensorDesc{};
+        val sc_ed: D.Error = preflight_p2p_dst(sc, ?dev, ?desc_d);
+        if (!sel sc_ed.ok) { ret 17; }
+        if (!B.same(desc_d.dtype, B.DType.single{}) || desc_d.first != 0 || desc_d.last != 0 || desc_d.bytes != 4) {
+            ret 18;
+        }
+
+        # 3. T.bind view accepted as src, rejected as dst
+        val param: *T.Tensor = T.blank_as(?param_t, ?dims4[0], 1, 0, B.DType.single{});
+        val bound: *T.Tensor = T.bind(?t, param);
+        if (param == nil || bound == nil || bound.store.owner != nil || bound.store.slot != nil) { ret 19; }
+        desc_s = TensorDesc{};
+        val b_es: D.Error = preflight_p2p_src(bound, ?dev, ?desc_s);
+        if (!sel b_es.ok) { ret 20; }
+        if (!B.same(desc_s.dtype, B.DType.single{}) || desc_s.first != 0 || desc_s.last != 3 || desc_s.bytes != 16) {
+            ret 21;
+        }
+        desc_d = poison;
+        val b_ed: D.Error = preflight_p2p_dst(bound, ?dev, ?desc_d);
+        if (!sel b_ed.shape)                { ret 22; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 50; }
+
+        # 4. cross-tape T.gradient_view rejected as dst
+        val owned: *T.Tensor = T.blank_as(?t, ?dims4[0], 1, 0, B.DType.single{});
+        val gradp: *T.Tensor = T.blank_as(?param_t, ?dims4[0], 1, 0, B.DType.single{});
+        val gview: *T.Tensor = T.gradient_view(owned, gradp);
+        if (owned == nil || gradp == nil || gview == nil ||
+            gview.store.owner != nil || gview.store.slot != nil || gview.store.binding != nil) {
+            ret 23;
+        }
+        desc_d = poison;
+        val gv_ed: D.Error = preflight_p2p_dst(gview, ?dev, ?desc_d);
+        if (!sel gv_ed.shape)               { ret 24; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 51; }
+
+        # 5. T.sever view of owned root storage accepted as both src and dst
+        val sroot: *T.Tensor = T.blank_as(?t, ?dims4[0], 1, 0, B.DType.single{});
+        val sev:   *T.Tensor = T.sever(?t, sroot);
+        if (sroot == nil || sev == nil) { ret 25; }
+        desc_s = TensorDesc{};
+        val sv_es: D.Error = preflight_p2p_src(sev, ?dev, ?desc_s);
+        if (!sel sv_es.ok) { ret 26; }
+        if (!B.same(desc_s.dtype, B.DType.single{}) || desc_s.first != 0 || desc_s.last != 3 || desc_s.bytes != 16) {
+            ret 27;
+        }
+        desc_d = TensorDesc{};
+        val sv_ed: D.Error = preflight_p2p_dst(sev, ?dev, ?desc_d);
+        if (!sel sv_ed.ok) { ret 28; }
+        if (!B.same(desc_d.dtype, B.DType.single{}) || desc_d.first != 0 || desc_d.last != 3 || desc_d.bytes != 16) {
+            ret 29;
+        }
+
+        # 6. negative / fail-closed cases for both src and dst (out_desc must remain untouched on error)
+        desc_s = poison;
+        desc_d = poison;
+        val n_es: D.Error = preflight_p2p_src(nil, ?dev, ?desc_s);
+        if (!sel n_es.configuration)        { ret 30; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 52; }
+        val n_ed: D.Error = preflight_p2p_dst(nil, ?dev, ?desc_d);
+        if (!sel n_ed.configuration)        { ret 31; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 53; }
+
+        val other_x: *T.Tensor = T.blank_as(?other_t, ?dims4[0], 1, 0, B.DType.single{});
+        if (other_x == nil) { ret 32; }
+        desc_s = poison;
+        desc_d = poison;
+        val wd_es: D.Error = preflight_p2p_src(other_x, ?dev, ?desc_s);
+        if (!sel wd_es.device)              { ret 33; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 54; }
+        val wd_ed: D.Error = preflight_p2p_dst(other_x, ?dev, ?desc_d);
+        if (!sel wd_ed.device)              { ret 34; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 55; }
+
+        desc_s               = poison;
+        desc_d               = poison;
+        owned.store.unloaded = 1;
+        val un_es: D.Error = preflight_p2p_src(owned, ?dev, ?desc_s);
+        val un_ed: D.Error = preflight_p2p_dst(owned, ?dev, ?desc_d);
+        owned.store.unloaded = 0;
+        if (!sel un_es.shape)               { ret 35; }
+        if (!sel un_ed.shape)               { ret 36; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 56; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 57; }
+
+        desc_s               = poison;
+        desc_d               = poison;
+        owned.store.released = 1;
+        val rl_es: D.Error = preflight_p2p_src(owned, ?dev, ?desc_s);
+        val rl_ed: D.Error = preflight_p2p_dst(owned, ?dev, ?desc_d);
+        owned.store.released = 0;
+        if (!sel rl_es.shape)               { ret 37; }
+        if (!sel rl_ed.shape)               { ret 38; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 58; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 59; }
+
+        desc_s               = poison;
+        desc_d               = poison;
+        sroot.store.unloaded = 1;
+        val su_es: D.Error = preflight_p2p_src(sev, ?dev, ?desc_s);
+        val su_ed: D.Error = preflight_p2p_dst(sev, ?dev, ?desc_d);
+        sroot.store.unloaded = 0;
+        if (!sel su_es.shape)               { ret 39; }
+        if (!sel su_ed.shape)               { ret 40; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 60; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 61; }
+
+        var mat_dims: [2]usize  = [2]usize{2, 3};
+        val mat:      *T.Tensor = T.blank_as(?t, ?mat_dims[0], 2, 0, B.DType.single{});
+        val row_sl:   *T.Tensor = T.slice(?t, mat, 0, 1, 1);
+        if (mat == nil || row_sl == nil || row_sl.offset == 0 || T.dense(row_sl)) { ret 41; }
+        desc_s = poison;
+        desc_d = poison;
+        val rs_es: D.Error = preflight_p2p_src(row_sl, ?dev, ?desc_s);
+        val rs_ed: D.Error = preflight_p2p_dst(row_sl, ?dev, ?desc_d);
+        if (!sel rs_es.shape)               { ret 42; }
+        if (!sel rs_ed.shape)               { ret 43; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 62; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 63; }
+
+        val col_sl: *T.Tensor = T.slice(?t, mat, 1, 0, 2);
+        if (col_sl == nil || T.dense(col_sl)) { ret 44; }
+        desc_s = poison;
+        desc_d = poison;
+        val cs_es: D.Error = preflight_p2p_src(col_sl, ?dev, ?desc_s);
+        val cs_ed: D.Error = preflight_p2p_dst(col_sl, ?dev, ?desc_d);
+        if (!sel cs_es.shape)               { ret 45; }
+        if (!sel cs_ed.shape)               { ret 46; }
+        if (!p2p_desc_eq(?desc_s, ?poison)) { ret 64; }
+        if (!p2p_desc_eq(?desc_d, ?poison)) { ret 65; }
+
+        # nil out_desc with a valid tensor must return configuration
+        val od_es: D.Error = preflight_p2p_src(owned, ?dev, nil);
+        if (!sel od_es.configuration) { ret 66; }
+        val od_ed: D.Error = preflight_p2p_dst(owned, ?dev, nil);
+        if (!sel od_ed.configuration) { ret 67; }
+    }
+
+    if (dev.users != 0 || other_dev.users != 0) { ret 47; }
+    if (!B.close(?dev) || !B.close(?other_dev)) { ret 48; }
+    if (!testing.clean(?chk))                   { ret 49; }
 }

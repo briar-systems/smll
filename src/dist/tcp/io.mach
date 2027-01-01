@@ -88,41 +88,72 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         hdr:              [64]u8;
     }
 
+    # per-peer directed TCP stream and reusable 64-byte header state for point-to-point transfers
+    # ---
+    # stream:      TCP stream handle owned by the async driver once admitted
+    # has_stream:  one while stream owns an unclosed socket handle
+    # write_clean: one while the outbound stream boundary is aligned for a new frame
+    # seq:         next directed transfer sequence number on this stream
+    # drain_bytes: inbound bytes consumed during bounded post-shutdown fault draining
+    # tx_hdr:      fixed 64-byte outbound header buffer pinned for async I/O
+    # rx_hdr:      fixed 64-byte inbound header and fault-drain buffer pinned for async I/O
+    pub rec P2PStream {
+        stream:      net_tcp.Stream;
+        has_stream:  u1;
+        write_clean: u1;
+        seq:         u64;
+        drain_bytes: usize;
+        tx_hdr:      [64]u8;
+        rx_hdr:      [64]u8;
+    }
+
     # heap-owned transport state backing one joined TCP collective group
     # ---
-    # alloc:                allocator owning peers, peer_ptrs, driver tables, and this record
-    # device:               bound device attached for the lifetime of the group
-    # world:                total number of ranks in the group
-    # rank:                 this rank's zero-based index
-    # peer_count:           world - 1 on rank 0 (world > 1), 1 on workers, 0 when world == 1
-    # peers:                fixed array of PeerIo entries (nil when world == 1)
-    # peer_ptrs:            world-sized staging pointer array allocated on rank 0 for collective reductions (nil otherwise)
-    # listener:             rank 0's bootstrap listener until closed
-    # has_listener:         one while listener owns an unclosed socket handle
-    # listener_driver_seen: one once listener has been passed to submit_accept
-    # has_net:              one while rt, driver, and close_scope are initialized
-    # net_quarantined:      one when non-quiescent teardown prevented destroying driver/runtime, keeping state and buffers alive
-    # attached:             one while device holds an active B.attach reference from this state
-    # rt:                   async I/O runtime owned by this group
-    # driver:               async TCP driver registered on rt
-    # close_scope:          undeadlined root cancel scope dedicated to socket close operations
+    # alloc:                    allocator owning peers, peer_ptrs, p2p tables, driver tables, and this record
+    # device:                   bound device attached for the lifetime of the group
+    # world:                    total number of ranks in the group
+    # rank:                     this rank's zero-based index
+    # peer_count:               world - 1 on rank 0 (world > 1), 1 on workers, 0 when world == 1
+    # peers:                    fixed array of PeerIo entries (nil when world == 1)
+    # peer_ptrs:                world-sized staging pointer array allocated on rank 0 for collective reductions (nil otherwise)
+    # p2p_send:                 world-sized array of outbound directed P2P streams (nil when world == 1; slot rank unused)
+    # p2p_recv:                 world-sized array of inbound directed P2P streams (nil when world == 1; slot rank unused)
+    # listener:                 rank 0's bootstrap listener until closed
+    # has_listener:             one while listener owns an unclosed socket handle
+    # listener_driver_seen:     one once listener has been passed to submit_accept
+    # p2p_listener:             temporary listener used during P2P mesh setup until closed
+    # has_p2p_listener:         one while p2p_listener owns an unclosed socket handle
+    # p2p_listener_driver_seen: one once p2p_listener has been passed to submit_accept
+    # has_net:                  one while rt, driver, and close_scope are initialized
+    # net_quarantined:          one when non-quiescent teardown prevented destroying driver/runtime, keeping state and buffers alive
+    # attached:                 one while device holds an active B.attach reference from this state
+    # p2p_boot_tx:              heap-pinned 64-byte scratch buffer for worker MSG_BOOT_P2P_DONE async writes
+    # rt:                       async I/O runtime owned by this group
+    # driver:                   async TCP driver registered on rt
+    # close_scope:              undeadlined root cancel scope dedicated to socket close operations
     pub rec TcpState {
-        alloc:                A.Allocator;
-        device:               *B.Device;
-        world:                usize;
-        rank:                 usize;
-        peer_count:           usize;
-        peers:                *PeerIo;
-        peer_ptrs:            **u64;
-        listener:             net_tcp.Listener;
-        has_listener:         u1;
-        listener_driver_seen: u1;
-        has_net:              u1;
-        net_quarantined:      u1;
-        attached:             u1;
-        rt:                   io_runtime.Runtime;
-        driver:               net_async.Driver;
-        close_scope:          cancel.Scope;
+        alloc:                    A.Allocator;
+        device:                   *B.Device;
+        world:                    usize;
+        rank:                     usize;
+        peer_count:               usize;
+        peers:                    *PeerIo;
+        peer_ptrs:                **u64;
+        p2p_send:                 *P2PStream;
+        p2p_recv:                 *P2PStream;
+        listener:                 net_tcp.Listener;
+        has_listener:             u1;
+        listener_driver_seen:     u1;
+        p2p_listener:             net_tcp.Listener;
+        has_p2p_listener:         u1;
+        p2p_listener_driver_seen: u1;
+        has_net:                  u1;
+        net_quarantined:          u1;
+        attached:                 u1;
+        p2p_boot_tx:              [64]u8;
+        rt:                       io_runtime.Runtime;
+        driver:                   net_async.Driver;
+        close_scope:              cancel.Scope;
     }
 
     # disable Nagle best-effort; macOS can return EINVAL if the peer already sent RST
@@ -218,6 +249,60 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         ret rt_drained != 0 && sel dnit_err.ok && io_runtime.pending(rt) == 0;
     }
 
+    # submit an abortive async close for an active stream slot, clearing has_stream only when invalidated
+    # ---
+    # st:         transport state owning driver and close_scope
+    # s:          stream slot handle pointer
+    # has_stream: flag cleared iff the driver invalidated s.handle
+    # idx:        context index encoded in CTX_CLOSE
+    fun submit_close_stream_slot(st: *TcpState, s: *net_tcp.Stream, has_stream: *u1, idx: usize) {
+        if (@has_stream == 0 || !io_handle.socket_is_valid(s.handle)) { ret; }
+        net_async.submit_stream_close(?st.driver, ?st.close_scope, s, lifecycle.ABORTIVE, wire.make_ctx(wire.CTX_CLOSE, idx));
+        if (!io_handle.socket_is_valid(s.handle)) {
+            @has_stream = 0;
+        }
+    }
+
+    # submit an abortive async close for a driver-seen listener slot, clearing has_listener only when invalidated
+    # ---
+    # st:           transport state owning driver and close_scope
+    # ln:           listener slot handle pointer
+    # has_listener: flag cleared iff the driver invalidated ln.handle
+    # driver_seen:  nonzero once ln has been submitted to the driver
+    fun submit_close_listener_slot(st: *TcpState, ln: *net_tcp.Listener, has_listener: *u1, driver_seen: u1) {
+        if (@has_listener == 0 || driver_seen == 0 || !io_handle.socket_is_valid(ln.handle)) { ret; }
+        net_async.submit_listener_close(?st.driver, ?st.close_scope, ln, wire.make_ctx(wire.CTX_CLOSE, 0));
+        if (!io_handle.socket_is_valid(ln.handle)) {
+            @has_listener = 0;
+        }
+    }
+
+    # directly close an unadmitted stream handle after driver and runtime teardown and reset its slot flags
+    # ---
+    # s:          stream slot handle pointer
+    # has_stream: flag reset to zero
+    fun direct_close_stream_slot(s: *net_tcp.Stream, has_stream: *u1) {
+        if (@has_stream != 0 && io_handle.socket_is_valid(s.handle)) {
+            net_tcp.stream_close(s);
+        }
+        @has_stream = 0;
+        s.handle    = io_handle.invalid_socket();
+    }
+
+    # directly close an unadmitted listener handle after driver and runtime teardown and reset its slot flags
+    # ---
+    # ln:           listener slot handle pointer
+    # has_listener: flag reset to zero
+    # driver_seen:  driver-seen flag reset to zero
+    fun direct_close_listener_slot(ln: *net_tcp.Listener, has_listener: *u1, driver_seen: *u1) {
+        if (@has_listener != 0 && io_handle.socket_is_valid(ln.handle)) {
+            net_tcp.listener_close(ln);
+        }
+        @has_listener = 0;
+        @driver_seen  = 0;
+        ln.handle     = io_handle.invalid_socket();
+    }
+
     # drain all pending driver cancellations and runtime completions during shutdown
     # ---
     # st:  transport state being shut down
@@ -234,6 +319,10 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
                 if (sel acc_opt.some) {
                     var acc: net_tcp.Stream = acc_opt.some;
                     close_transient_stream(st, ?acc);
+                }
+                or (c.kind == io_runtime.CONNECT && !c.has_error && c.opening != 0) {
+                    var conn: net_tcp.Stream = net_async.stream(c);
+                    close_transient_stream(st, ?conn);
                 }
                 k = k + 1;
             }
@@ -252,21 +341,25 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
 
         var p: usize = 0;
         for (p < st.peer_count) {
-            if (st.peers[p].has_stream != 0 && io_handle.socket_is_valid(st.peers[p].stream.handle)) {
-                net_async.submit_stream_close(?st.driver, ?st.close_scope, ?st.peers[p].stream, lifecycle.ABORTIVE, wire.make_ctx(wire.CTX_CLOSE, p));
-                if (!io_handle.socket_is_valid(st.peers[p].stream.handle)) {
-                    st.peers[p].has_stream = 0;
-                }
-            }
+            submit_close_stream_slot(st, ?st.peers[p].stream, ?st.peers[p].has_stream, p);
             p = p + 1;
         }
-
-        if (st.has_listener != 0 && st.listener_driver_seen != 0 && io_handle.socket_is_valid(st.listener.handle)) {
-            net_async.submit_listener_close(?st.driver, ?st.close_scope, ?st.listener, wire.make_ctx(wire.CTX_CLOSE, 0));
-            if (!io_handle.socket_is_valid(st.listener.handle)) {
-                st.has_listener = 0;
+        var r: usize = 0;
+        if (st.p2p_send != nil) {
+            for (r < st.world) {
+                submit_close_stream_slot(st, ?st.p2p_send[r].stream, ?st.p2p_send[r].has_stream, r);
+                r = r + 1;
             }
         }
+        if (st.p2p_recv != nil) {
+            r = 0;
+            for (r < st.world) {
+                submit_close_stream_slot(st, ?st.p2p_recv[r].stream, ?st.p2p_recv[r].has_stream, r);
+                r = r + 1;
+            }
+        }
+        submit_close_listener_slot(st, ?st.listener, ?st.has_listener, st.listener_driver_seen);
+        submit_close_listener_slot(st, ?st.p2p_listener, ?st.has_p2p_listener, st.p2p_listener_driver_seen);
 
         val drained: u1 = drain_shutdown(st);
         if (drained != 0) {
@@ -277,20 +370,26 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
                     # post-dnit fallback for handles the driver never admitted (OOM in submit_control or unused listener)
                     p = 0;
                     for (p < st.peer_count) {
-                        if (st.peers[p].has_stream != 0 && io_handle.socket_is_valid(st.peers[p].stream.handle)) {
-                            net_tcp.stream_close(?st.peers[p].stream);
+                        direct_close_stream_slot(?st.peers[p].stream, ?st.peers[p].has_stream);
+                        p = p + 1;
+                    }
+                    if (st.p2p_send != nil) {
+                        r = 0;
+                        for (r < st.world) {
+                            direct_close_stream_slot(?st.p2p_send[r].stream, ?st.p2p_send[r].has_stream);
+                            r = r + 1;
                         }
-                        st.peers[p].has_stream    = 0;
-                        st.peers[p].stream.handle = io_handle.invalid_socket();
-                        p                         = p + 1;
                     }
-                    if (st.has_listener != 0 && io_handle.socket_is_valid(st.listener.handle)) {
-                        net_tcp.listener_close(?st.listener);
+                    if (st.p2p_recv != nil) {
+                        r = 0;
+                        for (r < st.world) {
+                            direct_close_stream_slot(?st.p2p_recv[r].stream, ?st.p2p_recv[r].has_stream);
+                            r = r + 1;
+                        }
                     }
-                    st.has_listener         = 0;
-                    st.listener_driver_seen = 0;
-                    st.listener.handle      = io_handle.invalid_socket();
-                    st.has_net              = 0;
+                    direct_close_listener_slot(?st.listener, ?st.has_listener, ?st.listener_driver_seen);
+                    direct_close_listener_slot(?st.p2p_listener, ?st.has_p2p_listener, ?st.p2p_listener_driver_seen);
+                    st.has_net = 0;
                     ret 1;
                 }
             }
@@ -317,6 +416,14 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         if (st.peer_ptrs != nil) {
             A.deallocate[*u64](?a, st.peer_ptrs, st.world);
             st.peer_ptrs = nil;
+        }
+        if (st.p2p_send != nil) {
+            A.deallocate[P2PStream](?a, st.p2p_send, st.world);
+            st.p2p_send = nil;
+        }
+        if (st.p2p_recv != nil) {
+            A.deallocate[P2PStream](?a, st.p2p_recv, st.world);
+            st.p2p_recv = nil;
         }
         A.deallocate[TcpState](?a, st, 1);
     }
@@ -345,6 +452,20 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         state_destroy(ctx::*TcpState);
     }
 
+    # initialize every entry of a world-sized P2PStream array to an invalid closed handle
+    # ---
+    # arr:   allocated P2PStream array
+    # world: length of arr
+    fun init_p2p_streams(arr: *P2PStream, world: usize) {
+        var r: usize = 0;
+        for (r < world) {
+            arr[r].stream.handle = io_handle.invalid_socket();
+            arr[r].has_stream    = 0;
+            arr[r].write_clean   = 0;
+            r                    = r + 1;
+        }
+    }
+
     # allocate and initialize a heap-owned TcpState record for one rank, including world == 1
     # ---
     # alloc:    allocator owning state and peer tables
@@ -363,17 +484,22 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         val st_res: res[*TcpState, A.Error] = A.zallocate[TcpState](alloc, 1);
         if (sel st_res.err) { ret res[*TcpState, D.Error].err{D.Error.allocation{}}; }
         val st: *TcpState = st_res.ok;
-        st.alloc           = @alloc;
-        st.device          = device;
-        st.world           = world;
-        st.rank            = rank;
-        st.attached        = 1;
-        st.listener.handle = io_handle.invalid_socket();
+        st.alloc                    = @alloc;
+        st.device                   = device;
+        st.world                    = world;
+        st.rank                     = rank;
+        st.attached                 = 1;
+        st.listener.handle          = io_handle.invalid_socket();
+        st.p2p_listener.handle      = io_handle.invalid_socket();
+        st.has_p2p_listener         = 0;
+        st.p2p_listener_driver_seen = 0;
 
         if (world == 1) {
             st.peer_count = 0;
             st.peers      = nil;
             st.peer_ptrs  = nil;
+            st.p2p_send   = nil;
+            st.p2p_recv   = nil;
             ret res[*TcpState, D.Error].ok{st};
         }
 
@@ -381,7 +507,7 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         if (is_coord != 0) { peer_count = world - 1; }
         val peers_res: res[*PeerIo, A.Error] = A.zallocate[PeerIo](?st.alloc, peer_count);
         if (sel peers_res.err) {
-            A.deallocate[TcpState](?st.alloc, st, 1);
+            state_free(st);
             ret res[*TcpState, D.Error].err{D.Error.allocation{}};
         }
         st.peers      = peers_res.ok;
@@ -396,12 +522,27 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         if (is_coord != 0) {
             val ptrs_res: res[**u64, A.Error] = A.zallocate[*u64](?st.alloc, world);
             if (sel ptrs_res.err) {
-                A.deallocate[PeerIo](?st.alloc, st.peers, st.peer_count);
-                A.deallocate[TcpState](?st.alloc, st, 1);
+                state_free(st);
                 ret res[*TcpState, D.Error].err{D.Error.allocation{}};
             }
             st.peer_ptrs = ptrs_res.ok;
         }
+
+        val send_res: res[*P2PStream, A.Error] = A.zallocate[P2PStream](?st.alloc, world);
+        if (sel send_res.err) {
+            state_free(st);
+            ret res[*TcpState, D.Error].err{D.Error.allocation{}};
+        }
+        st.p2p_send = send_res.ok;
+        init_p2p_streams(st.p2p_send, world);
+
+        val recv_res: res[*P2PStream, A.Error] = A.zallocate[P2PStream](?st.alloc, world);
+        if (sel recv_res.err) {
+            state_free(st);
+            ret res[*TcpState, D.Error].err{D.Error.allocation{}};
+        }
+        st.p2p_recv = recv_res.ok;
+        init_p2p_streams(st.p2p_recv, world);
 
         ret res[*TcpState, D.Error].ok{st};
     }
@@ -411,8 +552,7 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
     # st:  transport state whose network fields are initialized
     # ret: ok on success, allocation on resource exhaustion, or backend on runtime/driver/scope error
     pub fun net_init(st: *TcpState) D.Error {
-        var initial: usize = 2 * st.peer_count + 8;
-        if (initial < 16) { initial = 16; }
+        val initial: usize = 3 * (st.world - 1) + 16;
 
         val rt_err: err[io_error.Error] = io_runtime.init(?st.rt, ?st.alloc, initial);
         if (sel rt_err.err) {
@@ -933,6 +1073,186 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         }
     }
 
+    # submit one bounded post-shutdown inbound drain read into a pinned 64-byte buffer
+    # ---
+    # st:          transport state owning driver
+    # scope:       cancel scope governing the drain read
+    # stream:      stream handle being drained
+    # rx_buf:      heap-pinned inbound drain buffer of at least 64 bytes
+    # drain_bytes: inbound bytes consumed so far in this drain
+    # ctx_idx:     context index encoded into CTX_DRAIN completions
+    # ret:         one if a drain read was submitted, zero when draining ends or submit failed
+    fun submit_stream_drain_read(
+        st: *TcpState,
+        scope: *cancel.Scope,
+        stream: *net_tcp.Stream,
+        rx_buf: *u8,
+        drain_bytes: usize,
+        ctx_idx: usize,
+    ) u1 {
+        if (drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES || !io_handle.socket_is_valid(stream.handle)) {
+            ret 0;
+        }
+        var want: usize = wire.FAULT_DRAIN_MAX_BYTES - drain_bytes;
+        if (want > 64) { want = 64; }
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            stream,
+            rx_buf,
+            want,
+            wire.make_ctx(wire.CTX_DRAIN, ctx_idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # send an optional fault frame from tx_buf, half-close write, and drain bounded inbound bytes into rx_buf
+    #
+    # rx_buf must be a heap-pinned buffer of at least 64 bytes
+    # ---
+    # st:          transport state owning driver and runtime
+    # stream:      stream handle to notify, half-close, and drain
+    # has_stream:  one while stream owns an unclosed socket handle
+    # write_clean: flag verified as one on entry and cleared to zero before submitting
+    # tx_buf:      optional heap-pinned outbound frame buffer when has_frame is one
+    # has_frame:   one to write tx_buf[0..frame_len] before half-close, zero to half-close immediately
+    # frame_len:   byte length of the prepared frame in tx_buf (at most 64 when has_frame is one)
+    # rx_buf:      heap-pinned inbound drain buffer of at least 64 bytes
+    # drain_bytes: counter reset to zero and updated with consumed inbound drain bytes
+    # ctx_idx:     context index encoded into CTX_WRITE, CTX_SHUTDOWN, and CTX_DRAIN completions
+    # deadline:    caller deadline bounding the clamped reply and drain scope
+    # ret:         one when skipped or drained cleanly, zero on fatal wait error
+    pub fun stream_fault_notify_and_drain(
+        st: *TcpState,
+        stream: *net_tcp.Stream,
+        has_stream: u1,
+        write_clean: *u1,
+        tx_buf: *u8,
+        has_frame: u1,
+        frame_len: usize,
+        rx_buf: *u8,
+        drain_bytes: *usize,
+        ctx_idx: usize,
+        deadline: time.Instant,
+    ) u1 {
+        if (st == nil || st.has_net == 0 || stream == nil || has_stream == 0 ||
+            write_clean == nil || @write_clean == 0 || rx_buf == nil || drain_bytes == nil ||
+            !io_handle.socket_is_valid(stream.handle)) {
+            ret 1;
+        }
+        if (has_frame != 0 && (tx_buf == nil || frame_len > 64)) { ret 1; }
+
+        var reply_dl: time.Instant;
+        if (clamped_reply_deadline(deadline, ?reply_dl) == 0) { ret 1; }
+
+        var reply_scope: cancel.Scope;
+        val made:        cancel.Operation = cancel.make_root(?reply_scope, opt[time.Instant].some{reply_dl});
+        if (sel made.err) { ret 1; }
+
+        @write_clean = 0;
+        @drain_bytes = 0;
+        var in_flight: usize = 0;
+        var tx_sent:   usize = 0;
+        if (has_frame != 0 && frame_len != 0) {
+            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                ?st.driver,
+                ?reply_scope,
+                stream,
+                ?tx_buf[0],
+                frame_len,
+                wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+            );
+            if (sel wsub.ok) { in_flight = 1; }
+        }
+        or {
+            val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+                ?st.driver,
+                ?reply_scope,
+                stream,
+                wire.make_ctx(wire.CTX_SHUTDOWN, ctx_idx),
+            );
+            if (sel ssub.ok) { in_flight = 1; }
+        }
+
+        var comps:    [wire.DRAIN_BATCH]io_runtime.Completion;
+        var fatal_io: u1 = 0;
+        for (in_flight > 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                fatal_io = 1;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        close_transient_stream(st, ?acc);
+                    }
+                }
+                or (tag == wire.CTX_WRITE && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && c.bytes > 0 && tx_sent <= frame_len && c.bytes <= frame_len - tx_sent) {
+                        tx_sent = tx_sent + c.bytes;
+                        if (tx_sent < frame_len) {
+                            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                                ?st.driver,
+                                ?reply_scope,
+                                stream,
+                                ?tx_buf[tx_sent],
+                                frame_len - tx_sent,
+                                wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+                            );
+                            if (sel wsub.ok) { in_flight = in_flight + 1; }
+                        }
+                        or {
+                            val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+                                ?st.driver,
+                                ?reply_scope,
+                                stream,
+                                wire.make_ctx(wire.CTX_SHUTDOWN, ctx_idx),
+                            );
+                            if (sel ssub.ok) { in_flight = in_flight + 1; }
+                        }
+                    }
+                }
+                or (tag == wire.CTX_SHUTDOWN && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error &&
+                        submit_stream_drain_read(st, ?reply_scope, stream, rx_buf, @drain_bytes, ctx_idx) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_DRAIN && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && c.bytes > 0 && !c.end_of_stream &&
+                        @drain_bytes < wire.FAULT_DRAIN_MAX_BYTES) {
+                        val rem: usize = wire.FAULT_DRAIN_MAX_BYTES - @drain_bytes;
+                        if (c.bytes <= rem) {
+                            @drain_bytes = @drain_bytes + c.bytes;
+                            if (submit_stream_drain_read(st, ?reply_scope, stream, rx_buf, @drain_bytes, ctx_idx) != 0) {
+                                in_flight = in_flight + 1;
+                            }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+        }
+
+        if (fatal_io != 0) {
+            cancel.cancel(?reply_scope);
+            cancel.dnit(?reply_scope);
+            ret 0;
+        }
+        cancel.dnit_wait(?reply_scope);
+        ret 1;
+    }
+
     # default read timeout in milliseconds applied to rogue test client sockets
     #[testing]
     pub val TEST_IO_TIMEOUT_MS: u64 = 1500;
@@ -1073,6 +1393,8 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
     # downloads:                   number of device-to-host transfers observed
     # uploads:                     number of host-to-device transfers observed
     # closes:                      number of device close calls observed
+    # max_download_bytes:          largest device-to-host transfer size observed in bytes
+    # max_upload_bytes:            largest host-to-device transfer size observed in bytes
     # fail_sync_on:                1-based synchronize call index to fail (zero disables)
     # sleep_sync_on:               1-based synchronize call index to sleep (zero disables)
     # sleep_sync_ms:               milliseconds to sleep when sleep_sync_on triggers
@@ -1081,12 +1403,16 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
     # mark_pending_on_fail_upload: one to mark device.pending when fail_upload_on fires
     # sync_entered_gate:           optional gate signalled upon entering synchronize
     # download_done_gate:          optional gate signalled upon completing download
+    # upload_done_gate:            optional gate signalled on the second synchronize call before returning
+    # sync_resume_gate:            optional gate waited on during the second synchronize call before returning
     #[testing]
     pub rec SpyDevCtx {
         syncs:                       usize;
         downloads:                   usize;
         uploads:                     usize;
         closes:                      usize;
+        max_download_bytes:          usize;
+        max_upload_bytes:            usize;
         fail_sync_on:                usize;
         sleep_sync_on:               usize;
         sleep_sync_ms:               i64;
@@ -1095,6 +1421,8 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         mark_pending_on_fail_upload: u1;
         sync_entered_gate:           *TestGate;
         download_done_gate:          *TestGate;
+        upload_done_gate:            *TestGate;
+        sync_resume_gate:            *TestGate;
     }
 
     # delegate capability query to cpu.HOST
@@ -1137,10 +1465,10 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         ret cpu.HOST.dispatch(cpu.HOST.context, c);
     }
 
-    # record synchronize call, signal optional gate, optionally sleep, and inject failure
+    # record synchronize call, signal optional gates, optionally sleep or pause, and inject failure
     # ---
     # ctx: SpyDevCtx pointer
-    # ret: one on success, zero when fail_sync_on triggers
+    # ret: one on success, zero when fail_sync_on triggers or sync_resume_gate wait fails
     #[testing]
     fun spy_sync(ctx: ptr) u1 {
         val s: *SpyDevCtx = ctx;
@@ -1149,11 +1477,17 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         if (s.sleep_sync_on != 0 && s.syncs == s.sleep_sync_on && s.sleep_sync_ms > 0) {
             sleep_ms(s.sleep_sync_ms);
         }
+        if (s.syncs == 2) {
+            if (s.upload_done_gate != nil) { gate_signal(s.upload_done_gate); }
+            if (s.sync_resume_gate != nil && gate_wait_ms(s.sync_resume_gate, 5000) == 0) {
+                ret 0;
+            }
+        }
         if (s.fail_sync_on != 0 && s.syncs == s.fail_sync_on) { ret 0; }
         ret 1;
     }
 
-    # record upload/download transfer calls, inject failures, and signal download_done_gate
+    # record upload/download transfer calls and max sizes, inject failures, and signal download_done_gate
     # ---
     # ctx:    SpyDevCtx pointer
     # b:      target or source buffer
@@ -1167,6 +1501,7 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         val s: *SpyDevCtx = ctx;
         if (upload) {
             s.uploads = s.uploads + 1;
+            if (size > s.max_upload_bytes) { s.max_upload_bytes = size; }
             if (s.fail_upload_on != 0 && s.uploads == s.fail_upload_on) {
                 if (s.mark_pending_on_fail_upload != 0 && b != nil && b.device != nil) {
                     b.device.pending = 1;
@@ -1176,6 +1511,7 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
             ret cpu.HOST.transfer(cpu.HOST.context, b, offset, host, size, upload);
         }
         s.downloads = s.downloads + 1;
+        if (size > s.max_download_bytes) { s.max_download_bytes = size; }
         if (s.fail_download_on != 0 && s.downloads == s.fail_download_on) {
             if (s.download_done_gate != nil) { gate_signal(s.download_done_gate); }
             ret 0;
