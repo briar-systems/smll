@@ -83,7 +83,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `MAX_USIZE` | `usize` | `~(0::usize)` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum representable usize value |
-| `MAX_PEER_COUNT` | `usize` | `(0x20000000 - 16) / 3` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum peer count supported by bootstrap and collective context encoding (below Windows IOCP rounding ceiling) |
+| `MAX_PEER_COUNT` | `usize` | `(0x20000000 - 16) / 3` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | maximum peer count supported by the 3 * (world - 1) + 16 P2P+collective mesh slot sizing (stays below the Windows IOCP 0x20000000 power-of-2 rounding ceiling, \<= 0x3fffffff) |
 | `LISTEN_BACKLOG` | `i32` | `128` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | listen backlog passed when binding rank 0's bootstrap listener |
 | `NSEC_PER_SEC` | `i64` | `1000000000` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | nanoseconds in one second for monotonic instant validation |
 | `CTX_TAG_SHIFT` | `usize` | `56` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` and `$mach.build.pointer_width == 8`; `28` where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS` | bit shift placing the operation tag in an async completion context word |
@@ -965,7 +965,7 @@ encode an endpoint into a 24-byte wire IPv4 or IPv6 address entry with zeroed re
 | Parameter | |
 | :--- | :--- |
 | `dst` | destination buffer of at least P2P_ADDR_ENTRY_LEN bytes |
-| `ep` | endpoint to encode (scope is host-local and never written on the wire) |
+| `ep` | endpoint to encode (ep.addr must already be normalized via unmap_v4; IPv4-mapped IPv6 is rejected by decode_p2p_addr_entry; scope is host-local and never written on the wire) |
 
 ### decode_p2p_addr_entry
 

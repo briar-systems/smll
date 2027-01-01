@@ -2,7 +2,7 @@
 
 # smll.dist.tcp
 
-loopback and TCP socket bootstrap and collective transport for smll.dist groups
+loopback and TCP socket bootstrap, collective, and directed point-to-point transport for smll.dist groups
 
 binds rank 0's pre-bound nonblocking listener via listen / close_listener, coordinates world ranks through
 join_listener (rank 0) and join (workers or world == 1), implements all_reduce, all_gather, reduce_scatter,

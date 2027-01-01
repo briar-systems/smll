@@ -1073,6 +1073,186 @@ $if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE &
         }
     }
 
+    # submit one bounded post-shutdown inbound drain read into a pinned 64-byte buffer
+    # ---
+    # st:          transport state owning driver
+    # scope:       cancel scope governing the drain read
+    # stream:      stream handle being drained
+    # rx_buf:      heap-pinned inbound drain buffer of at least 64 bytes
+    # drain_bytes: inbound bytes consumed so far in this drain
+    # ctx_idx:     context index encoded into CTX_DRAIN completions
+    # ret:         one if a drain read was submitted, zero when draining ends or submit failed
+    fun submit_stream_drain_read(
+        st: *TcpState,
+        scope: *cancel.Scope,
+        stream: *net_tcp.Stream,
+        rx_buf: *u8,
+        drain_bytes: usize,
+        ctx_idx: usize,
+    ) u1 {
+        if (drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES || !io_handle.socket_is_valid(stream.handle)) {
+            ret 0;
+        }
+        var want: usize = wire.FAULT_DRAIN_MAX_BYTES - drain_bytes;
+        if (want > 64) { want = 64; }
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            stream,
+            rx_buf,
+            want,
+            wire.make_ctx(wire.CTX_DRAIN, ctx_idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # send an optional fault frame from tx_buf, half-close write, and drain bounded inbound bytes into rx_buf
+    #
+    # rx_buf must be a heap-pinned buffer of at least 64 bytes
+    # ---
+    # st:          transport state owning driver and runtime
+    # stream:      stream handle to notify, half-close, and drain
+    # has_stream:  one while stream owns an unclosed socket handle
+    # write_clean: flag verified as one on entry and cleared to zero before submitting
+    # tx_buf:      optional heap-pinned outbound frame buffer when has_frame is one
+    # has_frame:   one to write tx_buf[0..frame_len] before half-close, zero to half-close immediately
+    # frame_len:   byte length of the prepared frame in tx_buf (at most 64 when has_frame is one)
+    # rx_buf:      heap-pinned inbound drain buffer of at least 64 bytes
+    # drain_bytes: counter reset to zero and updated with consumed inbound drain bytes
+    # ctx_idx:     context index encoded into CTX_WRITE, CTX_SHUTDOWN, and CTX_DRAIN completions
+    # deadline:    caller deadline bounding the clamped reply and drain scope
+    # ret:         one when skipped or drained cleanly, zero on fatal wait error
+    pub fun stream_fault_notify_and_drain(
+        st: *TcpState,
+        stream: *net_tcp.Stream,
+        has_stream: u1,
+        write_clean: *u1,
+        tx_buf: *u8,
+        has_frame: u1,
+        frame_len: usize,
+        rx_buf: *u8,
+        drain_bytes: *usize,
+        ctx_idx: usize,
+        deadline: time.Instant,
+    ) u1 {
+        if (st == nil || st.has_net == 0 || stream == nil || has_stream == 0 ||
+            write_clean == nil || @write_clean == 0 || rx_buf == nil || drain_bytes == nil ||
+            !io_handle.socket_is_valid(stream.handle)) {
+            ret 1;
+        }
+        if (has_frame != 0 && (tx_buf == nil || frame_len > 64)) { ret 1; }
+
+        var reply_dl: time.Instant;
+        if (clamped_reply_deadline(deadline, ?reply_dl) == 0) { ret 1; }
+
+        var reply_scope: cancel.Scope;
+        val made:        cancel.Operation = cancel.make_root(?reply_scope, opt[time.Instant].some{reply_dl});
+        if (sel made.err) { ret 1; }
+
+        @write_clean = 0;
+        @drain_bytes = 0;
+        var in_flight: usize = 0;
+        var tx_sent:   usize = 0;
+        if (has_frame != 0 && frame_len != 0) {
+            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                ?st.driver,
+                ?reply_scope,
+                stream,
+                ?tx_buf[0],
+                frame_len,
+                wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+            );
+            if (sel wsub.ok) { in_flight = 1; }
+        }
+        or {
+            val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+                ?st.driver,
+                ?reply_scope,
+                stream,
+                wire.make_ctx(wire.CTX_SHUTDOWN, ctx_idx),
+            );
+            if (sel ssub.ok) { in_flight = 1; }
+        }
+
+        var comps:    [wire.DRAIN_BATCH]io_runtime.Completion;
+        var fatal_io: u1 = 0;
+        for (in_flight > 0) {
+            var n: usize = 0;
+            if (wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                fatal_io = 1;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        close_transient_stream(st, ?acc);
+                    }
+                }
+                or (tag == wire.CTX_WRITE && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && c.bytes > 0 && tx_sent <= frame_len && c.bytes <= frame_len - tx_sent) {
+                        tx_sent = tx_sent + c.bytes;
+                        if (tx_sent < frame_len) {
+                            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_write(
+                                ?st.driver,
+                                ?reply_scope,
+                                stream,
+                                ?tx_buf[tx_sent],
+                                frame_len - tx_sent,
+                                wire.make_ctx(wire.CTX_WRITE, ctx_idx),
+                            );
+                            if (sel wsub.ok) { in_flight = in_flight + 1; }
+                        }
+                        or {
+                            val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+                                ?st.driver,
+                                ?reply_scope,
+                                stream,
+                                wire.make_ctx(wire.CTX_SHUTDOWN, ctx_idx),
+                            );
+                            if (sel ssub.ok) { in_flight = in_flight + 1; }
+                        }
+                    }
+                }
+                or (tag == wire.CTX_SHUTDOWN && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error &&
+                        submit_stream_drain_read(st, ?reply_scope, stream, rx_buf, @drain_bytes, ctx_idx) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_DRAIN && idx == ctx_idx) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && c.bytes > 0 && !c.end_of_stream &&
+                        @drain_bytes < wire.FAULT_DRAIN_MAX_BYTES) {
+                        val rem: usize = wire.FAULT_DRAIN_MAX_BYTES - @drain_bytes;
+                        if (c.bytes <= rem) {
+                            @drain_bytes = @drain_bytes + c.bytes;
+                            if (submit_stream_drain_read(st, ?reply_scope, stream, rx_buf, @drain_bytes, ctx_idx) != 0) {
+                                in_flight = in_flight + 1;
+                            }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+        }
+
+        if (fatal_io != 0) {
+            cancel.cancel(?reply_scope);
+            cancel.dnit(?reply_scope);
+            ret 0;
+        }
+        cancel.dnit_wait(?reply_scope);
+        ret 1;
+    }
+
     # default read timeout in milliseconds applied to rogue test client sockets
     #[testing]
     pub val TEST_IO_TIMEOUT_MS: u64 = 1500;

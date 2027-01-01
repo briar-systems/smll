@@ -39,6 +39,7 @@ Uses types from [`smll.backend`](../../backend.md), [`smll.dist`](../../dist.md)
 | [`peer_begin_fault_drain`](#peer_begin_fault_drain) | begin bounded inbound draining into a peer's pinned 64-byte header buffer after half-close |
 | [`peer_step_fault_drain`](#peer_step_fault_drain) | continue a peer's bounded post-shutdown inbound drain until EOF, error, or FAULT_DRAIN_MAX_BYTES |
 | [`send_coll_ctrl_best_effort`](#send_coll_ctrl_best_effort) | send a best-effort collective fault control frame to clean peers, half-close write, and drain inbound bounded |
+| [`stream_fault_notify_and_drain`](#stream_fault_notify_and_drain) | send an optional fault frame from tx_buf, half-close write, and drain bounded inbound bytes into rx_buf |
 
 ---
 
@@ -592,4 +593,43 @@ send a best-effort collective fault control frame to clean peers, half-close wri
 | `flag` | control flag byte |
 | `err_code` | wire error code byte |
 | `deadline` | caller collective deadline bounding the reply and drain scope |
+
+### stream_fault_notify_and_drain
+
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
+```mach
+pub fun stream_fault_notify_and_drain(
+    st: *TcpState,
+    stream: *std.net.tcp.Stream,
+    has_stream: u1,
+    write_clean: *u1,
+    tx_buf: *u8,
+    has_frame: u1,
+    frame_len: usize,
+    rx_buf: *u8,
+    drain_bytes: *usize,
+    ctx_idx: usize,
+    deadline: std.chrono.time.Instant,
+) u1
+```
+
+send an optional fault frame from tx_buf, half-close write, and drain bounded inbound bytes into rx_buf
+
+rx_buf must be a heap-pinned buffer of at least 64 bytes
+
+| Parameter | |
+| :--- | :--- |
+| `st` | transport state owning driver and runtime |
+| `stream` | stream handle to notify, half-close, and drain |
+| `has_stream` | one while stream owns an unclosed socket handle |
+| `write_clean` | flag verified as one on entry and cleared to zero before submitting |
+| `tx_buf` | optional heap-pinned outbound frame buffer when has_frame is one |
+| `has_frame` | one to write tx_buf[0..frame_len] before half-close, zero to half-close immediately |
+| `frame_len` | byte length of the prepared frame in tx_buf (at most 64 when has_frame is one) |
+| `rx_buf` | heap-pinned inbound drain buffer of at least 64 bytes |
+| `drain_bytes` | counter reset to zero and updated with consumed inbound drain bytes |
+| `ctx_idx` | context index encoded into CTX_WRITE, CTX_SHUTDOWN, and CTX_DRAIN completions |
+| `deadline` | caller deadline bounding the clamped reply and drain scope |
+| **returns** | one when skipped or drained cleanly, zero on fatal wait error |
 

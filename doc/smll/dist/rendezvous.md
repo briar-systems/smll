@@ -37,7 +37,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md).
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `P2P_CHUNK_BYTES` | `usize` | `65536` | maximum byte count moved per host-staged backend transfer during send and recv |
+| `P2P_CHUNK_BYTES` | `usize` | `C.P2P_CHUNK_BYTES` | maximum byte count moved per host-staged backend transfer during send and recv |
 
 ## Types
 
