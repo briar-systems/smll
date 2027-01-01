@@ -1,6 +1,7 @@
 # versioned little-endian model weights and training checkpoints. load into a model with identical registration order and shapes
 
 use B: smll.backend;
+use K: smll.kernel;
 use smll.nn;
 use smll.nn.Model;
 use smll.nn.Parameter;
@@ -52,6 +53,54 @@ val BYTE_BITS:      usize = 8;
 val READ_MAX_BYTES: usize = 0x7ffff000;
 val FILE_MODE:      i32   = 420;
 val DIR_MODE:       i32   = 493;
+val MAX_USIZE:      usize = ~(0::usize);
+val FNV_OFFSET:     u64   = 0xcbf29ce484222325;
+val FNV_PRIME:      u64   = 0x00000100000001b3;
+
+# options for name-matched subset checkpoint restore
+# ---
+# drop_unexpected: ignore and discard saved parameters absent from the live model instead of failing
+pub rec RestoreOptions {
+    drop_unexpected: u1;
+}
+
+# summary counts reported by restore_matching
+# ---
+# matched:  parameters and buffers matched by name and restored from the checkpoint
+# kept_new: live parameters and buffers absent from the checkpoint and kept at their live values
+# dropped:  saved parameters and buffers absent from the live model and discarded
+pub rec RestoreStats {
+    matched:  usize;
+    kept_new: usize;
+    dropped:  usize;
+}
+
+rec LiveEntry {
+    param:     *Parameter;
+    state:     *optim.State;
+    flags:     u64;
+    name_len:  usize;
+    name_hash: u64;
+    matched:   u1;
+}
+
+rec SavedEntry {
+    name:         *u8;
+    name_len:     usize;
+    name_hash:    u64;
+    flags:        u64;
+    dims_off:     usize;
+    weight_start: usize;
+    weight_count: usize;
+    weight_rank:  usize;
+    state_off:    usize;
+    state_steps:  u64;
+    state_slots:  usize;
+    gflags:       u64;
+    factor:       f64;
+    method:       optim.Method;
+    live:         *LiveEntry;
+}
 
 # borrowed byte span for serialized weights
 # ---
@@ -804,6 +853,599 @@ pub fun restore(o: *optim.Optimizer, bytes: Bytes) u1 {
     ret 0;
 }
 
+fun valid_method_code(code: u64) u1 {
+    ret code == SGD || code == ADAM || code == ADAMW || code == RMSPROP || code == MUON;
+}
+
+fun valid_flags(flags: u64) u1 {
+    val prec: u64 = flags & ~(FIXED | TRAINABLE | OPTIMIZED);
+    ret prec >= F64 && prec <= U8;
+}
+
+fun hash_bytes(data: *u8, len: usize) u64 {
+    var h: u64   = FNV_OFFSET;
+    var i: usize = 0;
+    for (i < len) {
+        h = (h ^ data[i]::u64) * FNV_PRIME;
+        i = i + 1;
+    }
+    ret h;
+}
+
+fun read_u64(buf: *u8, len: usize, off: *usize, out: *u64) u1 {
+    if (@off > len || len - @off < WORD_BYTES) { ret 0; }
+    @out = take(buf, off);
+    ret 1;
+}
+
+fun is_magic_at(buf: *u8, off: usize) u1 {
+    if (buf[off] != 0x53 || buf[off + 1] != 0x4d || buf[off + 2] != 0x4c || buf[off + 3] != 0x4c) {
+        ret 0;
+    }
+    ret buf[off + 4] == 0x01 && buf[off + 5] == 0 && buf[off + 6] == 0 && buf[off + 7] == 0;
+}
+
+fun scan_weights(buf: *u8, len: usize, w_off: usize, saved_count: usize, entries: *SavedEntry) u1 {
+    var off: usize = w_off + 2 * WORD_BYTES;
+    var i:   usize = 0;
+    for (i < saved_count) {
+        var rank_u64: u64;
+        if (!read_u64(buf, len, ?off, ?rank_u64)) { ret 0; }
+        if (rank_u64 > (len - off) / WORD_BYTES)  { ret 0; }
+        val rank: usize = rank_u64::usize;
+        if (rank > T.MAX_RANK) { ret 0; }
+
+        val dims_off: usize = off;
+        var count:    usize = 1;
+        var d:        usize = 0;
+        for (d < rank) {
+            var dim_u64: u64;
+            if (!read_u64(buf, len, ?off, ?dim_u64))      { ret 0; }
+            if (dim_u64 == 0 || dim_u64 > MAX_USIZE::u64) { ret 0; }
+            val dim: usize = dim_u64::usize;
+            if (count > MAX_USIZE / dim) { ret 0; }
+            count = count * dim;
+            d     = d + 1;
+        }
+
+        if (count > (len - off) / WORD_BYTES) { ret 0; }
+        val data_start: usize = off;
+        off = off + count * WORD_BYTES;
+        if (entries != nil) {
+            entries[i].dims_off     = dims_off;
+            entries[i].weight_start = data_start;
+            entries[i].weight_count = count;
+            entries[i].weight_rank  = rank;
+        }
+        i = i + 1;
+    }
+    ret off == len;
+}
+
+fun v3_state_size_ok(state_bytes: usize, opt_count: usize, sum_count: usize, slots: usize) u1 {
+    if ((state_bytes % WORD_BYTES) != 0) { ret 0; }
+    val words: usize = state_bytes / WORD_BYTES;
+    if (words < opt_count) { ret 0; }
+    val rem: usize = words - opt_count;
+    if (slots == 0) { ret rem == 0; }
+    ret sum_count <= MAX_USIZE / slots && rem == slots * sum_count;
+}
+
+fun pick_v3_slots(default_code: u64, state_bytes: usize, opt_count: usize, sum_count: usize, out: *usize) u1 {
+    if (opt_count == 0) {
+        @out = 0;
+        ret state_bytes == 0;
+    }
+    if (default_code == ADAM || default_code == ADAMW) {
+        @out = 2;
+        ret v3_state_size_ok(state_bytes, opt_count, sum_count, 2);
+    }
+    if (default_code == MUON) {
+        @out = 1;
+        ret v3_state_size_ok(state_bytes, opt_count, sum_count, 1);
+    }
+    if (default_code == SGD) {
+        val ok0: u1 = v3_state_size_ok(state_bytes, opt_count, sum_count, 0);
+        val ok1: u1 = v3_state_size_ok(state_bytes, opt_count, sum_count, 1);
+        if (ok0 && !ok1) {
+            @out = 0;
+            ret 1;
+        }
+        if (ok1 && !ok0) {
+            @out = 1;
+            ret 1;
+        }
+        ret 0;
+    }
+    if (default_code == RMSPROP) {
+        val ok1: u1 = v3_state_size_ok(state_bytes, opt_count, sum_count, 1);
+        val ok2: u1 = v3_state_size_ok(state_bytes, opt_count, sum_count, 2);
+        if (ok1 && !ok2) {
+            @out = 1;
+            ret 1;
+        }
+        if (ok2 && !ok1) {
+            @out = 2;
+            ret 1;
+        }
+        ret 0;
+    }
+    ret 0;
+}
+
+fun build_live(o: *optim.Optimizer, live: *LiveEntry) u1 {
+    var p: *Parameter   = o.model.first;
+    var s: *optim.State = o.first;
+    var i: usize        = 0;
+    for (p != nil) {
+        var flags: u64          = precision(p.value.store.buffer.dtype);
+        var state: *optim.State = nil;
+        if (p.fixed)     { flags = flags | FIXED; }
+        if (p.trainable) { flags = flags | TRAINABLE; }
+        if (s != nil && s.param == p) {
+            flags = flags | OPTIMIZED;
+            state = s;
+            s     = s.next;
+        }
+        val n: usize = str_len(p.name);
+        live[i] = LiveEntry{
+            param:     p,
+            state:     state,
+            flags:     flags,
+            name_len:  n,
+            name_hash: hash_bytes(p.name, n),
+            matched:   0,
+        };
+        i = i + 1;
+        p = p.next;
+    }
+    ret s == nil && i == o.model.count;
+}
+
+fun dims_match(buf: *u8, dims_off: usize, x: *T.Tensor) u1 {
+    var off: usize = dims_off;
+    var d:   usize = 0;
+    for (d < x.rank) {
+        if (take(buf, ?off) != x.dims[d]) { ret 0; }
+        d = d + 1;
+    }
+    ret 1;
+}
+
+fun check_finite_slots(buf: *u8, limit: usize, off: *usize, slot_count: usize, elem_count: usize) u1 {
+    if (slot_count == 0)                     { ret 1; }
+    if (elem_count > MAX_USIZE / slot_count) { ret 0; }
+    val total: usize = slot_count * elem_count;
+    if (total > (limit - @off) / WORD_BYTES) { ret 0; }
+    var k: usize = 0;
+    for (k < total) {
+        if (!finite(take(buf, off):~f64)) { ret 0; }
+        k = k + 1;
+    }
+    ret 1;
+}
+
+fun parse_registry(buf: *u8, w_off: usize, saved_count: usize, entries: *SavedEntry, opt_count: *usize) u1 {
+    var off: usize = CHECKPOINT_HEADER * WORD_BYTES;
+    @opt_count = 0;
+    var i: usize = 0;
+    for (i < saved_count) {
+        var flags: u64;
+        if (!read_u64(buf, w_off, ?off, ?flags) || !valid_flags(flags)) { ret 0; }
+        val name_start: usize = off;
+        for (off < w_off && buf[off] != 0) { off = off + 1; }
+        if (off >= w_off) { ret 0; }
+        val name_len: usize = off - name_start;
+        off = off + 1;
+
+        entries[i].name        = ?buf[name_start];
+        entries[i].name_len    = name_len;
+        entries[i].name_hash   = hash_bytes(?buf[name_start], name_len);
+        entries[i].flags       = flags;
+        entries[i].state_off   = 0;
+        entries[i].state_steps = 0;
+        entries[i].state_slots = 0;
+        entries[i].gflags      = 0;
+        entries[i].factor      = 0.0;
+        entries[i].method      = optim.sgd();
+        entries[i].live        = nil;
+        if ((flags & OPTIMIZED) != 0) { @opt_count = @opt_count + 1; }
+        i = i + 1;
+    }
+    ret off <= w_off;
+}
+
+fun validate_states_v3(
+    o: *optim.Optimizer,
+    buf: *u8,
+    state_start: usize,
+    w_off: usize,
+    saved_count: usize,
+    opt_count: usize,
+    default_code: u64,
+    total_steps: u64,
+    entries: *SavedEntry,
+) u1 {
+    var sum_count: usize = 0;
+    var i:         usize = 0;
+    for (i < saved_count) {
+        if ((entries[i].flags & OPTIMIZED) != 0) {
+            if (entries[i].weight_count > MAX_USIZE - sum_count) { ret 0; }
+            sum_count = sum_count + entries[i].weight_count;
+        }
+        i = i + 1;
+    }
+
+    var v3_slots: usize;
+    if (!pick_v3_slots(default_code, w_off - state_start, opt_count, sum_count, ?v3_slots)) { ret 0; }
+
+    var s_off: usize = state_start;
+    i = 0;
+    for (i < saved_count) {
+        if ((entries[i].flags & OPTIMIZED) != 0) {
+            var steps: u64;
+            if (!read_u64(buf, w_off, ?s_off, ?steps) || steps > total_steps) { ret 0; }
+            if (default_code == MUON && entries[i].weight_rank != 2)          { ret 0; }
+
+            if (entries[i].live != nil) {
+                val s:  *optim.State = entries[i].live.state;
+                val pm: optim.Method = optim.parameter_method(o, s);
+                if (sel pm.muon && s.param.value.rank != 2)                        { ret 0; }
+                if (method_tag(pm) != default_code || optim.slots(pm) != v3_slots) { ret 0; }
+            }
+
+            val data_off: usize = s_off;
+            if (!check_finite_slots(buf, w_off, ?s_off, v3_slots, entries[i].weight_count)) { ret 0; }
+            entries[i].state_off   = data_off;
+            entries[i].state_steps = steps;
+            entries[i].state_slots = v3_slots;
+        }
+        i = i + 1;
+    }
+    ret s_off == w_off;
+}
+
+fun validate_states_v4(
+    o: *optim.Optimizer,
+    buf: *u8,
+    state_start: usize,
+    w_off: usize,
+    saved_count: usize,
+    default_code: u64,
+    total_steps: u64,
+    entries: *SavedEntry,
+) u1 {
+    var s_off: usize = state_start;
+    var i:     usize = 0;
+    for (i < saved_count) {
+        if ((entries[i].flags & OPTIMIZED) != 0) {
+            if (w_off - s_off < STATE_META_WORDS * WORD_BYTES) { ret 0; }
+            val steps:       u64   = take(buf, ?s_off);
+            val mcode:       u64   = take(buf, ?s_off);
+            val scount:      u64   = take(buf, ?s_off);
+            val gflags:      u64   = take(buf, ?s_off);
+            val factor_bits: u64   = take(buf, ?s_off);
+            var params:      [5]u64;
+            var k:           usize = 0;
+            for (k < 5) {
+                params[k] = take(buf, ?s_off);
+                k         = k + 1;
+            }
+
+            if (steps > total_steps)                     { ret 0; }
+            if (gflags != 0 && gflags != GROUP_ASSIGNED) { ret 0; }
+            if (gflags == GROUP_ASSIGNED) {
+                val f: f64 = factor_bits:~f64;
+                if (!finite(f) || !(f > 0.0)) { ret 0; }
+            }
+            or (factor_bits != 0) {
+                ret 0;
+            }
+            if (gflags == 0 && mcode != default_code) { ret 0; }
+
+            var decoded: optim.Method;
+            if (!decode_method(mcode, ?params, ?decoded)) { ret 0; }
+            val decoded_slots: usize = optim.slots(decoded);
+            if (scount != decoded_slots::u64)                    { ret 0; }
+            if (sel decoded.muon && entries[i].weight_rank != 2) { ret 0; }
+
+            if (entries[i].live != nil) {
+                val s:               *optim.State = entries[i].live.state;
+                val expected_method: optim.Method = optim.parameter_method(o, s);
+                val expected_slots:  usize        = optim.slots(expected_method);
+                if (sel expected_method.muon && s.param.value.rank != 2)                   { ret 0; }
+                if (mcode != method_tag(expected_method) || scount != expected_slots::u64) { ret 0; }
+                if (gflags == 0 && (!optim.same_kind(o.method, expected_method) || optim.slots(o.method) != expected_slots)) {
+                    ret 0;
+                }
+                if (!optim.same_kind(decoded, expected_method) || decoded_slots != expected_slots) { ret 0; }
+            }
+
+            val data_off: usize = s_off;
+            if (!check_finite_slots(buf, w_off, ?s_off, decoded_slots, entries[i].weight_count)) { ret 0; }
+            entries[i].state_off   = data_off;
+            entries[i].state_steps = steps;
+            entries[i].state_slots = decoded_slots;
+            entries[i].gflags      = gflags;
+            entries[i].factor      = factor_bits:~f64;
+            entries[i].method      = decoded;
+        }
+        i = i + 1;
+    }
+    ret s_off == w_off;
+}
+
+fun find_live(live: *LiveEntry, live_count: usize, entry: *SavedEntry) *LiveEntry {
+    var j: usize = 0;
+    for (j < live_count) {
+        if (live[j].name_hash == entry.name_hash && live[j].name_len == entry.name_len &&
+            memory.equal[u8](live[j].param.name, entry.name, entry.name_len)) {
+            ret ?live[j];
+        }
+        j = j + 1;
+    }
+    ret nil;
+}
+
+fun has_duplicate_saved(entries: *SavedEntry, saved_count: usize) u1 {
+    var i: usize = 0;
+    for (i < saved_count) {
+        var j: usize = i + 1;
+        for (j < saved_count) {
+            if (entries[i].name_hash == entries[j].name_hash && entries[i].name_len == entries[j].name_len &&
+                memory.equal[u8](entries[i].name, entries[j].name, entries[i].name_len)) {
+                ret 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+fun validate_candidate(
+    o: *optim.Optimizer,
+    buf: *u8,
+    w_off: usize,
+    saved_count: usize,
+    is_v4: u1,
+    default_code: u64,
+    total_steps: u64,
+    options: RestoreOptions,
+    live: *LiveEntry,
+    live_count: usize,
+    entries: *SavedEntry,
+    out_stats: *RestoreStats,
+) u1 {
+    var j: usize = 0;
+    for (j < live_count) {
+        live[j].matched = 0;
+        j               = j + 1;
+    }
+
+    var opt_count: usize = 0;
+    if (!parse_registry(buf, w_off, saved_count, entries, ?opt_count)) { ret 0; }
+    var state_start: usize = CHECKPOINT_HEADER * WORD_BYTES;
+    var i:           usize = 0;
+    for (i < saved_count) {
+        state_start = state_start + WORD_BYTES + entries[i].name_len + 1;
+        i           = i + 1;
+    }
+    if (state_start > w_off || ((w_off - state_start) % WORD_BYTES) != 0) { ret 0; }
+    if (has_duplicate_saved(entries, saved_count))                        { ret 0; }
+
+    var matched: usize = 0;
+    var dropped: usize = 0;
+    i = 0;
+    for (i < saved_count) {
+        val hit: *LiveEntry = find_live(live, live_count, ?entries[i]);
+        if (hit == nil) {
+            if (!options.drop_unexpected) { ret 0; }
+            dropped = dropped + 1;
+        }
+        or {
+            if (hit.matched != 0 || hit.flags != entries[i].flags)      { ret 0; }
+            if (hit.param.value.rank != entries[i].weight_rank)         { ret 0; }
+            if (!dims_match(buf, entries[i].dims_off, hit.param.value)) { ret 0; }
+            hit.matched     = 1;
+            entries[i].live = hit;
+            matched         = matched + 1;
+        }
+        i = i + 1;
+    }
+
+    j = 0;
+    for (j < live_count) {
+        if (live[j].matched == 0 && live[j].param.value.store.unloaded != 0) { ret 0; }
+        j = j + 1;
+    }
+
+    if (is_v4) {
+        if (!validate_states_v4(o, buf, state_start, w_off, saved_count, default_code, total_steps, entries)) {
+            ret 0;
+        }
+    }
+    or (!validate_states_v3(o, buf, state_start, w_off, saved_count, opt_count, default_code, total_steps, entries)) {
+        ret 0;
+    }
+
+    @out_stats = RestoreStats{
+        matched:  matched,
+        kept_new: live_count - matched,
+        dropped:  dropped,
+    };
+    ret 1;
+}
+
+fun commit_matching(
+    o: *optim.Optimizer,
+    buf: *u8,
+    is_v4: u1,
+    rate: f64,
+    total_steps: u64,
+    rng: rand.Rng,
+    live: *LiveEntry,
+    live_count: usize,
+    entries: *SavedEntry,
+    saved_count: usize,
+) u1 {
+    var i: usize = 0;
+    for (i < saved_count) {
+        if (entries[i].live != nil) {
+            val p:      *Parameter = entries[i].live.param;
+            val x:      *T.Tensor  = p.value;
+            val wstart: usize      = entries[i].weight_start;
+            if (!T.unpack(x, B.DType.double{}, ?buf[wstart], x.count)) { ret 0; }
+
+            if (entries[i].live.state != nil) {
+                val s: *optim.State = entries[i].live.state;
+                if (s.master != nil) {
+                    if (!T.unpack(s.master, B.DType.double{}, ?buf[wstart], x.count)) { ret 0; }
+                    s.version = x.store.version;
+                }
+                s.steps = entries[i].state_steps;
+                if (is_v4) {
+                    if (entries[i].gflags == GROUP_ASSIGNED) {
+                        s.group = optim.Group{method: entries[i].method, factor: entries[i].factor};
+                    }
+                    or {
+                        s.group = optim.Group{};
+                    }
+                }
+                var s_off: usize = entries[i].state_off;
+                var si:    usize = 0;
+                for (si < entries[i].state_slots) {
+                    if (!take_values(buf, ?s_off, s.slots[si])) { ret 0; }
+                    si = si + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    var j: usize = 0;
+    for (j < live_count) {
+        if (live[j].matched == 0 && live[j].state != nil) {
+            val s:  *optim.State = live[j].state;
+            val sc: usize        = optim.slots(optim.parameter_method(o, s));
+            s.steps = 0;
+            if (s.master != nil) { s.version = optim.FOREIGN; }
+            var si: usize = 0;
+            for (si < sc) {
+                if (!K.fill(s.slots[si], 0.0)) { ret 0; }
+                si = si + 1;
+            }
+        }
+        j = j + 1;
+    }
+
+    o.rate      = rate;
+    o.steps     = total_steps;
+    o.model.rng = rng;
+    nn.loaded(o.model);
+    optim.zero_grad(o.model);
+    optim.reset_proofs(o);
+    ret 1;
+}
+
+# restore a v3 or v4 checkpoint by parameter name, keeping unmatched live parameters at their initialized values
+#
+# validates the full checkpoint before mutating model or optimizer state. unmatched live parameters keep
+# their live weights and group settings while their optimizer step counts and slot tensors are reset to zero.
+# out_stats is zeroed on failure and populated on success when non-nil
+# ---
+# o:         initialized optimizer with no active plan
+# bytes:     immutable checkpoint data separate from the destination
+# options:   matching policy controlling unexpected saved parameters
+# out_stats: optional destination receiving matched, kept and dropped parameter counts
+# ret:       one on success, zero without changes on nil arguments, an active plan or incompatible state
+pub fun restore_matching(o: *optim.Optimizer, bytes: Bytes, options: RestoreOptions, out_stats: *RestoreStats) u1 {
+    if (out_stats != nil)                                                                    { @out_stats = RestoreStats{}; }
+    if (o == nil || o.model == nil || o.plan_active != 0 || o.count != o.model.count)        { ret 0; }
+    if (bytes.data == nil || bytes.length < (CHECKPOINT_HEADER + HEADER_WORDS) * WORD_BYTES) { ret 0; }
+
+    var off:   usize = 0;
+    val buf:   *u8   = bytes.data;
+    val magic: u64   = take(buf, ?off);
+    val is_v4: u1    = magic == CHECKPOINT_MAGIC_V4;
+    if (magic != CHECKPOINT_MAGIC && !is_v4) { ret 0; }
+
+    val default_code: u64 = take(buf, ?off);
+    if (!valid_method_code(default_code)) { ret 0; }
+    val rate:        f64 = take(buf, ?off):~f64;
+    val total_steps: u64 = take(buf, ?off);
+    if (!finite(rate) || rate <= 0.0) { ret 0; }
+
+    var rng: rand.Rng;
+    rng.s0 = take(buf, ?off);
+    rng.s1 = take(buf, ?off);
+    rng.s2 = take(buf, ?off);
+    rng.s3 = take(buf, ?off);
+    if ((rng.s0 | rng.s1 | rng.s2 | rng.s3) == 0) { ret 0; }
+
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 0; }
+    fin { T.dnit(?t); }
+
+    val live_count: usize      = o.model.count;
+    var live:       *LiveEntry = nil;
+    if (live_count > 0) {
+        live = T.reserve[LiveEntry](?t, live_count);
+        if (live == nil || !build_live(o, live)) { ret 0; }
+    }
+
+    val header_end: usize       = CHECKPOINT_HEADER * WORD_BYTES;
+    val max_w_off:  usize       = bytes.length - HEADER_WORDS * WORD_BYTES;
+    var entries:    *SavedEntry = nil;
+    var cap:        usize       = 0;
+    var w_off:      usize       = max_w_off;
+    for (1 == 1) {
+        if (is_magic_at(buf, w_off)) {
+            var count_off:       usize = w_off + WORD_BYTES;
+            val saved_count_u64: u64   = take(buf, ?count_off);
+            val max_by_weights:  usize = (max_w_off - w_off) / WORD_BYTES;
+            val max_by_reg:      usize = (w_off - header_end) / (WORD_BYTES + 1);
+            if (saved_count_u64 <= max_by_weights::u64 && saved_count_u64 <= max_by_reg::u64) {
+                val saved_count: usize = saved_count_u64::usize;
+                if (scan_weights(buf, bytes.length, w_off, saved_count, nil)) {
+                    if (saved_count > cap) {
+                        entries = T.reserve[SavedEntry](?t, saved_count);
+                        if (entries == nil) { ret 0; }
+                        cap = saved_count;
+                    }
+                    if (saved_count > 0) {
+                        if (!scan_weights(buf, bytes.length, w_off, saved_count, entries)) { ret 0; }
+                    }
+                    var stats: RestoreStats;
+                    if (validate_candidate(
+                        o,
+                        buf,
+                        w_off,
+                        saved_count,
+                        is_v4,
+                        default_code,
+                        total_steps,
+                        options,
+                        live,
+                        live_count,
+                        entries,
+                        ?stats,
+                    )) {
+                        if (!commit_matching(o, buf, is_v4, rate, total_steps, rng, live, live_count, entries, saved_count)) {
+                            ret 0;
+                        }
+                        if (out_stats != nil) { @out_stats = stats; }
+                        ret 1;
+                    }
+                }
+            }
+        }
+        if (w_off == header_end) { brk; }
+        w_off = w_off - 1;
+    }
+    ret 0;
+}
+
 # atomically save a training checkpoint between optimizer steps
 # ---
 # o:    initialized optimizer
@@ -1474,4 +2116,546 @@ test muon_checkpoint_v4_step_bounds {
         }
         bi = bi + 1;
     }
+}
+
+fun find_state(o: *optim.Optimizer, p: *Parameter) *optim.State {
+    var s: *optim.State = o.first;
+    for (s != nil) {
+        if (s.param == p) { ret s; }
+        s = s.next;
+    }
+    ret nil;
+}
+
+test restore_matching__parity_v3_and_v4 {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # v3 AdamW parity with io.restore
+    var dims2: [2]usize = [2]usize{2, 3};
+    var dims1: [1]usize = [1]usize{3};
+    var m:     Model;
+    if (!nn.init(?m, 13)) { ret 2; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.single{};
+    val w:   *Parameter = nn.parameter(?m, "w", ?dims2[0], 2);
+    val buf: *Parameter = nn.buffer(?m, "running", ?dims1[0], 1);
+    val b:   *Parameter = nn.parameter(?m, "b", ?dims1[0], 1);
+    var o:   optim.Optimizer;
+    if (w == nil || buf == nil || b == nil || !optim.init(?o, ?m, optim.adamw(0.01), 0.05)) { ret 3; }
+    fin { optim.dnit(?o); }
+    T.write(buf.value, 1, 3.25);
+    if (!optim.seed(w, 0.5) || !optim.seed(b, -0.25) || !optim.step(?o)) { ret 4; }
+    val snap_v3: Bytes = checkpoint(?t, ?o);
+    if (snap_v3.data == nil) { ret 5; }
+
+    var mr: Model;
+    if (!nn.init(?mr, 1)) { ret 6; }
+    fin { nn.dnit(?mr); }
+    mr.memory.dtype = B.DType.single{};
+    val wr:   *Parameter = nn.parameter(?mr, "w", ?dims2[0], 2);
+    val bufr: *Parameter = nn.buffer(?mr, "running", ?dims1[0], 1);
+    val br:   *Parameter = nn.parameter(?mr, "b", ?dims1[0], 1);
+    var or_:  optim.Optimizer;
+    if (wr == nil || bufr == nil || br == nil || !optim.init(?or_, ?mr, optim.adamw(0.01), 0.9)) { ret 7; }
+    fin { optim.dnit(?or_); }
+    if (!restore(?or_, snap_v3)) { ret 8; }
+
+    var mm: Model;
+    if (!nn.init(?mm, 1)) { ret 9; }
+    fin { nn.dnit(?mm); }
+    mm.memory.dtype = B.DType.single{};
+    val wm:   *Parameter = nn.parameter(?mm, "w", ?dims2[0], 2);
+    val bufm: *Parameter = nn.buffer(?mm, "running", ?dims1[0], 1);
+    val bm:   *Parameter = nn.parameter(?mm, "b", ?dims1[0], 1);
+    var om:   optim.Optimizer;
+    if (wm == nil || bufm == nil || bm == nil || !optim.init(?om, ?mm, optim.adamw(0.01), 0.9)) { ret 10; }
+    fin { optim.dnit(?om); }
+    var stats: RestoreStats = RestoreStats{matched: 99, kept_new: 99, dropped: 99};
+    if (!restore_matching(?om, snap_v3, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 11; }
+    if (stats.matched != 3 || stats.kept_new != 0 || stats.dropped != 0)             { ret 12; }
+    if (om.rate != or_.rate || om.steps != or_.steps || mm.rng.s0 != mr.rng.s0)      { ret 13; }
+    if (T.get(bufm.value, 1) != T.get(bufr.value, 1))                                { ret 14; }
+    if (!optim.seed(wr, -0.3) || !optim.seed(br, 0.4) || !optim.step(?or_))          { ret 15; }
+    if (!optim.seed(wm, -0.3) || !optim.seed(bm, 0.4) || !optim.step(?om))           { ret 16; }
+    if (T.get(wm.value, 0) != T.get(wr.value, 0) || T.get(bm.value, 0) != T.get(br.value, 0)) {
+        ret 17;
+    }
+
+    # v4 mixed Muon/AdamW parity with io.restore (also exercise nil out_stats)
+    var mv: Model;
+    if (!nn.init(?mv, 19)) { ret 18; }
+    fin { nn.dnit(?mv); }
+    mv.memory.dtype = B.DType.single{};
+    val wv: *Parameter = nn.parameter(?mv, "w", ?dims2[0], 2);
+    val bv: *Parameter = nn.parameter(?mv, "b", ?dims1[0], 1);
+    var ov: optim.Optimizer;
+    if (wv == nil || bv == nil || !optim.init_with(?ov, ?mv, optim.adamw(0.01), 0.05, choose_muon_ckpt, nil)) { ret 19; }
+    fin { optim.dnit(?ov); }
+    if (!optim.seed(wv, 0.5) || !optim.seed(bv, -0.25) || !optim.step(?ov)) { ret 20; }
+    val snap_v4: Bytes = checkpoint(?t, ?ov);
+    if (snap_v4.data == nil) { ret 21; }
+
+    var mvr: Model;
+    if (!nn.init(?mvr, 2)) { ret 22; }
+    fin { nn.dnit(?mvr); }
+    mvr.memory.dtype = B.DType.single{};
+    val wvr: *Parameter = nn.parameter(?mvr, "w", ?dims2[0], 2);
+    val bvr: *Parameter = nn.parameter(?mvr, "b", ?dims1[0], 1);
+    var ovr: optim.Optimizer;
+    if (wvr == nil || bvr == nil || !optim.init_with(?ovr, ?mvr, optim.adamw(0.01), 0.8, choose_muon_ckpt, nil)) {
+        ret 23;
+    }
+    fin { optim.dnit(?ovr); }
+    if (!restore(?ovr, snap_v4)) { ret 24; }
+
+    var mvm: Model;
+    if (!nn.init(?mvm, 2)) { ret 25; }
+    fin { nn.dnit(?mvm); }
+    mvm.memory.dtype = B.DType.single{};
+    val wvm: *Parameter = nn.parameter(?mvm, "w", ?dims2[0], 2);
+    val bvm: *Parameter = nn.parameter(?mvm, "b", ?dims1[0], 1);
+    var ovm: optim.Optimizer;
+    if (wvm == nil || bvm == nil || !optim.init_with(?ovm, ?mvm, optim.adamw(0.01), 0.8, choose_muon_ckpt, nil)) {
+        ret 26;
+    }
+    fin { optim.dnit(?ovm); }
+    if (!restore_matching(?ovm, snap_v4, RestoreOptions{drop_unexpected: 0}, nil)) { ret 27; }
+    if (ovm.first.group.factor != 0.75)                                            { ret 28; }
+    if (!optim.seed(wvr, -0.3) || !optim.seed(bvr, 0.4) || !optim.step(?ovr))      { ret 29; }
+    if (!optim.seed(wvm, -0.3) || !optim.seed(bvm, 0.4) || !optim.step(?ovm))      { ret 30; }
+    if (T.get(wvm.value, 0) != T.get(wvr.value, 0) || T.get(bvm.value, 0) != T.get(bvr.value, 0)) {
+        ret 31;
+    }
+}
+
+test restore_matching__graft_v3_adamw {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    # half precision verifies unrounded master preservation on matched and stale-master invalidation on kept_new
+    var n: usize = 4;
+    var m: Model;
+    if (!nn.init(?m, 7)) { ret 2; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.half{};
+    val w:   *Parameter = nn.parameter(?m, "w", ?n, 1);
+    val buf: *Parameter = nn.buffer(?m, "stats", ?n, 1);
+    val b:   *Parameter = nn.parameter(?m, "b", ?n, 1);
+    var o:   optim.Optimizer;
+    if (w == nil || buf == nil || b == nil || !optim.init(?o, ?m, optim.adamw(0.01), 0.01)) { ret 3; }
+    fin { optim.dnit(?o); }
+    T.write(buf.value, 2, 7.5);
+    if (!optim.seed(w, 1.0) || !optim.seed(b, -0.5) || !optim.step(?o)) { ret 4; }
+    val snap:    Bytes = checkpoint(?t, ?o);
+    val saved_w: f64   = T.get(optim.current(find_state(?o, w)), 0);
+    val saved_b: f64   = T.get(optim.current(find_state(?o, b)), 0);
+    val saved_m: f64   = T.get(find_state(?o, w).slots[0], 0);
+    if (snap.data == nil) { ret 5; }
+
+    # advance original model for uninterrupted parity check
+    optim.zero_grad(?m);
+    if (!optim.seed(w, -0.25) || !optim.seed(b, 0.75) || !optim.step(?o)) { ret 6; }
+    val exp_w: f64 = T.get(optim.current(find_state(?o, w)), 0);
+    val exp_b: f64 = T.get(optim.current(find_state(?o, b)), 0);
+
+    # register parameters out of order with a new grafted parameter
+    var dst: Model;
+    if (!nn.init(?dst, 19)) { ret 7; }
+    fin { nn.dnit(?dst); }
+    dst.memory.dtype = B.DType.half{};
+    val new_p: *Parameter = nn.parameter(?dst, "new_p", ?n, 1);
+    val bd:    *Parameter = nn.parameter(?dst, "b", ?n, 1);
+    val bufd:  *Parameter = nn.buffer(?dst, "stats", ?n, 1);
+    val wd:    *Parameter = nn.parameter(?dst, "w", ?n, 1);
+    var od:    optim.Optimizer;
+    if (new_p == nil || bd == nil || bufd == nil || wd == nil || !optim.init(?od, ?dst, optim.adamw(0.01), 0.5)) {
+        ret 8;
+    }
+    fin { optim.dnit(?od); }
+
+    # dirty new_p state before restore so reset of steps, slots and master version is tested
+    if (!optim.seed(new_p, 1.0) || !optim.seed(wd, 2.0) || !optim.step(?od)) { ret 9; }
+    val kept_val: f64          = T.get(new_p.value, 0);
+    val ns:       *optim.State = find_state(?od, new_p);
+    if (ns.steps != 1 || T.get(ns.slots[0], 0) == 0.0) { ret 10; }
+
+    var stats: RestoreStats;
+    if (!restore_matching(?od, snap, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 11; }
+    if (stats.matched != 3 || stats.kept_new != 1 || stats.dropped != 0)          { ret 12; }
+
+    val ws: *optim.State = find_state(?od, wd);
+    val bs: *optim.State = find_state(?od, bd);
+    if (T.get(optim.current(ws), 0) != saved_w || T.get(optim.current(bs), 0) != saved_b) { ret 13; }
+    if (T.get(ws.slots[0], 0) != saved_m || ws.steps != 1 || bs.steps != 1)               { ret 14; }
+    if (T.get(bufd.value, 2) != 7.5)                                                      { ret 15; }
+    if (T.get(new_p.value, 0) != kept_val || ns.steps != 0)                               { ret 16; }
+    if (T.get(ns.slots[0], 0) != 0.0 || T.get(ns.slots[1], 0) != 0.0)                     { ret 17; }
+    if (optim.current(ns) != new_p.value)                                                 { ret 18; }
+
+    # next step matches uninterrupted reference on matched parameters
+    if (!optim.seed(wd, -0.25) || !optim.seed(bd, 0.75) || !optim.step(?od))          { ret 19; }
+    if (T.get(optim.current(ws), 0) != exp_w || T.get(optim.current(bs), 0) != exp_b) { ret 20; }
+}
+
+test restore_matching__graft_v4_mixed_muon_adamw {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims2: [2]usize = [2]usize{3, 4};
+    var dims1: [1]usize = [1]usize{4};
+    var m:     Model;
+    if (!nn.init(?m, 5)) { ret 2; }
+    fin { nn.dnit(?m); }
+    m.memory.dtype = B.DType.single{};
+    val w: *Parameter = nn.parameter(?m, "w", ?dims2[0], 2);
+    val b: *Parameter = nn.parameter(?m, "b", ?dims1[0], 1);
+    var o: optim.Optimizer;
+    if (w == nil || b == nil || !optim.init_with(?o, ?m, optim.adamw(0.01), 0.05, choose_muon_ckpt, nil)) { ret 3; }
+    fin { optim.dnit(?o); }
+    if (!optim.seed(w, 0.5) || !optim.seed(b, -0.25) || !optim.step(?o)) { ret 4; }
+    val snap: Bytes = checkpoint(?t, ?o);
+    if (snap.data == nil) { ret 5; }
+
+    optim.zero_grad(?m);
+    if (!optim.seed(w, -0.3) || !optim.seed(b, 0.4) || !optim.step(?o)) { ret 6; }
+    val exp_w: f64 = T.get(w.value, 0);
+    val exp_b: f64 = T.get(b.value, 0);
+    val exp_m: f64 = T.get(find_state(?o, w).slots[0], 0);
+
+    # register out of order with a new 2D Muon parameter
+    var dst: Model;
+    if (!nn.init(?dst, 23)) { ret 7; }
+    fin { nn.dnit(?dst); }
+    dst.memory.dtype = B.DType.single{};
+    val new_w: *Parameter = nn.parameter(?dst, "new_w", ?dims2[0], 2);
+    val bd:    *Parameter = nn.parameter(?dst, "b", ?dims1[0], 1);
+    val wd:    *Parameter = nn.parameter(?dst, "w", ?dims2[0], 2);
+    var od:    optim.Optimizer;
+    if (new_w == nil || bd == nil || wd == nil ||
+        !optim.init_with(?od, ?dst, optim.adamw(0.01), 0.9, choose_muon_ckpt, nil)) {
+        ret 8;
+    }
+    fin { optim.dnit(?od); }
+
+    # dirty new_w optimizer state and clear wd group factor to confirm v4 restores it
+    if (!optim.seed(new_w, 0.6) || !optim.step(?od)) { ret 9; }
+    val kept_nw: f64          = T.get(new_w.value, 0);
+    val nws:     *optim.State = find_state(?od, new_w);
+    val ws:      *optim.State = find_state(?od, wd);
+    ws.group.factor = 0.2;
+
+    var stats: RestoreStats;
+    if (!restore_matching(?od, snap, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 10; }
+    if (stats.matched != 2 || stats.kept_new != 1 || stats.dropped != 0)          { ret 11; }
+    if (ws.group.factor != 0.75 || ws.steps != 1)                                 { ret 12; }
+    if (T.get(new_w.value, 0) != kept_nw || nws.steps != 0)                       { ret 13; }
+    if (T.get(nws.slots[0], 0) != 0.0)                                            { ret 14; }
+
+    if (!optim.seed(wd, -0.3) || !optim.seed(bd, 0.4) || !optim.step(?od)) { ret 15; }
+    if (T.get(wd.value, 0) != exp_w || T.get(bd.value, 0) != exp_b)        { ret 16; }
+    if (T.get(ws.slots[0], 0) != exp_m)                                    { ret 17; }
+}
+
+test restore_matching__drop_unexpected {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var m: Model;
+    if (!nn.init(?m, 3)) { ret 2; }
+    fin { nn.dnit(?m); }
+    val a:     *Parameter = nn.parameter(?m, "a", nil, 0);
+    val b:     *Parameter = nn.parameter(?m, "b", nil, 0);
+    val extra: *Parameter = nn.parameter(?m, "extra", nil, 0);
+    var o:     optim.Optimizer;
+    if (a == nil || b == nil || extra == nil || !optim.init(?o, ?m, optim.adamw(0.01), 0.05)) { ret 3; }
+    fin { optim.dnit(?o); }
+    if (!optim.seed(a, 0.5) || !optim.seed(b, -0.75) || !optim.seed(extra, 1.0) || !optim.step(?o)) { ret 4; }
+    val snap_v3: Bytes = checkpoint(?t, ?o);
+    val saved_b: f64   = T.get(b.value, 0);
+
+    if (!optim.assign(?o, b, optim.Group{method: optim.adamw(0.02), factor: 0.5})) { ret 5; }
+    val snap_v4: Bytes = checkpoint(?t, ?o);
+    if (snap_v3.data == nil || snap_v4.data == nil) { ret 6; }
+
+    var dst: Model;
+    if (!nn.init(?dst, 9)) { ret 7; }
+    fin { nn.dnit(?dst); }
+    val bd:    *Parameter = nn.parameter(?dst, "b", nil, 0);
+    val new_p: *Parameter = nn.parameter(?dst, "new_p", nil, 0);
+    var od:    optim.Optimizer;
+    if (bd == nil || new_p == nil || !optim.init(?od, ?dst, optim.adamw(0.01), 0.9)) { ret 8; }
+    fin { optim.dnit(?od); }
+    T.write(bd.value, 0, 5.0);
+    T.write(new_p.value, 0, 2.5);
+
+    var stats: RestoreStats = RestoreStats{matched: 7, kept_new: 7, dropped: 7};
+    if (restore_matching(?od, snap_v3, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 9; }
+    if (stats.matched != 0 || stats.kept_new != 0 || stats.dropped != 0)            { ret 10; }
+    if (T.get(bd.value, 0) != 5.0 || od.rate != 0.9)                                { ret 11; }
+
+    if (!restore_matching(?od, snap_v3, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 12; }
+    if (stats.matched != 1 || stats.kept_new != 1 || stats.dropped != 2)             { ret 13; }
+    if (T.get(bd.value, 0) != saved_b || T.get(new_p.value, 0) != 2.5)               { ret 14; }
+
+    T.write(bd.value, 0, 9.0);
+    if (restore_matching(?od, snap_v4, RestoreOptions{drop_unexpected: 0}, ?stats))  { ret 15; }
+    if (T.get(bd.value, 0) != 9.0)                                                   { ret 16; }
+    if (!restore_matching(?od, snap_v4, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 17; }
+    if (stats.matched != 1 || stats.kept_new != 1 || stats.dropped != 2)             { ret 18; }
+    if (T.get(bd.value, 0) != saved_b || find_state(?od, bd).group.factor != 0.5)    { ret 19; }
+}
+
+test restore_matching__rejects_invalid_without_mutation {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var dims: [1]usize = [1]usize{2};
+    var src:  Model;
+    if (!nn.init(?src, 3)) { ret 2; }
+    fin { nn.dnit(?src); }
+    src.memory.dtype = B.DType.single{};
+    val sp: *Parameter = nn.parameter(?src, "p", ?dims[0], 1);
+    val sq: *Parameter = nn.parameter(?src, "q", nil, 0);
+    var so: optim.Optimizer;
+    if (sp == nil || sq == nil || !optim.init(?so, ?src, optim.adamw(0.01), 0.05)) { ret 3; }
+    fin { optim.dnit(?so); }
+    if (!optim.seed(sp, 0.5) || !optim.seed(sq, -0.5) || !optim.step(?so)) { ret 4; }
+    val snap: Bytes = checkpoint(?t, ?so);
+    if (snap.data == nil) { ret 5; }
+
+    # nil args
+    var stats: RestoreStats = RestoreStats{matched: 5, kept_new: 5, dropped: 5};
+    if (restore_matching(nil, snap, RestoreOptions{drop_unexpected: 1}, ?stats))    { ret 6; }
+    if (stats.matched != 0 || stats.kept_new != 0 || stats.dropped != 0)            { ret 7; }
+    if (restore_matching(?so, Bytes{}, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 8; }
+
+    # active plan rejection
+    optim.zero_grad(?src);
+    if (!optim.seed(sp, 1.0)) { ret 9; }
+    var plan: optim.Plan;
+    val prep: optim.Prepared = optim.prepare(?so, ?plan);
+    if (!sel prep.ready)                                                         { ret 10; }
+    if (restore_matching(?so, snap, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 11; }
+    if (optim.discard(?so, ?plan) != 1)                                          { ret 12; }
+
+    # truncated and trailing byte rejection
+    if (restore_matching(?so, Bytes{data: snap.data, length: snap.length - 1}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 13;
+    }
+    val extra_buf: *u8 = T.reserve[u8](?t, snap.length + 1);
+    if (extra_buf == nil) { ret 14; }
+    memory.raw_copy(extra_buf, snap.data, snap.length);
+    if (restore_matching(?so, Bytes{data: extra_buf, length: snap.length + 1}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 15;
+    }
+
+    # corrupt header rate, rng, default method code
+    val bad_hdr: *u8 = T.reserve[u8](?t, snap.length);
+    if (bad_hdr == nil) { ret 16; }
+    memory.raw_copy(bad_hdr, snap.data, snap.length);
+    var h_off: usize = WORD_BYTES;
+    put(bad_hdr, ?h_off, 99);
+    if (restore_matching(?so, Bytes{data: bad_hdr, length: snap.length}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 17;
+    }
+    memory.raw_copy(bad_hdr, snap.data, snap.length);
+    h_off = 2 * WORD_BYTES;
+    put(bad_hdr, ?h_off, (0.0):~u64);
+    if (restore_matching(?so, Bytes{data: bad_hdr, length: snap.length}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 18;
+    }
+    memory.raw_copy(bad_hdr, snap.data, snap.length);
+    h_off = 4 * WORD_BYTES;
+    put(bad_hdr, ?h_off, 0);
+    put(bad_hdr, ?h_off, 0);
+    put(bad_hdr, ?h_off, 0);
+    put(bad_hdr, ?h_off, 0);
+    if (restore_matching(?so, Bytes{data: bad_hdr, length: snap.length}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 19;
+    }
+
+    # NaN in dropped parameter slot still fails closed
+    val bad_nan: *u8 = T.reserve[u8](?t, snap.length);
+    if (bad_nan == nil) { ret 20; }
+    memory.raw_copy(bad_nan, snap.data, snap.length);
+    var nan_off: usize = CHECKPOINT_HEADER * WORD_BYTES + 2 * (WORD_BYTES + 2) + WORD_BYTES;
+    put(bad_nan, ?nan_off, 0x7ff8000000000000);
+    var only_q: Model;
+    if (!nn.init(?only_q, 1)) { ret 21; }
+    fin { nn.dnit(?only_q); }
+    only_q.memory.dtype = B.DType.single{};
+    val oq: *Parameter = nn.parameter(?only_q, "q", nil, 0);
+    var oo: optim.Optimizer;
+    if (oq == nil || !optim.init(?oo, ?only_q, optim.adamw(0.01), 0.7)) { ret 22; }
+    fin { optim.dnit(?oo); }
+    T.write(oq.value, 0, 4.0);
+    if (restore_matching(?oo, Bytes{data: bad_nan, length: snap.length}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 23;
+    }
+    if (T.get(oq.value, 0) != 4.0 || oo.rate != 0.7) { ret 24; }
+
+    # shape mismatch
+    var bad_shape: Model;
+    if (!nn.init(?bad_shape, 1)) { ret 25; }
+    fin { nn.dnit(?bad_shape); }
+    bad_shape.memory.dtype = B.DType.single{};
+    var dim3: [1]usize   = [1]usize{3};
+    val sh_p: *Parameter = nn.parameter(?bad_shape, "p", ?dim3[0], 1);
+    var sh_o: optim.Optimizer;
+    if (sh_p == nil || !optim.init(?sh_o, ?bad_shape, optim.adamw(0.01), 0.6)) { ret 26; }
+    fin { optim.dnit(?sh_o); }
+    T.write(sh_p.value, 0, 3.0);
+    if (restore_matching(?sh_o, snap, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 27; }
+    if (T.get(sh_p.value, 0) != 3.0 || sh_o.rate != 0.6)                           { ret 28; }
+
+    # dtype mismatch
+    var bad_dtype: Model;
+    if (!nn.init(?bad_dtype, 1)) { ret 29; }
+    fin { nn.dnit(?bad_dtype); }
+    bad_dtype.memory.dtype = B.DType.double{};
+    val dt_p: *Parameter = nn.parameter(?bad_dtype, "p", ?dims[0], 1);
+    var dt_o: optim.Optimizer;
+    if (dt_p == nil || !optim.init(?dt_o, ?bad_dtype, optim.adamw(0.01), 0.6)) { ret 30; }
+    fin { optim.dnit(?dt_o); }
+    T.write(dt_p.value, 0, 3.0);
+    if (restore_matching(?dt_o, snap, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 31; }
+    if (T.get(dt_p.value, 0) != 3.0 || dt_o.rate != 0.6)                           { ret 32; }
+
+    # training-flag mismatch (buffer vs trainable parameter)
+    var bad_flag: Model;
+    if (!nn.init(?bad_flag, 1)) { ret 33; }
+    fin { nn.dnit(?bad_flag); }
+    bad_flag.memory.dtype = B.DType.single{};
+    val fl_p: *Parameter = nn.buffer(?bad_flag, "p", ?dims[0], 1);
+    var fl_o: optim.Optimizer;
+    if (fl_p == nil || !optim.init(?fl_o, ?bad_flag, optim.adamw(0.01), 0.6)) { ret 34; }
+    fin { optim.dnit(?fl_o); }
+    T.write(fl_p.value, 0, 3.0);
+    if (restore_matching(?fl_o, snap, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 35; }
+    if (T.get(fl_p.value, 0) != 3.0 || fl_o.rate != 0.6)                           { ret 36; }
+
+    # method mismatch (AdamW checkpoint into Adam)
+    var bad_meth: Model;
+    if (!nn.init(?bad_meth, 1)) { ret 37; }
+    fin { nn.dnit(?bad_meth); }
+    bad_meth.memory.dtype = B.DType.single{};
+    val mt_p: *Parameter = nn.parameter(?bad_meth, "p", ?dims[0], 1);
+    var mt_o: optim.Optimizer;
+    if (mt_p == nil || !optim.init(?mt_o, ?bad_meth, optim.adam(), 0.6)) { ret 38; }
+    fin { optim.dnit(?mt_o); }
+    T.write(mt_p.value, 0, 3.0);
+    if (restore_matching(?mt_o, snap, RestoreOptions{drop_unexpected: 1}, ?stats)) { ret 39; }
+    if (T.get(mt_p.value, 0) != 3.0 || mt_o.rate != 0.6)                           { ret 40; }
+
+    # duplicate saved parameter name inside checkpoint registry
+    val bad_dup: *u8 = T.reserve[u8](?t, snap.length);
+    if (bad_dup == nil) { ret 41; }
+    memory.raw_copy(bad_dup, snap.data, snap.length);
+    bad_dup[CHECKPOINT_HEADER * WORD_BYTES + 2 * WORD_BYTES + 2] = 'p';
+    if (restore_matching(?so, Bytes{data: bad_dup, length: snap.length}, RestoreOptions{drop_unexpected: 1}, ?stats)) {
+        ret 42;
+    }
+}
+
+test restore_matching__v3_sgd_slot_mismatch {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var m0: Model;
+    if (!nn.init(?m0, 3)) { ret 2; }
+    fin { nn.dnit(?m0); }
+    val p0: *Parameter = nn.parameter(?m0, "a", nil, 0);
+    var o0: optim.Optimizer;
+    if (p0 == nil || !optim.init(?o0, ?m0, optim.sgd(), 0.1)) { ret 3; }
+    fin { optim.dnit(?o0); }
+    if (!optim.seed(p0, 1.0) || !optim.step(?o0)) { ret 4; }
+    val snap_sgd0: Bytes = checkpoint(?t, ?o0);
+    if (snap_sgd0.data == nil) { ret 5; }
+
+    var m1: Model;
+    if (!nn.init(?m1, 3)) { ret 6; }
+    fin { nn.dnit(?m1); }
+    val p1: *Parameter = nn.parameter(?m1, "a", nil, 0);
+    var o1: optim.Optimizer;
+    if (p1 == nil || !optim.init(?o1, ?m1, optim.momentum(0.9), 0.1)) { ret 7; }
+    fin { optim.dnit(?o1); }
+    if (!optim.seed(p1, 1.0) || !optim.step(?o1)) { ret 8; }
+    val snap_sgd1: Bytes = checkpoint(?t, ?o1);
+    if (snap_sgd1.data == nil) { ret 9; }
+
+    # 0-slot checkpoint rejected by 1-slot live optimizer
+    T.write(p1.value, 0, 2.0);
+    var stats: RestoreStats;
+    if (restore_matching(?o1, snap_sgd0, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 10; }
+    if (T.get(p1.value, 0) != 2.0)                                                    { ret 11; }
+
+    # 1-slot checkpoint rejected by 0-slot live optimizer
+    T.write(p0.value, 0, 3.0);
+    if (restore_matching(?o0, snap_sgd1, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 12; }
+    if (T.get(p0.value, 0) != 3.0)                                                    { ret 13; }
+
+    # 1-slot checkpoint grafts onto 1-slot live optimizer with extra parameter
+    var dst: Model;
+    if (!nn.init(?dst, 5)) { ret 14; }
+    fin { nn.dnit(?dst); }
+    val da:    *Parameter = nn.parameter(?dst, "a", nil, 0);
+    val extra: *Parameter = nn.parameter(?dst, "extra", nil, 0);
+    var od:    optim.Optimizer;
+    if (da == nil || extra == nil || !optim.init(?od, ?dst, optim.momentum(0.9), 0.5)) { ret 15; }
+    fin { optim.dnit(?od); }
+    T.write(extra.value, 0, 6.0);
+    if (!restore_matching(?od, snap_sgd1, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 16; }
+    if (stats.matched != 1 || stats.kept_new != 1 || stats.dropped != 0)               { ret 17; }
+    if (T.get(extra.value, 0) != 6.0 || find_state(?od, extra).steps != 0)             { ret 18; }
+}
+
+test restore_matching__deferred_model_requires_all_loaded {
+    var t: T.Tape;
+    if (!T.init(?t, 0)) { ret 1; }
+    fin { T.dnit(?t); }
+
+    var src: Model;
+    if (!nn.init(?src, 3)) { ret 2; }
+    fin { nn.dnit(?src); }
+    val sa: *Parameter = nn.parameter(?src, "a", nil, 0);
+    var so: optim.Optimizer;
+    if (sa == nil || !optim.init(?so, ?src, optim.adamw(0.01), 0.1)) { ret 3; }
+    fin { optim.dnit(?so); }
+    if (!optim.seed(sa, 1.0) || !optim.step(?so)) { ret 4; }
+    val snap: Bytes = checkpoint(?t, ?so);
+    if (snap.data == nil) { ret 5; }
+
+    # deferred model with an unmatched unloaded parameter fails closed without clearing unloaded
+    var bad_dst: Model;
+    if (!nn.init(?bad_dst, 1) || !nn.defer(?bad_dst)) { ret 6; }
+    fin { nn.dnit(?bad_dst); }
+    val ba:   *Parameter = nn.parameter(?bad_dst, "a", nil, 0);
+    val bnew: *Parameter = nn.parameter(?bad_dst, "new", nil, 0);
+    var bo:   optim.Optimizer;
+    if (ba == nil || bnew == nil || !optim.init(?bo, ?bad_dst, optim.adamw(0.01), 0.5)) { ret 7; }
+    fin { optim.dnit(?bo); }
+    var stats: RestoreStats;
+    if (restore_matching(?bo, snap, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 8; }
+    if (ba.value.store.unloaded == 0 || bnew.value.store.unloaded == 0)          { ret 9; }
+    if (bo.rate != 0.5 || bo.steps != 0)                                         { ret 10; }
+
+    # deferred model succeeds when every live parameter is matched
+    var ok_dst: Model;
+    if (!nn.init(?ok_dst, 1) || !nn.defer(?ok_dst)) { ret 11; }
+    fin { nn.dnit(?ok_dst); }
+    val oa: *Parameter = nn.parameter(?ok_dst, "a", nil, 0);
+    var oo: optim.Optimizer;
+    if (oa == nil || !optim.init(?oo, ?ok_dst, optim.adamw(0.01), 0.5)) { ret 12; }
+    fin { optim.dnit(?oo); }
+    if (!restore_matching(?oo, snap, RestoreOptions{drop_unexpected: 0}, ?stats)) { ret 13; }
+    if (stats.matched != 1 || stats.kept_new != 0 || stats.dropped != 0)          { ret 14; }
+    if (oa.value.store.unloaded != 0 || ok_dst.deferred != 0)                     { ret 15; }
+    if (T.get(oa.value, 0) != T.get(sa.value, 0))                                 { ret 16; }
 }

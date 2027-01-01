@@ -10,6 +10,8 @@ Uses types from [`smll.optim`](../optim.md), [`smll.tensor`](../tensor.md).
 
 | Type | | |
 | :--- | :--- | :--- |
+| [`RestoreOptions`](#restoreoptions) | `rec` | options for name-matched subset checkpoint restore |
+| [`RestoreStats`](#restorestats) | `rec` | summary counts reported by restore_matching |
 | [`Bytes`](#bytes) | `rec` | borrowed byte span for serialized weights |
 
 | Functions | |
@@ -21,12 +23,45 @@ Uses types from [`smll.optim`](../optim.md), [`smll.tensor`](../tensor.md).
 | [`load`](#load) | restore weights from disk before creating a fresh optimizer |
 | [`checkpoint`](#checkpoint) | capture a training boundary after stepping and before accumulating new gradients |
 | [`restore`](#restore) | restore parameters, learning rate, step counts, optimizer state and model random state together |
+| [`restore_matching`](#restore_matching) | restore a v3 or v4 checkpoint by parameter name, keeping unmatched live parameters at their initialized values |
 | [`save_checkpoint`](#save_checkpoint) | atomically save a training checkpoint between optimizer steps |
 | [`load_checkpoint`](#load_checkpoint) | restore a checkpoint before starting the next batch |
 
 ---
 
 ## Types
+
+### RestoreOptions
+
+```mach
+pub rec RestoreOptions {
+    drop_unexpected: u1;
+}
+```
+
+options for name-matched subset checkpoint restore
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `drop_unexpected` | `u1` | ignore and discard saved parameters absent from the live model instead of failing |
+
+### RestoreStats
+
+```mach
+pub rec RestoreStats {
+    matched:  usize;
+    kept_new: usize;
+    dropped:  usize;
+}
+```
+
+summary counts reported by restore_matching
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `matched` | `usize` | parameters and buffers matched by name and restored from the checkpoint |
+| `kept_new` | `usize` | live parameters and buffers absent from the checkpoint and kept at their live values |
+| `dropped` | `usize` | saved parameters and buffers absent from the live model and discarded |
 
 ### Bytes
 
@@ -146,6 +181,26 @@ restore parameters, learning rate, step counts, optimizer state and model random
 | :--- | :--- |
 | `o` | initialized optimizer with no active plan, matching parameter names, shapes, precisions, training flags, optimizer membership, per-parameter method kinds and registration order |
 | `bytes` | immutable checkpoint data separate from the destination |
+| **returns** | one on success, zero without changes on nil arguments, an active plan or incompatible state |
+
+### restore_matching
+
+```mach
+pub fun restore_matching(o: *smll.optim.Optimizer, bytes: Bytes, options: RestoreOptions, out_stats: *RestoreStats) u1
+```
+
+restore a v3 or v4 checkpoint by parameter name, keeping unmatched live parameters at their initialized values
+
+validates the full checkpoint before mutating model or optimizer state. unmatched live parameters keep
+their live weights and group settings while their optimizer step counts and slot tensors are reset to zero.
+out_stats is zeroed on failure and populated on success when non-nil
+
+| Parameter | |
+| :--- | :--- |
+| `o` | initialized optimizer with no active plan |
+| `bytes` | immutable checkpoint data separate from the destination |
+| `options` | matching policy controlling unexpected saved parameters |
+| `out_stats` | optional destination receiving matched, kept and dropped parameter counts |
 | **returns** | one on success, zero without changes on nil arguments, an active plan or incompatible state |
 
 ### save_checkpoint

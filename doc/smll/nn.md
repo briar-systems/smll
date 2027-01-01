@@ -53,6 +53,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn.vision`](nn/vision.md).
 | [`normalize`](#normalize) | normalize each feature, updating running statistics on training tapes |
 | [`conv2d`](#conv2d-1) | register a convolution with weights and bias uniform within one over the square root of the fan-in, PyTorch's default |
 | [`conv1d`](#conv1d-1) | register a convolution over sequences with filters and a bias drawn as PyTorch's Conv1d draws them |
+| [`grouped_conv1d`](#grouped_conv1d) | register a convolution over sequences whose channels are split into groups, each read by its own filters, initialized as conv1d is with the fan-in of one group |
 | [`convolve1d`](#convolve1d) | cross-correlate sequences with the filters of a layer and add its bias |
 | [`grouped_conv2d`](#grouped_conv2d) | register a convolution whose channels are split into groups, each read by its own filters, initialized as conv2d is with the fan-in of one group |
 | [`convolve`](#convolve) | slide the filters over zero-padded images and add each filter's bias to its channel |
@@ -238,11 +239,14 @@ per-feature normalization with batch statistics in training and running statisti
 
 ```mach
 pub rec Conv1d {
-    weight:  *Parameter;
-    bias:    *Parameter;
-    stride:  usize;
-    padding: usize;
-    folded:  u1;
+    weight:    *Parameter;
+    bias:      *Parameter;
+    stride:    usize;
+    padding:   usize;
+    groups:    usize;
+    left_pad:  usize;
+    right_pad: usize;
+    folded:    u1;
 }
 ```
 
@@ -250,10 +254,13 @@ cross-correlation of sequences shaped [batch, channels, length] with learned fil
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `weight` | `*Parameter` | filters shaped [outputs, inputs, width] |
+| `weight` | `*Parameter` | filters shaped [outputs, inputs / groups, width] |
 | `bias` | `*Parameter` | vector of length outputs, or nil for a layer without one |
 | `stride` | `usize` | positive step between the positions a filter is applied at |
-| `padding` | `usize` | zeros added before and after each sequence |
+| `padding` | `usize` | zeros added before and after each sequence when both sides match, or zero for asymmetric padding |
+| `groups` | `usize` | positive number of channel groups, each read by its own run of filters |
+| `left_pad` | `usize` | zeros added before each sequence |
+| `right_pad` | `usize` | zeros added after each sequence |
 | `folded` | `u1` | whether the layer has taken over a normalization |
 
 ### Conv2d
@@ -807,6 +814,31 @@ register a convolution over sequences with filters and a bias drawn as PyTorch's
 | `bias` | whether the layer adds a trained value to each filter's channel |
 | **returns** | layer or nil on failure |
 
+### grouped_conv1d
+
+```mach
+pub fun grouped_conv1d(m: *Model, name: *u8, inputs: usize, outputs: usize, groups: usize, width: usize, stride: usize,
+    left_pad: usize, right_pad: usize, bias: u1) *Conv1d
+```
+
+register a convolution over sequences whose channels are split into groups, each read by its own filters, initialized
+as conv1d is with the fan-in of one group. one group per input channel is a depthwise convolution. set left_pad to
+width - 1 and right_pad to 0 for causal padding
+
+| Parameter | |
+| :--- | :--- |
+| `m` | initialized model |
+| `name` | prefix of the weight and bias keys |
+| `inputs` | positive input channel count |
+| `outputs` | positive filter count |
+| `groups` | positive number of groups, dividing inputs and outputs |
+| `width` | positive filter length |
+| `stride` | positive step between the positions a filter is applied at |
+| `left_pad` | zeros added before each sequence |
+| `right_pad` | zeros added after each sequence |
+| `bias` | whether the layer adds a trained value to each filter's channel |
+| **returns** | layer or nil on failure |
+
 ### convolve1d
 
 ```mach
@@ -820,7 +852,7 @@ cross-correlate sequences with the filters of a layer and add its bias
 | `t` | tape owning the result and any saved gradients |
 | `layer` | layer owned by a live model |
 | `x` | sequences shaped [batch, inputs, length] |
-| **returns** | tensor shaped [batch, outputs, (length + 2 padding - width) / stride + 1] or nil on failure |
+| **returns** | tensor shaped [batch, outputs, (length + left_pad + right_pad - width) / stride + 1] or nil on failure |
 
 ### grouped_conv2d
 
