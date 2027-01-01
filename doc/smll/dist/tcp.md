@@ -12,100 +12,29 @@ bootstrap is unauthenticated and must only bind loopback or a trusted private ne
 
 Source: [`src/dist/tcp.mach`](../../../src/dist/tcp.mach)
 
-Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md).
-
-| Type | | |
-| :--- | :--- | :--- |
-| [`Config`](#config) | `rec` | configuration for bootstrapping one rank of a TCP collective group |
-| [`Listener`](#listener) | `rec` | pre-bound nonblocking bootstrap listener owned by rank 0 prior to join_listener |
+Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`smll.dist.tcp.bootstrap`](tcp/bootstrap.md).
 
 | Functions | |
 | :--- | :--- |
-| [`listen`](#listen) | bind a nonblocking bootstrap listener at endpoint for rank 0 |
-| [`close_listener`](#close_listener) | close a bootstrap listener if active and clear its state idempotently |
 | [`join_listener`](#join_listener) | bootstrap rank 0 of a TCP collective group using a pre-bound listener |
 | [`join`](#join) | bootstrap one rank of a TCP collective group (or a socketless world == 1 group) |
 
 ---
 
-## Types
-
-### Config
-
-```mach
-pub rec Config {
-    endpoint:           std.net.ip.Endpoint;
-    world:              usize;
-    rank:               usize;
-    timeout_ms:         u64;
-    startup_timeout_ms: u64;
-}
-```
-
-configuration for bootstrapping one rank of a TCP collective group
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `endpoint` | `std.net.ip.Endpoint` | coordinator endpoint to bind or connect to (port 0 permitted only when world == 1) |
-| `world` | `usize` | total number of ranks in the group |
-| `rank` | `usize` | zero-based rank index within 0..world |
-| `timeout_ms` | `u64` | per-call collective deadline budget in 1..=D.MAX_TIMEOUT_MS |
-| `startup_timeout_ms` | `u64` | bootstrap deadline budget in milliseconds (0 defaults to timeout_ms) |
-
-### Listener
-
-```mach
-pub rec Listener {
-    socket:   std.net.tcp.Listener;
-    endpoint: std.net.ip.Endpoint;
-    active:   u1;
-}
-```
-
-pre-bound nonblocking bootstrap listener owned by rank 0 prior to join_listener
-
-| Field | Type | |
-| :--- | :--- | :--- |
-| `socket` | `std.net.tcp.Listener` | bound TCP listener handle |
-| `endpoint` | `std.net.ip.Endpoint` | resolved local endpoint bound by listen |
-| `active` | `u1` | one while socket holds an open listener owned by this record |
-
 ## Functions
-
-### listen
-
-```mach
-pub fun listen(ln: *Listener, endpoint: std.net.ip.Endpoint, bound: *std.net.ip.Endpoint) smll.dist.Error
-```
-
-bind a nonblocking bootstrap listener at endpoint for rank 0
-
-| Parameter | |
-| :--- | :--- |
-| `ln` | destination listener record to populate (must be non-nil and inactive) |
-| `endpoint` | address and port to bind (port 0 requests an ephemeral port) |
-| `bound` | optional destination receiving the resolved bound endpoint, or nil |
-| **returns** | ok on success, configuration on invalid arguments or active ln or bind failure, allocation on exhaustion, or backend on endpoint query failure |
-
-### close_listener
-
-```mach
-pub fun close_listener(ln: *Listener)
-```
-
-close a bootstrap listener if active and clear its state idempotently
-
-| Parameter | |
-| :--- | :--- |
-| `ln` | listener record to close, safe when nil or already inactive |
 
 ### join_listener
 
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
 ```mach
-pub fun join_listener(ln: *Listener, g: *smll.dist.Group, alloc: *std.allocator.Allocator, device: *smll.backend.Device, cfg: Config) smll.dist.Error
+pub fun join_listener(ln: *smll.dist.tcp.bootstrap.Listener, g: *smll.dist.Group, alloc: *std.allocator.Allocator, device: *smll.backend.Device, cfg: smll.dist.tcp.bootstrap.Config) smll.dist.Error
 ```
 
 bootstrap rank 0 of a TCP collective group using a pre-bound listener
+
+ln is untouched on validation, deadline, or device-attach failure, and is consumed
+(cleared and closed on later failure) once validation passes
 
 | Parameter | |
 | :--- | :--- |
@@ -113,13 +42,15 @@ bootstrap rank 0 of a TCP collective group using a pre-bound listener
 | `g` | empty group handle to initialize |
 | `alloc` | allocator owning transport state for the lifetime of g |
 | `device` | device bound to rank 0 for the lifetime of g |
-| `cfg` | bootstrap configuration (world >= 2, rank == 0) |
+| `cfg` | bootstrap configuration (world >= 2, rank == 0; endpoint is ignored) |
 | **returns** | ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure |
 
 ### join
 
+Only where `capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`.
+
 ```mach
-pub fun join(g: *smll.dist.Group, alloc: *std.allocator.Allocator, device: *smll.backend.Device, cfg: Config) smll.dist.Error
+pub fun join(g: *smll.dist.Group, alloc: *std.allocator.Allocator, device: *smll.backend.Device, cfg: smll.dist.tcp.bootstrap.Config) smll.dist.Error
 ```
 
 bootstrap one rank of a TCP collective group (or a socketless world == 1 group)
@@ -129,6 +60,15 @@ bootstrap one rank of a TCP collective group (or a socketless world == 1 group)
 | `g` | empty group handle to initialize |
 | `alloc` | allocator owning transport state for the lifetime of g |
 | `device` | device bound to this rank for the lifetime of g |
-| `cfg` | bootstrap configuration |
+| `cfg` | bootstrap configuration (non-zero endpoint port required when world >= 2) |
 | **returns** | ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure |
+
+## Forwards
+
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `Config` | `rec` | [`smll.dist.tcp.bootstrap.Config`](tcp/bootstrap.md#config) | configuration for bootstrapping one rank of a TCP collective group |
+| `Listener` | `rec` | [`smll.dist.tcp.bootstrap.Listener`](tcp/bootstrap.md#listener) | pre-bound nonblocking bootstrap listener owned by rank 0 prior to join_listener |
+| `listen` | `fun` | [`smll.dist.tcp.bootstrap.listen`](tcp/bootstrap.md#listen) | bind a nonblocking bootstrap listener at endpoint for rank 0 |
+| `close_listener` | `fun` | [`smll.dist.tcp.bootstrap.close_listener`](tcp/bootstrap.md#close_listener) | close a bootstrap listener if active and clear its state idempotently |
 

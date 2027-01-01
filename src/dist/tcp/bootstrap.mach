@@ -1,0 +1,2486 @@
+# TCP bootstrap listener, coordinator handshake, and worker join state machine for smll.dist.tcp
+#
+# bootstrap is unauthenticated and must only bind loopback or a trusted private network
+# (an unauthenticated connection sending malformed bytes aborts bootstrap)
+
+use std.system.capability;
+
+$if (capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS) {
+    use B: smll.backend;
+    use D: smll.dist;
+    use C: smll.dist.common;
+    use smll.dist.tcp.io;
+    use smll.dist.tcp.wire;
+    use A: std.allocator;
+    use std.chrono.time;
+    use io_error:  std.io.error;
+    use io_handle: std.io.handle;
+    use std.io.lifecycle;
+    use io_runtime: std.io.runtime;
+    use net_async:  std.net.async;
+    use std.net.ip;
+    use net_tcp: std.net.tcp;
+    use std.sync.cancel;
+    use std.types.option.opt;
+    use std.types.result.res;
+    use std.types.size.usize;
+
+    #[testing]
+    use smll.backend.cpu;
+    #[testing]
+    use std.allocator.testing;
+    #[testing]
+    use std.sync.thread;
+    #[testing]
+    use std.types.bool.false;
+    #[testing]
+    use std.types.bool.true;
+    #[testing]
+    use std.types.error.err;
+
+    # configuration for bootstrapping one rank of a TCP collective group
+    # ---
+    # endpoint:           coordinator endpoint to bind or connect to (ignored by join_listener and when world == 1; non-zero port required by join when world >= 2)
+    # world:              total number of ranks in the group
+    # rank:               zero-based rank index within 0..world
+    # timeout_ms:         per-call collective deadline budget in 1..=D.MAX_TIMEOUT_MS
+    # startup_timeout_ms: bootstrap deadline budget in milliseconds (0 defaults to timeout_ms)
+    pub rec Config {
+        endpoint:           ip.Endpoint;
+        world:              usize;
+        rank:               usize;
+        timeout_ms:         u64;
+        startup_timeout_ms: u64;
+    }
+
+    # pre-bound nonblocking bootstrap listener owned by rank 0 prior to join_listener
+    # ---
+    # socket:   bound TCP listener handle
+    # endpoint: resolved local endpoint bound by listen
+    # active:   one while socket holds an open listener owned by this record
+    pub rec Listener {
+        socket:   net_tcp.Listener;
+        endpoint: ip.Endpoint;
+        active:   u1;
+    }
+
+    # fixed non-moving slot for an unauthenticated incoming connection during rank 0 bootstrap
+    # ---
+    # stream:      accepted TCP stream owned by the async driver
+    # has_stream:  one while stream owns an unclosed socket handle
+    # write_clean: one while stream has no partial or failed write
+    # read_live:   one while a BOOT_HELLO read is in flight on stream
+    # write_live:  one while a fault BOOT_ACK write is in flight on stream
+    # want_reply:  one when a best-effort fault BOOT_ACK should be sent on abort
+    # reply_code:  bootstrap status code to place in the fault BOOT_ACK
+    # read_got:    bytes of BOOT_HELLO received so far
+    # drain_bytes: inbound bytes consumed during bounded post-shutdown fault draining
+    # reply_len:   total byte length of the fault BOOT_ACK frame in reply_buf
+    # reply_sent:  bytes of the fault BOOT_ACK written so far
+    # read_buf:    pinned 64-byte buffer receiving BOOT_HELLO and post-shutdown fault drain bytes
+    # reply_buf:   pinned buffer holding the 16-byte fault BOOT_ACK frame
+    rec BootConn {
+        stream:      net_tcp.Stream;
+        has_stream:  u1;
+        write_clean: u1;
+        read_live:   u1;
+        write_live:  u1;
+        want_reply:  u1;
+        reply_code:  u8;
+        read_got:    usize;
+        drain_bytes: usize;
+        reply_len:   usize;
+        reply_sent:  usize;
+        read_buf:    [64]u8;
+        reply_buf:   [16]u8;
+    }
+
+    # coordinator bootstrap phase state pinned on the stack for the duration of bootstrap_coordinator
+    # ---
+    # st:               transport state owning peers, driver, runtime, and listener
+    # conns:            heap-allocated array of pending incoming bootstrap slots
+    # pending_cap:      length of conns
+    # world:            total number of ranks in the group
+    # startup_deadline: overall monotonic bootstrap deadline
+    # boot_scope:       root cancel scope governing bootstrap handshake and BOOT_READY
+    # accept_scope:     child cancel scope governing accepts and BOOT_HELLO reads
+    # watch_scope:      child cancel scope governing peer readable liveness watches
+    # has_boot_scope:   one while boot_scope is initialized
+    # has_accept_scope: one while accept_scope is initialized
+    # has_watch_scope:  one while watch_scope is initialized
+    # accept_armed:     one while a submit_accept operation is in flight
+    # acked_count:      number of workers that have finished receiving BOOT_ACK(BOOT_OK)
+    # fault_err:        first latched bootstrap fault error
+    # fault_status:     bootstrap wire status code paired with fault_err (zero suppresses fault replies)
+    # has_fault:        one once a bootstrap fault has been latched
+    # drain_ok:         one while all cancelled or finished scopes drained cleanly
+    rec BootCoordCtx {
+        st:               *io.TcpState;
+        conns:            *BootConn;
+        pending_cap:      usize;
+        world:            usize;
+        startup_deadline: time.Instant;
+        boot_scope:       cancel.Scope;
+        accept_scope:     cancel.Scope;
+        watch_scope:      cancel.Scope;
+        has_boot_scope:   u1;
+        has_accept_scope: u1;
+        has_watch_scope:  u1;
+        accept_armed:     u1;
+        acked_count:      usize;
+        fault_err:        D.Error;
+        fault_status:     u8;
+        has_fault:        u1;
+        drain_ok:         u1;
+    }
+
+    # return one when an allocator record is non-nil with required allocate and deallocate hooks
+    # ---
+    # alloc: allocator pointer to validate
+    # ret:   one if usable, zero otherwise
+    fun alloc_valid(alloc: *A.Allocator) u1 {
+        ret alloc != nil && alloc.fn_allocate != nil && alloc.fn_deallocate != nil;
+    }
+
+    # return one when a device record is non-nil with required transfer and sync hooks
+    # ---
+    # device: device pointer to validate
+    # ret:    one if usable, zero otherwise
+    fun device_valid(device: *B.Device) u1 {
+        ret device != nil && device.transfer != nil && (device.pending == 0 || device.synchronize != nil);
+    }
+
+    # return one when a bootstrap listener record holds an active open socket handle
+    # ---
+    # ln:  listener pointer to validate
+    # ret: one if active and open (fd-0 safe), zero otherwise
+    fun listener_valid(ln: *Listener) u1 {
+        ret ln != nil && ln.active != 0 && io_handle.socket_is_valid(ln.socket.handle) && ln.socket.handle.opening != 0;
+    }
+
+    # return one when timeout_ms and startup_timeout_ms satisfy group bounds
+    # ---
+    # cfg: bootstrap configuration to inspect
+    # ret: one if timeout_ms is in 1..=D.MAX_TIMEOUT_MS and startup_timeout_ms <= D.MAX_TIMEOUT_MS
+    fun timeouts_valid(cfg: Config) u1 {
+        ret cfg.timeout_ms >= 1 && cfg.timeout_ms <= D.MAX_TIMEOUT_MS && cfg.startup_timeout_ms <= D.MAX_TIMEOUT_MS;
+    }
+
+    # return the effective bootstrap timeout budget in milliseconds
+    # ---
+    # cfg: bootstrap configuration to inspect
+    # ret: startup_timeout_ms when non-zero, otherwise timeout_ms
+    fun startup_budget_ms(cfg: Config) u64 {
+        if (cfg.startup_timeout_ms != 0) { ret cfg.startup_timeout_ms; }
+        ret cfg.timeout_ms;
+    }
+
+    # return one when world fits within context-tag and allocation-size limits
+    # ---
+    # world:    candidate total rank count
+    # is_coord: one when validating rank 0 coordinator allocations
+    # ret:      one if world >= 2 and all sizes fit without overflow, zero otherwise
+    fun world_fits(world: usize, is_coord: u1) u1 {
+        if (world < 2) { ret 0; }
+        val peers: usize = world - 1;
+        if (peers > wire.MAX_PEER_COUNT) { ret 0; }
+        if (is_coord != 0) {
+            val pending_cap: usize = peers + 8;
+            if (pending_cap > wire.CTX_IDX_MASK)                   { ret 0; }
+            if (peers > wire.MAX_USIZE / $size_of(io.PeerIo))      { ret 0; }
+            if (pending_cap > wire.MAX_USIZE / $size_of(BootConn)) { ret 0; }
+            if (world > wire.MAX_USIZE / $size_of(*u64))           { ret 0; }
+        }
+        ret 1;
+    }
+
+    # populate a group handle with joined transport state, leave hook, and optional domain callbacks
+    # ---
+    # g:          empty group handle to populate
+    # st:         initialized heap-owned transport state
+    # device:     device bound for the lifetime of g
+    # world:      total number of ranks in the group
+    # rank:       zero-based rank index of this member
+    # timeout_ms: per-call collective timeout budget in milliseconds
+    # bind:       optional callback registering additional group operations (send and recv stay nil)
+    fun populate_group_with(
+        g: *D.Group,
+        st: *io.TcpState,
+        device: *B.Device,
+        world: usize,
+        rank: usize,
+        timeout_ms: u64,
+        bind: fun(*D.Group),
+    ) {
+        g.context    = st::ptr;
+        g.device     = device;
+        g.world      = world;
+        g.rank       = rank;
+        g.timeout_ms = timeout_ms;
+        g.send       = nil;
+        g.recv       = nil;
+        g.leave      = io.leave;
+        if (bind != nil) {
+            bind(g);
+        }
+    }
+
+    # find an idle slot in the pending bootstrap connection table
+    # ---
+    # conns: pending bootstrap connection array
+    # cap:   length of conns
+    # ret:   index of a free slot, or cap when all slots are busy
+    fun find_free_boot_conn(conns: *BootConn, cap: usize) usize {
+        var i: usize = 0;
+        for (i < cap) {
+            if (conns[i].has_stream == 0 && conns[i].read_live == 0 && conns[i].write_live == 0) {
+                ret i;
+            }
+            i = i + 1;
+        }
+        ret cap;
+    }
+
+    # close the coordinator listener through the async driver if previously seen, or directly otherwise
+    # ---
+    # st:  transport state owning the listener handle
+    # ret: one when the listener handle is closed or already inactive, zero if close submission failed
+    fun close_state_listener(st: *io.TcpState) u1 {
+        if (st.has_listener == 0 || !io_handle.socket_is_valid(st.listener.handle)) {
+            st.has_listener = 0;
+            ret 1;
+        }
+        if (st.listener_driver_seen != 0) {
+            net_async.submit_listener_close(?st.driver, ?st.close_scope, ?st.listener, wire.make_ctx(wire.CTX_CLOSE, 0));
+            if (io_handle.socket_is_valid(st.listener.handle)) {
+                ret 0;
+            }
+            st.has_listener = 0;
+            ret 1;
+        }
+        net_tcp.listener_close(?st.listener);
+        st.has_listener = 0;
+        ret 1;
+    }
+
+    # submit an async write of a bootstrap frame slice on an admitted peer stream
+    # ---
+    # st:     transport state owning driver and peers
+    # scope:  cancel scope governing the write
+    # p:      peer index in st.peers
+    # len:    byte count to write
+    # offset: starting byte offset within st.peers[p].hdr
+    # ret:    submitted async token or synchronous submission error
+    fun submit_boot_write_peer(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        p: usize,
+        len: usize,
+        offset: usize,
+    ) res[io_runtime.Token, io_error.Error] {
+        ret net_async.submit_write(
+            ?st.driver,
+            scope,
+            ?st.peers[p].stream,
+            ?st.peers[p].hdr[offset],
+            len,
+            wire.make_ctx(wire.CTX_PEER_WRITE, p),
+        );
+    }
+
+    # submit an async write of a bootstrap fault ack slice on a pending connection slot
+    # ---
+    # st:     transport state owning driver
+    # scope:  cancel scope governing the write
+    # conns:  pending bootstrap connection array
+    # i:      slot index in conns
+    # len:    byte count to write
+    # offset: starting byte offset within conns[i].reply_buf
+    # ret:    submitted async token or synchronous submission error
+    fun submit_boot_write_conn(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        conns: *BootConn,
+        i: usize,
+        len: usize,
+        offset: usize,
+    ) res[io_runtime.Token, io_error.Error] {
+        ret net_async.submit_write(
+            ?st.driver,
+            scope,
+            ?conns[i].stream,
+            ?conns[i].reply_buf[offset],
+            len,
+            wire.make_ctx(wire.CTX_BOOT_WRITE, i),
+        );
+    }
+
+    # process a completed CTX_ACCEPT event during coordinator bootstrap phase 1
+    # ---
+    # ctx: coordinator bootstrap phase state
+    # c:   completed accept event
+    fun boot_handle_accept(ctx: *BootCoordCtx, c: *io_runtime.Completion) {
+        ctx.accept_armed = 0;
+        val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+        if (c.has_error) {
+            if (sel acc_opt.some) {
+                var acc: net_tcp.Stream = acc_opt.some;
+                io.close_transient_stream(ctx.st, ?acc);
+            }
+            val mapped: D.Error = wire.map_io_err(c.error);
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+            ret;
+        }
+        if (sel acc_opt.none) {
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.backend{}, wire.BOOT_INTERNAL);
+            ret;
+        }
+
+        var acc: net_tcp.Stream = acc_opt.some;
+        if (ctx.has_fault != 0 || ctx.acked_count >= ctx.st.peer_count) {
+            io.close_transient_stream(ctx.st, ?acc);
+            ret;
+        }
+        val slot: usize = find_free_boot_conn(ctx.conns, ctx.pending_cap);
+        if (slot >= ctx.pending_cap) {
+            io.close_transient_stream(ctx.st, ?acc);
+            ret;
+        }
+
+        io.apply_nodelay(acc);
+        ctx.conns[slot].stream      = acc;
+        ctx.conns[slot].has_stream  = 1;
+        ctx.conns[slot].write_clean = 1;
+        ctx.conns[slot].want_reply  = 0;
+        ctx.conns[slot].reply_code  = 0;
+        ctx.conns[slot].read_got    = 0;
+        ctx.conns[slot].drain_bytes = 0;
+        ctx.conns[slot].reply_len   = 0;
+        ctx.conns[slot].reply_sent  = 0;
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?ctx.st.driver,
+            ?ctx.accept_scope,
+            ?ctx.conns[slot].stream,
+            ?ctx.conns[slot].read_buf[0],
+            wire.BOOT_HELLO_LEN,
+            wire.make_ctx(wire.CTX_BOOT_READ, slot),
+        );
+        if (sel rsub.err) {
+            val mapped: D.Error = wire.map_submit_io_err(rsub.err);
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+            ret;
+        }
+        ctx.conns[slot].read_live = 1;
+    }
+
+    # validate a completed BOOT_HELLO frame, admit the peer stream, and submit BOOT_ACK(BOOT_OK)
+    # ---
+    # ctx: coordinator bootstrap phase state
+    # idx: slot index in ctx.conns holding the complete hello frame
+    fun boot_admit_hello(ctx: *BootCoordCtx, idx: usize) {
+        val cn:    *BootConn = ?ctx.conns[idx];
+        var flags: u8        = 0;
+        if (wire.decode_boot_env(?cn.read_buf[0], wire.MSG_BOOT_HELLO, ?flags) == 0 || flags != 0) {
+            cn.want_reply = 1;
+            cn.reply_code = wire.BOOT_BAD_PROTO;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.mismatch{}, wire.BOOT_BAD_PROTO);
+            ret;
+        }
+        val msg_world: u64 = wire.read_u64_le(?cn.read_buf[8]);
+        val msg_rank:  u64 = wire.read_u64_le(?cn.read_buf[16]);
+        if (msg_world != ctx.world::u64) {
+            cn.want_reply = 1;
+            cn.reply_code = wire.BOOT_WORLD_MISMATCH;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.mismatch{}, wire.BOOT_WORLD_MISMATCH);
+            ret;
+        }
+        if (msg_rank == 0 || msg_rank >= ctx.world::u64) {
+            cn.want_reply = 1;
+            cn.reply_code = wire.BOOT_INVALID_RANK;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.configuration{}, wire.BOOT_INVALID_RANK);
+            ret;
+        }
+        val p: usize = (msg_rank - 1)::usize;
+        if (ctx.st.peers[p].has_stream != 0) {
+            cn.want_reply = 1;
+            cn.reply_code = wire.BOOT_DUP_RANK;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.configuration{}, wire.BOOT_DUP_RANK);
+            ret;
+        }
+
+        ctx.st.peers[p].stream      = cn.stream;
+        ctx.st.peers[p].has_stream  = 1;
+        ctx.st.peers[p].write_clean = 1;
+        ctx.st.peers[p].acked       = 0;
+        cn.has_stream               = 0;
+        cn.stream.handle            = io_handle.invalid_socket();
+        cn.read_got                 = 0;
+
+        wire.encode_boot_ctrl(?ctx.st.peers[p].hdr[0], wire.MSG_BOOT_ACK, wire.BOOT_OK, ctx.world::u64);
+        ctx.st.peers[p].msg_len  = wire.BOOT_ACK_LEN;
+        ctx.st.peers[p].msg_sent = 0;
+        val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_peer(ctx.st, ?ctx.boot_scope, p, wire.BOOT_ACK_LEN, 0);
+        if (sel wsub.err) {
+            ctx.st.peers[p].write_clean = 0;
+            val mapped: D.Error = wire.map_submit_io_err(wsub.err);
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+            ret;
+        }
+        ctx.st.peers[p].write_live = 1;
+    }
+
+    # process a completed CTX_BOOT_READ event for a pending connection slot
+    # ---
+    # ctx: coordinator bootstrap phase state
+    # idx: slot index in ctx.conns
+    # c:   completed read event
+    fun boot_handle_hello_read(ctx: *BootCoordCtx, idx: usize, c: *io_runtime.Completion) {
+        val cn: *BootConn = ?ctx.conns[idx];
+        cn.read_live = 0;
+        if (c.has_error) {
+            val mapped: D.Error = wire.map_io_err(c.error);
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+            ret;
+        }
+        if (c.bytes == 0) {
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+            ret;
+        }
+        if (cn.read_got > wire.BOOT_HELLO_LEN || c.bytes > wire.BOOT_HELLO_LEN - cn.read_got) {
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.backend{}, wire.BOOT_INTERNAL);
+            ret;
+        }
+        cn.read_got = cn.read_got + c.bytes;
+        if (cn.read_got < wire.BOOT_HELLO_LEN) {
+            if (c.end_of_stream) {
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+                ret;
+            }
+            if (ctx.has_fault != 0) { ret; }
+            val rem:  usize                                 = wire.BOOT_HELLO_LEN - cn.read_got;
+            val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+                ?ctx.st.driver,
+                ?ctx.accept_scope,
+                ?cn.stream,
+                ?cn.read_buf[cn.read_got],
+                rem,
+                wire.make_ctx(wire.CTX_BOOT_READ, idx),
+            );
+            if (sel rsub.err) {
+                val mapped: D.Error = wire.map_submit_io_err(rsub.err);
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+                ret;
+            }
+            cn.read_live = 1;
+            ret;
+        }
+        if (ctx.has_fault == 0) {
+            boot_admit_hello(ctx, idx);
+        }
+    }
+
+    # process a completed CTX_PEER_WRITE event for an admitted peer's BOOT_ACK write
+    # ---
+    # ctx: coordinator bootstrap phase state
+    # idx: peer index in ctx.st.peers
+    # c:   completed write event
+    fun boot_handle_peer_write(ctx: *BootCoordCtx, idx: usize, c: *io_runtime.Completion) {
+        val pr: *io.PeerIo = ?ctx.st.peers[idx];
+        pr.write_live = 0;
+        if (c.has_error) {
+            pr.write_clean = 0;
+            val mapped: D.Error = wire.map_io_err(c.error);
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+            ret;
+        }
+        if (c.bytes == 0) {
+            pr.write_clean = 0;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+            ret;
+        }
+        if (pr.msg_sent > pr.msg_len || c.bytes > pr.msg_len - pr.msg_sent) {
+            pr.write_clean = 0;
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.backend{}, wire.BOOT_INTERNAL);
+            ret;
+        }
+        pr.msg_sent = pr.msg_sent + c.bytes;
+        if (pr.msg_sent < pr.msg_len) {
+            if (ctx.has_fault != 0) {
+                pr.write_clean = 0;
+                ret;
+            }
+            val rem:  usize                                 = pr.msg_len - pr.msg_sent;
+            val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_peer(ctx.st, ?ctx.boot_scope, idx, rem, pr.msg_sent);
+            if (sel wsub.err) {
+                pr.write_clean = 0;
+                val mapped: D.Error = wire.map_submit_io_err(wsub.err);
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+                ret;
+            }
+            pr.write_live = 1;
+            ret;
+        }
+
+        pr.write_clean  = 1;
+        pr.acked        = 1;
+        ctx.acked_count = ctx.acked_count + 1;
+        if (ctx.acked_count < ctx.st.peer_count && ctx.has_fault == 0) {
+            val wsub: res[io_runtime.Token, io_error.Error] = net_async.submit_readable(
+                ?ctx.st.driver,
+                ?ctx.watch_scope,
+                ?pr.stream,
+                wire.make_ctx(wire.CTX_PEER_WATCH, idx),
+            );
+            if (sel wsub.err) {
+                val mapped: D.Error = wire.map_submit_io_err(wsub.err);
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+                ret;
+            }
+            pr.watch_live = 1;
+        }
+    }
+
+    # process a completed CTX_PEER_WATCH event during coordinator bootstrap phase 1
+    # ---
+    # ctx: coordinator bootstrap phase state
+    # idx: peer index in ctx.st.peers
+    # c:   completed readable-watch event
+    fun boot_handle_peer_watch(ctx: *BootCoordCtx, idx: usize, c: *io_runtime.Completion) {
+        ctx.st.peers[idx].watch_live = 0;
+        if (ctx.has_fault != 0) { ret; }
+        if (!c.has_error) {
+            if (!c.end_of_stream) {
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.mismatch{}, wire.BOOT_BAD_PROTO);
+            }
+            or {
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+            }
+            ret;
+        }
+        val mapped: D.Error = wire.map_io_err(c.error);
+        wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+    }
+
+    # run phase 1 of coordinator bootstrap: accept peers, validate BOOT_HELLO, send BOOT_ACK, and arm liveness watches
+    # ---
+    # ctx: coordinator bootstrap phase state
+    fun boot_phase1_accept_and_ack(ctx: *BootCoordCtx) {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (ctx.has_fault == 0 && ctx.acked_count < ctx.st.peer_count) {
+            if (ctx.accept_armed == 0 && ctx.st.has_listener != 0) {
+                val free_slot: usize = find_free_boot_conn(ctx.conns, ctx.pending_cap);
+                if (free_slot < ctx.pending_cap) {
+                    ctx.st.listener_driver_seen = 1;
+                    val asub: res[io_runtime.Token, io_error.Error] = net_async.submit_accept(
+                        ?ctx.st.driver,
+                        ?ctx.accept_scope,
+                        ?ctx.st.listener,
+                        nil,
+                        wire.make_ctx(wire.CTX_ACCEPT, 0),
+                    );
+                    if (sel asub.err) {
+                        val mapped: D.Error = wire.map_submit_io_err(asub.err);
+                        wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, mapped, wire.status_for_error(mapped));
+                        brk;
+                    }
+                    ctx.accept_armed = 1;
+                }
+            }
+
+            var n: usize = 0;
+            if (io.wait_batch(ctx.st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.backend{}, wire.BOOT_INTERNAL);
+                ctx.drain_ok = 0;
+                brk;
+            }
+
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    boot_handle_accept(ctx, c);
+                }
+                or (tag == wire.CTX_BOOT_READ && idx < ctx.pending_cap) {
+                    boot_handle_hello_read(ctx, idx, c);
+                }
+                or (tag == wire.CTX_PEER_WRITE && idx < ctx.st.peer_count) {
+                    boot_handle_peer_write(ctx, idx, c);
+                }
+                or (tag == wire.CTX_PEER_WATCH && idx < ctx.st.peer_count) {
+                    boot_handle_peer_watch(ctx, idx, c);
+                }
+                k = k + 1;
+            }
+        }
+    }
+
+    # handle a peer readable-watch completion drained during phase 2 quiescence
+    # ---
+    # c:          completed CTX_PEER_WATCH event
+    # out_err:    destination latching the first bootstrap fault error
+    # out_status: destination latching the first bootstrap reply status byte
+    # has_fault:  flag set to one once a fault is recorded
+    fun handle_quiesce_watch_completion(
+        c: *io_runtime.Completion,
+        out_err: *D.Error,
+        out_status: *u8,
+        has_fault: *u1,
+    ) {
+        if (!c.has_error) {
+            if (!c.end_of_stream) {
+                wire.record_boot_fault(out_err, out_status, has_fault, D.Error.mismatch{}, wire.BOOT_BAD_PROTO);
+            }
+            or {
+                wire.record_boot_fault(out_err, out_status, has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+            }
+            ret;
+        }
+        if (c.error.kind == io_error.CANCELLED) {
+            if (c.end_of_stream) {
+                wire.record_boot_fault(out_err, out_status, has_fault, D.Error.peer_lost{}, wire.BOOT_PEER_LOST);
+            }
+            ret;
+        }
+        val mapped: D.Error = wire.map_io_err(c.error);
+        wire.record_boot_fault(out_err, out_status, has_fault, mapped, wire.status_for_error(mapped));
+    }
+
+    # drain cancelled accepts, hello reads, and liveness watches before sending BOOT_READY
+    # ---
+    # st:          transport state owning driver and runtime
+    # conns:       pending bootstrap connection array
+    # pending_cap: length of conns
+    # out_err:     destination latching the first bootstrap fault error
+    # out_status:  destination latching the first bootstrap reply status byte
+    # has_fault:   flag set to one once a fault is recorded
+    # ret:         one when drained cleanly, zero on fatal wait error or closed runtime
+    fun drain_boot_quiesce(
+        st: *io.TcpState,
+        conns: *BootConn,
+        pending_cap: usize,
+        out_err: *D.Error,
+        out_status: *u8,
+        has_fault: *u1,
+    ) u1 {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (net_async.awaiting_cancellations(?st.driver) != 0 || io_runtime.pending(?st.rt) != 0) {
+            var n: usize = 0;
+            if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                wire.record_boot_fault(out_err, out_status, has_fault, D.Error.backend{}, wire.BOOT_INTERNAL);
+                ret 0;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        io.close_transient_stream(st, ?acc);
+                    }
+                }
+                or (tag == wire.CTX_BOOT_READ && idx < pending_cap) {
+                    conns[idx].read_live = 0;
+                }
+                or (tag == wire.CTX_PEER_WATCH && idx < st.peer_count) {
+                    st.peers[idx].watch_live = 0;
+                    handle_quiesce_watch_completion(c, out_err, out_status, has_fault);
+                }
+                k = k + 1;
+            }
+        }
+        ret 1;
+    }
+
+    # run phase 2 of coordinator bootstrap: cancel accept and watch scopes, close listener and stray conns, and drain
+    # ---
+    # ctx: coordinator bootstrap phase state
+    fun boot_phase2_quiesce(ctx: *BootCoordCtx) {
+        cancel.cancel(?ctx.accept_scope);
+        cancel.cancel(?ctx.watch_scope);
+        if (close_state_listener(ctx.st) == 0) {
+            wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.allocation{}, wire.BOOT_ALLOCATION);
+        }
+        var i: usize = 0;
+        for (i < ctx.pending_cap) {
+            if (ctx.conns[i].has_stream != 0 && io_handle.socket_is_valid(ctx.conns[i].stream.handle)) {
+                net_async.submit_stream_close(
+                    ?ctx.st.driver,
+                    ?ctx.st.close_scope,
+                    ?ctx.conns[i].stream,
+                    lifecycle.ABORTIVE,
+                    wire.make_ctx(wire.CTX_CLOSE, i),
+                );
+                if (!io_handle.socket_is_valid(ctx.conns[i].stream.handle)) {
+                    ctx.conns[i].has_stream = 0;
+                }
+                or {
+                    wire.record_boot_fault(?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault, D.Error.allocation{}, wire.BOOT_ALLOCATION);
+                }
+            }
+            i = i + 1;
+        }
+        if (drain_boot_quiesce(ctx.st, ctx.conns, ctx.pending_cap, ?ctx.fault_err, ?ctx.fault_status, ?ctx.has_fault) == 0) {
+            ctx.drain_ok = 0;
+        }
+        io.finish_scope(?ctx.watch_scope, ctx.drain_ok);
+        io.finish_scope(?ctx.accept_scope, ctx.drain_ok);
+        ctx.has_watch_scope  = 0;
+        ctx.has_accept_scope = 0;
+    }
+
+    # send BOOT_READY(BOOT_OK) to every admitted peer concurrently through io.run_batch
+    # ---
+    # st:           transport state owning driver and admitted peers
+    # boot_scope:   cancel scope governing the BOOT_READY batch
+    # world:        total number of ranks in the group
+    # out_drain_ok: destination receiving one if completions drained cleanly, zero otherwise
+    # ret:          ok when every peer received BOOT_READY, or the first latched error
+    fun send_boot_ready_all(
+        st: *io.TcpState,
+        boot_scope: *cancel.Scope,
+        world: usize,
+        out_drain_ok: *u1,
+    ) D.Error {
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            wire.encode_boot_ctrl(?st.peers[p].hdr[0], wire.MSG_BOOT_READY, wire.BOOT_OK, world::u64);
+            io.peer_arm_io(?st.peers[p], ?st.peers[p].hdr[0], wire.BOOT_READY_LEN, nil, 0, 1, 0, 0);
+            p = p + 1;
+        }
+        ret io.run_batch(st, boot_scope, out_drain_ok);
+    }
+
+    # drain all pending bootstrap completions after cancelling active scopes on the abort path
+    # ---
+    # st:          transport state owning driver and runtime
+    # conns:       pending bootstrap connection array
+    # pending_cap: length of conns
+    # ret:         one when drained cleanly, zero on fatal wait error or closed runtime
+    fun drain_boot_abort(st: *io.TcpState, conns: *BootConn, pending_cap: usize) u1 {
+        var comps: [wire.DRAIN_BATCH]io_runtime.Completion;
+        for (net_async.awaiting_cancellations(?st.driver) != 0 || io_runtime.pending(?st.rt) != 0) {
+            var n: usize = 0;
+            if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) { ret 0; }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_ACCEPT) {
+                    val acc_opt: opt[net_tcp.Stream] = net_async.accepted(c);
+                    if (sel acc_opt.some) {
+                        var acc: net_tcp.Stream = acc_opt.some;
+                        io.close_transient_stream(st, ?acc);
+                    }
+                }
+                or (tag == wire.CTX_BOOT_READ && idx < pending_cap) {
+                    conns[idx].read_live = 0;
+                }
+                or (tag == wire.CTX_BOOT_WRITE && idx < pending_cap) {
+                    conns[idx].write_live = 0;
+                }
+                or (tag == wire.CTX_PEER_WATCH && idx < st.peer_count) {
+                    st.peers[idx].watch_live = 0;
+                }
+                or (tag == wire.CTX_PEER_WRITE && idx < st.peer_count) {
+                    val pr: *io.PeerIo = ?st.peers[idx];
+                    pr.write_live = 0;
+                    if (!c.has_error && c.bytes > 0 && pr.msg_sent <= pr.msg_len && c.bytes <= pr.msg_len - pr.msg_sent) {
+                        pr.msg_sent = pr.msg_sent + c.bytes;
+                        if (pr.msg_sent == pr.msg_len) {
+                            pr.write_clean = 1;
+                            pr.acked       = 1;
+                        }
+                        or {
+                            pr.write_clean = 0;
+                        }
+                    }
+                    or {
+                        pr.write_clean = 0;
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        ret 1;
+    }
+
+    # begin bounded inbound draining into a pending slot's pinned 64-byte read buffer after half-close
+    # ---
+    # st:          transport state owning driver
+    # scope:       cancel scope governing the drain read
+    # conns:       pending bootstrap connection array
+    # pending_cap: length of conns
+    # idx:         slot index in conns
+    # ret:         one if the initial drain read was submitted, zero otherwise
+    fun boot_conn_begin_fault_drain(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        conns: *BootConn,
+        pending_cap: usize,
+        idx: usize,
+    ) u1 {
+        if (st == nil || scope == nil || conns == nil || idx >= pending_cap) { ret 0; }
+        if (conns[idx].has_stream == 0 || !io_handle.socket_is_valid(conns[idx].stream.handle)) {
+            ret 0;
+        }
+        conns[idx].drain_bytes = 0;
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            ?conns[idx].stream,
+            ?conns[idx].read_buf[0],
+            64,
+            wire.make_ctx(wire.CTX_BOOT_DRAIN, idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # continue a pending slot's bounded post-shutdown inbound drain until EOF, error, or FAULT_DRAIN_MAX_BYTES
+    # ---
+    # st:          transport state owning driver
+    # scope:       cancel scope governing the drain read
+    # conns:       pending bootstrap connection array
+    # pending_cap: length of conns
+    # idx:         slot index in conns
+    # c:           completed CTX_BOOT_DRAIN read event
+    # ret:         one if another drain read was submitted, zero when draining ends
+    fun boot_conn_step_fault_drain(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        conns: *BootConn,
+        pending_cap: usize,
+        idx: usize,
+        c: *io_runtime.Completion,
+    ) u1 {
+        if (st == nil || scope == nil || conns == nil || c == nil || idx >= pending_cap) { ret 0; }
+        if (c.has_error || c.bytes == 0 || c.end_of_stream)                              { ret 0; }
+        if (conns[idx].drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES)                        { ret 0; }
+        val rem: usize = wire.FAULT_DRAIN_MAX_BYTES - conns[idx].drain_bytes;
+        if (c.bytes > rem) { ret 0; }
+        conns[idx].drain_bytes = conns[idx].drain_bytes + c.bytes;
+        if (conns[idx].drain_bytes >= wire.FAULT_DRAIN_MAX_BYTES) { ret 0; }
+        if (conns[idx].has_stream == 0 || !io_handle.socket_is_valid(conns[idx].stream.handle)) {
+            ret 0;
+        }
+        var want: usize = wire.FAULT_DRAIN_MAX_BYTES - conns[idx].drain_bytes;
+        if (want > 64) { want = 64; }
+        val rsub: res[io_runtime.Token, io_error.Error] = net_async.submit_read(
+            ?st.driver,
+            scope,
+            ?conns[idx].stream,
+            ?conns[idx].read_buf[0],
+            want,
+            wire.make_ctx(wire.CTX_BOOT_DRAIN, idx),
+        );
+        ret sel rsub.ok;
+    }
+
+    # submit initial best-effort fault BOOT_ACK and BOOT_READY frames for eligible pending slots and peers
+    # ---
+    # st:           transport state owning driver and peers
+    # reply_scope:  clamped root cancel scope governing fault replies and drains
+    # conns:        pending bootstrap connection array
+    # pending_cap:  length of conns
+    # world:        total number of ranks in the group
+    # fault_status: bootstrap wire status byte placed in fault BOOT_READY frames
+    # ret:          number of in-flight write operations submitted
+    fun submit_fault_replies(
+        st: *io.TcpState,
+        reply_scope: *cancel.Scope,
+        conns: *BootConn,
+        pending_cap: usize,
+        world: usize,
+        fault_status: u8,
+    ) usize {
+        var in_flight: usize = 0;
+        var i:         usize = 0;
+        for (i < pending_cap) {
+            if (conns[i].has_stream != 0 && conns[i].write_clean != 0 && conns[i].want_reply != 0 &&
+                io_handle.socket_is_valid(conns[i].stream.handle)) {
+                wire.encode_boot_ctrl(?conns[i].reply_buf[0], wire.MSG_BOOT_ACK, conns[i].reply_code, world::u64);
+                conns[i].reply_len  = wire.BOOT_ACK_LEN;
+                conns[i].reply_sent = 0;
+                val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_conn(st, reply_scope, conns, i, conns[i].reply_len, 0);
+                if (sel wsub.ok) {
+                    conns[i].write_live = 1;
+                    in_flight           = in_flight + 1;
+                }
+                or {
+                    conns[i].write_clean = 0;
+                }
+            }
+            i = i + 1;
+        }
+
+        var p: usize = 0;
+        for (p < st.peer_count) {
+            if (st.peers[p].has_stream != 0 && st.peers[p].acked != 0 && st.peers[p].write_clean != 0 &&
+                io_handle.socket_is_valid(st.peers[p].stream.handle)) {
+                wire.encode_boot_ctrl(?st.peers[p].hdr[0], wire.MSG_BOOT_READY, fault_status, world::u64);
+                st.peers[p].msg_len  = wire.BOOT_READY_LEN;
+                st.peers[p].msg_sent = 0;
+                val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_peer(st, reply_scope, p, wire.BOOT_READY_LEN, 0);
+                if (sel wsub.ok) {
+                    st.peers[p].write_live = 1;
+                    in_flight              = in_flight + 1;
+                }
+                or {
+                    st.peers[p].write_clean = 0;
+                }
+            }
+            p = p + 1;
+        }
+        ret in_flight;
+    }
+
+    # advance one pending slot's fault BOOT_ACK write, half-closing write once complete
+    # ---
+    # st:          transport state owning driver
+    # reply_scope: clamped root cancel scope governing fault replies and drains
+    # conns:       pending bootstrap connection array
+    # idx:         slot index in conns
+    # c:           completed CTX_BOOT_WRITE event
+    # in_flight:   counter incremented when a follow-up write or shutdown is submitted
+    fun handle_boot_fault_conn_write(
+        st: *io.TcpState,
+        reply_scope: *cancel.Scope,
+        conns: *BootConn,
+        idx: usize,
+        c: *io_runtime.Completion,
+        in_flight: *usize,
+    ) {
+        val cn: *BootConn = ?conns[idx];
+        cn.write_live = 0;
+        if (c.has_error || c.bytes == 0 || cn.reply_sent > cn.reply_len || c.bytes > cn.reply_len - cn.reply_sent) {
+            cn.write_clean = 0;
+            ret;
+        }
+        cn.reply_sent = cn.reply_sent + c.bytes;
+        if (cn.reply_sent < cn.reply_len) {
+            val rem:  usize                                 = cn.reply_len - cn.reply_sent;
+            val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_conn(st, reply_scope, conns, idx, rem, cn.reply_sent);
+            if (sel wsub.ok) {
+                cn.write_live = 1;
+                @in_flight    = @in_flight + 1;
+            }
+            or {
+                cn.write_clean = 0;
+            }
+            ret;
+        }
+        cn.write_clean = 0;
+        val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+            ?st.driver,
+            reply_scope,
+            ?cn.stream,
+            wire.make_ctx(wire.CTX_BOOT_SHUTDOWN, idx),
+        );
+        if (sel ssub.ok) {
+            @in_flight = @in_flight + 1;
+        }
+    }
+
+    # advance one admitted peer's fault BOOT_READY write, half-closing write once complete
+    # ---
+    # st:          transport state owning driver and peers
+    # reply_scope: clamped root cancel scope governing fault replies and drains
+    # idx:         peer index in st.peers
+    # c:           completed CTX_PEER_WRITE event
+    # in_flight:   counter incremented when a follow-up write or shutdown is submitted
+    fun handle_boot_fault_peer_write(
+        st: *io.TcpState,
+        reply_scope: *cancel.Scope,
+        idx: usize,
+        c: *io_runtime.Completion,
+        in_flight: *usize,
+    ) {
+        val pr: *io.PeerIo = ?st.peers[idx];
+        pr.write_live = 0;
+        if (c.has_error || c.bytes == 0 || pr.msg_sent > pr.msg_len || c.bytes > pr.msg_len - pr.msg_sent) {
+            pr.write_clean = 0;
+            ret;
+        }
+        pr.msg_sent = pr.msg_sent + c.bytes;
+        if (pr.msg_sent < pr.msg_len) {
+            val rem:  usize                                 = pr.msg_len - pr.msg_sent;
+            val wsub: res[io_runtime.Token, io_error.Error] = submit_boot_write_peer(st, reply_scope, idx, rem, pr.msg_sent);
+            if (sel wsub.ok) {
+                pr.write_live = 1;
+                @in_flight    = @in_flight + 1;
+            }
+            or {
+                pr.write_clean = 0;
+            }
+            ret;
+        }
+        pr.write_clean = 0;
+        val ssub: res[io_runtime.Token, io_error.Error] = net_async.submit_shutdown_write(
+            ?st.driver,
+            reply_scope,
+            ?pr.stream,
+            wire.make_ctx(wire.CTX_SHUTDOWN, idx),
+        );
+        if (sel ssub.ok) {
+            @in_flight = @in_flight + 1;
+        }
+    }
+
+    # send best-effort bootstrap fault replies, half-close write, and drain inbound bytes bounded
+    # ---
+    # st:               transport state owning driver and peers
+    # conns:            pending bootstrap connection array
+    # pending_cap:      length of conns
+    # world:            total number of ranks in the group
+    # startup_deadline: overall bootstrap deadline bounding the clamped reply scope
+    # fault_status:     bootstrap wire status byte (zero skips sending replies)
+    fun send_fault_replies(
+        st: *io.TcpState,
+        conns: *BootConn,
+        pending_cap: usize,
+        world: usize,
+        startup_deadline: time.Instant,
+        fault_status: u8,
+    ) {
+        if (fault_status == 0) { ret; }
+        var reply_dl: time.Instant;
+        if (io.clamped_reply_deadline(startup_deadline, ?reply_dl) == 0) { ret; }
+
+        var reply_scope: cancel.Scope;
+        val made:        cancel.Operation = cancel.make_root(?reply_scope, opt[time.Instant].some{reply_dl});
+        if (sel made.err) { ret; }
+
+        var in_flight: usize = submit_fault_replies(st, ?reply_scope, conns, pending_cap, world, fault_status);
+        var comps:     [wire.DRAIN_BATCH]io_runtime.Completion;
+        var fatal_io:  u1    = 0;
+        for (in_flight > 0) {
+            var n: usize = 0;
+            if (io.wait_batch(st, ?comps[0], wire.DRAIN_BATCH, ?n) == 0) {
+                fatal_io = 1;
+                brk;
+            }
+            var k: usize = 0;
+            for (k < n) {
+                val c:   *io_runtime.Completion = ?comps[k];
+                val tag: usize                  = wire.ctx_tag(c.context);
+                val idx: usize                  = wire.ctx_idx(c.context);
+                if (tag == wire.CTX_BOOT_WRITE && idx < pending_cap) {
+                    in_flight = in_flight - 1;
+                    handle_boot_fault_conn_write(st, ?reply_scope, conns, idx, c, ?in_flight);
+                }
+                or (tag == wire.CTX_BOOT_SHUTDOWN && idx < pending_cap) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && boot_conn_begin_fault_drain(st, ?reply_scope, conns, pending_cap, idx) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_BOOT_DRAIN && idx < pending_cap) {
+                    in_flight = in_flight - 1;
+                    if (boot_conn_step_fault_drain(st, ?reply_scope, conns, pending_cap, idx, c) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_PEER_WRITE && idx < st.peer_count) {
+                    in_flight = in_flight - 1;
+                    handle_boot_fault_peer_write(st, ?reply_scope, idx, c, ?in_flight);
+                }
+                or (tag == wire.CTX_SHUTDOWN && idx < st.peer_count) {
+                    in_flight = in_flight - 1;
+                    if (!c.has_error && io.peer_begin_fault_drain(st, ?reply_scope, idx) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                or (tag == wire.CTX_DRAIN && idx < st.peer_count) {
+                    in_flight = in_flight - 1;
+                    if (io.peer_step_fault_drain(st, ?reply_scope, idx, c) != 0) {
+                        in_flight = in_flight + 1;
+                    }
+                }
+                k = k + 1;
+            }
+        }
+
+        if (fatal_io != 0) {
+            cancel.cancel(?reply_scope);
+            cancel.dnit(?reply_scope);
+        }
+        or {
+            cancel.dnit_wait(?reply_scope);
+        }
+    }
+
+    # shut down network resources and free pending connection slots after a scope setup failure
+    # ---
+    # st:          transport state owning allocator and network resources
+    # conns:       pending bootstrap connection array to free when quiesced
+    # pending_cap: length of conns
+    fun boot_release_on_init_err(st: *io.TcpState, conns: *BootConn, pending_cap: usize) {
+        if (io.shutdown_net(st) != 0 && st.net_quarantined == 0) {
+            A.deallocate[BootConn](?st.alloc, conns, pending_cap);
+        }
+    }
+
+    # cancel and drain bootstrap scopes, send best-effort fault replies, close remaining sockets, and free conns when quiesced
+    # ---
+    # ctx: coordinator bootstrap phase state
+    fun boot_abort_and_cleanup(ctx: *BootCoordCtx) {
+        if (ctx.has_watch_scope != 0)  { cancel.cancel(?ctx.watch_scope); }
+        if (ctx.has_accept_scope != 0) { cancel.cancel(?ctx.accept_scope); }
+        if (ctx.has_boot_scope != 0)   { cancel.cancel(?ctx.boot_scope); }
+        if (drain_boot_abort(ctx.st, ctx.conns, ctx.pending_cap) == 0) {
+            ctx.drain_ok = 0;
+        }
+        if (ctx.has_watch_scope != 0) {
+            io.finish_scope(?ctx.watch_scope, ctx.drain_ok);
+            ctx.has_watch_scope = 0;
+        }
+        if (ctx.has_accept_scope != 0) {
+            io.finish_scope(?ctx.accept_scope, ctx.drain_ok);
+            ctx.has_accept_scope = 0;
+        }
+        if (ctx.has_boot_scope != 0) {
+            io.finish_scope(?ctx.boot_scope, ctx.drain_ok);
+            ctx.has_boot_scope = 0;
+        }
+
+        if (ctx.drain_ok != 0) {
+            send_fault_replies(ctx.st, ctx.conns, ctx.pending_cap, ctx.world, ctx.startup_deadline, ctx.fault_status);
+        }
+
+        var i: usize = 0;
+        for (i < ctx.pending_cap) {
+            if (ctx.conns[i].has_stream != 0 && io_handle.socket_is_valid(ctx.conns[i].stream.handle)) {
+                net_async.submit_stream_close(
+                    ?ctx.st.driver,
+                    ?ctx.st.close_scope,
+                    ?ctx.conns[i].stream,
+                    lifecycle.ABORTIVE,
+                    wire.make_ctx(wire.CTX_CLOSE, i),
+                );
+                if (!io_handle.socket_is_valid(ctx.conns[i].stream.handle)) {
+                    ctx.conns[i].has_stream = 0;
+                }
+            }
+            i = i + 1;
+        }
+
+        val conns_quiesced: u1 = io.shutdown_net(ctx.st);
+        if (conns_quiesced != 0 && ctx.st.net_quarantined == 0) {
+            i = 0;
+            for (i < ctx.pending_cap) {
+                if (ctx.conns[i].has_stream != 0 && io_handle.socket_is_valid(ctx.conns[i].stream.handle)) {
+                    net_tcp.stream_close(?ctx.conns[i].stream);
+                }
+                ctx.conns[i].has_stream    = 0;
+                ctx.conns[i].stream.handle = io_handle.invalid_socket();
+                i                          = i + 1;
+            }
+            A.deallocate[BootConn](?ctx.st.alloc, ctx.conns, ctx.pending_cap);
+        }
+    }
+
+    # run the rank 0 bootstrap handshake across all peers until BOOT_READY completes or a fault aborts
+    # ---
+    # st:               transport state with active listener and initialized async driver
+    # world:            total number of ranks in the group
+    # startup_deadline: monotonic deadline bounding bootstrap
+    # ret:              ok when all workers are ready, or the first bootstrap fault error
+    fun bootstrap_coordinator(st: *io.TcpState, world: usize, startup_deadline: time.Instant) D.Error {
+        val pending_cap: usize                   = st.peer_count + 8;
+        val conns_res:   res[*BootConn, A.Error] = A.zallocate[BootConn](?st.alloc, pending_cap);
+        if (sel conns_res.err) {
+            io.shutdown_net(st);
+            ret D.Error.allocation{};
+        }
+        val conns: *BootConn = conns_res.ok;
+        var i:     usize     = 0;
+        for (i < pending_cap) {
+            conns[i].stream.handle = io_handle.invalid_socket();
+            conns[i].has_stream    = 0;
+            i                      = i + 1;
+        }
+
+        var ctx: BootCoordCtx = BootCoordCtx{
+            st:               st,
+            conns:            conns,
+            pending_cap:      pending_cap,
+            world:            world,
+            startup_deadline: startup_deadline,
+            fault_err:        D.Error.ok{},
+            drain_ok:         1,
+        };
+
+        val bmade: cancel.Operation = cancel.make_root(?ctx.boot_scope, opt[time.Instant].some{startup_deadline});
+        if (sel bmade.err) {
+            boot_release_on_init_err(st, conns, pending_cap);
+            ret D.Error.backend{};
+        }
+        ctx.has_boot_scope = 1;
+
+        val amade: cancel.Operation = cancel.make_child(?ctx.accept_scope, ?ctx.boot_scope, opt[time.Instant].none{});
+        if (sel amade.err) {
+            cancel.dnit_wait(?ctx.boot_scope);
+            boot_release_on_init_err(st, conns, pending_cap);
+            ret D.Error.backend{};
+        }
+        ctx.has_accept_scope = 1;
+
+        val wmade: cancel.Operation = cancel.make_child(?ctx.watch_scope, ?ctx.boot_scope, opt[time.Instant].none{});
+        if (sel wmade.err) {
+            cancel.dnit_wait(?ctx.accept_scope);
+            cancel.dnit_wait(?ctx.boot_scope);
+            boot_release_on_init_err(st, conns, pending_cap);
+            ret D.Error.backend{};
+        }
+        ctx.has_watch_scope = 1;
+
+        boot_phase1_accept_and_ack(?ctx);
+        if (ctx.has_fault == 0) {
+            boot_phase2_quiesce(?ctx);
+        }
+        if (ctx.has_fault == 0) {
+            var ready_drain_ok: u1      = 1;
+            val ready_err:      D.Error = send_boot_ready_all(ctx.st, ?ctx.boot_scope, ctx.world, ?ready_drain_ok);
+            if (ready_drain_ok == 0) {
+                ctx.drain_ok = 0;
+            }
+            if (!wire.err_is_ok(ready_err)) {
+                ctx.fault_err    = ready_err;
+                ctx.fault_status = 0;
+                ctx.has_fault    = 1;
+            }
+        }
+        if (ctx.has_fault == 0) {
+            io.finish_scope(?ctx.boot_scope, 1);
+            ctx.has_boot_scope = 0;
+            A.deallocate[BootConn](?st.alloc, conns, pending_cap);
+            ret D.Error.ok{};
+        }
+
+        boot_abort_and_cleanup(?ctx);
+        ret ctx.fault_err;
+    }
+
+    # transfer an exact-length bootstrap frame on peer 0 through io.run_batch
+    # ---
+    # st:           transport state owning peer 0
+    # scope:        cancel scope governing the operation
+    # buf:          pinned source or destination buffer
+    # len:          exact byte count to transfer
+    # is_write:     one for outbound write, zero for inbound read
+    # out_drain_ok: destination receiving one if completions drained cleanly, zero otherwise
+    # ret:          ok on exact transfer completion, or the first latched error
+    fun worker_io_exact(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        buf: *u8,
+        len: usize,
+        is_write: u1,
+        out_drain_ok: *u1,
+    ) D.Error {
+        io.peer_arm_io(?st.peers[0], buf, len, nil, 0, is_write, 0, 0);
+        ret io.run_batch(st, scope, out_drain_ok);
+    }
+
+    # connect a worker to rank 0, retrying ECONNREFUSED with capped exponential backoff until startup_deadline
+    # ---
+    # st:               transport state owning peer 0 and runtime
+    # scope:            root cancel scope governing connect and timer operations
+    # endpoint:         coordinator endpoint to connect to
+    # startup_deadline: monotonic deadline bounding retries
+    # ret:              ok once connected, or mapped connect, timeout, or backend error
+    fun worker_connect_with_retry(
+        st: *io.TcpState,
+        scope: *cancel.Scope,
+        endpoint: ip.Endpoint,
+        startup_deadline: time.Instant,
+    ) D.Error {
+        var backoff_ms: u64 = wire.INIT_BACKOFF_MS;
+        var c:          io_runtime.Completion;
+        for {
+            val csub: res[io_runtime.Token, io_error.Error] = net_async.submit_connect(
+                ?st.driver,
+                scope,
+                endpoint,
+                wire.make_ctx(wire.CTX_CONNECT, 0),
+            );
+            if (sel csub.err) { ret wire.map_connect_io_err(csub.err); }
+            val wr: D.Error = io.wait_one_completion(st, ?c);
+            if (!sel wr.ok) { ret wr; }
+            if (!c.has_error) {
+                st.peers[0].stream      = net_async.stream(?c);
+                st.peers[0].has_stream  = 1;
+                st.peers[0].write_clean = 1;
+                io.apply_nodelay(st.peers[0].stream);
+                ret D.Error.ok{};
+            }
+            if (c.error.kind != io_error.REFUSED) {
+                ret wire.map_connect_io_err(c.error);
+            }
+
+            val now_res: time.InstantClock = time.instant();
+            if (sel now_res.err)                                                                   { ret D.Error.backend{}; }
+            if (now_res.ok.sec < 0 || now_res.ok.nsec < 0 || now_res.ok.nsec >= wire.NSEC_PER_SEC) { ret D.Error.backend{}; }
+            if (!time.instant_before(now_res.ok, startup_deadline))                                { ret D.Error.timeout{}; }
+
+            var sleep_dl: time.Instant;
+            val dl_err:   D.Error = C.make_deadline(backoff_ms, ?sleep_dl);
+            if (!sel dl_err.ok) { ret dl_err; }
+            if (time.instant_before(startup_deadline, sleep_dl)) {
+                sleep_dl = startup_deadline;
+            }
+            val tsub: res[io_runtime.Token, io_error.Error] = io_runtime.submit_timer_scoped(
+                ?st.rt,
+                scope,
+                sleep_dl,
+                wire.make_ctx(wire.CTX_TIMER, 0),
+            );
+            if (sel tsub.err) { ret wire.map_submit_io_err(tsub.err); }
+            val twr: D.Error = io.wait_one_completion(st, ?c);
+            if (!sel twr.ok) { ret twr; }
+            if (c.has_error) { ret wire.map_io_err(c.error); }
+
+            if (backoff_ms < wire.MAX_BACKOFF_MS) {
+                backoff_ms = backoff_ms * 2;
+                if (backoff_ms > wire.MAX_BACKOFF_MS) { backoff_ms = wire.MAX_BACKOFF_MS; }
+            }
+        }
+        ret D.Error.timeout{};
+    }
+
+    # run the worker bootstrap handshake: connect, send BOOT_HELLO, and await BOOT_ACK and BOOT_READY
+    # ---
+    # st:               transport state with initialized async driver and peer slot 0
+    # endpoint:         coordinator endpoint to connect to
+    # world:            total number of ranks in the group
+    # rank:             worker rank in 1..world
+    # startup_deadline: monotonic deadline bounding bootstrap
+    # ret:              ok once BOOT_READY(BOOT_OK) arrives, or mapped handshake error
+    fun bootstrap_worker(
+        st: *io.TcpState,
+        endpoint: ip.Endpoint,
+        world: usize,
+        rank: usize,
+        startup_deadline: time.Instant,
+    ) D.Error {
+        var boot_scope: cancel.Scope;
+        val made:       cancel.Operation = cancel.make_root(?boot_scope, opt[time.Instant].some{startup_deadline});
+        if (sel made.err) { ret D.Error.backend{}; }
+
+        var err_out:  D.Error = worker_connect_with_retry(st, ?boot_scope, endpoint, startup_deadline);
+        var drain_ok: u1      = 1;
+        if (wire.err_is_ok(err_out)) {
+            wire.encode_boot_hello(?st.peers[0].hdr[0], world::u64, rank::u64);
+            err_out = worker_io_exact(st, ?boot_scope, ?st.peers[0].hdr[0], wire.BOOT_HELLO_LEN, 1, ?drain_ok);
+        }
+        if (wire.err_is_ok(err_out)) {
+            err_out = worker_io_exact(st, ?boot_scope, ?st.peers[0].hdr[0], wire.BOOT_ACK_LEN, 0, ?drain_ok);
+        }
+        if (wire.err_is_ok(err_out)) {
+            var status: u8 = 0;
+            if (wire.decode_boot_env(?st.peers[0].hdr[0], wire.MSG_BOOT_ACK, ?status) == 0) {
+                err_out = D.Error.mismatch{};
+            }
+            or {
+                err_out = wire.map_boot_status(status, wire.read_u64_le(?st.peers[0].hdr[8]), world::u64);
+            }
+        }
+        if (wire.err_is_ok(err_out)) {
+            err_out = worker_io_exact(st, ?boot_scope, ?st.peers[0].hdr[0], wire.BOOT_READY_LEN, 0, ?drain_ok);
+        }
+        if (wire.err_is_ok(err_out)) {
+            var status: u8 = 0;
+            if (wire.decode_boot_env(?st.peers[0].hdr[0], wire.MSG_BOOT_READY, ?status) == 0) {
+                err_out = D.Error.mismatch{};
+            }
+            or {
+                err_out = wire.map_boot_status(status, wire.read_u64_le(?st.peers[0].hdr[8]), world::u64);
+            }
+        }
+
+        if (sel err_out.ok) {
+            io.finish_scope(?boot_scope, 1);
+            ret D.Error.ok{};
+        }
+
+        cancel.cancel(?boot_scope);
+        if (io.drain_shutdown(st) == 0) {
+            drain_ok = 0;
+        }
+        io.finish_scope(?boot_scope, drain_ok);
+        ret err_out;
+    }
+
+    # bind a nonblocking bootstrap listener at endpoint for rank 0
+    # ---
+    # ln:       destination listener record to populate (must be non-nil and inactive)
+    # endpoint: address and port to bind (port 0 requests an ephemeral port)
+    # bound:    optional destination receiving the resolved bound endpoint, or nil
+    # ret:      ok on success, configuration on invalid arguments or active ln or bind failure, allocation on exhaustion, or backend on endpoint query failure
+    pub fun listen(ln: *Listener, endpoint: ip.Endpoint, bound: *ip.Endpoint) D.Error {
+        if (ln == nil || ln.active != 0) { ret D.Error.configuration{}; }
+        val lres: res[net_tcp.Listener, io_error.Error] = net_async.listen(endpoint, wire.LISTEN_BACKLOG);
+        if (sel lres.err) {
+            if (lres.err.kind == io_error.RESOURCE_EXHAUSTED) { ret D.Error.allocation{}; }
+            ret D.Error.configuration{};
+        }
+        var sock:   net_tcp.Listener                 = lres.ok;
+        val ep_res: res[ip.Endpoint, io_error.Error] = net_tcp.listener_local_endpoint(?sock);
+        if (sel ep_res.err) {
+            net_tcp.listener_close(?sock);
+            ret D.Error.backend{};
+        }
+        ln.socket   = sock;
+        ln.endpoint = ep_res.ok;
+        ln.active   = 1;
+        if (bound != nil) {
+            @bound = ep_res.ok;
+        }
+        ret D.Error.ok{};
+    }
+
+    # close a bootstrap listener if active and clear its state idempotently
+    # ---
+    # ln: listener record to close, safe when nil or already inactive
+    pub fun close_listener(ln: *Listener) {
+        if (ln == nil) { ret; }
+        if (ln.active != 0 && io_handle.socket_is_valid(ln.socket.handle) && ln.socket.handle.opening != 0) {
+            net_tcp.listener_close(?ln.socket);
+        }
+        ln.active        = 0;
+        ln.socket.handle = io_handle.invalid_socket();
+        ln.endpoint      = ip.Endpoint{};
+    }
+
+    # bootstrap rank 0 of a TCP group using a pre-bound listener and caller-supplied callback binding
+    #
+    # ln is untouched on validation, deadline, or device-attach failure, and is consumed
+    # (cleared and closed on later failure) once validation passes
+    # ---
+    # ln:     active bootstrap listener owned by rank 0
+    # g:      empty group handle to initialize
+    # alloc:  allocator owning transport state for the lifetime of g
+    # device: device bound to rank 0 for the lifetime of g
+    # cfg:    bootstrap configuration (world >= 2, rank == 0; endpoint is ignored)
+    # bind:   optional callback registering group operations (send and recv stay nil)
+    # ret:    ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure
+    pub fun join_listener_with(
+        ln: *Listener,
+        g: *D.Group,
+        alloc: *A.Allocator,
+        device: *B.Device,
+        cfg: Config,
+        bind: fun(*D.Group),
+    ) D.Error {
+        if (!listener_valid(ln) || g == nil || !C.group_is_empty(g) || !alloc_valid(alloc) || !device_valid(device)) {
+            ret D.Error.configuration{};
+        }
+        if (cfg.world < 2 || cfg.rank != 0 || !timeouts_valid(cfg) || world_fits(cfg.world, 1) == 0) {
+            ret D.Error.configuration{};
+        }
+
+        var startup_deadline: time.Instant;
+        val dl_err:           D.Error = C.make_deadline(startup_budget_ms(cfg), ?startup_deadline);
+        if (!sel dl_err.ok) { ret dl_err; }
+
+        if (!B.attach(device)) { ret D.Error.configuration{}; }
+
+        var listener:     net_tcp.Listener = ln.socket;
+        var has_listener: u1               = 1;
+        @ln = Listener{socket: net_tcp.Listener{handle: io_handle.invalid_socket()}, endpoint: ip.Endpoint{}, active: 0};
+        fin {
+            if (has_listener != 0 && io_handle.socket_is_valid(listener.handle)) {
+                net_tcp.listener_close(?listener);
+            }
+        }
+
+        val st_res: res[*io.TcpState, D.Error] = io.state_create(alloc, device, cfg.world, 0, 1);
+        if (sel st_res.err) {
+            B.detach(device);
+            ret st_res.err;
+        }
+        val st: *io.TcpState = st_res.ok;
+
+        val net_err: D.Error = io.net_init(st);
+        if (!sel net_err.ok) {
+            io.state_destroy(st);
+            ret net_err;
+        }
+
+        st.listener             = listener;
+        st.has_listener         = 1;
+        st.listener_driver_seen = 0;
+        has_listener            = 0;
+
+        val boot_err: D.Error = bootstrap_coordinator(st, cfg.world, startup_deadline);
+        if (!sel boot_err.ok) {
+            io.state_destroy(st);
+            ret boot_err;
+        }
+
+        populate_group_with(g, st, device, cfg.world, 0, cfg.timeout_ms, bind);
+        ret D.Error.ok{};
+    }
+
+    # bootstrap one rank of a TCP group (or a socketless world == 1 group) with caller-supplied callback binding
+    # ---
+    # g:      empty group handle to initialize
+    # alloc:  allocator owning transport state for the lifetime of g
+    # device: device bound to this rank for the lifetime of g
+    # cfg:    bootstrap configuration (non-zero endpoint port required when world >= 2)
+    # bind:   optional callback registering group operations (send and recv stay nil)
+    # ret:    ok on success, or configuration, mismatch, timeout, peer_lost, backend, or allocation on failure
+    pub fun join_with(
+        g: *D.Group,
+        alloc: *A.Allocator,
+        device: *B.Device,
+        cfg: Config,
+        bind: fun(*D.Group),
+    ) D.Error {
+        if (g == nil || !C.group_is_empty(g) || !alloc_valid(alloc) || !device_valid(device)) {
+            ret D.Error.configuration{};
+        }
+        if (cfg.world < 1 || cfg.rank >= cfg.world || !timeouts_valid(cfg)) {
+            ret D.Error.configuration{};
+        }
+
+        if (cfg.world == 1) {
+            if (!B.attach(device)) { ret D.Error.configuration{}; }
+            val st_res: res[*io.TcpState, D.Error] = io.state_create(alloc, device, 1, 0, 0);
+            if (sel st_res.err) {
+                B.detach(device);
+                ret st_res.err;
+            }
+            populate_group_with(g, st_res.ok, device, 1, 0, cfg.timeout_ms, bind);
+            ret D.Error.ok{};
+        }
+
+        if (cfg.endpoint.port == 0 || world_fits(cfg.world, cfg.rank == 0) == 0) {
+            ret D.Error.configuration{};
+        }
+
+        if (cfg.rank == 0) {
+            var ln:   Listener;
+            val lerr: D.Error = listen(?ln, cfg.endpoint, nil);
+            if (!sel lerr.ok) { ret lerr; }
+            fin { close_listener(?ln); }
+            ret join_listener_with(?ln, g, alloc, device, cfg, bind);
+        }
+
+        var startup_deadline: time.Instant;
+        val dl_err:           D.Error = C.make_deadline(startup_budget_ms(cfg), ?startup_deadline);
+        if (!sel dl_err.ok) { ret dl_err; }
+
+        if (!B.attach(device)) { ret D.Error.configuration{}; }
+
+        val st_res: res[*io.TcpState, D.Error] = io.state_create(alloc, device, cfg.world, cfg.rank, 0);
+        if (sel st_res.err) {
+            B.detach(device);
+            ret st_res.err;
+        }
+        val st: *io.TcpState = st_res.ok;
+
+        val net_err: D.Error = io.net_init(st);
+        if (!sel net_err.ok) {
+            io.state_destroy(st);
+            ret net_err;
+        }
+
+        val boot_err: D.Error = bootstrap_worker(st, cfg.endpoint, cfg.world, cfg.rank, startup_deadline);
+        if (!sel boot_err.ok) {
+            io.state_destroy(st);
+            ret boot_err;
+        }
+
+        populate_group_with(g, st, device, cfg.world, cfg.rank, cfg.timeout_ms, bind);
+        ret D.Error.ok{};
+    }
+
+    #[testing]
+    val ROGUE_BAD_MAGIC:   u8 = 1;
+    #[testing]
+    val ROGUE_BAD_VERSION: u8 = 2;
+    #[testing]
+    val ROGUE_BAD_FLAGS:   u8 = 3;
+    #[testing]
+    val ROGUE_WRONG_WORLD: u8 = 4;
+    #[testing]
+    val ROGUE_RANK_ZERO:   u8 = 5;
+    #[testing]
+    val ROGUE_RANK_OOB:    u8 = 6;
+    #[testing]
+    val ROGUE_TRUNCATED:   u8 = 7;
+    #[testing]
+    val ROGUE_EARLY_DROP:  u8 = 8;
+    #[testing]
+    val ROGUE_EXTRA_BYTES: u8 = 9;
+
+    #[testing]
+    val TEST_MAX_RANKS:      usize = 3;
+    #[testing]
+    val ROGUE_IO_TIMEOUT_MS: u64   = 5000;
+    #[testing]
+    val OOM_MAX_ORDINAL:     usize = 32;
+
+    #[testing]
+    rec JoinJob {
+        ln:           *Listener;
+        use_listener: u1;
+        cfg:          Config;
+        ready:        *io.TestGate;
+        group:        *D.Group;
+        rc:           D.Error;
+        g_empty:      u1;
+        users_joined: usize;
+        users_after:  usize;
+        meta_ok:      u1;
+        send_is_nil:  u1;
+        recv_is_nil:  u1;
+        send_rc:      D.Error;
+        recv_rc:      D.Error;
+        faulted_p2p:  u1;
+        alloc_ok:     u1;
+        leaked:       u1;
+        clean:        u1;
+        dev_closed:   u1;
+    }
+
+    #[testing]
+    fun run_join_job(arg: *u8) {
+        val j:   *JoinJob = arg::*JoinJob;
+        var chk: testing.Testing;
+        if (io.chk_init(?chk) == 0) { ret; }
+        fin { testing.dnit(?chk); }
+        j.alloc_ok = 1;
+
+        val alloc:   *A.Allocator = testing.allocator_of(?chk);
+        var dctx:    io.SpyDevCtx;
+        var dev:     B.Device     = io.spy_device(?dctx);
+        var local_g: D.Group;
+        var g:       *D.Group     = j.group;
+        if (g == nil) { g = ?local_g; }
+
+        if (j.ready != nil) { io.gate_signal(j.ready); }
+
+        if (j.use_listener != 0) {
+            j.rc = join_listener_with(j.ln, g, alloc, ?dev, j.cfg, nil);
+        }
+        or {
+            j.rc = join_with(g, alloc, ?dev, j.cfg, nil);
+        }
+
+        if (sel j.rc.ok) {
+            j.users_joined = dev.users;
+            j.meta_ok      = g.world == j.cfg.world && g.rank == j.cfg.rank && g.device == ?dev && g.timeout_ms == j.cfg.timeout_ms && g.faulted == 0;
+            j.send_is_nil  = g.send == nil;
+            j.recv_is_nil  = g.recv == nil;
+            if (j.cfg.world > 1) {
+                val peer: usize = (j.cfg.rank + 1) % j.cfg.world;
+                j.send_rc     = D.send(g, nil, peer);
+                j.recv_rc     = D.recv(g, nil, peer);
+                j.faulted_p2p = D.faulted(g);
+            }
+            D.dnit(g);
+        }
+
+        j.g_empty     = C.group_is_empty(g);
+        j.users_after = dev.users;
+        j.dev_closed  = B.close(?dev);
+        j.leaked      = testing.leaked(?chk)::u1;
+        j.clean       = testing.clean(?chk)::u1;
+    }
+
+    #[testing]
+    rec RogueJob {
+        ep:         ip.Endpoint;
+        kind:       u8;
+        world:      u64;
+        connected:  u1;
+        wrote:      u1;
+        got_bytes:  usize;
+        got_ack:    u1;
+        ack_ok:     u1;
+        eof_or_rst: u1;
+        extra_ok:   u1;
+        bad_ack:    u1;
+    }
+
+    #[testing]
+    fun run_rogue_job(arg: *u8) {
+        val j: *RogueJob = arg::*RogueJob;
+        var s: net_tcp.Stream;
+        if (io.connect_retry(j.ep, ROGUE_IO_TIMEOUT_MS::i64, ?s) == 0) { ret; }
+        fin { net_tcp.stream_close(?s); }
+        val tset: err[io_error.Error] = net_tcp.stream_set_read_timeout(?s, ROGUE_IO_TIMEOUT_MS);
+        if (sel tset.err) { ret; }
+        j.connected = 1;
+
+        var hello: [wire.BOOT_HELLO_LEN]u8;
+        var w:     u64 = j.world;
+        var r:     u64 = 1;
+        if (j.kind == ROGUE_WRONG_WORLD) { w = 4; }
+        if (j.kind == ROGUE_RANK_ZERO)   { r = 0; }
+        if (j.kind == ROGUE_RANK_OOB)    { r = j.world; }
+        wire.encode_boot_hello(?hello[0], w, r);
+        if (j.kind == ROGUE_BAD_VERSION) { wire.write_u16_le(?hello[4], 2); }
+        if (j.kind == ROGUE_BAD_FLAGS)   { hello[7] = 1; }
+        if (j.kind == ROGUE_BAD_MAGIC) {
+            hello[0] = 'B';
+            hello[1] = 'A';
+            hello[2] = 'D';
+            hello[3] = '!';
+        }
+
+        if (j.kind == ROGUE_TRUNCATED) {
+            j.wrote = io.write_all(?s, ?hello[0], 10);
+            ret;
+        }
+
+        j.wrote = io.write_all(?s, ?hello[0], wire.BOOT_HELLO_LEN);
+        if (j.wrote == 0) { ret; }
+
+        var ack:   [wire.BOOT_ACK_LEN]u8;
+        var got:   usize = 0;
+        var rst:   u1    = 0;
+        val rd_ok: u1    = io.read_up_to(?s, ?ack[0], wire.BOOT_ACK_LEN, ?got, ?rst);
+        j.got_bytes = got;
+        if (rd_ok == 0) {
+            if (got != 0 && got < wire.BOOT_ACK_LEN) {
+                j.bad_ack = 1;
+            }
+            or {
+                j.eof_or_rst = rst;
+            }
+            ret;
+        }
+        if (got == 0) {
+            j.eof_or_rst = 1;
+            ret;
+        }
+        if (got != wire.BOOT_ACK_LEN) {
+            j.bad_ack = 1;
+            ret;
+        }
+
+        j.got_ack = 1;
+        var expect_status: u8 = wire.BOOT_OK;
+        if (j.kind == ROGUE_BAD_MAGIC || j.kind == ROGUE_BAD_VERSION || j.kind == ROGUE_BAD_FLAGS) {
+            expect_status = wire.BOOT_BAD_PROTO;
+        }
+        or (j.kind == ROGUE_WRONG_WORLD) {
+            expect_status = wire.BOOT_WORLD_MISMATCH;
+        }
+        or (j.kind == ROGUE_RANK_ZERO || j.kind == ROGUE_RANK_OOB) {
+            expect_status = wire.BOOT_INVALID_RANK;
+        }
+        var ack_status: u8 = 0;
+        j.ack_ok = wire.decode_boot_env(?ack[0], wire.MSG_BOOT_ACK, ?ack_status) != 0 &&
+            ack_status == expect_status &&
+            wire.read_u64_le(?ack[8]) == j.world;
+
+        if (j.kind == ROGUE_EARLY_DROP) {
+            ret;
+        }
+        if (j.kind == ROGUE_EXTRA_BYTES) {
+            if (j.ack_ok == 0) { ret; }
+            var extra: [1]u8 = [1]u8{0x42};
+            j.extra_ok = io.write_all(?s, ?extra[0], 1);
+            var sink:    [wire.BOOT_ACK_LEN]u8;
+            var sink_n:  usize = 0;
+            var sink_rs: u1    = 0;
+            io.read_up_to(?s, ?sink[0], wire.BOOT_ACK_LEN, ?sink_n, ?sink_rs);
+        }
+    }
+
+    # run one world == 2 or world == 3 loopback join/dnit cycle reusing gs and return 0 or a code in 1..=29
+    #[testing]
+    fun loopback_world_on_groups(world: usize, gs: *[TEST_MAX_RANKS]D.Group) i32 {
+        if (world < 2 || world > TEST_MAX_RANKS) { ret 1; }
+
+        var chk0: testing.Testing;
+        if (io.chk_init(?chk0) == 0) { ret 2; }
+        fin { testing.dnit(?chk0); }
+        val alloc0: *A.Allocator = testing.allocator_of(?chk0);
+
+        var ln: Listener;
+        var ep: ip.Endpoint;
+        if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 3; }
+        fin { close_listener(?ln); }
+        if (ln.active == 0 || ep.port == 0) { ret 4; }
+
+        var jobs:    [TEST_MAX_RANKS]JoinJob;
+        var threads: [TEST_MAX_RANKS]thread.Thread;
+        var started: [TEST_MAX_RANKS]u1;
+        var spawned: usize = 0;
+        var i:       usize = 1;
+        for (i < world) {
+            jobs[i] = JoinJob{
+                group: ?gs[0][i],
+                cfg:   Config{
+                    endpoint:           ep,
+                    world:              world,
+                    rank:               i,
+                    timeout_ms:         5000,
+                    startup_timeout_ms: 5000,
+                },
+            };
+            val sp: thread.Operation = thread.spawn_with(run_join_job, (?jobs[i])::*u8, ?threads[i]);
+            if (sel sp.err) {
+                close_listener(?ln);
+                var k: usize = 1;
+                for (k <= spawned) {
+                    thread.join(?threads[k]);
+                    k = k + 1;
+                }
+                ret 5;
+            }
+            started[i] = 1;
+            spawned    = spawned + 1;
+            i          = i + 1;
+        }
+
+        var dctx0: io.SpyDevCtx;
+        var dev0:  B.Device = io.spy_device(?dctx0);
+        val g0:    *D.Group = ?gs[0][0];
+        val rc0:   D.Error  = join_listener_with(
+            ?ln,
+            g0,
+            alloc0,
+            ?dev0,
+            Config{endpoint: ip.Endpoint{}, world: world, rank: 0, timeout_ms: 5000, startup_timeout_ms: 5000},
+            nil,
+        );
+
+        close_listener(?ln);
+        var join_ok: u1 = 1;
+        i = 1;
+        for (i < world) {
+            if (started[i] != 0) {
+                val jn: thread.Operation = thread.join(?threads[i]);
+                if (sel jn.err) { join_ok = 0; }
+            }
+            i = i + 1;
+        }
+
+        if (io.err_eq(rc0, D.Error.ok{}) == 0)                                                { ret 6; }
+        if (g0.world != world || g0.rank != 0 || g0.device != ?dev0 || g0.timeout_ms != 5000) { ret 7; }
+        if (g0.send != nil || g0.recv != nil || g0.faulted != 0)                              { ret 8; }
+        if (dev0.users != 1)                                                                  { ret 9; }
+        if (io.err_eq(D.send(g0, nil, 1), D.Error.configuration{}) == 0)                      { ret 10; }
+        if (io.err_eq(D.recv(g0, nil, 1), D.Error.configuration{}) == 0)                      { ret 11; }
+        if (D.faulted(g0) != 0)                                                               { ret 12; }
+        D.dnit(g0);
+        if (!C.group_is_empty(g0)) { ret 13; }
+        if (dev0.users != 0)       { ret 14; }
+        if (!B.close(?dev0))       { ret 15; }
+        if (!testing.clean(?chk0)) { ret 16; }
+        if (join_ok == 0)          { ret 17; }
+
+        i = 1;
+        for (i < world) {
+            if (jobs[i].alloc_ok == 0)                                    { ret 18; }
+            if (io.err_eq(jobs[i].rc, D.Error.ok{}) == 0)                 { ret 19; }
+            if (jobs[i].users_joined != 1)                                { ret 20; }
+            if (jobs[i].meta_ok == 0)                                     { ret 29; }
+            if (jobs[i].send_is_nil == 0 || jobs[i].recv_is_nil == 0)     { ret 28; }
+            if (io.err_eq(jobs[i].send_rc, D.Error.configuration{}) == 0) { ret 21; }
+            if (io.err_eq(jobs[i].recv_rc, D.Error.configuration{}) == 0) { ret 22; }
+            if (jobs[i].faulted_p2p != 0)                                 { ret 23; }
+            if (jobs[i].g_empty == 0)                                     { ret 24; }
+            if (jobs[i].users_after != 0)                                 { ret 25; }
+            if (jobs[i].dev_closed == 0)                                  { ret 26; }
+            if (jobs[i].clean == 0)                                       { ret 27; }
+            i = i + 1;
+        }
+        ret 0;
+    }
+
+    # run one rogue-client wire error case and return 0 or a code in 1..=17
+    #[testing]
+    fun run_rogue_case(kind: u8, world: usize, expect_err: D.Error, require_ack: u1) i32 {
+        var chk0: testing.Testing;
+        if (io.chk_init(?chk0) == 0) { ret 1; }
+        fin { testing.dnit(?chk0); }
+        val alloc0: *A.Allocator = testing.allocator_of(?chk0);
+
+        var ln: Listener;
+        var ep: ip.Endpoint;
+        if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 2; }
+        fin { close_listener(?ln); }
+
+        var rj: RogueJob         = RogueJob{ep: ep, kind: kind, world: world::u64};
+        var rt: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_rogue_job, (?rj)::*u8, ?rt);
+        if (sel sp.err) {
+            close_listener(?ln);
+            ret 3;
+        }
+
+        var dctx0: io.SpyDevCtx;
+        var dev0:  B.Device = io.spy_device(?dctx0);
+        var g0:    D.Group;
+        val rc0:   D.Error  = join_listener_with(
+            ?ln,
+            ?g0,
+            alloc0,
+            ?dev0,
+            Config{endpoint: ep, world: world, rank: 0, timeout_ms: ROGUE_IO_TIMEOUT_MS, startup_timeout_ms: ROGUE_IO_TIMEOUT_MS},
+            nil,
+        );
+        close_listener(?ln);
+        val jn: thread.Operation = thread.join(?rt);
+
+        if (sel jn.err)                         { ret 5; }
+        if (io.err_eq(rc0, expect_err) == 0)    { ret 6; }
+        if (!C.group_is_empty(?g0))             { ret 8; }
+        if (dev0.users != 0)                    { ret 9; }
+        if (!B.close(?dev0))                    { ret 10; }
+        if (!testing.clean(?chk0))              { ret 11; }
+        if (rj.connected == 0 || rj.wrote == 0) { ret 12; }
+
+        if (require_ack != 0) {
+            if (rj.got_ack == 0 || rj.ack_ok == 0) { ret 13; }
+        }
+        or (kind == ROGUE_BAD_MAGIC || kind == ROGUE_BAD_VERSION || kind == ROGUE_BAD_FLAGS) {
+            if (rj.got_ack != 0 && rj.ack_ok == 0)     { ret 14; }
+            if (rj.got_ack == 0 && rj.eof_or_rst == 0) { ret 15; }
+            if (rj.bad_ack != 0)                       { ret 16; }
+        }
+        if (kind == ROGUE_EXTRA_BYTES && rj.extra_ok == 0) { ret 17; }
+        ret 0;
+    }
+
+    test tcp_config__rejects_invalid_args_without_modifying_group_or_listener {
+        var chk: testing.Testing;
+        if (io.chk_init(?chk) == 0) { ret 1; }
+        fin { testing.dnit(?chk); }
+        val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+        var g:        D.Group;
+        var busy_g:   D.Group     = D.Group{seq: 7};
+        var no_alloc: A.Allocator = @alloc;
+        no_alloc.fn_allocate = nil;
+        var no_free: A.Allocator = @alloc;
+        no_free.fn_deallocate = nil;
+        var no_xfer: B.Device = cpu.HOST;
+        no_xfer.transfer = nil;
+        var no_sync: B.Device = cpu.HOST;
+        no_sync.pending     = 1;
+        no_sync.synchronize = nil;
+        var dctx: io.SpyDevCtx;
+        var spy:  B.Device = io.spy_device(?dctx);
+
+        val ep0:        ip.Endpoint = ip.endpoint(127, 0, 0, 1, 0);
+        val ep_nonzero: ip.Endpoint = ip.endpoint(127, 0, 0, 1, 9);
+        val solo_cfg:   Config      = Config{endpoint: ep0, world: 1, rank: 0, timeout_ms: 1000};
+
+        # invalid join_with arguments before opening any listener
+        if (io.err_eq(join_with(nil, alloc, ?spy, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                            { ret 2; }
+        if (io.err_eq(join_with(?busy_g, alloc, ?spy, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                        { ret 3; }
+        if (busy_g.seq != 7 || busy_g.world != 0 || busy_g.device != nil)                                                                                                                   { ret 4; }
+        if (io.err_eq(join_with(?g, nil, ?spy, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                               { ret 5; }
+        if (io.err_eq(join_with(?g, ?no_alloc, ?spy, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                         { ret 6; }
+        if (io.err_eq(join_with(?g, ?no_free, ?spy, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                          { ret 7; }
+        if (io.err_eq(join_with(?g, alloc, nil, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                              { ret 8; }
+        if (io.err_eq(join_with(?g, alloc, ?no_xfer, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                         { ret 9; }
+        if (io.err_eq(join_with(?g, alloc, ?no_sync, solo_cfg, nil), D.Error.configuration{}) == 0)                                                                                         { ret 10; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 0, rank: 0, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                           { ret 11; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep_nonzero, world: 2, rank: 2, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                    { ret 12; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 1, rank: 1, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                           { ret 13; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 1, rank: 0, timeout_ms: 0}, nil), D.Error.configuration{}) == 0)                                              { ret 14; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 1, rank: 0, timeout_ms: D.MAX_TIMEOUT_MS + 1}, nil), D.Error.configuration{}) == 0)                           { ret 15; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 1, rank: 0, timeout_ms: 1000, startup_timeout_ms: D.MAX_TIMEOUT_MS + 1}, nil), D.Error.configuration{}) == 0) { ret 16; }
+        if (io.err_eq(join_with(?g, alloc, ?spy, Config{endpoint: ep0, world: 2, rank: 0, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                           { ret 17; }
+        if (!C.group_is_empty(?g) || spy.users != 0)                                                                                                                                        { ret 18; }
+
+        var dead_ln: Listener;
+        val r0_cfg:  Config = Config{endpoint: ep_nonzero, world: 2, rank: 0, timeout_ms: 1000};
+        if (io.err_eq(join_listener_with(nil, ?g, alloc, ?spy, r0_cfg, nil), D.Error.configuration{}) == 0)      { ret 19; }
+        if (io.err_eq(join_listener_with(?dead_ln, ?g, alloc, ?spy, r0_cfg, nil), D.Error.configuration{}) == 0) { ret 20; }
+        if (!C.group_is_empty(?g) || spy.users != 0)                                                             { ret 21; }
+
+        # listen(nil, ...) rejects without mutating bound
+        var nil_bound: ip.Endpoint = ip.endpoint(1, 2, 3, 4, 55);
+        if (io.err_eq(listen(nil, ep0, ?nil_bound), D.Error.configuration{}) == 0) { ret 48; }
+        if (nil_bound.port != 55 || !ip.addr_equal(nil_bound.addr, ip.addr_v4(ip.ipv4(1, 2, 3, 4)))) {
+            ret 49;
+        }
+
+        # open a real listener and verify join_listener_with guards and double-listen refusal
+        var ln:     Listener;
+        var bound:  ip.Endpoint;
+        var bound2: ip.Endpoint;
+        if (io.err_eq(listen(?ln, ep0, ?bound), D.Error.ok{}) == 0) { ret 22; }
+        fin { close_listener(?ln); }
+        if (ln.active == 0 || bound.port == 0 || !ip.addr_equal(bound.addr, ip.addr_v4(ip.ipv4_loopback()))) { ret 23; }
+
+        if (io.err_eq(listen(?ln, ep0, ?bound2), D.Error.configuration{}) == 0) { ret 24; }
+        if (ln.active == 0 || bound2.port != 0)                                 { ret 25; }
+
+        val active_r0: Config = Config{endpoint: bound, world: 2, rank: 0, timeout_ms: 1000};
+        if (io.err_eq(join_listener_with(?ln, nil, alloc, ?spy, active_r0, nil), D.Error.configuration{}) == 0)                                                                                             { ret 26; }
+        if (io.err_eq(join_listener_with(?ln, ?busy_g, alloc, ?spy, active_r0, nil), D.Error.configuration{}) == 0)                                                                                         { ret 27; }
+        if (busy_g.seq != 7 || busy_g.world != 0 || busy_g.device != nil || ln.active == 0)                                                                                                                 { ret 28; }
+        if (io.err_eq(join_listener_with(?ln, ?g, nil, ?spy, active_r0, nil), D.Error.configuration{}) == 0)                                                                                                { ret 29; }
+        if (io.err_eq(join_listener_with(?ln, ?g, ?no_alloc, ?spy, active_r0, nil), D.Error.configuration{}) == 0)                                                                                          { ret 30; }
+        if (io.err_eq(join_listener_with(?ln, ?g, ?no_free, ?spy, active_r0, nil), D.Error.configuration{}) == 0)                                                                                           { ret 31; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, nil, active_r0, nil), D.Error.configuration{}) == 0)                                                                                               { ret 32; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?no_xfer, active_r0, nil), D.Error.configuration{}) == 0)                                                                                          { ret 33; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?no_sync, active_r0, nil), D.Error.configuration{}) == 0)                                                                                          { ret 34; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?spy, Config{endpoint: bound, world: 2, rank: 1, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                           { ret 35; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?spy, Config{endpoint: bound, world: 1, rank: 0, timeout_ms: 1000}, nil), D.Error.configuration{}) == 0)                                           { ret 36; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?spy, Config{endpoint: bound, world: 2, rank: 0, timeout_ms: 0}, nil), D.Error.configuration{}) == 0)                                              { ret 37; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?spy, Config{endpoint: bound, world: 2, rank: 0, timeout_ms: D.MAX_TIMEOUT_MS + 1}, nil), D.Error.configuration{}) == 0)                           { ret 38; }
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?spy, Config{endpoint: bound, world: 2, rank: 0, timeout_ms: 1000, startup_timeout_ms: D.MAX_TIMEOUT_MS + 1}, nil), D.Error.configuration{}) == 0) { ret 39; }
+        if (ln.active == 0 || !C.group_is_empty(?g) || spy.users != 0)                                                                                                                                      { ret 40; }
+
+        # B.attach failure (saturated users) must leave listener active and open and group empty
+        var sat_ctx: io.SpyDevCtx;
+        var sat_dev: B.Device = io.spy_device(?sat_ctx);
+        sat_dev.users = ~(0::usize);
+        if (io.err_eq(join_listener_with(?ln, ?g, alloc, ?sat_dev, active_r0, nil), D.Error.configuration{}) == 0) { ret 50; }
+        if (ln.active != 1 || !io_handle.socket_is_valid(ln.socket.handle))                                        { ret 51; }
+        if (!C.group_is_empty(?g) || sat_dev.users != ~(0::usize))                                                 { ret 52; }
+        sat_dev.users = 0;
+        if (!B.close(?sat_dev)) { ret 53; }
+
+        close_listener(?ln);
+        if (ln.active != 0) { ret 41; }
+        close_listener(?ln);
+        if (ln.active != 0) { ret 42; }
+        close_listener(nil);
+
+        # optional bound == nil succeeds and closes cleanly
+        var ln2: Listener;
+        if (io.err_eq(listen(?ln2, ep0, nil), D.Error.ok{}) == 0) { ret 43; }
+        fin { close_listener(?ln2); }
+        if (ln2.active == 0) { ret 44; }
+        close_listener(?ln2);
+        if (ln2.active != 0) { ret 45; }
+
+        if (!B.close(?spy))       { ret 46; }
+        if (!testing.clean(?chk)) { ret 47; }
+    }
+
+    test tcp_bootstrap__world_one_opens_zero_sockets_and_leaves_send_recv_nil {
+        var chk: testing.Testing;
+        if (io.chk_init(?chk) == 0) { ret 1; }
+        fin { testing.dnit(?chk); }
+        val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+        var g:  D.Group;
+        val rc: D.Error = join_with(?g, alloc, ?cpu.HOST, Config{endpoint: ip.Endpoint{}, world: 1, rank: 0, timeout_ms: 1000}, nil);
+        if (io.err_eq(rc, D.Error.ok{}) == 0)                     { ret 2; }
+        if (g.world != 1 || g.rank != 0 || g.device != ?cpu.HOST) { ret 3; }
+        if (g.timeout_ms != 1000)                                 { ret 4; }
+        if (g.send != nil || g.recv != nil || g.faulted != 0)     { ret 5; }
+        val st: *io.TcpState = g.context::*io.TcpState;
+        if (st == nil)                                                   { ret 12; }
+        if (st.has_net != 0 || st.has_listener != 0)                     { ret 13; }
+        if (io_handle.socket_is_valid(st.listener.handle))               { ret 14; }
+        if (io.err_eq(D.send(?g, nil, 0), D.Error.configuration{}) == 0) { ret 6; }
+        if (io.err_eq(D.recv(?g, nil, 0), D.Error.configuration{}) == 0) { ret 7; }
+        if (g.faulted != 0 || !sel g.last_error.ok)                      { ret 8; }
+        D.dnit(?g);
+        if (!C.group_is_empty(?g)) { ret 9; }
+        D.dnit(?g);
+        if (!C.group_is_empty(?g)) { ret 10; }
+        if (!testing.clean(?chk))  { ret 11; }
+    }
+
+    test tcp_bootstrap__two_and_three_ranks_loopback_join_and_dnit {
+        var g2:  [TEST_MAX_RANKS]D.Group;
+        val r2a: i32 = loopback_world_on_groups(2, ?g2);
+        if (r2a != 0) { ret r2a; }
+        val r2b: i32 = loopback_world_on_groups(2, ?g2);
+        if (r2b != 0) { ret 30 + r2b; }
+
+        var g3:  [TEST_MAX_RANKS]D.Group;
+        val r3a: i32 = loopback_world_on_groups(3, ?g3);
+        if (r3a != 0) { ret 80 + r3a; }
+        val r3b: i32 = loopback_world_on_groups(3, ?g3);
+        if (r3b != 0) { ret 120 + r3b; }
+    }
+
+    test tcp_bootstrap__worker_retries_refused_until_startup_timeout {
+        var chk: testing.Testing;
+        if (io.chk_init(?chk) == 0) { ret 1; }
+        fin { testing.dnit(?chk); }
+        val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+        var guard: io.RefusedGuard;
+        var ep:    ip.Endpoint;
+        if (io.open_refused_guard(?guard, ?ep) == 0) { ret 2; }
+        fin { io.close_refused_guard(?guard); }
+        if (ep.port == 0) { ret 3; }
+
+        var g:     D.Group;
+        val start: time.InstantClock = time.instant();
+        if (sel start.err) { ret 4; }
+        val rc: D.Error = join_with(
+            ?g,
+            alloc,
+            ?cpu.HOST,
+            Config{endpoint: ep, world: 2, rank: 1, timeout_ms: 10000, startup_timeout_ms: 120},
+            nil,
+        );
+        val elapsed: i64 = io.elapsed_ms(start.ok);
+
+        if (io.err_eq(rc, D.Error.timeout{}) == 0) { ret 5; }
+        if (elapsed < 80)                          { ret 6; }
+        if (!C.group_is_empty(?g))                 { ret 7; }
+        if (!testing.clean(?chk))                  { ret 8; }
+    }
+
+    test tcp_bootstrap__coordinator_startup_timeout_missing_worker {
+        var chk0: testing.Testing;
+        if (io.chk_init(?chk0) == 0) { ret 1; }
+        fin { testing.dnit(?chk0); }
+        val alloc0: *A.Allocator = testing.allocator_of(?chk0);
+
+        var ln: Listener;
+        var ep: ip.Endpoint;
+        if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 2; }
+        fin { close_listener(?ln); }
+
+        var ready: io.TestGate;
+        io.gate_init(?ready);
+        var j1: JoinJob = JoinJob{
+            ready: ?ready,
+            cfg:   Config{endpoint: ep, world: 3, rank: 1, timeout_ms: 10000, startup_timeout_ms: 10000},
+        };
+        var t1: thread.Thread;
+        val sp: thread.Operation = thread.spawn_with(run_join_job, (?j1)::*u8, ?t1);
+        if (sel sp.err) {
+            io.gate_dnit(?ready);
+            ret 3;
+        }
+
+        if (io.gate_wait_ms(?ready, 10000) == 0) {
+            close_listener(?ln);
+            thread.join(?t1);
+            io.gate_dnit(?ready);
+            ret 11;
+        }
+
+        var dctx0: io.SpyDevCtx;
+        var dev0:  B.Device = io.spy_device(?dctx0);
+        var g0:    D.Group;
+        val rc0:   D.Error  = join_listener_with(
+            ?ln,
+            ?g0,
+            alloc0,
+            ?dev0,
+            Config{endpoint: ep, world: 3, rank: 0, timeout_ms: 10000, startup_timeout_ms: 150},
+            nil,
+        );
+        close_listener(?ln);
+        val jn: thread.Operation = thread.join(?t1);
+        io.gate_dnit(?ready);
+
+        if (sel jn.err)                                                                    { ret 4; }
+        if (io.err_eq(rc0, D.Error.timeout{}) == 0)                                        { ret 5; }
+        if (!C.group_is_empty(?g0) || dev0.users != 0 || !B.close(?dev0))                  { ret 6; }
+        if (!testing.clean(?chk0))                                                         { ret 7; }
+        if (j1.alloc_ok == 0)                                                              { ret 8; }
+        if (!(sel j1.rc.timeout || sel j1.rc.peer_lost))                                   { ret 9; }
+        if (j1.g_empty == 0 || j1.users_after != 0 || j1.dev_closed == 0 || j1.clean == 0) { ret 10; }
+    }
+
+    test tcp_bootstrap__duplicate_rank_fails_fast_all_ranks {
+        var chk0: testing.Testing;
+        if (io.chk_init(?chk0) == 0) { ret 1; }
+        fin { testing.dnit(?chk0); }
+        val alloc0: *A.Allocator = testing.allocator_of(?chk0);
+
+        var ln: Listener;
+        var ep: ip.Endpoint;
+        if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 2; }
+        fin { close_listener(?ln); }
+
+        var j1: JoinJob = JoinJob{
+            cfg: Config{endpoint: ep, world: 3, rank: 1, timeout_ms: 10000, startup_timeout_ms: 10000},
+        };
+        var j2: JoinJob = JoinJob{
+            cfg: Config{endpoint: ep, world: 3, rank: 1, timeout_ms: 10000, startup_timeout_ms: 10000},
+        };
+        var t1: thread.Thread;
+        var t2: thread.Thread;
+
+        val sp1: thread.Operation = thread.spawn_with(run_join_job, (?j1)::*u8, ?t1);
+        if (sel sp1.err) { ret 4; }
+        val sp2: thread.Operation = thread.spawn_with(run_join_job, (?j2)::*u8, ?t2);
+        if (sel sp2.err) {
+            close_listener(?ln);
+            thread.join(?t1);
+            ret 5;
+        }
+
+        var dctx0: io.SpyDevCtx;
+        var dev0:  B.Device = io.spy_device(?dctx0);
+        var g0:    D.Group;
+        val rc0:   D.Error  = join_listener_with(
+            ?ln,
+            ?g0,
+            alloc0,
+            ?dev0,
+            Config{endpoint: ep, world: 3, rank: 0, timeout_ms: 10000, startup_timeout_ms: 10000},
+            nil,
+        );
+        close_listener(?ln);
+        val jn1: thread.Operation = thread.join(?t1);
+        val jn2: thread.Operation = thread.join(?t2);
+
+        if (sel jn1.err || sel jn2.err)                                                    { ret 6; }
+        if (io.err_eq(rc0, D.Error.configuration{}) == 0)                                  { ret 7; }
+        if (!C.group_is_empty(?g0) || dev0.users != 0 || !B.close(?dev0))                  { ret 9; }
+        if (!testing.clean(?chk0))                                                         { ret 10; }
+        if (j1.alloc_ok == 0 || j2.alloc_ok == 0)                                          { ret 11; }
+        if (!(sel j1.rc.configuration || sel j1.rc.peer_lost))                             { ret 12; }
+        if (!(sel j2.rc.configuration || sel j2.rc.peer_lost))                             { ret 13; }
+        if (!(sel j1.rc.configuration || sel j2.rc.configuration))                         { ret 14; }
+        if (j1.g_empty == 0 || j1.users_after != 0 || j1.dev_closed == 0 || j1.clean == 0) { ret 15; }
+        if (j2.g_empty == 0 || j2.users_after != 0 || j2.dev_closed == 0 || j2.clean == 0) { ret 16; }
+    }
+
+    test tcp_bootstrap__rogue_wire_errors_rejected {
+        val ra: i32 = run_rogue_case(ROGUE_BAD_MAGIC, 2, D.Error.mismatch{}, 1);
+        if (ra != 0) { ret ra; }
+        val rb: i32 = run_rogue_case(ROGUE_BAD_VERSION, 2, D.Error.mismatch{}, 1);
+        if (rb != 0) { ret 20 + rb; }
+        val rc: i32 = run_rogue_case(ROGUE_BAD_FLAGS, 2, D.Error.mismatch{}, 1);
+        if (rc != 0) { ret 40 + rc; }
+        val rd: i32 = run_rogue_case(ROGUE_WRONG_WORLD, 2, D.Error.mismatch{}, 1);
+        if (rd != 0) { ret 80 + rd; }
+        val re: i32 = run_rogue_case(ROGUE_RANK_ZERO, 2, D.Error.configuration{}, 1);
+        if (re != 0) { ret 100 + re; }
+        val rf: i32 = run_rogue_case(ROGUE_RANK_OOB, 2, D.Error.configuration{}, 1);
+        if (rf != 0) { ret 120 + rf; }
+        val rg: i32 = run_rogue_case(ROGUE_TRUNCATED, 2, D.Error.peer_lost{}, 0);
+        if (rg != 0) { ret 140 + rg; }
+        val rh: i32 = run_rogue_case(ROGUE_EARLY_DROP, 3, D.Error.peer_lost{}, 1);
+        if (rh != 0) { ret 160 + rh; }
+        val ri: i32 = run_rogue_case(ROGUE_EXTRA_BYTES, 3, D.Error.mismatch{}, 1);
+        if (ri != 0) { ret 180 + ri; }
+    }
+
+    test tcp_bootstrap__cancelled_watch_preserves_eof {
+        val cancel_read: io_error.Error = io_error.make(io_error.CANCELLED, io_error.OP_READ);
+
+        # (1) cancelled watch with EOF latches peer_lost / BOOT_PEER_LOST
+        var c1:      io_runtime.Completion = io_runtime.Completion{has_error: true, error: cancel_read, end_of_stream: true};
+        var err1:    D.Error               = D.Error.ok{};
+        var status1: u8                    = 0;
+        var fault1:  u1                    = 0;
+        handle_quiesce_watch_completion(?c1, ?err1, ?status1, ?fault1);
+        if (fault1 != 1)                               { ret 1; }
+        if (io.err_eq(err1, D.Error.peer_lost{}) == 0) { ret 2; }
+        if (status1 != wire.BOOT_PEER_LOST)            { ret 3; }
+
+        # (2) cancelled watch without EOF records no fault
+        var c2:      io_runtime.Completion = io_runtime.Completion{has_error: true, error: cancel_read, end_of_stream: false};
+        var err2:    D.Error               = D.Error.ok{};
+        var status2: u8                    = 0;
+        var fault2:  u1                    = 0;
+        handle_quiesce_watch_completion(?c2, ?err2, ?status2, ?fault2);
+        if (fault2 != 0)                        { ret 4; }
+        if (io.err_eq(err2, D.Error.ok{}) == 0) { ret 5; }
+        if (status2 != 0)                       { ret 6; }
+
+        # (3) readable watch without error and without EOF latches mismatch / BOOT_BAD_PROTO
+        var c3:      io_runtime.Completion = io_runtime.Completion{has_error: false, end_of_stream: false};
+        var err3:    D.Error               = D.Error.ok{};
+        var status3: u8                    = 0;
+        var fault3:  u1                    = 0;
+        handle_quiesce_watch_completion(?c3, ?err3, ?status3, ?fault3);
+        if (fault3 != 1)                              { ret 7; }
+        if (io.err_eq(err3, D.Error.mismatch{}) == 0) { ret 8; }
+        if (status3 != wire.BOOT_BAD_PROTO)           { ret 9; }
+
+        # (4) readable watch without error and with EOF latches peer_lost / BOOT_PEER_LOST
+        var c4:      io_runtime.Completion = io_runtime.Completion{has_error: false, end_of_stream: true};
+        var err4:    D.Error               = D.Error.ok{};
+        var status4: u8                    = 0;
+        var fault4:  u1                    = 0;
+        handle_quiesce_watch_completion(?c4, ?err4, ?status4, ?fault4);
+        if (fault4 != 1)                               { ret 10; }
+        if (io.err_eq(err4, D.Error.peer_lost{}) == 0) { ret 11; }
+        if (status4 != wire.BOOT_PEER_LOST)            { ret 12; }
+    }
+
+    test tcp_bootstrap__oom_injection_cleans_up_without_leaks {
+        # (a) world == 1 join_with
+        var saw_ok: u1    = 0;
+        var ord:    usize = 1;
+        for (ord <= OOM_MAX_ORDINAL) {
+            var chk: testing.Testing;
+            if (io.chk_init(?chk) == 0) { ret 1; }
+            fin { testing.dnit(?chk); }
+            testing.fail_at_ordinal(?chk, ord);
+
+            var dctx: io.SpyDevCtx;
+            var dev:  B.Device = io.spy_device(?dctx);
+            var g:    D.Group;
+            val rc:   D.Error  = join_with(?g, testing.allocator_of(?chk), ?dev, Config{endpoint: ip.Endpoint{}, world: 1, rank: 0, timeout_ms: 1000}, nil);
+            val ref:  usize    = testing.refused_count(?chk);
+            if (ref > 1) { ret 2; }
+            if (ref == 1) {
+                if (io.err_eq(rc, D.Error.allocation{}) == 0) { ret 3; }
+                if (!C.group_is_empty(?g))                    { ret 4; }
+                if (dev.users != 0 || !B.close(?dev))         { ret 5; }
+                if (testing.leaked(?chk))                     { ret 6; }
+                if (!testing.clean(?chk))                     { ret 7; }
+            }
+            or {
+                if (io.err_eq(rc, D.Error.ok{}) == 0) { ret 8; }
+                if (dev.users != 1)                   { ret 9; }
+                D.dnit(?g);
+                if (!C.group_is_empty(?g))            { ret 10; }
+                if (dev.users != 0 || !B.close(?dev)) { ret 11; }
+                if (testing.leaked(?chk))             { ret 12; }
+                if (!testing.clean(?chk))             { ret 13; }
+                saw_ok = 1;
+                brk;
+            }
+            ord = ord + 1;
+        }
+        if (saw_ok == 0) { ret 14; }
+
+        # (b) world == 2 rank 0 join_listener_with
+        var saw_refusal: u1 = 0;
+        saw_ok = 0;
+        ord    = 1;
+        for (ord <= OOM_MAX_ORDINAL) {
+            var chk0: testing.Testing;
+            if (io.chk_init(?chk0) == 0) { ret 21; }
+            fin { testing.dnit(?chk0); }
+            testing.fail_at_ordinal(?chk0, ord);
+
+            var ln: Listener;
+            var ep: ip.Endpoint;
+            if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 22; }
+            fin { close_listener(?ln); }
+
+            var j1: JoinJob = JoinJob{
+                cfg: Config{endpoint: ep, world: 2, rank: 1, timeout_ms: 2000, startup_timeout_ms: 250},
+            };
+            var t1: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_join_job, (?j1)::*u8, ?t1);
+            if (sel sp.err) { ret 23; }
+
+            var dctx0: io.SpyDevCtx;
+            var dev0:  B.Device = io.spy_device(?dctx0);
+            var g0:    D.Group;
+            val rc0:   D.Error  = join_listener_with(
+                ?ln,
+                ?g0,
+                testing.allocator_of(?chk0),
+                ?dev0,
+                Config{endpoint: ep, world: 2, rank: 0, timeout_ms: 2000, startup_timeout_ms: 250},
+                nil,
+            );
+            close_listener(?ln);
+            val jn:  thread.Operation = thread.join(?t1);
+            val ref: usize            = testing.refused_count(?chk0);
+            if (sel jn.err)       { ret 24; }
+            if (j1.alloc_ok == 0) { ret 25; }
+            if (ref > 1)          { ret 26; }
+            if (ref == 1) {
+                saw_refusal = 1;
+                if (io.err_eq(rc0, D.Error.allocation{}) == 0)                                     { ret 27; }
+                if (!C.group_is_empty(?g0))                                                        { ret 28; }
+                if (dev0.users != 0 || !B.close(?dev0))                                            { ret 29; }
+                if (testing.leaked(?chk0) || !testing.clean(?chk0))                                { ret 30; }
+                if (!(sel j1.rc.peer_lost || sel j1.rc.timeout || sel j1.rc.allocation))           { ret 31; }
+                if (j1.g_empty == 0 || j1.users_after != 0 || j1.dev_closed == 0 || j1.clean == 0) { ret 32; }
+            }
+            or {
+                if (io.err_eq(rc0, D.Error.ok{}) == 0) { ret 33; }
+                if (dev0.users != 1)                   { ret 34; }
+                D.dnit(?g0);
+                if (!C.group_is_empty(?g0) || dev0.users != 0 || !B.close(?dev0))                  { ret 35; }
+                if (testing.leaked(?chk0) || !testing.clean(?chk0))                                { ret 36; }
+                if (io.err_eq(j1.rc, D.Error.ok{}) == 0)                                           { ret 37; }
+                if (j1.g_empty == 0 || j1.users_after != 0 || j1.dev_closed == 0 || j1.clean == 0) { ret 38; }
+                saw_ok = 1;
+                brk;
+            }
+            ord = ord + 1;
+        }
+        if (saw_ok == 0)      { ret 39; }
+        if (saw_refusal == 0) { ret 40; }
+
+        # (c) world == 2 worker join_with
+        saw_refusal = 0;
+        saw_ok      = 0;
+        ord         = 1;
+        for (ord <= OOM_MAX_ORDINAL) {
+            var chk1: testing.Testing;
+            if (io.chk_init(?chk1) == 0) { ret 81; }
+            fin { testing.dnit(?chk1); }
+            testing.fail_at_ordinal(?chk1, ord);
+
+            var ln: Listener;
+            var ep: ip.Endpoint;
+            if (io.err_eq(listen(?ln, ip.endpoint(127, 0, 0, 1, 0), ?ep), D.Error.ok{}) == 0) { ret 82; }
+            fin { close_listener(?ln); }
+
+            var j0: JoinJob = JoinJob{
+                ln:           ?ln,
+                use_listener: 1,
+                cfg:          Config{endpoint: ep, world: 2, rank: 0, timeout_ms: 2000, startup_timeout_ms: 250},
+            };
+            var t0: thread.Thread;
+            val sp: thread.Operation = thread.spawn_with(run_join_job, (?j0)::*u8, ?t0);
+            if (sel sp.err) { ret 83; }
+
+            var dctx1: io.SpyDevCtx;
+            var dev1:  B.Device = io.spy_device(?dctx1);
+            var g1:    D.Group;
+            val rc1:   D.Error  = join_with(
+                ?g1,
+                testing.allocator_of(?chk1),
+                ?dev1,
+                Config{endpoint: ep, world: 2, rank: 1, timeout_ms: 2000, startup_timeout_ms: 250},
+                nil,
+            );
+            val jn: thread.Operation = thread.join(?t0);
+            close_listener(?ln);
+            val ref: usize = testing.refused_count(?chk1);
+            if (sel jn.err)       { ret 84; }
+            if (j0.alloc_ok == 0) { ret 85; }
+            if (ref > 1)          { ret 86; }
+            if (ref == 1) {
+                saw_refusal = 1;
+                if (io.err_eq(rc1, D.Error.allocation{}) == 0)                                     { ret 87; }
+                if (!C.group_is_empty(?g1))                                                        { ret 88; }
+                if (dev1.users != 0 || !B.close(?dev1))                                            { ret 89; }
+                if (testing.leaked(?chk1) || !testing.clean(?chk1))                                { ret 90; }
+                if (!(sel j0.rc.peer_lost || sel j0.rc.timeout || sel j0.rc.allocation))           { ret 91; }
+                if (j0.g_empty == 0 || j0.users_after != 0 || j0.dev_closed == 0 || j0.clean == 0) { ret 92; }
+            }
+            or {
+                if (io.err_eq(rc1, D.Error.ok{}) == 0) { ret 93; }
+                if (dev1.users != 1)                   { ret 94; }
+                D.dnit(?g1);
+                if (!C.group_is_empty(?g1) || dev1.users != 0 || !B.close(?dev1))                  { ret 95; }
+                if (testing.leaked(?chk1) || !testing.clean(?chk1))                                { ret 96; }
+                if (io.err_eq(j0.rc, D.Error.ok{}) == 0)                                           { ret 97; }
+                if (j0.g_empty == 0 || j0.users_after != 0 || j0.dev_closed == 0 || j0.clean == 0) { ret 98; }
+                saw_ok = 1;
+                brk;
+            }
+            ord = ord + 1;
+        }
+        if (saw_ok == 0)      { ret 99; }
+        if (saw_refusal == 0) { ret 100; }
+    }
+}
+$or {
+    $error("smll.dist.tcp.bootstrap needs sockets, clock, io_queue, pages, and threads capabilities");
+}

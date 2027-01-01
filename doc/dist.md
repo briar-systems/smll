@@ -122,15 +122,15 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 
 ## Multi-process TCP transport (`smll.dist.tcp`)
 
-`smll.dist.tcp` coordinates ranks across processes (or loopback threads) over TCP sockets while keeping the `smll.dist` public API synchronous and blocking. It is guarded at compile time by `std.system.capability.HAS_SOCKETS && capability.HAS_CLOCK`.
+`smll.dist.tcp` coordinates ranks across processes (or loopback threads) over TCP sockets while keeping the `smll.dist` public API synchronous and blocking. It is guarded at compile time by `std.system.capability.HAS_SOCKETS && capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES && capability.HAS_THREADS`. Internally, `smll.dist.tcp` is organized into `wire`, `io`, `bootstrap`, and `collective` submodules under `src/dist/tcp/`, keeping `src/dist/tcp.mach` as a thin public facade.
 
 ### Bootstrap API and ephemeral ports
 
-- `Config` specifies `endpoint`, `world`, `rank`, `timeout_ms` (`1..=dist.MAX_TIMEOUT_MS`), and `startup_timeout_ms` (`0..=dist.MAX_TIMEOUT_MS`, where `0` defaults to `timeout_ms`).
+- `Config` specifies `endpoint` (ignored by `join_listener` and when `world == 1`, where port `0` is permitted; `join` requires a non-zero port when `world >= 2`), `world`, `rank`, `timeout_ms` (`1..=dist.MAX_TIMEOUT_MS`), and `startup_timeout_ms` (`0..=dist.MAX_TIMEOUT_MS`, where `0` defaults to `timeout_ms`).
 - `listen(?ln, endpoint, bound)` binds a nonblocking bootstrap `Listener` for rank 0. Port `0` requests an ephemeral port, and `bound` may be `nil` or receive the resolved bound `std.net.ip.Endpoint`.
 - `close_listener(?ln)` closes an active `Listener` and clears its state idempotently (safe when `nil` or already inactive).
-- `join_listener(?ln, ?g, ?alloc, device, cfg)` bootstraps rank 0 for `world >= 2` (`rank == 0`) using a pre-bound `Listener`, taking ownership of the socket and clearing `ln`.
-- `join(?g, ?alloc, device, cfg)` bootstraps workers, single-rank groups (`world == 1`), or rank 0 on a fixed non-zero port (port `0` is rejected when `world >= 2`; use `listen` + `join_listener` for ephemeral ports).
+- `join_listener(?ln, ?g, ?alloc, device, cfg)` bootstraps rank 0 for `world >= 2` (`rank == 0`) using a pre-bound `Listener` (`cfg.endpoint` is ignored). It leaves `ln` untouched on validation, deadline, or `B.attach(device)` failure, and consumes `ln` (clearing it, and closing the socket on later failure) once those checks pass.
+- `join(?g, ?alloc, device, cfg)` bootstraps workers, single-rank groups (`world == 1`, where `cfg.endpoint` is ignored and port `0` is permitted), or rank 0 on a fixed non-zero port (port `0` is rejected when `world >= 2`; use `listen` + `join_listener` for ephemeral ports).
 - When `world == 1`, `join` opens zero sockets and skips `io_runtime.Runtime` and `net_async.Driver` initialization.
 - Workers retry `ECONNREFUSED` (`io_error.REFUSED`) with bounded exponential backoff (`10 ms` initial, doubling up to `100 ms`) up to `startup_timeout_ms`.
 - Duplicate or invalid ranks, `world` or protocol mismatches, or early disconnect of an already-acked worker abort bootstrap fail-fast across waiting ranks.
@@ -146,7 +146,8 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 
 ### Wire framing and `writes_started` boundary
 
-- Every collective frame uses a fixed little-endian binary envelope beginning with magic `'SMLT'`, version `1`, message type, flag byte, and `seq` (bootstrap frames carry `world` at bytes 8..15 instead of `seq`). Decoders require zero reserved bytes, closed-set enum and flag values, `seq == g.seq` on collective frames, and `payload_bytes == expected_bytes` on `COLL_DATA` before reading payload bytes.
+- Every collective frame uses a fixed little-endian binary envelope beginning with magic `'SMLT'`, version `1`, message type, flag byte, and `seq` (bootstrap frames carry `world` at bytes 8..15 instead of `seq`). Decoders require zero reserved bytes, closed-set enum and flag values, strict fault error-code whitelists (`DEC_FAULT` / `ACK_FAULT`: `mismatch`, `timeout`, `peer_lost`, `backend`, `allocation`; `COLL_ACK_UP(0)`: `timeout`, `backend` only), `seq == g.seq` on collective frames, and `payload_bytes == expected_bytes` on `COLL_DATA` before reading payload bytes.
+- On best-effort fault replies (both bootstrap and collective), the sender writes the fault frame, half-closes writes (`submit_shutdown_write`), and briefly drains bounded unread inbound bytes (up to 64 KiB within `min(now + 50 ms, caller_deadline)`) before closing abortively so TCP does not emit an `RST` that wipes the fault frame.
 - Stage 1 pre-allocates all staging buffers before sending or awaiting `COLL_HELLO` (`result_buf` and, on rank 0 for reductions, `chunk_pool`; on workers, `local_buf`), so local OOM votes recoverably (`Error.allocation` on the failing rank and `Error.peer_rejected` on healthy peers).
 - **Before writes begin (`writes_started == 0`):** truncation, EOF, framing errors, mismatches, and timeouts latch `g.faulted = 1`, close all sockets immediately, and leave `dst` untouched (`unloaded == 0`, `version` unchanged).
 - **After writes begin (`writes_started == 1`):** upload or `B.sync` failures, timeouts, rank 0 `COLL_ACK_UP` failures, and lost, malformed, or faulted `COLL_ACK_DOWN` frames skip the version bump, run one best-effort cleanup `B.sync` when `device.pending != 0` and no drain ran yet, mark `dst.store`, `dst.store.root.store`, and every `.severed` view `unloaded = 1`, latch `g.faulted = 1`, close all sockets immediately, and return a fatal error (never `ok` or `peer_rejected`).
