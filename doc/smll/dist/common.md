@@ -31,6 +31,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`sm
 | [`preflight_local`](#preflight_local) | validate collective operation arguments, src, and dst locally so every rank can still join preflight |
 | [`preflight_p2p_src`](#preflight_p2p_src) | validate point-to-point source tensor across all seven dtypes (T.bind and T.sever accepted) |
 | [`preflight_p2p_dst`](#preflight_p2p_dst) | validate point-to-point destination tensor (adds owned-storage requirement over preflight_p2p_src) |
+| [`preflight_all_to_all_v`](#preflight_all_to_all_v) | validate variable-split all_to_all_v arguments and snapshotted count arrays locally |
 | [`mark_unusable`](#mark_unusable) | mark dst, its root storage, and every severed view chained off root as unloaded (never released) |
 | [`bump_storage_version`](#bump_storage_version) | advance version on s and its root storage when distinct |
 | [`reduce_staged`](#reduce_staged) | reduce world host-staged rank buffers in fixed rank order 0..world-1 into rank 0's buffer |
@@ -46,6 +47,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`sm
 | `OP_REDUCE_SCATTER` | `u8` | `3` | collective opcode identifying reduce_scatter |
 | `OP_BROADCAST` | `u8` | `4` | collective opcode identifying broadcast |
 | `OP_ALL_TO_ALL` | `u8` | `5` | collective opcode identifying all_to_all |
+| `OP_ALL_TO_ALL_V` | `u8` | `6` | collective opcode identifying all_to_all_v |
 | `REDUCE_SUM` | `u8` | `0` | reduction wire code identifying sum |
 | `REDUCE_MEAN` | `u8` | `1` | reduction wire code identifying mean |
 | `REDUCE_MIN` | `u8` | `2` | reduction wire code identifying min |
@@ -261,6 +263,41 @@ validate point-to-point destination tensor (adds owned-storage requirement over 
 | `device` | expected backing device for this rank |
 | `out_desc` | output destination descriptor written only on ok |
 | **returns** | ok on success, or configuration, device, or shape on local rejection |
+
+### preflight_all_to_all_v
+
+```mach
+pub fun preflight_all_to_all_v(
+    world: usize,
+    src: *smll.tensor.Tensor,
+    dst: *smll.tensor.Tensor,
+    dtype: smll.backend.DType,
+    device: *smll.backend.Device,
+    send_counts: *usize,
+    recv_counts: *usize,
+    send_byte_offs: *usize,
+    recv_byte_offs: *usize,
+    src_desc: *TensorDesc,
+    dst_desc: *TensorDesc,
+) smll.dist.Error
+```
+
+validate variable-split all_to_all_v arguments and snapshotted count arrays locally
+
+| Parameter | |
+| :--- | :--- |
+| `world` | total rank count |
+| `src` | source tensor (must be nil when send counts sum to zero, non-nil otherwise) |
+| `dst` | destination tensor (must be nil when recv counts sum to zero, non-nil otherwise) |
+| `dtype` | explicit common element representation across all ranks and non-empty tensors |
+| `device` | expected backing device for this rank |
+| `send_counts` | caller-snapshotted array of world send element counts |
+| `recv_counts` | caller-snapshotted array of world receive element counts |
+| `send_byte_offs` | output array of world checked send byte offsets |
+| `recv_byte_offs` | output array of world checked receive byte offsets |
+| `src_desc` | output source descriptor written only on ok (preserves explicit dtype when empty) |
+| `dst_desc` | output destination descriptor written only on ok (preserves explicit dtype when empty) |
+| **returns** | ok on success, or configuration, dtype, device, alias, or shape on local rejection |
 
 ### mark_unusable
 
