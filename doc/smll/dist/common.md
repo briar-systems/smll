@@ -45,6 +45,7 @@ Uses types from [`smll.backend`](../backend.md), [`smll.dist`](../dist.md), [`sm
 | `OP_ALL_GATHER` | `u8` | `2` | collective opcode identifying all_gather |
 | `OP_REDUCE_SCATTER` | `u8` | `3` | collective opcode identifying reduce_scatter |
 | `OP_BROADCAST` | `u8` | `4` | collective opcode identifying broadcast |
+| `OP_ALL_TO_ALL` | `u8` | `5` | collective opcode identifying all_to_all |
 | `REDUCE_SUM` | `u8` | `0` | reduction wire code identifying sum |
 | `REDUCE_MEAN` | `u8` | `1` | reduction wire code identifying mean |
 | `REDUCE_MIN` | `u8` | `2` | reduction wire code identifying min |
@@ -219,7 +220,7 @@ validate collective operation arguments, src, and dst locally so every rank can 
 
 | Parameter | |
 | :--- | :--- |
-| `op` | collective opcode (OP_ALL_REDUCE, OP_ALL_GATHER, OP_REDUCE_SCATTER, or OP_BROADCAST) |
+| `op` | collective opcode (OP_ALL_REDUCE, OP_ALL_GATHER, OP_REDUCE_SCATTER, OP_BROADCAST, or OP_ALL_TO_ALL) |
 | `rank` | caller rank index |
 | `world` | total rank count |
 | `root` | broadcast root rank (ignored for non-broadcast ops) |

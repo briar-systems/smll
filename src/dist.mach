@@ -2,8 +2,9 @@
 # contract over device-resident tensors. backend transports implement Group callbacks
 #
 # groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
-# with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
-# explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
+# with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, broadcast (with
+# explicit root), and all_to_all are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
+# ReduceOp.max reductions;
 # sync_gradients coordinates manifest agreement, presence masking, and mean gradient reduction across model parameters;
 # step and scaled_step coordinate consensus optimizer steps returning StepOutcome (named by step_name);
 # send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
@@ -111,6 +112,7 @@ pub tag StepOutcome: u8 {
 # all_gather:     transport implementation taking (context, group, src, dst, deadline)
 # reduce_scatter: transport implementation taking (context, group, src, dst, op, deadline)
 # broadcast:      transport implementation taking (context, group, src, dst, root, deadline)
+# all_to_all:     transport implementation taking (context, group, src, dst, deadline)
 # send:           transport implementation taking (context, group, src, dst_rank, deadline)
 # recv:           transport implementation taking (context, group, dst, src_rank, deadline)
 # leave:          transport teardown hook taking (context, group), nil for none
@@ -128,6 +130,7 @@ pub rec Group {
     all_gather:     fun(ptr, *Group, *T.Tensor, *T.Tensor, time.Instant) Error;
     reduce_scatter: fun(ptr, *Group, *T.Tensor, *T.Tensor, ReduceOp, time.Instant) Error;
     broadcast:      fun(ptr, *Group, *T.Tensor, *T.Tensor, usize, time.Instant) Error;
+    all_to_all:     fun(ptr, *Group, *T.Tensor, *T.Tensor, time.Instant) Error;
     send:           fun(ptr, *Group, *T.Tensor, usize, time.Instant) Error;
     recv:           fun(ptr, *Group, *T.Tensor, usize, time.Instant) Error;
     leave:          fun(ptr, *Group);
@@ -194,6 +197,16 @@ fun broadcast_guarded(g: *Group, src: *T.Tensor, dst: *T.Tensor, root: usize) Er
     if (!sel prep_err.ok) { ret prep_err; }
 
     val result: Error = g.broadcast(g.context, g, src, dst, root, deadline);
+    g.last_error = result;
+    ret result;
+}
+
+fun all_to_all_guarded(g: *Group, src: *T.Tensor, dst: *T.Tensor) Error {
+    var deadline: time.Instant;
+    val prep_err: Error = prepare_call(g, g.all_to_all != nil, ?deadline);
+    if (!sel prep_err.ok) { ret prep_err; }
+
+    val result: Error = g.all_to_all(g.context, g, src, dst, deadline);
     g.last_error = result;
     ret result;
 }
@@ -282,6 +295,28 @@ pub fun broadcast(g: *Group, src: *T.Tensor, dst: *T.Tensor, root: usize) Error 
     fin { atomic.store_u32(?g.busy, 0); }
 
     ret broadcast_guarded(g, src, dst, root);
+}
+
+# exchange equal-sized slices between every pair of ranks in g
+#
+# validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+# computes a checked monotonic deadline from g.timeout_ms before invoking g.all_to_all. updates g.last_error to the
+# returned outcome on deadline failure or callback return. a missing callback returns local configuration without
+# modifying g.seq, g.last_error, or g.faulted. requires src.count == dst.count divisible by g.world with checked
+# chunk count and byte products, placing chunk d of rank s's src into slot s of rank d's dst; same-buffer src/dst
+# aliasing is rejected (no in-place all-to-all)
+# ---
+# g:   active group handle owned exclusively by the calling thread at a stable address
+# src: input tensor on g.device, forwarded to transport preflight even when nil; must not alias dst's buffer
+# dst: output tensor on g.device with dst.count == src.count divisible by g.world, distinct from src's buffer, forwarded even when nil
+# ret: ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome
+pub fun all_to_all(g: *Group, src: *T.Tensor, dst: *T.Tensor) Error {
+    if (g == nil) { ret Error.configuration{}; }
+    var expected: u32 = 0;
+    if (!atomic.cas_u32(?g.busy, ?expected, 1)) { ret Error.configuration{}; }
+    fin { atomic.store_u32(?g.busy, 0); }
+
+    ret all_to_all_guarded(g, src, dst);
 }
 
 # send src directly to dst_rank on a per-pair sequence space disjoint from g.seq
@@ -1469,6 +1504,7 @@ rec MockGroupState {
     bcast_calls:       usize;
     send_calls:        usize;
     recv_calls:        usize;
+    all_to_all_calls:  usize;
     leave_calls:       usize;
     last_ctx:          ptr;
     last_group:        *Group;
@@ -1481,7 +1517,7 @@ rec MockGroupState {
     seen_busy:         u32;
     busy_after_nested: u32;
     nested_mask:       u8;
-    nested_errs:       [6]Error;
+    nested_errs:       [7]Error;
     return_err:        Error;
     set_fault:         u1;
     leave_ctx:         ptr;
@@ -1513,6 +1549,7 @@ fun finish_mock(s: *MockGroupState, g: *Group, src: *T.Tensor, dst: *T.Tensor) E
         if ((mask & 8) != 0)            { s.nested_errs[3] = broadcast(g, src, dst, 0); }
         if ((mask & 16) != 0)           { s.nested_errs[4] = send(g, src, peer); }
         if ((mask & 32) != 0)           { s.nested_errs[5] = recv(g, dst, peer); }
+        if ((mask & 64) != 0)           { s.nested_errs[6] = all_to_all(g, src, dst); }
         s.busy_after_nested = g.busy;
     }
     if (s.set_fault) { g.faulted = 1; }
@@ -1567,6 +1604,13 @@ fun mock_recv(ctx: ptr, g: *Group, dst: *T.Tensor, src_rank: usize, deadline: ti
 }
 
 #[testing]
+fun mock_all_to_all(ctx: ptr, g: *Group, src: *T.Tensor, dst: *T.Tensor, deadline: time.Instant) Error {
+    val s: *MockGroupState = record_call(ctx, g, src, dst, deadline);
+    s.all_to_all_calls = s.all_to_all_calls + 1;
+    ret finish_mock(s, g, src, dst);
+}
+
+#[testing]
 fun mock_leave(ctx: ptr, g: *Group) {
     val s: *MockGroupState = ctx;
     s.leave_calls = s.leave_calls + 1;
@@ -1581,7 +1625,8 @@ fun mock_transfer(ctx: ptr, buf: *B.Buffer, off: usize, host: ptr, size: usize, 
 
 #[testing]
 fun total_calls(s: *MockGroupState) usize {
-    ret s.reduce_calls + s.gather_calls + s.scatter_calls + s.bcast_calls + s.send_calls + s.recv_calls;
+    ret s.reduce_calls + s.gather_calls + s.scatter_calls + s.bcast_calls + s.send_calls + s.recv_calls +
+        s.all_to_all_calls;
 }
 
 #[testing]
@@ -1591,7 +1636,8 @@ fun calls_for(s: *MockGroupState, kind: usize) usize {
     if (kind == 2) { ret s.scatter_calls; }
     if (kind == 3) { ret s.bcast_calls; }
     if (kind == 4) { ret s.send_calls; }
-    ret s.recv_calls;
+    if (kind == 5) { ret s.recv_calls; }
+    ret s.all_to_all_calls;
 }
 
 #[testing]
@@ -1601,7 +1647,8 @@ fun call_collective(kind: usize, g: *Group, src: *T.Tensor, dst: *T.Tensor, op: 
     if (kind == 2) { ret reduce_scatter(g, src, dst, op); }
     if (kind == 3) { ret broadcast(g, src, dst, root); }
     if (kind == 4) { ret send(g, src, peer); }
-    ret recv(g, dst, peer);
+    if (kind == 5) { ret recv(g, dst, peer); }
+    ret all_to_all(g, src, dst);
 }
 
 #[testing]
@@ -1621,8 +1668,11 @@ fun clear_own_callback(g: *Group, kind: usize) {
     or (kind == 4) {
         g.send = nil;
     }
-    or {
+    or (kind == 5) {
         g.recv = nil;
+    }
+    or {
+        g.all_to_all = nil;
     }
 }
 
@@ -1632,6 +1682,7 @@ fun set_only_callback(g: *Group, kind: usize) {
     g.all_gather     = nil;
     g.reduce_scatter = nil;
     g.broadcast      = nil;
+    g.all_to_all     = nil;
     g.send           = nil;
     g.recv           = nil;
     if (kind == 0) {
@@ -1649,8 +1700,11 @@ fun set_only_callback(g: *Group, kind: usize) {
     or (kind == 4) {
         g.send = mock_send;
     }
-    or {
+    or (kind == 5) {
         g.recv = mock_recv;
+    }
+    or {
+        g.all_to_all = mock_all_to_all;
     }
 }
 
@@ -1688,6 +1742,7 @@ fun make_mock_group(state: *MockGroupState, dev: *B.Device, world: usize, rank: 
         all_gather:     mock_all_gather,
         reduce_scatter: mock_reduce_scatter,
         broadcast:      mock_broadcast,
+        all_to_all:     mock_all_to_all,
         send:           mock_send,
         recv:           mock_recv,
         leave:          mock_leave,
@@ -1718,10 +1773,13 @@ fun check_rejects_invalid_and_faulted(kind: usize) i32 {
     if (!err_eq(call_collective(kind, ?g, nil, nil, ReduceOp.sum{}, 0, 1), Error.configuration{}) ||
         total_calls(?state) != 0 || state.leave_calls != 0 || g.busy != 0) { ret 5; }
 
-    g = base;
+    g            = base;
+    g.seq        = 3;
+    g.last_error = Error.timeout{};
     clear_own_callback(?g, kind);
     if (!err_eq(call_collective(kind, ?g, nil, nil, ReduceOp.sum{}, 0, 1), Error.configuration{}) ||
-        total_calls(?state) != 0 || state.leave_calls != 0 || g.busy != 0) { ret 6; }
+        total_calls(?state) != 0 || state.leave_calls != 0 || g.busy != 0 ||
+        g.seq != 3 || !err_eq(g.last_error, Error.timeout{}) || faulted(?g) != 0) { ret 6; }
 
     g            = base;
     g.timeout_ms = 0;
@@ -1823,10 +1881,14 @@ test dist_recv__rejects_invalid_and_faulted_groups {
     ret check_rejects_invalid_and_faulted(5);
 }
 
+test dist_all_to_all__rejects_invalid_and_faulted_groups {
+    ret check_rejects_invalid_and_faulted(6);
+}
+
 test dist_collectives__validate_only_own_callback {
     var dev:  B.Device = B.Device{transfer: mock_transfer};
     var only: usize    = 0;
-    for (only < 6) {
+    for (only < 7) {
         var state: MockGroupState;
         var g:     Group = Group{
             context:    ?state,
@@ -1839,20 +1901,23 @@ test dist_collectives__validate_only_own_callback {
         set_only_callback(?g, only);
 
         var target: usize = 0;
-        for (target < 6) {
+        for (target < 7) {
             if (target != only) {
                 val rej: Error = call_collective(target, ?g, nil, nil, ReduceOp.sum{}, 0, 1);
-                if (!err_eq(rej, Error.configuration{}))     { ret (only * 12 + target * 2 + 1)::i32; }
-                if (total_calls(?state) != 0 || g.busy != 0) { ret (only * 12 + target * 2 + 2)::i32; }
+                if (!err_eq(rej, Error.configuration{})) { ret (100 + only * 14 + target * 2)::i32; }
+                if (total_calls(?state) != 0 || g.busy != 0 || g.seq != 0 ||
+                    !err_eq(g.last_error, Error.shape{}) || faulted(?g) != 0) {
+                    ret (100 + only * 14 + target * 2 + 1)::i32;
+                }
             }
             target = target + 1;
         }
 
         val ok_err: Error = call_collective(only, ?g, nil, nil, ReduceOp.sum{}, 0, 1);
-        if (!err_eq(ok_err, Error.ok{}))                              { ret (80 + only * 4 + 1)::i32; }
-        if (!err_eq(g.last_error, Error.ok{}))                        { ret (80 + only * 4 + 2)::i32; }
-        if (calls_for(?state, only) != 1 || total_calls(?state) != 1) { ret (80 + only * 4 + 3)::i32; }
-        if (g.busy != 0)                                              { ret (80 + only * 4 + 4)::i32; }
+        if (!err_eq(ok_err, Error.ok{}))                              { ret (only * 4 + 1)::i32; }
+        if (!err_eq(g.last_error, Error.ok{}))                        { ret (only * 4 + 2)::i32; }
+        if (calls_for(?state, only) != 1 || total_calls(?state) != 1) { ret (only * 4 + 3)::i32; }
+        if (g.busy != 0)                                              { ret (only * 4 + 4)::i32; }
         only = only + 1;
     }
 }
@@ -1927,7 +1992,8 @@ test dist_all_reduce__forwards_deadline_op_and_guards_reentrancy {
     if (!deadline_in_range(state_max.last_deadline, max_before.ok, max_after.ok, MAX_TIMEOUT_MS)) { ret 26; }
 }
 
-test dist_all_gather__forwards_deadline_and_guards_reentrancy {
+#[testing]
+fun check_plain_collective_forwards_deadline_and_guards_reentrancy(kind: usize) i32 {
     var dev:   B.Device = B.Device{transfer: mock_transfer};
     var src:   T.Tensor;
     var dst:   T.Tensor;
@@ -1936,32 +2002,33 @@ test dist_all_gather__forwards_deadline_and_guards_reentrancy {
 
     val before: time.InstantClock = time.instant();
     if (sel before.err) { ret 1; }
-    state.nested_mask = 1;
-    val got_ok: Error             = all_gather(?g, ?src, ?dst);
+    state.nested_mask = 1::u8 | ((1::u8) << kind::u8);
+    val got_ok: Error             = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
     val after:  time.InstantClock = time.instant();
     if (sel after.err) { ret 2; }
 
-    if (!err_eq(got_ok, Error.ok{}))                                                   { ret 3; }
-    if (!err_eq(g.last_error, Error.ok{}))                                             { ret 4; }
-    if (state.gather_calls != 1 || total_calls(?state) != 1 || state.leave_calls != 0) { ret 5; }
-    if (state.last_ctx != ?state || state.last_group != ?g)                            { ret 6; }
-    if (state.last_src != ?src || state.last_dst != ?dst)                              { ret 7; }
-    if (state.seen_busy != 1 || state.busy_after_nested != 1 || g.busy != 0)           { ret 8; }
-    if (!err_eq(state.nested_errs[0], Error.configuration{}))                          { ret 9; }
-    if (!deadline_in_range(state.last_deadline, before.ok, after.ok, 250))             { ret 10; }
+    if (!err_eq(got_ok, Error.ok{}))                                                        { ret 3; }
+    if (!err_eq(g.last_error, Error.ok{}))                                                  { ret 4; }
+    if (calls_for(?state, kind) != 1 || total_calls(?state) != 1 || state.leave_calls != 0) { ret 5; }
+    if (state.last_ctx != ?state || state.last_group != ?g)                                 { ret 6; }
+    if (state.last_src != ?src || state.last_dst != ?dst)                                   { ret 7; }
+    if (state.seen_busy != 1 || state.busy_after_nested != 1 || g.busy != 0)                { ret 8; }
+    if (!err_eq(state.nested_errs[0], Error.configuration{}))                               { ret 9; }
+    if (!err_eq(state.nested_errs[kind], Error.configuration{}))                            { ret 10; }
+    if (!deadline_in_range(state.last_deadline, before.ok, after.ok, 250))                  { ret 11; }
 
     state.return_err = Error.peer_rejected{};
-    val got_peer: Error = all_gather(?g, nil, nil);
-    if (!err_eq(got_peer, Error.peer_rejected{}) || !err_eq(g.last_error, Error.peer_rejected{}))              { ret 11; }
-    if (state.gather_calls != 2 || total_calls(?state) != 2 || state.last_src != nil || state.last_dst != nil) { ret 12; }
-    if (g.busy != 0 || faulted(?g) != 0)                                                                       { ret 13; }
+    val got_peer: Error = call_collective(kind, ?g, nil, nil, ReduceOp.sum{}, 0, 0);
+    if (!err_eq(got_peer, Error.peer_rejected{}) || !err_eq(g.last_error, Error.peer_rejected{}))                   { ret 12; }
+    if (calls_for(?state, kind) != 2 || total_calls(?state) != 2 || state.last_src != nil || state.last_dst != nil) { ret 13; }
+    if (g.busy != 0 || faulted(?g) != 0)                                                                            { ret 14; }
 
     state.return_err = Error.mismatch{};
     state.set_fault  = 1;
-    val got_fault: Error = all_gather(?g, ?src, ?dst);
-    if (!err_eq(got_fault, Error.mismatch{}) || !err_eq(g.last_error, Error.mismatch{})) { ret 14; }
-    if (state.gather_calls != 3 || total_calls(?state) != 3)                             { ret 15; }
-    if (g.busy != 0 || faulted(?g) != 1)                                                 { ret 16; }
+    val got_fault: Error = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
+    if (!err_eq(got_fault, Error.mismatch{}) || !err_eq(g.last_error, Error.mismatch{})) { ret 15; }
+    if (calls_for(?state, kind) != 3 || total_calls(?state) != 3)                        { ret 16; }
+    if (g.busy != 0 || faulted(?g) != 1)                                                 { ret 17; }
 
     var state_max: MockGroupState;
     g.context    = ?state_max;
@@ -1969,13 +2036,22 @@ test dist_all_gather__forwards_deadline_and_guards_reentrancy {
     g.timeout_ms = MAX_TIMEOUT_MS;
     g.last_error = Error.timeout{};
     val max_before: time.InstantClock = time.instant();
-    if (sel max_before.err) { ret 17; }
-    val got_max:   Error             = all_gather(?g, ?src, ?dst);
+    if (sel max_before.err) { ret 18; }
+    val got_max:   Error             = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
     val max_after: time.InstantClock = time.instant();
-    if (sel max_after.err) { ret 18; }
+    if (sel max_after.err) { ret 19; }
     if (!err_eq(got_max, Error.ok{}) || !err_eq(g.last_error, Error.ok{}) ||
-        state_max.gather_calls != 1 || total_calls(?state_max) != 1) { ret 19; }
-    if (!deadline_in_range(state_max.last_deadline, max_before.ok, max_after.ok, MAX_TIMEOUT_MS)) { ret 20; }
+        calls_for(?state_max, kind) != 1 || total_calls(?state_max) != 1) { ret 20; }
+    if (!deadline_in_range(state_max.last_deadline, max_before.ok, max_after.ok, MAX_TIMEOUT_MS)) { ret 21; }
+    ret 0;
+}
+
+test dist_all_gather__forwards_deadline_and_guards_reentrancy {
+    ret check_plain_collective_forwards_deadline_and_guards_reentrancy(1);
+}
+
+test dist_all_to_all__forwards_deadline_and_guards_reentrancy {
+    ret check_plain_collective_forwards_deadline_and_guards_reentrancy(6);
 }
 
 test dist_reduce_scatter__forwards_deadline_op_and_guards_reentrancy {
@@ -2143,12 +2219,12 @@ fun check_p2p_peer_deadline_and_reentrancy(is_recv: u1) i32 {
     if (!err_eq(fsgot, Error.faulted{}) || !err_eq(fsg.last_error, Error.timeout{}))                   { ret 18; }
     if (total_calls(?fsstate) != 0 || fsstate.leave_calls != 0 || fsg.busy != 0 || faulted(?fsg) != 1) { ret 19; }
 
-    # valid peer forwards ctx, group, tensor, peer, deadline and guards all 6 ops against re-entrancy
+    # valid peer forwards ctx, group, tensor, peer, deadline and guards all 7 ops against re-entrancy
     var state:  MockGroupState;
     var g:      Group             = make_mock_group(?state, ?dev, 2, 1, 250, Error.timeout{});
     val before: time.InstantClock = time.instant();
     if (sel before.err) { ret 20; }
-    state.nested_mask = 1 | 2 | 4 | 8 | 16 | 32;
+    state.nested_mask = 1 | 2 | 4 | 8 | 16 | 32 | 64;
     state.last_peer   = 777;
     val got_ok: Error             = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
     val after:  time.InstantClock = time.instant();
@@ -2165,27 +2241,27 @@ fun check_p2p_peer_deadline_and_reentrancy(is_recv: u1) i32 {
     }
     if (state.seen_busy != 1 || state.busy_after_nested != 1 || g.busy != 0) { ret 26; }
     var ni: usize = 0;
-    for (ni < 6) {
+    for (ni < 7) {
         if (!err_eq(state.nested_errs[ni], Error.configuration{})) { ret (27 + ni)::i32; }
         ni = ni + 1;
     }
-    if (!deadline_in_range(state.last_deadline, before.ok, after.ok, 250)) { ret 33; }
+    if (!deadline_in_range(state.last_deadline, before.ok, after.ok, 250)) { ret 34; }
 
     # nil tensor still forwards when peer is valid
     state.last_peer  = 777;
     state.return_err = Error.peer_rejected{};
     val got_peer: Error = call_collective(kind, ?g, nil, nil, ReduceOp.sum{}, 0, 0);
-    if (!err_eq(got_peer, Error.peer_rejected{}) || !err_eq(g.last_error, Error.peer_rejected{})) { ret 34; }
-    if (calls_for(?state, kind) != 2 || total_calls(?state) != 2 || state.last_peer != 0)         { ret 35; }
-    if (state.last_src != nil || state.last_dst != nil || g.busy != 0 || faulted(?g) != 0)        { ret 36; }
+    if (!err_eq(got_peer, Error.peer_rejected{}) || !err_eq(g.last_error, Error.peer_rejected{})) { ret 35; }
+    if (calls_for(?state, kind) != 2 || total_calls(?state) != 2 || state.last_peer != 0)         { ret 36; }
+    if (state.last_src != nil || state.last_dst != nil || g.busy != 0 || faulted(?g) != 0)        { ret 37; }
 
     # fault raised inside transport sticks and clears busy
     state.return_err = Error.mismatch{};
     state.set_fault  = 1;
     val got_fault: Error = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
-    if (!err_eq(got_fault, Error.mismatch{}) || !err_eq(g.last_error, Error.mismatch{})) { ret 37; }
-    if (calls_for(?state, kind) != 3 || total_calls(?state) != 3)                        { ret 38; }
-    if (g.busy != 0 || faulted(?g) != 1)                                                 { ret 39; }
+    if (!err_eq(got_fault, Error.mismatch{}) || !err_eq(g.last_error, Error.mismatch{})) { ret 38; }
+    if (calls_for(?state, kind) != 3 || total_calls(?state) != 3)                        { ret 39; }
+    if (g.busy != 0 || faulted(?g) != 1)                                                 { ret 40; }
 
     # MAX_TIMEOUT_MS is accepted and yields a normalized non-wrapping deadline
     var state_max: MockGroupState;
@@ -2195,13 +2271,13 @@ fun check_p2p_peer_deadline_and_reentrancy(is_recv: u1) i32 {
     g.last_error        = Error.timeout{};
     state_max.last_peer = 777;
     val max_before: time.InstantClock = time.instant();
-    if (sel max_before.err) { ret 40; }
+    if (sel max_before.err) { ret 41; }
     val got_max:   Error             = call_collective(kind, ?g, ?src, ?dst, ReduceOp.sum{}, 0, 0);
     val max_after: time.InstantClock = time.instant();
-    if (sel max_after.err) { ret 41; }
+    if (sel max_after.err) { ret 42; }
     if (!err_eq(got_max, Error.ok{}) || !err_eq(g.last_error, Error.ok{}) ||
-        calls_for(?state_max, kind) != 1 || total_calls(?state_max) != 1 || state_max.last_peer != 0) { ret 42; }
-    if (!deadline_in_range(state_max.last_deadline, max_before.ok, max_after.ok, MAX_TIMEOUT_MS)) { ret 43; }
+        calls_for(?state_max, kind) != 1 || total_calls(?state_max) != 1 || state_max.last_peer != 0) { ret 43; }
+    if (!deadline_in_range(state_max.last_deadline, max_before.ok, max_after.ok, MAX_TIMEOUT_MS)) { ret 44; }
     ret 0;
 }
 
@@ -2235,6 +2311,7 @@ test dist_dnit__calls_leave_once_and_zeroes_group {
         all_gather:     mock_all_gather,
         reduce_scatter: mock_reduce_scatter,
         broadcast:      mock_broadcast,
+        all_to_all:     mock_all_to_all,
         send:           mock_send,
         recv:           mock_recv,
         leave:          mock_leave,
@@ -2246,7 +2323,7 @@ test dist_dnit__calls_leave_once_and_zeroes_group {
     if (g.timeout_ms != 0 || g.seq != 0 || g.faulted != 0 || g.busy != 0)               { ret 3; }
     if (!err_eq(g.last_error, Error.ok{}) || g.leave != nil)                            { ret 4; }
     if (g.all_reduce != nil || g.all_gather != nil || g.reduce_scatter != nil || g.broadcast != nil ||
-        g.send != nil || g.recv != nil) { ret 5; }
+        g.all_to_all != nil || g.send != nil || g.recv != nil) { ret 5; }
 
     # second dnit is a no-op
     dnit(?g);
@@ -2264,6 +2341,7 @@ test dist_dnit__calls_leave_once_and_zeroes_group {
         all_gather:     mock_all_gather,
         reduce_scatter: mock_reduce_scatter,
         broadcast:      mock_broadcast,
+        all_to_all:     mock_all_to_all,
         send:           mock_send,
         recv:           mock_recv,
     };
@@ -2271,7 +2349,7 @@ test dist_dnit__calls_leave_once_and_zeroes_group {
     if (g2.device != nil || g2.world != 0 || g2.timeout_ms != 0 || g2.seq != 0) { ret 7; }
     if (!err_eq(g2.last_error, Error.ok{}))                                     { ret 8; }
     if (g2.all_reduce != nil || g2.all_gather != nil || g2.reduce_scatter != nil || g2.broadcast != nil ||
-        g2.send != nil || g2.recv != nil) { ret 9; }
+        g2.all_to_all != nil || g2.send != nil || g2.recv != nil) { ret 9; }
 }
 
 #[testing]

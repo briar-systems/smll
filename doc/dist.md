@@ -2,7 +2,7 @@
 
 [SMLL](../README.md) · [API reference](smll/README.md) · [Examples](examples.md)
 
-`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `StepOutcome`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `send`, `recv`, `sync_gradients`, `step`, `scaled_step`, `dnit`, `faulted`, `name`, and `step_name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process, and `smll.dist.tcp` provides the built-in blocking multi-process TCP collective and directed point-to-point (`send` / `recv`) transport. Shared internal transport helpers live in `smll.dist.common`.
+`smll.dist` defines the synchronous collective and directed point-to-point group contract (`Group`, `ReduceOp`, `Error`, `StepOutcome`, `all_reduce`, `all_gather`, `reduce_scatter`, `broadcast`, `all_to_all`, `send`, `recv`, `sync_gradients`, `step`, `scaled_step`, `dnit`, `faulted`, `name`, and `step_name`) without depending on a specific transport. `smll.dist.rendezvous` provides the built-in in-process host-staged transport for coordinating threads inside one process, and `smll.dist.tcp` provides the built-in blocking multi-process TCP collective and directed point-to-point (`send` / `recv`) transport. Shared internal transport helpers live in `smll.dist.common`.
 
 ## Creating a rendezvous and joining ranks
 
@@ -14,12 +14,13 @@
 
 ## Supported operations
 
-All four collectives are synchronous across all `world` ranks on `g.device`:
+All five collectives are synchronous across all `world` ranks on `g.device`:
 
 - `dist.all_reduce(?g, src, dst, op)` — reduces `src` across all ranks with `ReduceOp.{sum, mean, min, max}` into `dst` (`src.count == dst.count`).
 - `dist.all_gather(?g, src, dst)` — gathers `src` from every rank and concatenates into `dst` in rank order `0..world` (`src.count * world == dst.count`).
 - `dist.reduce_scatter(?g, src, dst, op)` — reduces `src` across all ranks with `ReduceOp.{sum, mean, min, max}` and writes rank `r`'s slice into `dst` (`dst.count * world == src.count`).
 - `dist.broadcast(?g, src, dst, root)` — copies `root`'s `src` into every rank's `dst` (`src.count == dst.count` on `root`; `dst` defines common dtype and count on all ranks).
+- `dist.all_to_all(?g, src, dst)` — performs an equal-split personalized exchange across all ranks (`src.count == dst.count` divisible by `world`), placing chunk `d` of rank `s`'s `src` into slot `s` of rank `d`'s `dst`. Bound on `smll.dist.rendezvous`, and left unbound (`nil`) on `smll.dist.tcp` (returning local `Error.configuration` without touching `seq`, `last_error`, or `faulted`). Optional callback availability must be uniform across all ranks in a group, because a rank without the callback returns `Error.configuration` locally and cannot vote with its peers.
 
 In addition, two synchronous directed point-to-point operations transfer raw bytes between two distinct ranks without advancing `Group.seq`:
 
@@ -47,6 +48,7 @@ Both `smll.dist.rendezvous` and `smll.dist.tcp` implement the shared contract (`
 | `reduce_scatter` | `double`, `single`, `half`, `bfloat`, `int32` | `int8`, `uint8`, and mixed `src`/`dst` -> `Error.dtype` | Reduction arithmetic below | Always rejected (including `world == 1`) -> `Error.alias`; distinct-buffer mapped overlap -> `Error.alias` |
 | `all_gather` | All 7 (`double`, `single`, `half`, `bfloat`, `int32`, `int8`, `uint8`) | Mixed `src`/`dst` -> `Error.dtype` | Raw byte-preserving copy (exact bits, incl. `-0.0` and sNaN payloads) | Always rejected (including `world == 1`) -> `Error.alias`; distinct-buffer mapped overlap -> `Error.alias` |
 | `broadcast` | All 7 (`double`, `single`, `half`, `bfloat`, `int32`, `int8`, `uint8`) | Mixed `src`/`dst` on `root` -> `Error.dtype` | Raw byte-preserving copy (exact bits, incl. `-0.0` and sNaN payloads) | `root` allows exact full-dense in-place (capacity-class-rounded buffers allowed); partial or distinct-buffer mapped overlap on `root` -> `Error.alias`; non-root `src` is never inspected |
+| `all_to_all` | All 7 (`double`, `single`, `half`, `bfloat`, `int32`, `int8`, `uint8`) | Mixed `src`/`dst` -> `Error.dtype` | Raw byte-preserving copy (exact bits, incl. `-0.0` and sNaN payloads) | Always rejected (including `world == 1`) -> `Error.alias`; distinct-buffer mapped overlap -> `Error.alias` |
 
 ### Broadcast rules
 
@@ -136,7 +138,7 @@ See [demo/dist/src/main.mach](../demo/dist/src/main.mach) for a complete two-ran
 - When `world == 1`, `join` opens zero sockets and skips `io_runtime.Runtime`, `net_async.Driver`, `p2p_send`, and `p2p_recv` initialization.
 - Workers retry `ECONNREFUSED` (`io_error.REFUSED`) with bounded exponential backoff (`10 ms` initial, doubling up to `100 ms`) up to `startup_timeout_ms`.
 - Duplicate or invalid ranks, `world` or protocol mismatches, or early disconnect of an already-acked worker abort bootstrap fail-fast across waiting ranks.
-- `g.send` and `g.recv` are bound on every joined group (including `world == 1`, where `peer >= world || peer == rank` rejects every peer index with `Error.configuration` without faulting or invoking transport callbacks).
+- `g.send` and `g.recv` are bound on every joined group (including `world == 1`, where `peer >= world || peer == rank` rejects every peer index with `Error.configuration` without faulting or invoking transport callbacks). `g.all_to_all` is left unbound (`nil`), returning local `Error.configuration` without touching `g.seq`, `g.last_error`, or `g.faulted`.
 
 ### Bootstrap P2P mesh setup
 
@@ -152,7 +154,7 @@ Bootstrap and P2P traffic are unauthenticated plaintext intended only for loopba
 
 ### Topology, deadlines, and async-backed I/O
 
-- Collectives use a star topology (`rank 0 <-> rank r`). Reductions accumulate in fixed rank order `0..world-1`, producing bit-for-bit identical results to `smll.dist.rendezvous` via shared `smll.dist.common` helpers and the same dtype matrix: 5 arithmetic dtypes (`double`, `single`, `half`, `bfloat`, `int32`) for `all_reduce` and `reduce_scatter`, and all 7 dtypes raw byte-preserving for `all_gather` and `broadcast`.
+- Collectives use a star topology (`rank 0 <-> rank r`). Reductions accumulate in fixed rank order `0..world-1`, producing bit-for-bit identical results to `smll.dist.rendezvous` via shared `smll.dist.common` helpers and the same dtype matrix: 5 arithmetic dtypes (`double`, `single`, `half`, `bfloat`, `int32`) for `all_reduce` and `reduce_scatter`, and all 7 dtypes raw byte-preserving for `all_gather` and `broadcast`. `smll.dist.tcp` leaves `g.all_to_all` unbound (`nil`), so calling `dist.all_to_all` returns local `Error.configuration` without touching `seq`, `last_error`, or `faulted`.
 - Point-to-point transfers use a dedicated directed TCP stream per ordered pair `(src -> dst)` (`p2p_send[dst]` / `p2p_recv[src]`, `TCP_NODELAY` best-effort) with per-stream `seq` counters disjoint from `Group.seq`, carrying all 7 dtypes raw byte-preserving via shared `smll.dist.common` helpers (`preflight_p2p_src`, `preflight_p2p_dst`, `P2P_CHUNK_BYTES = 65536`, `mark_unusable`).
 - `broadcast` with `root != 0` relays `root`'s payload through rank 0 to every other worker and sends a 0-byte `COLL_DATA` confirmation header back to `root`.
 - The public API stays 100% blocking with zero public async handles. Internally, the transport drives nonblocking sockets through `std.net.async.Driver`, `std.io.runtime.Runtime`, and `std.sync.cancel.Scope` under a single local monotonic deadline covering accept, connect, read, and write.
