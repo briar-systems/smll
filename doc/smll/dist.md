@@ -6,8 +6,9 @@ synchronous collective, gradient synchronization, consensus optimizer step, and 
 contract over device-resident tensors. backend transports implement Group callbacks
 
 groups are created by a transport (such as smll.dist.rendezvous.join), bound to one rank and one thread, and released
-with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, and broadcast (with
-explicit root) are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and ReduceOp.max reductions;
+with dnit before the backing device or transport closes. all_reduce, all_gather, reduce_scatter, broadcast (with
+explicit root), and all_to_all are synchronous collectives with ReduceOp.sum, ReduceOp.mean, ReduceOp.min, and
+ReduceOp.max reductions;
 sync_gradients coordinates manifest agreement, presence masking, and mean gradient reduction across model parameters;
 step and scaled_step coordinate consensus optimizer steps returning StepOutcome (named by step_name);
 send and recv are synchronous directed point-to-point transfers over raw byte-preserving tensors with peer-pair
@@ -30,6 +31,7 @@ Uses types from [`smll.backend`](backend.md), [`smll.nn`](nn.md), [`smll.optim`]
 | [`all_gather`](#all_gather) | gather src from every rank of g and concatenate into dst in rank order |
 | [`reduce_scatter`](#reduce_scatter) | reduce src across every rank of g and scatter each rank's slice into dst |
 | [`broadcast`](#broadcast) | broadcast src from root across every rank of g and write the result into dst |
+| [`all_to_all`](#all_to_all) | exchange equal-sized slices between every pair of ranks in g |
 | [`send`](#send) | send src directly to dst_rank on a per-pair sequence space disjoint from g.seq |
 | [`recv`](#recv) | receive into dst directly from src_rank on a per-pair sequence space disjoint from g.seq |
 | [`sync_gradients`](#sync_gradients) | average trainable parameter gradients across every rank of g using deterministic dtype-grouped buckets |
@@ -147,6 +149,7 @@ pub rec Group {
     all_gather:     fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error;
     reduce_scatter: fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error;
     broadcast:      fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
+    all_to_all:     fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error;
     send:           fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
     recv:           fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error;
     leave:          fun(ptr, *Group);
@@ -170,6 +173,7 @@ one rank's handle into a communication group. keep its address stable and use it
 | `all_gather` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, deadline) |
 | `reduce_scatter` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, ReduceOp, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, op, deadline) |
 | `broadcast` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, root, deadline) |
+| `all_to_all` | `fun(ptr, *Group, *smll.tensor.Tensor, *smll.tensor.Tensor, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst, deadline) |
 | `send` | `fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, src, dst_rank, deadline) |
 | `recv` | `fun(ptr, *Group, *smll.tensor.Tensor, usize, std.chrono.time.Instant) Error` | transport implementation taking (context, group, dst, src_rank, deadline) |
 | `leave` | `fun(ptr, *Group)` | transport teardown hook taking (context, group), nil for none |
@@ -260,6 +264,28 @@ allowed on root), and root is part of the collective operation identity agreed u
 | `src` | input tensor on g.device read only on rank == root (ignored on non-root ranks, which may pass nil), forwarded unmodified |
 | `dst` | output tensor on g.device defining the common dtype and element count on every rank, forwarded even when nil |
 | `root` | source rank index forming part of the collective operation identity, forwarded unmodified even when out of range |
+| **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
+
+### all_to_all
+
+```mach
+pub fun all_to_all(g: *Group, src: *smll.tensor.Tensor, dst: *smll.tensor.Tensor) Error
+```
+
+exchange equal-sized slices between every pair of ranks in g
+
+validates group configuration, guards against re-entrant calls on g, checks faulted without advancing seq, and
+computes a checked monotonic deadline from g.timeout_ms before invoking g.all_to_all. updates g.last_error to the
+returned outcome on deadline failure or callback return. a missing callback returns local configuration without
+modifying g.seq, g.last_error, or g.faulted. requires src.count == dst.count divisible by g.world with checked
+chunk count and byte products, placing chunk d of rank s's src into slot s of rank d's dst; same-buffer src/dst
+aliasing is rejected (no in-place all-to-all)
+
+| Parameter | |
+| :--- | :--- |
+| `g` | active group handle owned exclusively by the calling thread at a stable address |
+| `src` | input tensor on g.device, forwarded to transport preflight even when nil; must not alias dst's buffer |
+| `dst` | output tensor on g.device with dst.count == src.count divisible by g.world, distinct from src's buffer, forwarded even when nil |
 | **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
 
 ### send
