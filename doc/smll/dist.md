@@ -310,18 +310,20 @@ validates group configuration, guards against re-entrant calls on g, checks faul
 computes a checked monotonic deadline from g.timeout_ms before invoking g.all_to_all_v. forwards src, send_counts,
 dst, recv_counts, and dtype unmodified (including nil) so the transport snapshots counts and validates collectively.
 updates g.last_error to the returned outcome on deadline failure or callback return. a missing callback returns local
-configuration without modifying g.seq, g.last_error, or g.faulted. each rank passes explicit dtype and element
-counts of length g.world; a side with zero total count must pass nil for its tensor (and non-zero total requires a
-dense tensor matching the checked sum and byte product). same-buffer src/dst aliasing is rejected whenever both sides
-are non-empty (no in-place all-to-all-v)
+configuration without modifying g.seq, g.last_error, or g.faulted. each rank passes explicit dtype and readable host
+count arrays send_counts and recv_counts of length g.world (kept stable for the duration of the call); src input is
+packed by destination rank and dst output is packed by source rank, both in increasing rank order (0..g.world). a
+side with zero total count must pass nil for its tensor (and non-zero total requires a dense tensor matching the
+checked sum and byte product). same-buffer src/dst aliasing is rejected whenever both sides are non-empty (no
+in-place all-to-all-v)
 
 | Parameter | |
 | :--- | :--- |
 | `g` | active group handle owned exclusively by the calling thread at a stable address |
-| `src` | input tensor on g.device when send_counts sums to non-zero, or nil when zero; forwarded unmodified |
-| `send_counts` | pointer to g.world element counts to send to each destination rank, forwarded unmodified |
-| `dst` | owned output tensor on g.device when recv_counts sums to non-zero, or nil when zero; forwarded unmodified |
-| `recv_counts` | pointer to g.world element counts to receive from each source rank, forwarded unmodified |
+| `src` | input tensor on g.device packed by destination rank (0..g.world) when send_counts sums to non-zero, or nil when zero; forwarded unmodified |
+| `send_counts` | pointer to a readable host array of g.world element counts to send to each destination rank, kept stable for the duration of the call; forwarded unmodified |
+| `dst` | owned output tensor on g.device packed by source rank (0..g.world) when recv_counts sums to non-zero, or nil when zero; forwarded unmodified |
+| `recv_counts` | pointer to a readable host array of g.world element counts to receive from each source rank, kept stable for the duration of the call; forwarded unmodified |
 | `dtype` | explicit element representation shared by all ranks and any non-empty src/dst tensors |
 | **returns** | ok on success, configuration on invalid or re-entrant call, faulted when already faulted, or the transport outcome |
 

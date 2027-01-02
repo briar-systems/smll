@@ -57,24 +57,28 @@ rec RankSlot {
     device:  *B.Device;
 }
 
-rec RankEntry {
-    entered:          u1;
-    op:               u8;
-    reduce_op:        u8;
-    root:             usize;
-    meta_valid:       u1;
-    src_dtype:        B.DType;
-    dst_dtype:        B.DType;
-    per_rank_count:   usize;
-    local_error:      D.Error;
+rec RankStage {
     staged:           *u64;
     staged_words:     usize;
     staged_out:       *u64;
     staged_out_words: usize;
     split_meta:       *usize;
     split_len:        usize;
-    wrote:            u1;
-    write_error:      u1;
+}
+
+rec RankEntry {
+    entered:        u1;
+    op:             u8;
+    reduce_op:      u8;
+    root:           usize;
+    meta_valid:     u1;
+    src_dtype:      B.DType;
+    dst_dtype:      B.DType;
+    per_rank_count: usize;
+    local_error:    D.Error;
+    stage:          RankStage;
+    wrote:          u1;
+    write_error:    u1;
 }
 
 rec Generation {
@@ -504,16 +508,7 @@ fun release_gen(r: *Rendezvous, gen: *Generation) {
     if (gen.refs != 0) { ret; }
     var i: usize = 0;
     for (i < r.world) {
-        val e: *RankEntry = ?gen.entries[i];
-        if (e.staged != nil) {
-            A.deallocate[u64](?r.alloc, e.staged, e.staged_words);
-        }
-        if (e.staged_out != nil) {
-            A.deallocate[u64](?r.alloc, e.staged_out, e.staged_out_words);
-        }
-        if (e.split_meta != nil) {
-            A.deallocate[usize](?r.alloc, e.split_meta, e.split_len);
-        }
+        release_rank_stage(r, ?gen.entries[i].stage);
         i = i + 1;
     }
     val ep: *RankEntry = gen.entries;
@@ -521,25 +516,19 @@ fun release_gen(r: *Rendezvous, gen: *Generation) {
     @gen = Generation{entries: ep};
 }
 
-# free rank-local input/output staging buffers and split metadata never deposited into a generation (caller holds r.lock)
-fun free_staged_all(
-    r: *Rendezvous,
-    staged: *u64,
-    staged_words: usize,
-    staged_out: *u64,
-    staged_out_words: usize,
-    split_meta: *usize,
-    split_len: usize,
-) {
-    if (staged != nil) {
-        A.deallocate[u64](?r.alloc, staged, staged_words);
+# free rank-local staging buffers and split metadata and reset st (caller holds r.lock)
+fun release_rank_stage(r: *Rendezvous, st: *RankStage) {
+    if (st == nil) { ret; }
+    if (st.staged != nil) {
+        A.deallocate[u64](?r.alloc, st.staged, st.staged_words);
     }
-    if (staged_out != nil) {
-        A.deallocate[u64](?r.alloc, staged_out, staged_out_words);
+    if (st.staged_out != nil) {
+        A.deallocate[u64](?r.alloc, st.staged_out, st.staged_out_words);
     }
-    if (split_meta != nil) {
-        A.deallocate[usize](?r.alloc, split_meta, split_len);
+    if (st.split_meta != nil) {
+        A.deallocate[usize](?r.alloc, st.split_meta, st.split_len);
     }
+    @st = RankStage{};
 }
 
 # return peer_lost when closed without an earlier non-peer-lost fault, otherwise faulted for cross-operation wakes
@@ -572,7 +561,7 @@ fun metadata_agrees(gen: *Generation, world: usize) u1 {
         val d0: B.DType = gen.entries[0].dst_dtype;
         var r:  usize   = 0;
         for (r < world) {
-            if (!B.same(d0, gen.entries[r].dst_dtype) || gen.entries[r].split_meta == nil) {
+            if (!B.same(d0, gen.entries[r].dst_dtype) || gen.entries[r].stage.split_meta == nil) {
                 ret 0;
             }
             r = r + 1;
@@ -581,7 +570,7 @@ fun metadata_agrees(gen: *Generation, world: usize) u1 {
         for (r < world) {
             var p: usize = 0;
             for (p < world) {
-                if (gen.entries[r].split_meta[p] != gen.entries[p].split_meta[world + r]) {
+                if (gen.entries[r].stage.split_meta[p] != gen.entries[p].stage.split_meta[world + r]) {
                     ret 0;
                 }
                 p = p + 1;
@@ -696,6 +685,18 @@ fun finish_early_exit(r: *Rendezvous, gen: *Generation, g: *D.Group, dst: *T.Ten
     ret ferr;
 }
 
+# record one rank's completed write and retire the generation once all ranks finish (caller holds r.lock)
+fun complete_rank_write(r: *Rendezvous, gen: *Generation) {
+    gen.completed = gen.completed + 1;
+    if (gen.completed == r.world) {
+        gen.outcome = OUTCOME_OK;
+        gen.phase   = PHASE_DONE;
+        gen.retired = 1;
+        r.next_seq  = gen.seq + 1;
+        condition.broadcast(?r.changed);
+    }
+}
+
 # unified host-staged four-stage collective transport for all_reduce, all_gather, reduce_scatter, broadcast, all_to_all, and all_to_all_v
 fun rendezvous_collective(
     ctx: ptr,
@@ -716,17 +717,12 @@ fun rendezvous_collective(
     val needs_src: u1          = op != C.OP_BROADCAST || rank == root;
 
     # stage 1: local preflight and device-to-host staging without early returns (zero stage-3 allocations)
-    var src_desc:         C.TensorDesc;
-    var dst_desc:         C.TensorDesc;
-    var per_rank:         usize   = 0;
-    var local_error:      D.Error = D.Error.ok{};
-    var stage_ok:         u1      = 1;
-    var staged:           *u64    = nil;
-    var staged_words:     usize   = 0;
-    var staged_out:       *u64    = nil;
-    var staged_out_words: usize   = 0;
-    var split_meta:       *usize  = nil;
-    var split_len:        usize   = 0;
+    var src_desc:    C.TensorDesc;
+    var dst_desc:    C.TensorDesc;
+    var per_rank:    usize   = 0;
+    var local_error: D.Error = D.Error.ok{};
+    var stage_ok:    u1      = 1;
+    var stage:       RankStage;
 
     if (op == C.OP_ALL_TO_ALL_V) {
         if (g.world == 0 || send_counts == nil || recv_counts == nil ||
@@ -744,8 +740,8 @@ fun rendezvous_collective(
                     stage_ok    = 0;
                 }
                 or {
-                    split_meta = mres.ok;
-                    split_len  = want_len;
+                    stage.split_meta = mres.ok;
+                    stage.split_len  = want_len;
                 }
             }
             or {
@@ -753,30 +749,28 @@ fun rendezvous_collective(
             }
             mutex.unlock(?r.lock);
 
-            if (split_meta != nil) {
+            if (stage.split_meta != nil) {
                 val count_bytes: usize = g.world * $size_of(usize);
-                memory.raw_copy((?split_meta[0])::ptr, send_counts::ptr, count_bytes);
-                memory.raw_copy((?split_meta[g.world])::ptr, recv_counts::ptr, count_bytes);
+                memory.raw_copy((?stage.split_meta[0])::ptr, send_counts::ptr, count_bytes);
+                memory.raw_copy((?stage.split_meta[g.world])::ptr, recv_counts::ptr, count_bytes);
                 local_error = C.preflight_all_to_all_v(
                     g.world,
                     src,
                     dst,
                     explicit_dtype,
                     g.device,
-                    ?split_meta[0],
-                    ?split_meta[g.world],
-                    ?split_meta[2 * g.world],
-                    ?split_meta[3 * g.world],
+                    ?stage.split_meta[0],
+                    ?stage.split_meta[g.world],
+                    ?stage.split_meta[2 * g.world],
+                    ?stage.split_meta[3 * g.world],
                     ?src_desc,
                     ?dst_desc,
                 );
                 if (!sel local_error.ok) {
                     mutex.lock(?r.lock);
-                    free_staged_all(r, nil, 0, nil, 0, split_meta, split_len);
+                    release_rank_stage(r, ?stage);
                     mutex.unlock(?r.lock);
-                    split_meta = nil;
-                    split_len  = 0;
-                    stage_ok   = 0;
+                    stage_ok = 0;
                 }
             }
         }
@@ -789,12 +783,10 @@ fun rendezvous_collective(
 
     if (stage_ok != 0 && (op != C.OP_ALL_TO_ALL_V || src_desc.bytes != 0 || dst_desc.bytes != 0)) {
         if (!B.sync(g.device)) {
-            if (split_meta != nil) {
+            if (stage.split_meta != nil) {
                 mutex.lock(?r.lock);
-                free_staged_all(r, nil, 0, nil, 0, split_meta, split_len);
+                release_rank_stage(r, ?stage);
                 mutex.unlock(?r.lock);
-                split_meta = nil;
-                split_len  = 0;
             }
             local_error = D.Error.backend{};
             stage_ok    = 0;
@@ -826,56 +818,38 @@ fun rendezvous_collective(
                 val want_words: usize              = C.bytes_to_words(in_alloc_bytes);
                 val sres:       res[*u64, A.Error] = A.allocate[u64](?r.alloc, want_words);
                 if (sel sres.err) {
-                    free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
-                    staged           = nil;
-                    staged_words     = 0;
-                    staged_out       = nil;
-                    staged_out_words = 0;
-                    split_meta       = nil;
-                    split_len        = 0;
-                    local_error      = D.Error.allocation{};
-                    stage_ok         = 0;
+                    release_rank_stage(r, ?stage);
+                    local_error = D.Error.allocation{};
+                    stage_ok    = 0;
                 }
                 or {
-                    staged       = sres.ok;
-                    staged_words = want_words;
+                    stage.staged       = sres.ok;
+                    stage.staged_words = want_words;
                 }
             }
             if (stage_ok != 0 && out_alloc_bytes != 0) {
                 val out_words: usize              = C.bytes_to_words(out_alloc_bytes);
                 val ores:      res[*u64, A.Error] = A.allocate[u64](?r.alloc, out_words);
                 if (sel ores.err) {
-                    free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
-                    staged           = nil;
-                    staged_words     = 0;
-                    staged_out       = nil;
-                    staged_out_words = 0;
-                    split_meta       = nil;
-                    split_len        = 0;
-                    local_error      = D.Error.allocation{};
-                    stage_ok         = 0;
+                    release_rank_stage(r, ?stage);
+                    local_error = D.Error.allocation{};
+                    stage_ok    = 0;
                 }
                 or {
-                    staged_out       = ores.ok;
-                    staged_out_words = out_words;
+                    stage.staged_out       = ores.ok;
+                    stage.staged_out_words = out_words;
                 }
             }
         }
         mutex.unlock(?r.lock);
     }
-    if (stage_ok != 0 && needs_src != 0 && staged != nil) {
-        if (!B.transfer(src.store.buffer, 0, staged::ptr, src_desc.bytes, 0)) {
+    if (stage_ok != 0 && needs_src != 0 && stage.staged != nil) {
+        if (!B.transfer(src.store.buffer, 0, stage.staged::ptr, src_desc.bytes, 0)) {
             mutex.lock(?r.lock);
-            free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+            release_rank_stage(r, ?stage);
             mutex.unlock(?r.lock);
-            staged           = nil;
-            staged_words     = 0;
-            staged_out       = nil;
-            staged_out_words = 0;
-            split_meta       = nil;
-            split_len        = 0;
-            local_error      = D.Error.backend{};
-            stage_ok         = 0;
+            local_error = D.Error.backend{};
+            stage_ok    = 0;
         }
     }
 
@@ -884,7 +858,7 @@ fun rendezvous_collective(
     if (r.initialized == 0 || g.world != r.world || rank >= r.world ||
         r.ranks[rank].active == 0 || r.ranks[rank].device != g.device) {
         if (r.initialized != 0) {
-            free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+            release_rank_stage(r, ?stage);
         }
         mutex.unlock(?r.lock);
         g.last_error = D.Error.configuration{};
@@ -892,14 +866,14 @@ fun rendezvous_collective(
     }
     if (r.faulted != 0) {
         val ret_err: D.Error = arrival_fault_error(r, seq);
-        free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+        release_rank_stage(r, ?stage);
         mutex.unlock(?r.lock);
         g.faulted    = 1;
         g.last_error = ret_err;
         ret ret_err;
     }
     if (r.closed != 0) {
-        free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+        release_rank_stage(r, ?stage);
         r.faulted      = 1;
         r.fault_error  = D.Error.peer_lost{};
         r.fault_is_p2p = 0;
@@ -913,7 +887,7 @@ fun rendezvous_collective(
     val gen: *Generation = ?r.gens[(seq & 1)::usize];
     if (gen.phase == PHASE_IDLE) {
         if (seq != r.next_seq) {
-            free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+            release_rank_stage(r, ?stage);
             r.faulted      = 1;
             r.fault_error  = D.Error.mismatch{};
             r.fault_is_p2p = 0;
@@ -930,7 +904,7 @@ fun rendezvous_collective(
     }
     or (gen.seq != seq || gen.phase != PHASE_PREFLIGHT || gen.retired != 0 || gen.entries[rank].entered != 0) {
         fault_generation(r, gen, D.Error.mismatch{});
-        free_staged_all(r, staged, staged_words, staged_out, staged_out_words, split_meta, split_len);
+        release_rank_stage(r, ?stage);
         mutex.unlock(?r.lock);
         g.faulted    = 1;
         g.last_error = D.Error.mismatch{};
@@ -939,30 +913,20 @@ fun rendezvous_collective(
 
     gen.refs          = gen.refs + 1;
     gen.entries[rank] = RankEntry{
-        entered:          1,
-        op:               op,
-        reduce_op:        rop,
-        root:             root,
-        meta_valid:       meta_valid,
-        src_dtype:        src_desc.dtype,
-        dst_dtype:        dst_desc.dtype,
-        per_rank_count:   0,
-        local_error:      local_error,
-        staged:           staged,
-        staged_words:     staged_words,
-        staged_out:       staged_out,
-        staged_out_words: staged_out_words,
-        split_meta:       split_meta,
-        split_len:        split_len,
+        entered:        1,
+        op:             op,
+        reduce_op:      rop,
+        root:           root,
+        meta_valid:     meta_valid,
+        src_dtype:      src_desc.dtype,
+        dst_dtype:      dst_desc.dtype,
+        per_rank_count: 0,
+        local_error:    local_error,
+        stage:          stage,
     };
     if (meta_valid != 0) { gen.entries[rank].per_rank_count = per_rank; }
-    staged           = nil;
-    staged_words     = 0;
-    staged_out       = nil;
-    staged_out_words = 0;
-    split_meta       = nil;
-    split_len        = 0;
-    gen.arrived      = gen.arrived + 1;
+    stage       = RankStage{};
+    gen.arrived = gen.arrived + 1;
 
     if (gen.has_deadline == 0 || clock.instant_before(deadline, gen.deadline)) {
         val tightened: u1 = gen.has_deadline != 0;
@@ -1000,7 +964,7 @@ fun rendezvous_collective(
             fault_generation(r, gen, D.Error.mismatch{});
         }
         or (op == C.OP_BROADCAST) {
-            gen.result = gen.entries[gen.root].staged;
+            gen.result = gen.entries[gen.root].stage.staged;
             gen.phase  = PHASE_WRITING;
             condition.broadcast(?r.changed);
         }
@@ -1014,10 +978,10 @@ fun rendezvous_collective(
             mutex.unlock(?r.lock);
             if (op == C.OP_ALL_GATHER) {
                 val shard_bytes: usize = per_count * B.size(red_dtype);
-                val out_bytes:   *u8   = (red_entries[0].staged)::*u8;
+                val out_bytes:   *u8   = (red_entries[0].stage.staged)::*u8;
                 var k:           usize = 1;
                 for (k < red_world) {
-                    memory.raw_copy(?out_bytes[k * shard_bytes], (red_entries[k].staged)::*u8, shard_bytes);
+                    memory.raw_copy(?out_bytes[k * shard_bytes], (red_entries[k].stage.staged)::*u8, shard_bytes);
                     k = k + 1;
                 }
             }
@@ -1025,10 +989,10 @@ fun rendezvous_collective(
                 val chunk_bytes: usize = per_count * B.size(red_dtype);
                 var dst_r:       usize = 0;
                 for (dst_r < red_world) {
-                    val out_bytes: *u8   = (red_entries[dst_r].staged_out)::*u8;
+                    val out_bytes: *u8   = (red_entries[dst_r].stage.staged_out)::*u8;
                     var src_r:     usize = 0;
                     for (src_r < red_world) {
-                        val in_bytes: *u8 = (red_entries[src_r].staged)::*u8;
+                        val in_bytes: *u8 = (red_entries[src_r].stage.staged)::*u8;
                         memory.raw_copy(?out_bytes[src_r * chunk_bytes], ?in_bytes[dst_r * chunk_bytes], chunk_bytes);
                         src_r = src_r + 1;
                     }
@@ -1039,15 +1003,15 @@ fun rendezvous_collective(
                 val elem_size: usize = B.size(red_dtype);
                 var dst_r:     usize = 0;
                 for (dst_r < red_world) {
-                    if (red_entries[dst_r].staged_out != nil) {
-                        val out_bytes: *u8    = (red_entries[dst_r].staged_out)::*u8;
-                        val recv_offs: *usize = ?red_entries[dst_r].split_meta[3 * red_world];
+                    if (red_entries[dst_r].stage.staged_out != nil) {
+                        val out_bytes: *u8    = (red_entries[dst_r].stage.staged_out)::*u8;
+                        val recv_offs: *usize = ?red_entries[dst_r].stage.split_meta[3 * red_world];
                         var src_r:     usize  = 0;
                         for (src_r < red_world) {
-                            val cnt: usize = red_entries[src_r].split_meta[dst_r];
+                            val cnt: usize = red_entries[src_r].stage.split_meta[dst_r];
                             if (cnt != 0) {
-                                val in_bytes:  *u8    = (red_entries[src_r].staged)::*u8;
-                                val send_offs: *usize = ?red_entries[src_r].split_meta[2 * red_world];
+                                val in_bytes:  *u8    = (red_entries[src_r].stage.staged)::*u8;
+                                val send_offs: *usize = ?red_entries[src_r].stage.split_meta[2 * red_world];
                                 memory.raw_copy(?out_bytes[recv_offs[src_r]], ?in_bytes[send_offs[dst_r]], cnt * elem_size);
                             }
                             src_r = src_r + 1;
@@ -1062,7 +1026,7 @@ fun rendezvous_collective(
                     total_count = per_count * red_world;
                 }
                 reduced = C.reduce_staged(
-                    (?red_entries[0].staged)::*u8,
+                    (?red_entries[0].stage.staged)::*u8,
                     $size_of(RankEntry),
                     red_world,
                     total_count,
@@ -1087,7 +1051,7 @@ fun rendezvous_collective(
                         gen.result = nil;
                     }
                     or {
-                        gen.result = gen.entries[0].staged;
+                        gen.result = gen.entries[0].stage.staged;
                     }
                     gen.phase = PHASE_WRITING;
                     condition.broadcast(?r.changed);
@@ -1119,19 +1083,12 @@ fun rendezvous_collective(
     }
     if (gen.outcome == OUTCOME_PENDING) {
         if (op == C.OP_ALL_TO_ALL_V && dst_desc.bytes == 0) {
-            gen.completed = gen.completed + 1;
-            if (gen.completed == r.world) {
-                gen.outcome = OUTCOME_OK;
-                gen.phase   = PHASE_DONE;
-                gen.retired = 1;
-                r.next_seq  = gen.seq + 1;
-                condition.broadcast(?r.changed);
-            }
+            complete_rank_write(r, gen);
         }
         or {
             var result_ptr: *u64 = gen.result;
             if (op == C.OP_ALL_TO_ALL || op == C.OP_ALL_TO_ALL_V) {
-                result_ptr = gen.entries[rank].staged_out;
+                result_ptr = gen.entries[rank].stage.staged_out;
             }
             if (result_ptr == nil) {
                 fault_generation(r, gen, D.Error.backend{});
@@ -1167,14 +1124,7 @@ fun rendezvous_collective(
                             fault_generation(r, gen, D.Error.backend{});
                         }
                         or {
-                            gen.completed = gen.completed + 1;
-                            if (gen.completed == r.world) {
-                                gen.outcome = OUTCOME_OK;
-                                gen.phase   = PHASE_DONE;
-                                gen.retired = 1;
-                                r.next_seq  = gen.seq + 1;
-                                condition.broadcast(?r.changed);
-                            }
+                            complete_rank_write(r, gen);
                         }
                     }
                 }
@@ -6479,7 +6429,7 @@ test dist_rv__all_to_all_v_walkthrough_and_errors {
     {
         var c3: TestCluster;
         if (!cluster_open(?c3, ?alloc, 3, 2000)) { ret 10; }
-        var p0_c: [3]usize  = [3]usize{1, 0, 0};
+        var p0_c: [3]usize  = [3]usize{0, 1, 0};
         var p1_c: [3]usize  = [3]usize{0, 2, 0};
         var z3:   [3]usize;
         var v2:   [2]u16    = [2]u16{0x3c00u16, 0x4000u16};
@@ -6641,8 +6591,8 @@ test dist_rv__all_to_all_v_walkthrough_and_errors {
             rc = [3][3]usize{[3]usize{2, 1, 0}, [3]usize{1, 2, 0}, [3]usize{1, 0, 2}};
         }
         or {
-            # all self counts equal (1 == 1), cross-rank mismatch r0.send[1]=2 != r1.recv[0]=1
-            sc = [3][3]usize{[3]usize{1, 2, 0}, [3]usize{1, 1, 1}, [3]usize{1, 0, 2}};
+            # all diagonals match (1 == 1) and every row and column totals 3; only off-diagonal pairs mismatch
+            sc = [3][3]usize{[3]usize{1, 2, 0}, [3]usize{0, 1, 2}, [3]usize{2, 0, 1}};
             rc = [3][3]usize{[3]usize{1, 1, 1}, [3]usize{1, 1, 1}, [3]usize{1, 1, 1}};
         }
         var v3:  [3]u16 = [3]u16{0x3c00u16, 0x4000u16, 0x4200u16};
