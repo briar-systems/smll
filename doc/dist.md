@@ -20,7 +20,7 @@ All five collectives are synchronous across all `world` ranks on `g.device`:
 - `dist.all_gather(?g, src, dst)` — gathers `src` from every rank and concatenates into `dst` in rank order `0..world` (`src.count * world == dst.count`).
 - `dist.reduce_scatter(?g, src, dst, op)` — reduces `src` across all ranks with `ReduceOp.{sum, mean, min, max}` and writes rank `r`'s slice into `dst` (`dst.count * world == src.count`).
 - `dist.broadcast(?g, src, dst, root)` — copies `root`'s `src` into every rank's `dst` (`src.count == dst.count` on `root`; `dst` defines common dtype and count on all ranks).
-- `dist.all_to_all(?g, src, dst)` — performs an equal-split personalized exchange across all ranks (`src.count == dst.count` divisible by `world`), placing chunk `d` of rank `s`'s `src` into slot `s` of rank `d`'s `dst`. Bound on `smll.dist.rendezvous`, and left unbound (`nil`) on `smll.dist.tcp` (returning local `Error.configuration` without touching `seq`, `last_error`, or `faulted`).
+- `dist.all_to_all(?g, src, dst)` — performs an equal-split personalized exchange across all ranks (`src.count == dst.count` divisible by `world`), placing chunk `d` of rank `s`'s `src` into slot `s` of rank `d`'s `dst`. Bound on `smll.dist.rendezvous`, and left unbound (`nil`) on `smll.dist.tcp` (returning local `Error.configuration` without touching `seq`, `last_error`, or `faulted`). Optional callback availability must be uniform across all ranks in a group, because a rank without the callback returns `Error.configuration` locally and cannot vote with its peers.
 
 In addition, two synchronous directed point-to-point operations transfer raw bytes between two distinct ranks without advancing `Group.seq`:
 
