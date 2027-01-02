@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.29.0] - 2027-01-02
+
+### Added
+
+- In-process `dist.rendezvous` groups now support blocking `dist.all_to_all` for equal splits ([#338](https://github.com/briar-systems/smll/issues/338), [#340](https://github.com/briar-systems/smll/pull/340)) and `dist.all_to_all_v` for variable splits ([#339](https://github.com/briar-systems/smll/issues/339), [#343](https://github.com/briar-systems/smll/pull/343)). Pack input by destination rank and read output by source rank. For variable splits, pass `nil` for a tensor when its counts sum to zero. Both operations preserve the bits of all seven tensor types and require separate input and output storage.
+- TCP and Vulkan groups leave both operations unbound and return `Error.configuration` locally. For version-based installs with SMLL 0.29.x, use [smll-be-vulkan 0.24.3](https://github.com/briar-systems/smll-be-vulkan/releases/tag/v0.24.3) or a later compatible release.
+
 ## [0.28.0] - 2027-01-01
 
 ### Added
