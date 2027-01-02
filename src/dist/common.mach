@@ -36,6 +36,9 @@ pub val OP_BROADCAST: u8 = 4;
 # collective opcode identifying all_to_all
 pub val OP_ALL_TO_ALL: u8 = 5;
 
+# collective opcode identifying all_to_all_v
+pub val OP_ALL_TO_ALL_V: u8 = 6;
+
 # reduction wire code identifying sum
 pub val REDUCE_SUM: u8 = 0;
 
@@ -110,6 +113,7 @@ pub fun group_is_empty(g: *D.Group) u1 {
         g.reduce_scatter == nil &&
         g.broadcast == nil &&
         g.all_to_all == nil &&
+        g.all_to_all_v == nil &&
         g.send == nil &&
         g.recv == nil &&
         g.leave == nil;
@@ -395,6 +399,137 @@ pub fun preflight_p2p_dst(dst: *T.Tensor, device: *B.Device, out_desc: *TensorDe
         ret D.Error.shape{};
     }
     @out_desc = desc;
+    ret D.Error.ok{};
+}
+
+# validate one side's snapshotted element counts and populate checked running byte offsets
+fun check_all_to_all_v_counts(
+    world: usize,
+    counts: *usize,
+    elem_size: usize,
+    byte_offs: *usize,
+    total_out: *usize,
+    total_bytes_out: *usize,
+) D.Error {
+    var total:       usize = 0;
+    var total_bytes: usize = 0;
+    var p:           usize = 0;
+    for (p < world) {
+        val c: usize = counts[p];
+        if (c > MAX_USIZE - total) { ret D.Error.shape{}; }
+        total = total + c;
+        var c_bytes: usize;
+        if (!memory.range_scaled(c, elem_size, ?c_bytes)) { ret D.Error.shape{}; }
+        byte_offs[p] = total_bytes;
+        if (c_bytes > (MAX_USIZE - 7) - total_bytes) { ret D.Error.shape{}; }
+        total_bytes = total_bytes + c_bytes;
+        p           = p + 1;
+    }
+    @total_out       = total;
+    @total_bytes_out = total_bytes;
+    ret D.Error.ok{};
+}
+
+# validate variable-split all_to_all_v arguments and snapshotted count arrays locally
+# ---
+# world:          total rank count
+# src:            source tensor (must be nil when send counts sum to zero, non-nil otherwise)
+# dst:            destination tensor (must be nil when recv counts sum to zero, non-nil otherwise)
+# dtype:          explicit common element representation across all ranks and non-empty tensors
+# device:         expected backing device for this rank
+# send_counts:    caller-snapshotted array of world send element counts
+# recv_counts:    caller-snapshotted array of world receive element counts
+# send_byte_offs: output array of world checked send byte offsets
+# recv_byte_offs: output array of world checked receive byte offsets
+# src_desc:       output source descriptor written only on ok (preserves explicit dtype when empty)
+# dst_desc:       output destination descriptor written only on ok (preserves explicit dtype when empty)
+# ret:            ok on success, or configuration, dtype, device, alias, or shape on local rejection
+pub fun preflight_all_to_all_v(
+    world: usize,
+    src: *T.Tensor,
+    dst: *T.Tensor,
+    dtype: B.DType,
+    device: *B.Device,
+    send_counts: *usize,
+    recv_counts: *usize,
+    send_byte_offs: *usize,
+    recv_byte_offs: *usize,
+    src_desc: *TensorDesc,
+    dst_desc: *TensorDesc,
+) D.Error {
+    if (world == 0 || send_counts == nil || recv_counts == nil ||
+        send_byte_offs == nil || recv_byte_offs == nil ||
+        src_desc == nil || dst_desc == nil) {
+        ret D.Error.configuration{};
+    }
+    val elem_size: usize = B.size(dtype);
+    if (elem_size == 0) { ret D.Error.dtype{}; }
+
+    var send_total: usize   = 0;
+    var send_bytes: usize   = 0;
+    val sc_err:     D.Error = check_all_to_all_v_counts(world, send_counts, elem_size, send_byte_offs, ?send_total, ?send_bytes);
+    if (!sel sc_err.ok) { ret sc_err; }
+
+    var recv_total: usize   = 0;
+    var recv_bytes: usize   = 0;
+    val rc_err:     D.Error = check_all_to_all_v_counts(world, recv_counts, elem_size, recv_byte_offs, ?recv_total, ?recv_bytes);
+    if (!sel rc_err.ok) { ret rc_err; }
+
+    if ((send_total != 0 && src == nil) || (recv_total != 0 && dst == nil)) {
+        ret D.Error.configuration{};
+    }
+    if ((send_total == 0 && src != nil) || (recv_total == 0 && dst != nil)) {
+        ret D.Error.shape{};
+    }
+
+    var sd: TensorDesc = TensorDesc{dtype: dtype, first: 0, last: 0, bytes: 0};
+    var dd: TensorDesc = TensorDesc{dtype: dtype, first: 0, last: 0, bytes: 0};
+
+    if (send_total != 0) {
+        val src_err: D.Error = check_tensor_desc(src, device, ?sd);
+        if (!sel src_err.ok)          { ret src_err; }
+        if (!B.same(sd.dtype, dtype)) { ret D.Error.dtype{}; }
+    }
+    if (recv_total != 0) {
+        val dst_err: D.Error = check_tensor_desc(dst, device, ?dd);
+        if (!sel dst_err.ok)          { ret dst_err; }
+        if (!B.same(dd.dtype, dtype)) { ret D.Error.dtype{}; }
+    }
+
+    if (send_total != 0 && recv_total != 0) {
+        val src_buf: *B.Buffer = src.store.buffer;
+        val dst_buf: *B.Buffer = dst.store.buffer;
+        if (src_buf == dst_buf) { ret D.Error.alias{}; }
+        if (src_buf.mapped != nil && dst_buf.mapped != nil &&
+            memory.ranges_overlap(src_buf.mapped::*u8, src_buf.bytes, dst_buf.mapped::*u8, dst_buf.bytes)) {
+            ret D.Error.alias{};
+        }
+    }
+
+    if (recv_total != 0) {
+        val dst_root: *T.Storage = dst.store.root.store;
+        if (dst_root.owner == nil || dst_root.slot == nil || dst_root.binding != nil) {
+            ret D.Error.shape{};
+        }
+        if (!T.dense(dst) || dd.bytes > dst.store.buffer.bytes || dd.bytes > MAX_USIZE - 7) {
+            ret D.Error.shape{};
+        }
+        if (dst.count != recv_total || dd.bytes != recv_bytes) {
+            ret D.Error.shape{};
+        }
+    }
+
+    if (send_total != 0) {
+        if (!T.dense(src) || sd.bytes > src.store.buffer.bytes || sd.bytes > MAX_USIZE - 7) {
+            ret D.Error.shape{};
+        }
+        if (src.count != send_total || sd.bytes != send_bytes) {
+            ret D.Error.shape{};
+        }
+    }
+
+    @src_desc = sd;
+    @dst_desc = dd;
     ret D.Error.ok{};
 }
 
@@ -2676,4 +2811,204 @@ test common_all_to_all__group_empty_and_preflight_rules {
     if (dev.users != 0)       { ret 37; }
     if (!B.close(?dev))       { ret 38; }
     if (!testing.clean(?chk)) { ret 39; }
+}
+
+#[testing]
+fun dummy_all_to_all_v(
+    ctx: ptr,
+    g: *D.Group,
+    src: *T.Tensor,
+    send_counts: *usize,
+    dst: *T.Tensor,
+    recv_counts: *usize,
+    dtype: B.DType,
+    dl: time.Instant,
+) D.Error {
+    ret D.Error.ok{};
+}
+
+#[testing]
+fun a2av_desc_eq(a: TensorDesc, b: TensorDesc) u1 {
+    ret B.same(a.dtype, b.dtype) && a.first == b.first && a.last == b.last && a.bytes == b.bytes;
+}
+
+test common_all_to_all_v__group_empty_and_preflight_rules {
+    var empty: D.Group;
+    if (!group_is_empty(?empty)) { ret 1; }
+    var only_a2av: D.Group = D.Group{all_to_all_v: dummy_all_to_all_v};
+    if (group_is_empty(?only_a2av)) { ret 2; }
+
+    var chk:   testing.Testing;
+    val began: err[A.Error] = testing.init(?chk);
+    if (sel began.err) { ret 3; }
+    fin { testing.dnit(?chk); }
+    val alloc: *A.Allocator = testing.allocator_of(?chk);
+
+    var dev: B.Device = p2p_test_device();
+    {
+        var t:       T.Tape;
+        var param_t: T.Tape;
+        if (!T.init_with(?t, alloc, 0)) { ret 4; }
+        fin { T.dnit(?t); }
+        if (!T.place(?t, ?dev))               { ret 5; }
+        if (!T.init_with(?param_t, alloc, 0)) { ret 6; }
+        fin { T.dnit(?param_t); }
+        if (!T.place(?param_t, ?dev)) { ret 7; }
+
+        var dims3: [1]usize   = [1]usize{3};
+        var dims4: [1]usize   = [1]usize{4};
+        var dims5: [1]usize   = [1]usize{5};
+        var dts:   [7]B.DType = [7]B.DType{
+            B.DType.double{},
+            B.DType.single{},
+            B.DType.half{},
+            B.DType.bfloat{},
+            B.DType.int32{},
+            B.DType.int8{},
+            B.DType.uint8{},
+        };
+
+        var sc3:    [3]usize   = [3]usize{1, 0, 2};
+        var rc3:    [3]usize   = [3]usize{0, 3, 2};
+        var z3:     [3]usize;
+        var s_offs: [3]usize;
+        var r_offs: [3]usize;
+        val s_sent: TensorDesc = TensorDesc{dtype: B.DType.uint8{}, first: 11, last: 22, bytes: 33};
+        val d_sent: TensorDesc = TensorDesc{dtype: B.DType.int8{}, first: 44, last: 55, bytes: 66};
+        var sd:     TensorDesc;
+        var dd:     TensorDesc;
+
+        # 1. all 7 dtypes with unequal splits and exact byte offsets
+        var di: usize = 0;
+        for (di < 7) {
+            val dt:  B.DType   = dts[di];
+            val sz:  usize     = B.size(dt);
+            val src: *T.Tensor = T.blank_as(?t, ?dims3[0], 1, 0, dt);
+            val dst: *T.Tensor = T.blank_as(?t, ?dims5[0], 1, 0, dt);
+            if (src == nil || dst == nil) { ret (8 + di)::i32; }
+            val e: D.Error = preflight_all_to_all_v(3, src, dst, dt, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+            if (!sel e.ok || !B.same(sd.dtype, dt) || !B.same(dd.dtype, dt) ||
+                sd.bytes != 3 * sz || dd.bytes != 5 * sz ||
+                s_offs[0] != 0 || s_offs[1] != sz || s_offs[2] != sz ||
+                r_offs[0] != 0 || r_offs[1] != 0 || r_offs[2] != 3 * sz) {
+                ret (15 + di)::i32;
+            }
+            di = di + 1;
+        }
+
+        val s3: *T.Tensor = T.blank_as(?t, ?dims3[0], 1, 0, B.DType.half{});
+        val d5: *T.Tensor = T.blank_as(?t, ?dims5[0], 1, 0, B.DType.half{});
+        val d4: *T.Tensor = T.blank_as(?t, ?dims4[0], 1, 0, B.DType.half{});
+        val s5: *T.Tensor = T.blank_as(?t, ?dims5[0], 1, 0, B.DType.half{});
+        val b3: *T.Tensor = T.blank_as(?t, ?dims3[0], 1, 0, B.DType.bfloat{});
+        val b5: *T.Tensor = T.blank_as(?t, ?dims5[0], 1, 0, B.DType.bfloat{});
+        if (s3 == nil || d5 == nil || d4 == nil || s5 == nil || b3 == nil || b5 == nil) { ret 22; }
+
+        # 2. empty-send, empty-recv, and both-empty preserve explicit dtype and zero bytes
+        val e_es: D.Error = preflight_all_to_all_v(3, nil, d5, B.DType.half{}, ?dev, ?z3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_es.ok || !B.same(sd.dtype, B.DType.half{}) || !B.same(dd.dtype, B.DType.half{}) ||
+            sd.bytes != 0 || dd.bytes != 10) { ret 23; }
+        val e_er: D.Error = preflight_all_to_all_v(3, s3, nil, B.DType.half{}, ?dev, ?sc3[0], ?z3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_er.ok || !B.same(sd.dtype, B.DType.half{}) || !B.same(dd.dtype, B.DType.half{}) ||
+            sd.bytes != 6 || dd.bytes != 0) { ret 24; }
+        val e_be: D.Error = preflight_all_to_all_v(3, nil, nil, B.DType.bfloat{}, ?dev, ?z3[0], ?z3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_be.ok || !B.same(sd.dtype, B.DType.bfloat{}) || !B.same(dd.dtype, B.DType.bfloat{}) ||
+            sd.bytes != 0 || dd.bytes != 0) { ret 25; }
+
+        # 3. non-nil on zero-total -> shape; nil on nonzero-total -> configuration (descriptors untouched)
+        sd = s_sent;
+        dd = d_sent;
+        val e_ns: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?z3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_ns.shape || !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 26; }
+        val e_nd: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?z3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_nd.shape || !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 27; }
+        val e_ms: D.Error = preflight_all_to_all_v(3, nil, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_ms.configuration || !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 28; }
+        val e_md: D.Error = preflight_all_to_all_v(3, s3, nil, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_md.configuration || !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 29; }
+
+        # 4. nil pointers or world == 0 -> configuration
+        val e_w0: D.Error = preflight_all_to_all_v(0, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_n0: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, nil, ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_n1: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], nil, ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_n2: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], nil, ?r_offs[0], ?sd, ?dd);
+        val e_n3: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], nil, ?sd, ?dd);
+        val e_n4: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], nil, ?dd);
+        val e_n5: D.Error = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, nil);
+        if (!sel e_w0.configuration)                                { ret 30; }
+        if (!sel e_n0.configuration)                                { ret 31; }
+        if (!sel e_n1.configuration)                                { ret 32; }
+        if (!sel e_n2.configuration)                                { ret 33; }
+        if (!sel e_n3.configuration)                                { ret 34; }
+        if (!sel e_n4.configuration)                                { ret 35; }
+        if (!sel e_n5.configuration)                                { ret 36; }
+        if (!a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 37; }
+
+        # 5. explicit dtype mismatch (both sides wrong, and single non-empty side wrong while other is empty)
+        val e_dt_both: D.Error = preflight_all_to_all_v(3, b3, b5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_dt_src:  D.Error = preflight_all_to_all_v(3, b3, nil, B.DType.half{}, ?dev, ?sc3[0], ?z3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_dt_dst:  D.Error = preflight_all_to_all_v(3, nil, b5, B.DType.half{}, ?dev, ?z3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_dt_both.dtype || !sel e_dt_src.dtype || !sel e_dt_dst.dtype ||
+            !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 38; }
+
+        # 6. world == 1 same-buffer alias and distinct-buffer mapped overlap -> alias
+        var c3_1:    [1]usize  = [1]usize{3};
+        var o1_s:    [1]usize;
+        var o1_r:    [1]usize;
+        val e_al1:   D.Error   = preflight_all_to_all_v(1, s3, s3, B.DType.half{}, ?dev, ?c3_1[0], ?c3_1[0], ?o1_s[0], ?o1_r[0], ?sd, ?dd);
+        var backing: [16]u8;
+        var st_one:  [1]usize  = [1]usize{1};
+        var ob_s:    B.Buffer  = B.Buffer{device: ?dev, dtype: B.DType.half{}, bytes: 6, mapped: ?backing[0]};
+        var ob_d:    B.Buffer  = B.Buffer{device: ?dev, dtype: B.DType.half{}, bytes: 6, mapped: ?backing[2]};
+        var os_s:    T.Storage = T.Storage{buffer: ?ob_s};
+        var os_d:    T.Storage = T.Storage{buffer: ?ob_d, owner: d5.store.root.store.owner, slot: d5.store.root.store.slot};
+        var ov_as:   T.Tensor  = T.Tensor{tape: ?t, store: ?os_s, rank: 1, dims: ?dims3[0], strides: ?st_one[0], count: 3};
+        var ov_ad:   T.Tensor  = T.Tensor{tape: ?t, store: ?os_d, rank: 1, dims: ?dims3[0], strides: ?st_one[0], count: 3};
+        os_s.root = ?ov_as;
+        os_d.root = ?ov_ad;
+        val e_ov_al: D.Error = preflight_all_to_all_v(1, ?ov_as, ?ov_ad, B.DType.half{}, ?dev, ?c3_1[0], ?c3_1[0], ?o1_s[0], ?o1_r[0], ?sd, ?dd);
+        if (!sel e_al1.alias || !sel e_ov_al.alias ||
+            !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 39; }
+
+        # 7. owned-dst checks: T.bind and cross-tape T.gradient_view rejected; same-tape T.gradient_view and T.sever accepted
+        val param:     *T.Tensor = T.blank_as(?param_t, ?dims5[0], 1, 0, B.DType.half{});
+        val bound:     *T.Tensor = T.bind(?t, param);
+        val xview:     *T.Tensor = T.gradient_view(s3, param);
+        val same_grad: *T.Tensor = T.blank_as(?t, ?dims5[0], 1, 0, B.DType.half{});
+        val sview:     *T.Tensor = T.gradient_view(s3, same_grad);
+        val sev:       *T.Tensor = T.sever(?t, d5);
+        if (param == nil || bound == nil || xview == nil || same_grad == nil || sview == nil || sev == nil) {
+            ret 40;
+        }
+        val b_err:  D.Error = preflight_all_to_all_v(3, s3, bound, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val xv_err: D.Error = preflight_all_to_all_v(3, s3, xview, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel b_err.shape || !sel xv_err.shape ||
+            !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 41; }
+        val sv_err: D.Error = preflight_all_to_all_v(3, s3, sview, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel sv_err.ok || sd.bytes != 6 || dd.bytes != 10) { ret 42; }
+        val sev_err: D.Error = preflight_all_to_all_v(3, s3, sev, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel sev_err.ok || sd.bytes != 6 || dd.bytes != 10) { ret 43; }
+
+        # 8. count mismatch -> shape (descriptors untouched)
+        sd = s_sent;
+        dd = d_sent;
+        val cm_s: D.Error = preflight_all_to_all_v(3, s5, d5, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val cm_d: D.Error = preflight_all_to_all_v(3, s3, d4, B.DType.half{}, ?dev, ?sc3[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel cm_s.shape || !sel cm_d.shape ||
+            !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 44; }
+
+        # 9. overflow bounds: count-sum overflow, byte-product overflow, and MAX_USIZE - 7 overflow -> shape
+        var ov_sum:     [3]usize = [3]usize{MAX_USIZE - 7, 8, 0};
+        var ov_prod:    [3]usize = [3]usize{(MAX_USIZE / 2) + 1, 0, 0};
+        var ov_align:   [3]usize = [3]usize{MAX_USIZE - 6, 0, 0};
+        val e_ov_sum:   D.Error  = preflight_all_to_all_v(3, s3, d5, B.DType.uint8{}, ?dev, ?ov_sum[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_ov_prod:  D.Error  = preflight_all_to_all_v(3, s3, d5, B.DType.half{}, ?dev, ?ov_prod[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        val e_ov_align: D.Error  = preflight_all_to_all_v(3, s3, d5, B.DType.uint8{}, ?dev, ?ov_align[0], ?rc3[0], ?s_offs[0], ?r_offs[0], ?sd, ?dd);
+        if (!sel e_ov_sum.shape || !sel e_ov_prod.shape || !sel e_ov_align.shape ||
+            !a2av_desc_eq(sd, s_sent) || !a2av_desc_eq(dd, d_sent)) { ret 45; }
+    }
+
+    if (dev.users != 0)       { ret 46; }
+    if (!B.close(?dev))       { ret 47; }
+    if (!testing.clean(?chk)) { ret 48; }
 }

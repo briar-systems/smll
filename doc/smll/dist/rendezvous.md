@@ -5,9 +5,10 @@
 in-process host-staged rendezvous transport implementing smll.dist collective and directed point-to-point groups
 
 initialize one Rendezvous with init, attach one Group per rank with join (exclusive rank ownership, unique non-HOST
-device per rank), run synchronous all_reduce, all_gather, reduce_scatter, broadcast, and all_to_all calls (sum, mean,
-min, or max over double, single, half, bfloat, and int32 for reductions; all seven backend dtypes including int8 and
-uint8 for all_gather, broadcast, and all_to_all; broadcast ignores non-root src and validates root collectively), and run synchronous directed
+device per rank), run synchronous all_reduce, all_gather, reduce_scatter, broadcast, all_to_all, and all_to_all_v calls
+(sum, mean, min, or max over double, single, half, bfloat, and int32 for reductions; all seven backend dtypes including
+int8 and uint8 for all_gather, broadcast, all_to_all, and all_to_all_v; broadcast ignores non-root src and validates
+root collectively; all_to_all_v uses explicit dtype, nil tensors on empty sides, and snapshotted count arrays), and run synchronous directed
 send and recv transfers across all seven raw byte-preserving dtypes chunked at P2P_CHUNK_BYTES over a world-sized pool
 with on-demand per-pair counters disjoint from Group.seq. call smll.dist.dnit on every group, wait for all worker
 threads touching the rendezvous to exit, and then release it with close. recoverable preflight errors (including agreed
@@ -128,10 +129,10 @@ attach g to rank on r bound to device with per-call timeout_ms
 
 each rank may be claimed at most once over the lifetime of r and belongs exclusively to one thread. g must be an
 empty/zeroed D.Group (or one already released via smll.dist.dnit); a non-empty g is rejected with configuration
-without modifying g. attaches all_reduce, all_gather, reduce_scatter, broadcast, all_to_all, send, recv, and leave. non-HOST
+without modifying g. attaches all_reduce, all_gather, reduce_scatter, broadcast, all_to_all, all_to_all_v, send, recv, and leave. non-HOST
 devices cannot be bound to more than one active rank simultaneously; ranks sharing cpu.HOST must pass disjoint dst
 buffers across ranks. dst must be backed by owned storage (borrowed T.bind or cross-tape T.gradient_view storage is
-rejected with shape). all_gather, reduce_scatter, and all_to_all disallow same-buffer aliasing; all_reduce and broadcast allow
+rejected with shape). all_gather, reduce_scatter, all_to_all, and non-empty all_to_all_v disallow same-buffer aliasing; all_reduce and broadcast allow
 exact full-dense in-place operation, and broadcast ignores non-root src. call smll.dist.dnit on g before closing r
 or device
 
